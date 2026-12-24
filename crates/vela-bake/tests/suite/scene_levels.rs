@@ -722,6 +722,146 @@ fn a_plan_of_broken_trees_treats_them_as_roots() -> Result<()> {
     Ok(())
 }
 
+/// The rules of `plan`, written down without regard to cost.
+fn slow_plan(nodes: &[(Node, String)]) -> Vec<(usize, usize)> {
+    // One mesh per node and one material: (level, base) in the order of matching.
+    let head = |i: usize| -> Option<(&str, usize)> {
+        let name = nodes[i].1.as_str();
+        (nodes[i].0.geometry != 0).then(|| match name.split_once("_LOD") {
+            Some((base, rank)) => (base, rank.parse::<usize>().map_or(0, |r| r + 1)),
+            None => (name, 0),
+        })
+    };
+    let above = |mut i: usize| {
+        let mut path = vec![i + 1];
+        while i != usize::MAX {
+            let parent = nodes[i].0.parent as usize;
+            path.push(parent);
+            i = parent.wrapping_sub(1);
+        }
+        path
+    };
+    let paths: Vec<Vec<usize>> = (0..nodes.len()).map(above).collect();
+    let mut folds: Vec<(usize, usize)> = Vec::with_capacity(nodes.len());
+    let mut settled: HashSet<usize> = HashSet::with_capacity(nodes.len());
+    // Every node as the common parent, the deepest first, the scene last.
+    for scope in (0..=nodes.len()).rev() {
+        let inside = |i: usize| paths[i].contains(&scope);
+        for level in 0..nodes.len() {
+            let Some((name, grade)) =
+                head(level).filter(|_| inside(level) && !settled.contains(&level))
+            else {
+                continue;
+            };
+            let same = |i: usize| head(i).filter(|(n, _)| *n == name).map(|(_, g)| g);
+            let finest = (0..nodes.len()).filter_map(same).min().unwrap_or(0).max(1);
+            if grade <= finest {
+                continue;
+            }
+            let mut bases: Vec<(usize, usize)> = (0..nodes.len())
+                .filter(|&i| inside(i))
+                .filter_map(|i| Some((same(i)?, i)))
+                .filter(|&(g, _)| g <= finest)
+                .collect();
+            bases.sort_unstable();
+            if bases.is_empty() {
+                continue;
+            }
+            settled.insert(level);
+            let taken =
+                |base: usize| (folds.iter()).any(|&(l, b)| b == base && same(l) == Some(grade));
+            if let Some(&(_, base)) = bases.iter().find(|&&(_, base)| !taken(base)) {
+                folds.push((level, base));
+            }
+        }
+    }
+    folds.sort_unstable();
+    folds
+}
+
+#[test]
+fn a_plan_follows_the_rules_in_any_tree() -> Result<()> {
+    let bake = bake(&[Item("T", &[0], "")], "0")?;
+    let part = bake.nodes[0].0;
+    let mut random = Random(31);
+    let mut folds = 0;
+    for _ in 0..1500 {
+        let names = [
+            "T", "T", "T_LOD0", "T_LOD1", "T_LOD1", "T_LOD1", "T_LOD2", "T_LOD5", "x",
+        ];
+        let nodes: Vec<(Node, String)> = (0..3 + random.below(22))
+            .map(|i| {
+                let any = random.below(i + 1);
+                let parent = random.pick(&[0, i, any]) as u32;
+                let geometry = u32::from(random.below(5) != 0);
+                let node = Node {
+                    parent,
+                    geometry,
+                    ..part
+                };
+                (node, random.pick(&names).into())
+            })
+            .collect();
+        // Empty nodes own the meshes below them, which `slow_plan` leaves out.
+        if (nodes.iter()).any(|(n, name)| n.geometry == 0 && name != "x") {
+            continue;
+        }
+        let plan = lod::plan(&nodes, &bake.materials);
+        let found: Vec<_> = plan.folds.iter().map(|f| (f.node, f.base)).collect();
+        ensure!(found == slow_plan(&nodes), "{nodes:?}");
+        folds += found.len();
+    }
+    ensure!(folds > 500, "{folds}");
+    Ok(())
+}
+
+/// Sizes at which a scan per level would take minutes.
+#[test]
+fn large_assets_are_planned_without_scans() -> Result<()> {
+    const COUNT: usize = 60_000;
+    let bake = bake(&[Item("T", &[0], "")], "0")?;
+    let part = bake.nodes[0].0;
+    let plan = |shape: &dyn Fn(usize) -> (u32, u32, String)| {
+        let nodes: Vec<_> = (0..COUNT)
+            .map(|i| {
+                let (parent, material, name) = shape(i);
+                (
+                    Node {
+                        parent,
+                        material,
+                        ..part
+                    },
+                    name,
+                )
+            })
+            .collect();
+        lod::plan(&nodes, &bake.materials)
+    };
+    let last = COUNT - 1;
+    // One base with a level of every rank.
+    let ranks = plan(&|i| (0, 1, format!("T_LOD{i}")));
+    ensure!(ranks.folds.len() == last && ranks.folds.iter().all(|f| f.base == 0));
+    // A chain that adds a base and a level at every step.
+    let chain = plan(&|i| (i as u32, 1, if i % 2 == 0 { "T_LOD1" } else { "T" }.into()));
+    ensure!(chain.folds.len() == COUNT / 2 && chain.stray.is_empty());
+    // Many bases below one node, their levels one by one further up.
+    let half = COUNT / 2;
+    let climb = plan(&|i| match i {
+        _ if i < half => (i as u32, 1, "x".into()),
+        _ if i % 3 == 0 => ((i - half + 1) as u32, 1, "T_LOD1".into()),
+        _ => (half as u32, 1, "T".into()),
+    });
+    ensure!(climb.folds.len() == COUNT / 6, "{}", climb.folds.len());
+    // A base of many parts and as many levels of one part.
+    let parts = plan(&|i| match i {
+        0 => (0, 1, "T".into()),
+        _ if i < half => (1, 1, String::new()),
+        _ => (0, 1, format!("T_LOD{i}")),
+    });
+    ensure!(parts.folds.len() == COUNT - half);
+    Ok(())
+}
+
 #[test]
 fn thresholds_follow_the_rank() -> Result<()> {
     let options = LodInstantiateOptions {

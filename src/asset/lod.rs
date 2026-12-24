@@ -9,7 +9,7 @@ use crate::{
     scene::{Object, Scene, SceneError},
 };
 use glam::{Affine3A, Quat, Vec3, Vec3A};
-use std::collections::{HashMap, HashSet, hash_map::Entry};
+use std::collections::{BTreeMap, HashMap, HashSet, hash_map::Entry};
 
 /// Largest relative difference between the placement of a level and of its base.
 pub const PLACEMENT_TOLERANCE: f32 = 1e-3;
@@ -113,45 +113,122 @@ pub struct LodPlan {
 }
 
 /// A node named like an object with levels.
-struct Group<'a> {
-    node: usize,
-    name: &'a str,
+pub struct Group {
+    pub node: usize,
+    /// Number of the name.
+    pub name: usize,
     /// 0 for the bare name, 1 for `_LOD0`, 2 for `_LOD1`, ...
-    grade: usize,
-    parts: Vec<usize>,
-    /// Ranks this group has levels for.
-    ranks: Vec<usize>,
+    pub grade: usize,
+    pub parts: Vec<usize>,
+    /// Material and node of each part, sorted.
+    pub by_material: Vec<(usize, usize)>,
+}
+
+/// Sets of the numbers below a power of two, as binary trees in one arena. Tree 0
+/// is the empty set and its own child. Merging uses up both trees, so all merges
+/// together cost no more than the insertions did.
+pub struct Sets {
+    /// Children and number of members.
+    pub trees: Vec<([usize; 2], usize)>,
+}
+impl Sets {
+    pub fn with(&mut self, value: usize, width: usize) -> usize {
+        let children = if width == 1 {
+            [0; 2]
+        } else if value < width / 2 {
+            [self.with(value, width / 2), 0]
+        } else {
+            [0, self.with(value - width / 2, width / 2)]
+        };
+        self.trees.push((children, 1));
+        self.trees.len() - 1
+    }
+    /// Union of two sets without a common member.
+    pub fn merge(&mut self, a: usize, b: usize) -> usize {
+        if a == 0 || b == 0 {
+            return a + b;
+        }
+        let ([al, ar], count) = self.trees[a];
+        let ([bl, br], more) = self.trees[b];
+        self.trees[a] = ([self.merge(al, bl), self.merge(ar, br)], count + more);
+        a
+    }
+    /// Smallest member of `all` that is not in its subset `taken`.
+    pub fn first_free(&self, mut all: usize, mut taken: usize, mut width: usize) -> Option<usize> {
+        let free = |all: usize, taken: usize| self.trees[all].1 > self.trees[taken].1;
+        if !free(all, taken) {
+            return None;
+        }
+        let mut first = 0;
+        while width > 1 {
+            width /= 2;
+            let ([al, ar], [tl, tr]) = (self.trees[all].0, self.trees[taken].0);
+            (all, taken) = if free(al, tl) {
+                (al, tl)
+            } else {
+                first += width;
+                (ar, tr)
+            };
+        }
+        Some(first)
+    }
+}
+
+/// Groups of one name below one node.
+#[derive(Default)]
+pub struct Open {
+    /// Bases, as a set of positions in the list of all bases of the name.
+    pub bases: usize,
+    /// Those of them that have a level already, by rank.
+    pub taken: BTreeMap<usize, usize>,
+    /// Levels that found no base yet.
+    pub levels: Vec<usize>,
+}
+impl Open {
+    /// Moves the shorter lists into the longer ones, so deep trees stay cheap.
+    pub fn merge(&mut self, mut other: Self, sets: &mut Sets) {
+        self.bases = sets.merge(self.bases, other.bases);
+        if self.taken.len() < other.taken.len() {
+            std::mem::swap(&mut self.taken, &mut other.taken);
+        }
+        for (rank, taken) in other.taken {
+            let mine = self.taken.entry(rank).or_default();
+            *mine = sets.merge(*mine, taken);
+        }
+        if self.levels.len() < other.levels.len() {
+            std::mem::swap(&mut self.levels, &mut other.levels);
+        }
+        self.levels.append(&mut other.levels);
+    }
 }
 
 /// Groups below one node that still look for each other, by name.
 #[derive(Default)]
-struct Scope<'a> {
-    open: HashMap<&'a str, [Vec<usize>; 2]>,
+pub struct Scope {
+    pub open: HashMap<usize, Open>,
     /// Names that got a new group since they were last matched.
-    touched: Vec<&'a str>,
+    pub touched: Vec<usize>,
 }
-impl<'a> Scope<'a> {
-    fn add(&mut self, name: &'a str, [bases, levels]: [Vec<usize>; 2]) {
+impl Scope {
+    pub fn add(&mut self, name: usize, open: Open, sets: &mut Sets) {
         match self.open.entry(name) {
             Entry::Vacant(entry) => {
-                entry.insert([bases, levels]);
+                entry.insert(open);
             }
             Entry::Occupied(mut entry) => {
-                let [b, l] = entry.get_mut();
-                b.extend(bases);
-                l.extend(levels);
+                entry.get_mut().merge(open, sets);
                 self.touched.push(name);
             }
         }
     }
-    /// Moves the smaller map into the larger one, so deep trees stay cheap.
-    fn merge(&mut self, mut other: Self) {
+    /// Moves the smaller map into the larger one.
+    pub fn merge(&mut self, mut other: Self, sets: &mut Sets) {
         if self.open.len() < other.open.len() {
             std::mem::swap(self, &mut other);
         }
         self.touched.append(&mut other.touched);
-        for (name, groups) in other.open {
-            self.add(name, groups);
+        for (name, open) in other.open {
+            self.add(name, open, sets);
         }
     }
 }
@@ -169,6 +246,7 @@ pub fn parent_of(nodes: &[(Node, impl Sized)], i: usize) -> Option<usize> {
 /// - The base is the bare name, else `_LOD0`, else the finest rank there is.
 /// - A level looks among its siblings and their subtrees first, then one node
 ///   further up, and so on. Several bases of one name take levels in node order.
+///   Where all bases have this rank already, the level is stray.
 /// - An object is the mesh of the named node, else its unnamed mesh children (the
 ///   parts of a mesh with several materials), else all meshes below it.
 /// - Parts match by material. Those left over match in order if both objects have
@@ -178,94 +256,107 @@ pub fn parent_of(nodes: &[(Node, impl Sized)], i: usize) -> Option<usize> {
 /// Takes any `nodes`: one whose parent is not an earlier node counts as a root.
 pub fn plan<N: AsRef<str>>(nodes: &[(Node, N)], materials: &[Surface]) -> LodPlan {
     let mut plan = LodPlan::default();
-    let wanted: HashSet<&str> = nodes
-        .iter()
-        .filter_map(|(_, name)| Some(parse_lod_carrier_name(name.as_ref())?.0))
-        .collect();
+    let mut wanted: HashMap<&str, usize> = HashMap::new();
+    for (_, name) in nodes {
+        if let Some((base, _)) = parse_lod_carrier_name(name.as_ref()) {
+            let number = wanted.len();
+            wanted.entry(base).or_insert(number);
+        }
+    }
     if wanted.is_empty() {
         return plan;
     }
-    let mut groups = collect_groups(nodes, &wanted);
-    let places = placements(nodes, &groups);
-    let mut finest: HashMap<&str, usize> = HashMap::with_capacity(wanted.len());
-    for g in groups.iter().filter(|g| !g.parts.is_empty()) {
-        finest
-            .entry(g.name)
-            .and_modify(|grade| *grade = g.grade.min(*grade))
-            .or_insert(g.grade);
-    }
     let materials = distinct(materials);
+    let groups = collect_groups(nodes, &wanted, &materials);
+    let places = placements(nodes, &groups);
+    let mut finest = vec![usize::MAX; wanted.len()];
+    for g in groups.iter().filter(|g| !g.parts.is_empty()) {
+        finest[g.name] = finest[g.name].min(g.grade);
+    }
+    // The bases of each name in the order in which they take levels.
+    let mut bases: Vec<usize> = Vec::with_capacity(groups.len());
+    bases.extend((0..groups.len()).filter(|&g| {
+        let g = &groups[g];
+        !g.parts.is_empty() && g.grade <= finest[g.name].max(1)
+    }));
+    bases.sort_unstable_by_key(|&g| (groups[g].name, groups[g].grade, g));
+    let mut ranges = vec![0..0; wanted.len()];
+    let mut position = vec![None; groups.len()];
+    let mut start = 0;
+    for list in bases.chunk_by(|&a, &b| groups[a].name == groups[b].name) {
+        ranges[groups[list[0]].name] = start..start + list.len();
+        start += list.len();
+        for (i, &g) in list.iter().enumerate() {
+            position[g] = Some(i);
+        }
+    }
+    let mut sets = Sets {
+        trees: Vec::with_capacity(groups.len() * 2 + 1),
+    };
+    sets.trees.push(([0; 2], 0));
+    let mut has_level = vec![false; groups.len()];
 
     // Children come after their parents, so walking backwards completes every
     // subtree before the node above it: the closest pairs meet first.
-    let mut scopes: Vec<Option<Box<Scope<'_>>>> = Vec::with_capacity(nodes.len() + 1);
+    let mut scopes: Vec<Option<Box<Scope>>> = Vec::with_capacity(nodes.len() + 1);
     scopes.resize_with(nodes.len() + 1, || None);
     let mut next = groups.len();
     for i in (0..=nodes.len()).rev() {
         let mut scope = scopes[i].take();
         if let Some(g) = next.checked_sub(1).filter(|&g| groups[g].node + 1 == i) {
             next = g;
-            let Group { name, grade, .. } = groups[g];
+            let name = groups[g].name;
             if !groups[g].parts.is_empty() {
-                let is_base = finest.get(name).is_some_and(|&f| grade <= f.max(1));
-                let entry = if is_base {
-                    [vec![g], Vec::new()]
-                } else {
-                    [Vec::new(), vec![g]]
-                };
-                scope.get_or_insert_default().add(name, entry);
+                let mut open = Open::default();
+                match position[g] {
+                    Some(at) => {
+                        open.bases = sets.with(at, ranges[name].len().next_power_of_two());
+                    }
+                    None => open.levels.push(g),
+                }
+                scope.get_or_insert_default().add(name, open, &mut sets);
             }
         }
         let Some(mut scope) = scope else { continue };
         for name in std::mem::take(&mut scope.touched) {
-            let Some([bases, levels]) = scope.open.get_mut(name) else {
+            let Some(open) = scope.open.get_mut(&name) else {
                 continue;
             };
-            if bases.is_empty() || levels.is_empty() {
+            let list = &bases[ranges[name].clone()];
+            if open.bases == 0 {
                 continue;
             }
-            bases.sort_unstable_by_key(|&g| (groups[g].grade, g));
-            levels.sort_unstable();
-            // Per rank, the bases in front of this one are taken.
-            let mut free: HashMap<usize, usize> = HashMap::with_capacity(4);
-            for level in levels.drain(..) {
-                let rank = groups[level].grade - 1;
-                let at = free.entry(rank).or_default();
-                *at += bases[*at..]
-                    .iter()
-                    .take_while(|&&b| groups[b].ranks.contains(&rank))
-                    .count();
-                let Some(&base) = bases.get(*at) else {
+            let width = list.len().next_power_of_two();
+            open.levels.sort_unstable();
+            for level in std::mem::take(&mut open.levels) {
+                let taken = open.taken.entry(groups[level].grade).or_default();
+                let Some(at) = sets.first_free(open.bases, *taken, width) else {
                     plan.stray.extend(&groups[level].parts);
                     continue;
                 };
-                groups[base].ranks.push(rank);
-                match_parts(
-                    nodes,
-                    [&groups[base], &groups[level]],
-                    &places,
-                    &materials,
-                    &mut plan,
-                );
+                let one = sets.with(at, width);
+                *taken = sets.merge(*taken, one);
+                has_level[list[at]] = true;
+                match_parts([&groups[list[at]], &groups[level]], &places, &mut plan);
             }
         }
         // Slot 0 stands for the scene.
         if let Some(node) = i.checked_sub(1) {
             let parent = parent_of(nodes, node).map_or(0, |parent| parent + 1);
             match &mut scopes[parent] {
-                Some(above) => above.merge(*scope),
+                Some(above) => above.merge(*scope, &mut sets),
                 empty => *empty = Some(scope),
             }
         }
     }
     // `X` next to `X_LOD0`: both claim to be the finest one.
-    let bare: HashSet<(Option<usize>, &str)> = groups
+    let bare: HashSet<(Option<usize>, usize)> = groups
         .iter()
         .filter(|g| g.grade == 0 && !g.parts.is_empty())
         .map(|g| (parent_of(nodes, g.node), g.name))
         .collect();
-    for g in groups.iter().filter(|g| g.grade == 1 && g.ranks.is_empty()) {
-        if bare.contains(&(parent_of(nodes, g.node), g.name)) {
+    for (g, has_level) in groups.iter().zip(has_level) {
+        if g.grade == 1 && !has_level && bare.contains(&(parent_of(nodes, g.node), g.name)) {
             plan.stray.extend(&g.parts);
         }
     }
@@ -276,11 +367,12 @@ pub fn plan<N: AsRef<str>>(nodes: &[(Node, N)], materials: &[Surface]) -> LodPla
 }
 
 /// Groups in node order.
-fn collect_groups<'a, N: AsRef<str>>(
+pub fn collect_groups<'a, N: AsRef<str>>(
     nodes: &'a [(Node, N)],
-    wanted: &HashSet<&'a str>,
-) -> Vec<Group<'a>> {
-    let mut groups: Vec<Group<'a>> = Vec::with_capacity(wanted.len() * 2);
+    wanted: &HashMap<&'a str, usize>,
+    materials: &[usize],
+) -> Vec<Group> {
+    let mut groups: Vec<Group> = Vec::with_capacity(wanted.len() * 2);
     // Group above each node, plus one.
     let mut owner = vec![0usize; nodes.len()];
     for (i, (n, name)) in nodes.iter().enumerate() {
@@ -288,15 +380,15 @@ fn collect_groups<'a, N: AsRef<str>>(
         let head = parse_lod_carrier_name(name)
             .or_else(|| parse_ranked(name, 0))
             .map(|(base, rank)| (base, rank + 1))
-            .filter(|(base, _)| wanted.contains(base))
-            .or_else(|| wanted.contains(name).then_some((name, 0)));
+            .and_then(|(base, grade)| Some((*wanted.get(base)?, grade)))
+            .or_else(|| Some((*wanted.get(name)?, 0)));
         if let Some((name, grade)) = head {
             groups.push(Group {
                 node: i,
                 name,
                 grade,
                 parts: Vec::with_capacity(1),
-                ranks: Vec::new(),
+                by_material: Vec::new(),
             });
             owner[i] = groups.len();
         } else if let Some(parent) = parent_of(nodes, i) {
@@ -317,6 +409,12 @@ fn collect_groups<'a, N: AsRef<str>>(
         } else if g.parts.iter().any(is_part) {
             g.parts.retain(is_part);
         }
+        g.by_material.reserve_exact(g.parts.len());
+        g.by_material.extend(g.parts.iter().map(|&i| {
+            let id = (nodes[i].0.material as usize).wrapping_sub(1);
+            (materials.get(id).copied().unwrap_or(id), i)
+        }));
+        g.by_material.sort_unstable();
     }
     groups
 }
@@ -324,7 +422,7 @@ fn collect_groups<'a, N: AsRef<str>>(
 /// Placement of each node relative to the named node above it, but rotated and
 /// scaled as in the world. Never holds a world position, which would cost
 /// precision far from the origin.
-fn placements<N>(nodes: &[(Node, N)], groups: &[Group<'_>]) -> Vec<Affine3A> {
+pub fn placements<N>(nodes: &[(Node, N)], groups: &[Group]) -> Vec<Affine3A> {
     let mut places: Vec<Affine3A> = Vec::with_capacity(nodes.len());
     let mut heads = groups.iter().map(|g| g.node).peekable();
     for (i, (n, _)) in nodes.iter().enumerate() {
@@ -345,7 +443,7 @@ fn placements<N>(nodes: &[(Node, N)], groups: &[Group<'_>]) -> Vec<Affine3A> {
 }
 
 /// The first material equal to each one.
-fn distinct(materials: &[Surface]) -> Vec<usize> {
+pub fn distinct(materials: &[Surface]) -> Vec<usize> {
     let mut first: HashMap<&[u8], usize> = HashMap::with_capacity(materials.len());
     materials
         .iter()
@@ -354,34 +452,28 @@ fn distinct(materials: &[Surface]) -> Vec<usize> {
         .collect()
 }
 
-fn match_parts<N>(
-    nodes: &[(Node, N)],
-    [base, level]: [&Group<'_>; 2],
-    places: &[Affine3A],
-    materials: &[usize],
-    plan: &mut LodPlan,
-) {
-    let material = |i: usize| {
-        let id = (nodes[i].0.material as usize).wrapping_sub(1);
-        materials.get(id).copied().unwrap_or(id)
-    };
-    let mut free: HashMap<usize, Vec<usize>> = HashMap::with_capacity(base.parts.len());
-    for &part in base.parts.iter().rev() {
-        free.entry(material(part)).or_default().push(part);
+pub fn match_parts([base, level]: [&Group; 2], places: &[Affine3A], plan: &mut LodPlan) {
+    let mut pairs: Vec<(usize, Option<usize>)> = Vec::with_capacity(level.parts.len());
+    let mut rest = Vec::new();
+    for parts in level.by_material.chunk_by(|a, b| a.0 == b.0) {
+        let id = parts[0].0;
+        // A search, not a scan: a base may have many parts and many levels with few.
+        let start = base.by_material.partition_point(|&(m, _)| m < id);
+        let mut same = base.by_material[start..]
+            .iter()
+            .map_while(|&(m, part)| (m == id).then_some(part));
+        pairs.extend(parts.iter().map(|&(_, node)| (node, same.next())));
     }
-    let pairs: Vec<Option<usize>> = level
-        .parts
-        .iter()
-        .map(|&part| free.get_mut(&material(part))?.pop())
-        .collect();
-    let mut rest: Vec<usize> = if base.parts.len() == level.parts.len() {
-        free.into_values().flatten().collect()
-    } else {
-        Vec::new()
-    };
-    rest.sort_unstable();
+    pairs.sort_unstable();
+    // Equally many parts: those without a common material go together in order.
+    if base.parts.len() == level.parts.len() && pairs.iter().any(|(_, base)| base.is_none()) {
+        let mut used: Vec<usize> = pairs.iter().filter_map(|&(_, base)| base).collect();
+        used.sort_unstable();
+        rest = base.parts.clone();
+        rest.retain(|part| used.binary_search(part).is_err());
+    }
     let mut rest = rest.into_iter();
-    for (&node, pair) in level.parts.iter().zip(pairs) {
+    for (node, pair) in pairs {
         let same_material = pair.is_some();
         let partner = pair.or_else(|| rest.next());
         let fold = LodFold {

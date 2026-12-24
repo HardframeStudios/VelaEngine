@@ -1,0 +1,118 @@
+{
+  "audio": [
+    {
+      "count": 1024,
+      "name": "runtime steps",
+      "p50_ns": 17847,
+      "p95_ns": 18224
+    },
+    {
+      "count": 256,
+      "name": "spatial",
+      "p50_ns": 30116,
+      "p95_ns": 31483
+    },
+    {
+      "count": 256,
+      "name": "spatial, 240 muted",
+      "p50_ns": 11879,
+      "p95_ns": 12184
+    },
+    {
+      "count": 256,
+      "name": "spatial, 16 winners",
+      "p50_ns": 13587,
+      "p95_ns": 14033
+    },
+    {
+      "count": 256,
+      "name": "sends, 16 winners",
+      "p50_ns": 15221,
+      "p95_ns": 15606
+    },
+    {
+      "count": 64,
+      "name": "resident",
+      "p50_ns": 3386,
+      "p95_ns": 3714
+    },
+    {
+      "count": 16,
+      "name": "doppler",
+      "p50_ns": 78453,
+      "p95_ns": 82535
+    },
+    {
+      "count": 8,
+      "name": "hrtf",
+      "p50_ns": 43878,
+      "p95_ns": 45454
+    },
+    {
+      "count": 1,
+      "name": "24:1 decimation",
+      "p50_ns": 32942,
+      "p95_ns": 34700
+    },
+    {
+      "count": 1,
+      "name": "5:2 decimation",
+      "p50_ns": 7832,
+      "p95_ns": 8084
+    },
+    {
+      "count": 1,
+      "name": "fractional unity",
+      "p50_ns": 4775,
+      "p95_ns": 5973
+    },
+    {
+      "count": 1,
+      "name": "96 to 44.1 kHz",
+      "p50_ns": 78816,
+      "p95_ns": 81100
+    },
+    {
+      "count": 8,
+      "name": "moving speakers",
+      "p50_ns": 2845,
+      "p95_ns": 3570
+    },
+    {
+      "count": 8,
+      "name": "moving hrtf",
+      "p50_ns": 86408,
+      "p95_ns": 88773
+    },
+    {
+      "count": 1,
+      "name": "stereo room return",
+      "p50_ns": 4597,
+      "p95_ns": 4690
+    },
+    {
+      "count": 41472,
+      "name": "room step",
+      "p50_ns": 8530,
+      "p95_ns": 15932
+    },
+    {
+      "count": 41472,
+      "name": "mixed wall step",
+      "p50_ns": 11619,
+      "p95_ns": 22771
+    },
+    {
+      "count": 1209600,
+      "name": "draw",
+      "p50_ns": 468579,
+      "p95_ns": 529178
+    }
+  ],
+  "block": 256,
+  "commit": "53a0873e50ccbfb55dbae51ab1f685231ef56f0bb33b9ebac1be709b378add60",
+  "cpu": "Intel(R) Core(TM) i9-14900K",
+  "date": "2026-12-24",
+  "rate": 48000,
+  "runs": 301
+}

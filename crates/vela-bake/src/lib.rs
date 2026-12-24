@@ -16,8 +16,11 @@ pub mod maps;
 pub mod mesh;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
 pub mod mobile;
+pub mod warning;
 #[cfg(feature = "gltf")]
 pub mod weld;
+
+pub use warning::{Warning, WarningKind};
 
 /// Compression effort level for BC/mobile encoders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -83,6 +86,9 @@ pub struct BakeOptions {
     pub compress_bc1: bool,
     /// Maximum resolution buckets per material slot (`1..=4`, default `4` with `texture-buckets-4`, else `2`).
     pub max_buckets: u8,
+    /// Fail when the source holds data the bake cannot keep, instead of listing it
+    /// in [`Bake::warnings`].
+    pub strict: bool,
 }
 
 impl Default for BakeOptions {
@@ -110,6 +116,7 @@ impl Default for BakeOptions {
             } else {
                 2
             },
+            strict: false,
         }
     }
 }
@@ -155,6 +162,8 @@ pub struct Bake {
     #[cfg(feature = "scene")]
     pub components: Vec<components::Component>,
     pub textures: [Option<TextureData>; IMAGE_SLOTS],
+    /// Data of the source that is missing here or is not drawn. Not written to the file.
+    pub warnings: Vec<Warning>,
 }
 
 impl Bake {
@@ -198,7 +207,13 @@ impl Bake {
         };
         match extension.as_str() {
             #[cfg(feature = "obj")]
-            "obj" => finish(Self::obj(&std::fs::read(path)?).map(|b| Self { profile, ..b })?),
+            "obj" => {
+                let bake = Self::obj(&std::fs::read(path)?)?;
+                if opts.strict {
+                    warning::deny(&bake.warnings)?;
+                }
+                finish(Self { profile, ..bake })
+            }
             #[cfg(feature = "gltf")]
             "gltf" | "glb" => finish(gltf::import_with_options(
                 &std::fs::read(path)?,
@@ -256,6 +271,16 @@ impl Bake {
                     ..Node::default()
                 },
                 group.name,
+            ));
+        }
+        if bytes
+            .split(|&b| b == b'\n')
+            .any(|line| line.trim_ascii_start().starts_with(b"usemtl"))
+        {
+            bake.warnings.push(Warning::new(
+                WarningKind::Material,
+                "OBJ",
+                "materials are not imported, every group uses the default one",
             ));
         }
         Ok(bake)

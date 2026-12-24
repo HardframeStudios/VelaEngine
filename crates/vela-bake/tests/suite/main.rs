@@ -4,4 +4,6 @@ pub mod accessors;
 pub mod animation;
 pub mod roundtrip;
 #[cfg(feature = "gltf")]
+pub mod skipped_data;
+#[cfg(feature = "gltf")]
 pub mod vertices;

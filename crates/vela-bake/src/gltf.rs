@@ -3,7 +3,7 @@
 #[cfg(feature = "scene")]
 use crate::LightUnits;
 use crate::{
-    Bake, BakeOptions,
+    Bake, BakeOptions, Warning, WarningKind,
     weld::{Weld, compact, gather},
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -119,11 +119,7 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
         );
     }
     for ext in doc.extensions_required() {
-        let supported = matches!(
-            ext,
-            "KHR_materials_emissive_strength" | "KHR_texture_transform"
-        ) || (cfg!(feature = "scene") && ext == "KHR_lights_punctual");
-        ensure!(supported, "unsupported required extension: {ext}");
+        ensure!(supported(ext), "unsupported required extension: {ext}");
     }
     let mut buffers = Vec::with_capacity(doc.buffers().len());
     for b in doc.buffers() {
@@ -146,6 +142,31 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
         read::check(&a, &buffers)?;
     }
     Ok((doc, buffers))
+}
+
+pub fn supported(extension: &str) -> bool {
+    matches!(
+        extension,
+        "KHR_materials_emissive_strength" | "KHR_texture_transform"
+    ) || (cfg!(feature = "scene") && extension == "KHR_lights_punctual")
+}
+
+/// Optional extensions the import ignores.
+pub fn unsupported_extensions(doc: &Document) -> impl Iterator<Item = Warning> {
+    doc.extensions_used().filter(|e| !supported(e)).map(|e| {
+        Warning::new(
+            WarningKind::Extension,
+            e,
+            "not supported, its data is ignored",
+        )
+    })
+}
+
+pub fn is_triangles(mode: Mode) -> bool {
+    matches!(
+        mode,
+        Mode::Triangles | Mode::TriangleFan | Mode::TriangleStrip
+    )
 }
 
 pub fn node_rotation(q: [f32; 4]) -> Result<vela::glam::Quat> {
@@ -208,6 +229,27 @@ pub fn static_scene_with_options(
     }
     let mut bake =
         materials::import_selected_with_options(doc, buffers, root, opts, &used_material)?;
+    bake.warnings.extend(unsupported_extensions(doc));
+    if doc.scenes().len() > 1 {
+        bake.warnings.push(Warning::new(
+            WarningKind::Scene,
+            "glTF",
+            format!(
+                "only the default one of {} scenes is baked",
+                doc.scenes().len()
+            ),
+        ));
+    }
+    if doc.animations().len() != 0 {
+        bake.warnings.push(Warning::new(
+            WarningKind::Animation,
+            "glTF",
+            format!(
+                "{} animations are left out, bake them to .vanim",
+                doc.animations().len()
+            ),
+        ));
+    }
     let mut remap = vec![0u32; used_material.len()];
     for (new, (old, _)) in used_material
         .iter()
@@ -222,6 +264,7 @@ pub fn static_scene_with_options(
     // Geometries by position and index accessor, then by the whole key.
     let mut known: HashMap<_, Vec<(GeometryKey, u32)>> =
         HashMap::with_capacity(doc.meshes().map(|m| m.primitives().len()).sum());
+    let mut colored = (0usize, String::new());
     for mesh in doc.meshes() {
         if !used_mesh[mesh.index()] {
             meshes.push(Vec::new());
@@ -229,24 +272,20 @@ pub fn static_scene_with_options(
         }
         let mut parts = Vec::with_capacity(mesh.primitives().len());
         for p in mesh.primitives() {
-            if !matches!(
-                p.mode(),
-                Mode::Triangles | Mode::TriangleFan | Mode::TriangleStrip
-            ) {
-                eprintln!(
-                    "mesh {} primitive {}: skipping unsupported {:?} topology",
-                    mesh.index(),
-                    p.index(),
-                    p.mode()
-                );
+            let place = || format!("mesh {} primitive {}", mesh.index(), p.index());
+            if !is_triangles(p.mode()) {
+                bake.warnings.push(Warning::new(
+                    WarningKind::Topology,
+                    place(),
+                    format!("{:?} are not supported and left out", p.mode()),
+                ));
                 continue;
             }
             if p.get(&Semantic::Colors(0)).is_some() {
-                eprintln!(
-                    "mesh {} primitive {}: COLOR_0 is preserved but not used by the standard renderer",
-                    mesh.index(),
-                    p.index()
-                );
+                if colored.0 == 0 {
+                    colored.1 = place();
+                }
+                colored.0 += 1;
             }
             let material = match p.material().index() {
                 Some(i) => remap[i],
@@ -260,7 +299,6 @@ pub fn static_scene_with_options(
                     bake.materials.len() as u32
                 }),
             };
-            let place = || format!("mesh {} primitive {}", mesh.index(), p.index());
             let key = GeometryKey::new(&p, opts).with_context(place)?;
             let accessors = (p.get(&Semantic::Positions).map(|a| a.index()), key.indices);
             let twins = known.entry(accessors).or_default();
@@ -281,6 +319,16 @@ pub fn static_scene_with_options(
             parts.push((geometry, material));
         }
         meshes.push(parts);
+    }
+    if colored.0 != 0 {
+        bake.warnings.push(Warning::new(
+            WarningKind::VertexColor,
+            colored.1,
+            format!(
+                "COLOR_0 is stored but the standard renderer does not draw it ({} primitives)",
+                colored.0
+            ),
+        ));
     }
     let mut visited = reached;
     visited.fill(false);
@@ -369,6 +417,9 @@ pub fn static_scene_with_options(
         }
     }
     ensure!(!bake.nodes.is_empty(), "empty glTF scene");
+    if opts.strict {
+        crate::warning::deny(&bake.warnings)?;
+    }
     Ok(bake)
 }
 

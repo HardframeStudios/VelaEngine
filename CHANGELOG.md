@@ -63,6 +63,7 @@ same bytes as before.
 
 ### Fixed
 
+- Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.
@@ -74,6 +75,9 @@ same bytes as before.
 
 ### Added
 
+- `vela-bake` reads glTF files with `EXT_meshopt_compression` (new feature `meshopt`, on
+  by default, no dependency) and `KHR_mesh_quantization`, also when the buffer for other
+  loaders is a placeholder. `BakeOptions::max_decompressed_size` limits the decoded size.
 - `vela_time::Instant` (`vela::time::Instant`): `std::time::Instant`, or
   `Performance.now()` in a browser.
 - `vela_devtools::Hub::submit` queues a command without waiting for its reply.

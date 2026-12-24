@@ -3,6 +3,8 @@
 pub mod accessors;
 pub mod animation;
 pub mod map_filter;
+#[cfg(feature = "meshopt")]
+pub mod meshopt;
 pub mod roundtrip;
 #[cfg(feature = "scene")]
 pub mod scene_cameras;

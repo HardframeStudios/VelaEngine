@@ -2685,7 +2685,10 @@ dependencies = [
 name = "vela-shader"
 version = "0.1.5"
 dependencies = [
+ "js-sys",
  "naga",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
  "wgpu",
 ]
 

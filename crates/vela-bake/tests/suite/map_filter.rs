@@ -8,8 +8,9 @@ use vela::asset::{Slot, Surface};
 use vela_bake::maps::{self, LayerSource, MapLayer, NormalVariancePyramid};
 use vela_texture::{AlphaMode, mips};
 
-/// GGX alpha^2 that one 1 / kappa of normal variance adds at strength 1: slopes of
-/// variance s^2 per axis widen a lobe like alpha^2 = 2 s^2 does.
+/// GGX alpha^2 that one 1 / kappa of normal variance adds at strength 1, by the
+/// peak of a narrow Gaussian lobe. How close that comes to the exact mean of GGX
+/// lobes is checked in `roughness_matches_the_lobes_of_the_bumps`.
 pub const VARIANCE: f64 = 2.;
 
 pub struct Rng(pub u64);

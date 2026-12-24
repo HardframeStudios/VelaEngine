@@ -28,10 +28,10 @@ same bytes as before.
   `generate_mips_rgba8`) change without a rebake: normals stay unit length, so
   bumps no longer flatten with distance, and `generate_mips_rgba8(.., srgb: true)`
   weights colour by alpha.
-
-- Roughness takes over all of the variance of the normals it averages, not half.
+- Roughness takes over twice as much of the variance of the normals it averages.
   Bumpy surfaces look rougher in the distance, and their highlights are no longer
-  about twice too bright. `--toksvig 0.5` gives the old strength.
+  about twice too bright. This is an approximation for small bumps, which leaves
+  highlights about 20 % too bright. `--toksvig 0.5` gives the old strength.
 
 ### Added
 

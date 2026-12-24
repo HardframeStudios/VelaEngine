@@ -228,9 +228,10 @@ pub fn resample(img: &RgbaImage, [nw, nh]: [u32; 2], kind: MapKind) -> Vec<[f32;
     out.iter().map(Vec4::to_array).collect()
 }
 
-/// GGX `alpha^2` that a unit of `1 / kappa` adds. A tight vMF lobe spreads slopes
-/// with a variance of `1 / kappa` per axis, and a microfacet lobe of roughness
-/// `alpha` has a slope variance of `alpha^2 / 2` per axis.
+/// GGX `alpha^2` that a unit of `1 / kappa` adds: an approximation for narrow
+/// lobes. A tight vMF lobe spreads slopes with a variance of `1 / kappa` per axis.
+/// The Gaussian slope lobe whose peak is as high as that of GGX has a variance of
+/// `alpha^2 / 2` per axis. GGX itself has none to match: its second moment diverges.
 pub const ALPHA2_PER_INV_KAPPA: f32 = 2.;
 
 /// Per-mip normal-length variance (`inv_kappa`) extracted from an unnormalized

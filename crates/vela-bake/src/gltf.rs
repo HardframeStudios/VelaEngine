@@ -320,7 +320,7 @@ pub fn static_scene_with_options(
             append_parts(&mut bake, parts, id);
         }
         #[cfg(feature = "scene")]
-        let world = {
+        let parent_world = {
             let local = vela::glam::Affine3A::from_scale_rotation_translation(
                 Vec3::from(scale),
                 rot,
@@ -330,10 +330,8 @@ pub fn static_scene_with_options(
             append_node_components(&mut bake, &n, id, world, opts)?;
             world
         };
-        #[cfg(not(feature = "scene"))]
-        let world = parent_world;
         let start = stack.len();
-        stack.extend(n.children().map(|c| (c, id, world)));
+        stack.extend(n.children().map(|c| (c, id, parent_world)));
         stack[start..].reverse();
     }
     if doc.nodes().len() == 0 {

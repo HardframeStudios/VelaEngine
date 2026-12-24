@@ -481,11 +481,6 @@ impl LitRenderer {
             &self.fallback.dummy_indices,
         );
 
-        #[cfg(feature = "shadow-cache")]
-        let static_arr = &self.shadow_targets.static_array_view;
-        #[cfg(not(feature = "shadow-cache"))]
-        let static_arr = &self.shadow_targets.active_array_view;
-
         let occ_half = self
             .occlusion
             .as_ref()
@@ -504,12 +499,8 @@ impl LitRenderer {
                         w::BindGroupEntry {
                             binding: 1,
                             resource: w::BindingResource::TextureView(
-                                &self.shadow_targets.active_array_view,
+                                &self.shadow_targets.array_view,
                             ),
-                        },
-                        w::BindGroupEntry {
-                            binding: 2,
-                            resource: w::BindingResource::TextureView(static_arr),
                         },
                         w::BindGroupEntry {
                             binding: 3,
@@ -578,12 +569,8 @@ impl LitRenderer {
                         w::BindGroupEntry {
                             binding: 1,
                             resource: w::BindingResource::TextureView(
-                                &self.shadow_targets.active_array_view,
+                                &self.shadow_targets.array_view,
                             ),
-                        },
-                        w::BindGroupEntry {
-                            binding: 2,
-                            resource: w::BindingResource::TextureView(static_arr),
                         },
                         w::BindGroupEntry {
                             binding: 3,

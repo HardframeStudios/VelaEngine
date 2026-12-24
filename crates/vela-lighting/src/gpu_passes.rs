@@ -468,7 +468,7 @@ impl LitRenderer {
                     update_movable && (!inputs.movable_streams[i].is_empty() || movable_clusters);
 
                 // Zero-blit TBDR shadow cache: static layers stay strictly read-only on cache hit,
-                // and movable casters render into an independent array with `LoadOp::Clear(0.0)`.
+                // and movable casters render into layers of their own with `LoadOp::Clear(0.0)`.
                 if rebuild_static {
                     // Active/combined views occupy slots 0..4, static pages 4..8.
                     let dyn_off = (4 + i as u32) * self.shadow_stride;

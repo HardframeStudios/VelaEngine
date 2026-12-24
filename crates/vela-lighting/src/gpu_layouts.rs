@@ -258,7 +258,6 @@ pub struct LitBindInputs<'a> {
     pub layout: &'a w::BindGroupLayout,
     pub uniform: &'a w::Buffer,
     pub shadow_array: &'a w::TextureView,
-    pub static_shadow_array: &'a w::TextureView,
     pub shadow_sampler: &'a w::Sampler,
     pub gtao_view: &'a w::TextureView,
     pub contact_view: &'a w::TextureView,
@@ -341,16 +340,8 @@ pub fn build_lit_bg(i: LitBindInputs<'_>) -> w::BindGroup {
                 resource: i.indices.as_entire_binding(),
             },
             w::BindGroupEntry {
-                binding: 9,
-                resource: w::BindingResource::TextureView(i.static_shadow_array),
-            },
-            w::BindGroupEntry {
                 binding: 16,
                 resource: w::BindingResource::TextureView(i.shadow_array),
-            },
-            w::BindGroupEntry {
-                binding: 17,
-                resource: w::BindingResource::TextureView(i.static_shadow_array),
             },
             w::BindGroupEntry {
                 binding: 10,

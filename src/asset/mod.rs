@@ -14,6 +14,8 @@ pub mod cache;
 pub mod components;
 #[cfg(feature = "range-streaming")]
 pub mod instances;
+#[cfg(feature = "asset-light")]
+pub mod light;
 #[cfg(feature = "async-asset")]
 pub mod loader;
 pub mod lod;
@@ -146,6 +148,8 @@ pub enum AssetError {
     Material,
     Node,
     Texture,
+    /// Baked light that refers to nothing, has the wrong length or a value out of range.
+    Light,
 }
 impl std::fmt::Display for AssetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -391,6 +395,8 @@ pub struct AssetData<N, I> {
     #[cfg(feature = "asset-scene")]
     pub components: Vec<components::Component>,
     pub images: [Option<I>; IMAGE_SLOTS],
+    #[cfg(feature = "asset-light")]
+    pub light: light::AssetLight,
     /// Preconvolved SH, present with the environment only.
     pub diffuse: Option<[[f32; 4]; 9]>,
 }

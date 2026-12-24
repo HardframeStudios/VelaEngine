@@ -638,15 +638,15 @@ pub fn geometry_with_options(
         colors: reader
             .read_colors(0)
             .map(|v| v.into_rgba_f32().skip(skip).take(count).collect()),
-        tangents: if opts.strip_tangents {
-            None
-        } else {
-            p.get(&Semantic::Tangents)
-                .map(|a| column(&a, buffers, skip, count))
-                .transpose()?
-                .map(|v| Arc::from(&*v))
-        },
+        ..VertexAttributes::default()
     };
+    if !opts.strip_tangents {
+        attrs.tangents = p
+            .get(&Semantic::Tangents)
+            .map(|a| column(&a, buffers, skip, count))
+            .transpose()?
+            .map(|v| Arc::from(&*v));
+    }
     // Element of every split corner, relative to `first`.
     let mut corners = None;
     let mut vertices: Vec<_> = if let Some(normals) = vectors(Semantic::Normals)? {

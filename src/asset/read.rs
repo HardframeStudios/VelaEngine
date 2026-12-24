@@ -68,6 +68,8 @@ impl<'a> Reader<'a> {
             uvs: self.attribute(n, h.attributes & UV != 0)?,
             colors: self.attribute(n, h.attributes & COLOR != 0)?,
             tangents: self.attribute(n, h.attributes & TANGENT != 0)?,
+            #[cfg(feature = "asset-light")]
+            light_uvs: None,
         };
         let descriptors = self.array::<GpuClusterDesc>(h.clusters)?;
         let verts = self.array::<u32>(h.local_vertices)?;
@@ -517,6 +519,8 @@ impl<'a> Asset<'a> {
             #[cfg(feature = "asset-scene")]
             components,
             images,
+            #[cfg(feature = "asset-light")]
+            light: light::AssetLight::default(),
             diffuse,
         })
     }

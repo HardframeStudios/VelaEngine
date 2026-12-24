@@ -126,6 +126,8 @@ impl Source {
             materials: asset.materials,
             geometries: asset.geometries,
             diffuse: asset.diffuse,
+            #[cfg(feature = "asset-light")]
+            light: asset.light,
             #[cfg(feature = "asset-scene")]
             components: asset.components,
             nodes: asset

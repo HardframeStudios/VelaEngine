@@ -258,3 +258,38 @@ fn sync_occluded_prioritizes_uncached_oneshots_and_preserves_state_on_queue_full
         );
     }
 }
+
+/// Four slots, one distant looping beacon at a time: removing each must return its slot.
+#[test]
+fn removing_distant_loops_returns_every_slot() -> anyhow::Result<()> {
+    let clip = Clip::mono(44_100, &[0.37; 7919]);
+    let (control, mut renderer) = AudioRenderer::channel(48_000, [clip], 4, 4, 64);
+    let mut audio = AudioScene::new(control);
+    let mut scene = Scene::new();
+    scene.add("ear").with(AudioListener::default());
+    let mut out = [[0.; 2]; 479];
+    for i in 0..23 {
+        let settings = Playback {
+            looping: true,
+            ..Default::default()
+        };
+        let handle = audio
+            .control
+            .play(0, settings)
+            .map_err(|e| anyhow::anyhow!("beacon {i}: {e}"))?;
+        let id = scene
+            .add("beacon")
+            .at(19_873., 3.1, -7.7)
+            .with(AudioSource::new(handle))
+            .id();
+        scene.update_world();
+        audio.sync(&scene)?;
+        renderer.render(&mut out);
+        scene.remove(id)?;
+        audio.sync(&scene)?;
+        renderer.render(&mut out);
+        audio.control.collect();
+        assert!(!audio.control.contains(handle), "beacon {i} holds its slot");
+    }
+    Ok(())
+}

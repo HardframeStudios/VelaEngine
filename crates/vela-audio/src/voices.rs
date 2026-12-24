@@ -101,6 +101,9 @@ impl VoiceBudget {
                 let [a, b] = voice.ramps.gain(params.target);
                 peak = peak.max(a.abs()).max(b.abs());
             }
+            if voice.fade_out_left > 0 {
+                peak *= voice.fade_out_left as f32 / voice.fade_out_total.max(1) as f32;
+            }
             if routing == Routing::Sends {
                 peak *= voice.send.level();
             }
@@ -139,7 +142,12 @@ impl VoiceBudget {
 impl Voice {
     /// No sample reads, convolution or resampling. Only the short pitch ramp
     /// needs individual increments; the steady span is one phase advance.
+    /// A voice that is stopping ends here: nobody hears the rest of its fade.
     pub fn advance_virtual(&mut self, frames: usize, rate: u32, params: MixParams) {
+        if self.fade_out_left > 0 {
+            self.finish();
+            return;
+        }
         let period = self.clip.frame_count() as f64 * f64::from(rate);
         if period == 0. || frames == 0 {
             return;

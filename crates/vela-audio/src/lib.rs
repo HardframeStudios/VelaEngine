@@ -275,16 +275,28 @@ impl Voice {
         self.playing = true;
     }
 
-    /// Begin a smooth linear declick fade-out over `frames` output frames; `0` stops immediately.
+    /// Fade out linearly over `frames` output frames, then stop; `0` stops at once.
+    /// A shorter stop takes over from the current gain, a longer one is ignored.
+    /// A voice that cannot be heard has nothing to declick and stops at once.
     pub fn begin_fade_out(&mut self, frames: u32) {
         if frames == 0 {
-            self.fade_out_left = 0;
-            self.fade_out_total = 0;
-            self.playing = false;
-        } else if self.fade_out_left == 0 || frames < self.fade_out_left {
+            self.finish();
+        } else if self.fade_out_left == 0 {
             self.fade_out_total = frames;
             self.fade_out_left = frames;
+        } else if frames < self.fade_out_left {
+            // Stretch the total so that left / total stays the current gain.
+            // Rounding up never raises it, and total only shrinks: no overflow.
+            let total = u64::from(frames) * u64::from(self.fade_out_total);
+            self.fade_out_total = total.div_ceil(u64::from(self.fade_out_left)) as u32;
+            self.fade_out_left = frames;
         }
+    }
+    /// Stop now and drop any fade. The owner may recycle the slot.
+    pub fn finish(&mut self) {
+        self.fade_out_left = 0;
+        self.fade_out_total = 0;
+        self.playing = false;
     }
     /// Jump to a fractional source frame without changing the play/pause state.
     /// Unlike editing `cursor`, even a seek to the same frame clears FIR tails.
@@ -317,11 +329,23 @@ impl Voice {
             self.mix_prepared(output, bus, params);
         }
     }
+    /// Resolve the controls for one block. `None` leaves the voice out of it: finished,
+    /// or paused by an invalid control. Every render path starts here, so a voice
+    /// that is stopping but cannot sound ends here instead of keeping its slot.
     #[inline]
     pub fn prepare(&mut self, bus: &Bus) -> Option<MixParams> {
         if !self.playing || bus.rate == 0 {
             return None;
         }
+        let params = self.resolve(bus);
+        if params.is_none() && self.fade_out_left > 0 {
+            self.finish();
+        }
+        params
+    }
+    /// The controls alone, without the stop rule: use [`Voice::prepare`] to render.
+    #[inline]
+    pub fn resolve(&mut self, bus: &Bus) -> Option<MixParams> {
         let rate = f64::from(bus.rate);
         if self.clip.frame_count() == 0 || self.clip.rate == 0 {
             self.playing = false;

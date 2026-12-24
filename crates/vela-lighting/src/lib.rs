@@ -11,6 +11,8 @@ pub use vela_shader;
 
 #[cfg(any(feature = "contracts", feature = "gpu"))]
 pub mod contracts;
+#[cfg(any(feature = "contracts", feature = "gpu"))]
+pub mod passes;
 
 #[cfg(feature = "csm")]
 pub mod csm;

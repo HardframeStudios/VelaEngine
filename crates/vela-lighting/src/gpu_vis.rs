@@ -18,42 +18,11 @@ pub fn tonemap_aces_cpu(radiance: Vec3) -> Vec3 {
 
 /// Bind group layout (`@group(2)`) for `vis_resolve_fs` in `forward_lit.glsl`.
 pub fn create_vis_resolve_bgl(device: &w::Device) -> w::BindGroupLayout {
-    device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
-        label: Some("vela-lighting vis resolve bgl"),
-        entries: &[
-            w::BindGroupLayoutEntry {
-                binding: 10,
-                visibility: w::ShaderStages::FRAGMENT,
-                ty: w::BindingType::Texture {
-                    sample_type: w::TextureSampleType::Uint,
-                    view_dimension: w::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            #[cfg(feature = "materials")]
-            w::BindGroupLayoutEntry {
-                binding: 12,
-                visibility: w::ShaderStages::FRAGMENT,
-                ty: w::BindingType::Texture {
-                    sample_type: w::TextureSampleType::Uint,
-                    view_dimension: w::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            w::BindGroupLayoutEntry {
-                binding: 11,
-                visibility: w::ShaderStages::FRAGMENT,
-                ty: w::BindingType::Texture {
-                    sample_type: w::TextureSampleType::Float { filterable: false },
-                    view_dimension: w::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-        ],
-    })
+    crate::passes::vis_resolve_contract().create_bind_group_layout(
+        device,
+        2,
+        Some("vela-lighting vis resolve bgl"),
+    )
 }
 
 /// Bind group binding the `Rg32Uint` visibility buffer and `Depth32Float` depth buffer.

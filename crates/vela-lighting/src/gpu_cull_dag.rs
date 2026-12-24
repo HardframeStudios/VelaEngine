@@ -1,6 +1,7 @@
 //! Stage 3 & Stage 4 GPU-driven cluster DAG traversal pipelines, bind-group caching,
 //! and compute dispatch helpers for [`crate::gpu_cull::GpuClusterCuller`].
 
+use crate::gpu_prewarm::lazy_compute;
 use crate::{
     OcclusionStats,
     gpu_cull::{
@@ -8,27 +9,28 @@ use crate::{
         buffers::{
             CLUSTER_STATS_BYTES, ClusterSlotBuffers, CompactParams, CullCamera, CullLayouts,
             DAG_STATS_OFFSET, DagCullParams, GpuClusterPoolRef, GpuDagJobsRef, INST_CTRL_BYTES,
-            buf_entry, compute_uniform, make_compute, ro_storage, rw_storage,
+            buf_entry, compute_uniform, ro_storage, rw_storage,
         },
     },
     gpu_pyramid::DepthPyramid,
 };
+use vela_shader::LazyCompute;
 use wgpu as w;
 
 pub const DAG_CULL_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/dag_cull.wgsl"));
 
 /// Bundled compute pipelines compiled from `dag_cull.glsl`.
 pub struct DagCullPipelines {
-    pub reset_dag: w::ComputePipeline,
-    pub cull_tiles: w::ComputePipeline,
-    pub prepare_groups: w::ComputePipeline,
-    pub cut_groups: w::ComputePipeline,
-    pub prepare_early: w::ComputePipeline,
-    pub cull_late: w::ComputePipeline,
-    pub cull_tiles_late: w::ComputePipeline,
-    pub prepare_late_groups: w::ComputePipeline,
-    pub cut_groups_late: w::ComputePipeline,
-    pub prepare_late: w::ComputePipeline,
+    pub reset_dag: LazyCompute,
+    pub cull_tiles: LazyCompute,
+    pub prepare_groups: LazyCompute,
+    pub cut_groups: LazyCompute,
+    pub prepare_early: LazyCompute,
+    pub cull_late: LazyCompute,
+    pub cull_tiles_late: LazyCompute,
+    pub prepare_late_groups: LazyCompute,
+    pub cut_groups_late: LazyCompute,
+    pub prepare_late: LazyCompute,
 }
 
 /// Bundled arguments for preparing one [`ClusterSlotBuffers`] DAG channel.
@@ -96,52 +98,52 @@ impl DagCullPipelines {
             immediate_size: 0,
         });
         Self {
-            reset_dag: make_compute(device, "reset_dag_cull", &pl, &module, "reset_dag_cull"),
-            cull_tiles: make_compute(device, "cull_dag_tiles", &pl, &module, "cull_dag_tiles"),
-            prepare_groups: make_compute(
+            reset_dag: lazy_compute(device, "reset_dag_cull", &pl, &module, "reset_dag_cull"),
+            cull_tiles: lazy_compute(device, "cull_dag_tiles", &pl, &module, "cull_dag_tiles"),
+            prepare_groups: lazy_compute(
                 device,
                 "prepare_dag_groups",
                 &prepare_pl,
                 &module,
                 "prepare_dag_groups",
             ),
-            cut_groups: make_compute(
+            cut_groups: lazy_compute(
                 device,
                 "cut_and_cull_dag_groups",
                 &pl,
                 &module,
                 "cut_and_cull_dag_groups",
             ),
-            prepare_early: make_compute(
+            prepare_early: lazy_compute(
                 device,
                 "prepare_dag_early_compact",
                 &prepare_pl,
                 &module,
                 "prepare_dag_early_compact",
             ),
-            cull_late: make_compute(device, "cull_dag_late", &pl, &module, "cull_dag_late"),
-            cull_tiles_late: make_compute(
+            cull_late: lazy_compute(device, "cull_dag_late", &pl, &module, "cull_dag_late"),
+            cull_tiles_late: lazy_compute(
                 device,
                 "cull_dag_tiles_late",
                 &pl,
                 &module,
                 "cull_dag_tiles_late",
             ),
-            prepare_late_groups: make_compute(
+            prepare_late_groups: lazy_compute(
                 device,
                 "prepare_dag_late_groups",
                 &prepare_pl,
                 &module,
                 "prepare_dag_late_groups",
             ),
-            cut_groups_late: make_compute(
+            cut_groups_late: lazy_compute(
                 device,
                 "cut_and_cull_dag_groups_late",
                 &pl,
                 &module,
                 "cut_and_cull_dag_groups_late",
             ),
-            prepare_late: make_compute(
+            prepare_late: lazy_compute(
                 device,
                 "prepare_dag_late_compact",
                 &prepare_pl,

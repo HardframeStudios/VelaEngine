@@ -6,6 +6,7 @@ use crate::{
     gpu_timers::SLOT_LIGHTING,
 };
 use glam::Vec3;
+use vela_shader::{LazyPipeline, LazyRender};
 use wgpu as w;
 
 /// Exact CPU match of `common.glsl::tonemap` for zero-cost `LoadOp::Clear` sky background.
@@ -123,9 +124,10 @@ pub fn create_vis_resolve_pipeline(
 pub struct VisResolveState {
     pub bgl: w::BindGroupLayout,
     pub bg: w::BindGroup,
-    pub pipeline: w::RenderPipeline,
+    pub pipeline: LazyRender,
     pub shader: w::ShaderModule,
-    pub filtered_pipeline: Option<w::RenderPipeline>,
+    /// Writes the HDR intermediate instead of the target. No thread builds it ahead.
+    pub filtered_pipeline: LazyRender,
     #[cfg(feature = "mip-blur")]
     pub mips: Option<crate::gpu_mip_blur::MipPass>,
     #[cfg(feature = "mip-blur")]
@@ -157,27 +159,15 @@ impl VisResolveState {
         screen: &crate::gpu_targets::ScreenTargets,
     ) -> Self {
         let bgl = create_vis_resolve_bgl(device);
-        let pipeline = create_vis_resolve_pipeline(
-            device,
-            lit_bgl,
-            instances_bgl,
-            &bgl,
-            lit_mod,
-            surface_format,
-        );
-        Self::with_pipeline(device, instances_bgl, lit_mod, screen, bgl, pipeline)
-    }
-
-    /// [`Self::new`] around a resolve pipeline built elsewhere, for example on another
-    /// thread, from `bgl` and `lit_mod`.
-    pub fn with_pipeline(
-        device: &w::Device,
-        instances_bgl: &w::BindGroupLayout,
-        lit_mod: &w::ShaderModule,
-        screen: &crate::gpu_targets::ScreenTargets,
-        bgl: w::BindGroupLayout,
-        pipeline: w::RenderPipeline,
-    ) -> Self {
+        let resolve = |format| {
+            let (lit_bgl, instances_bgl) = (lit_bgl.clone(), instances_bgl.clone());
+            let (bgl, module) = (bgl.clone(), lit_mod.clone());
+            LazyPipeline::slow(device, move |device| {
+                create_vis_resolve_pipeline(device, &lit_bgl, &instances_bgl, &bgl, &module, format)
+            })
+        };
+        let pipeline = resolve(surface_format);
+        let filtered_pipeline = resolve(crate::gpu_targets::HDR_FORMAT);
         let bg = build_vis_resolve_bg(device, &bgl, screen);
         let dummy_instances = device.create_buffer(&w::BufferDescriptor {
             label: Some("vela-lighting vis dummy instances"),
@@ -198,7 +188,7 @@ impl VisResolveState {
             bg,
             pipeline,
             shader: lit_mod.clone(),
-            filtered_pipeline: None,
+            filtered_pipeline,
             #[cfg(feature = "mip-blur")]
             mips: None,
             #[cfg(feature = "mip-blur")]
@@ -254,19 +244,7 @@ impl LitRenderer {
             Some(target) if !filter && !self.vis_resolve.linear_output => {
                 (target, &self.vis_resolve.pipeline)
             }
-            _ => {
-                let pipeline = self.vis_resolve.filtered_pipeline.get_or_insert_with(|| {
-                    create_vis_resolve_pipeline(
-                        &self.device,
-                        &self.lit_bgl,
-                        &self.instances_bgl,
-                        &self.vis_resolve.bgl,
-                        &self.vis_resolve.shader,
-                        crate::gpu_targets::HDR_FORMAT,
-                    )
-                });
-                (&self.screen.hdr_view, &*pipeline)
-            }
+            _ => (&self.screen.hdr_view, &self.vis_resolve.filtered_pipeline),
         };
         let tc = if self.vis_resolve.linear_output {
             clear.min(Vec3::splat(65504.))

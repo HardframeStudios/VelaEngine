@@ -1,7 +1,8 @@
 //! Two-phase GPU occlusion culling of indirect draws against the depth pyramid.
-use crate::{OcclusionStats, gpu_pyramid::DepthPyramid};
+use crate::{OcclusionStats, gpu_prewarm::lazy_compute, gpu_pyramid::DepthPyramid};
 use glam::Mat4;
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use vela_shader::LazyCompute;
 use wgpu as w;
 
 pub const OCCLUSION_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/occlusion.wgsl"));
@@ -40,7 +41,7 @@ pub fn entry(binding: u32, buffer: &w::Buffer) -> w::BindGroupEntry<'_> {
 /// nothing visible is ever missing, whatever the camera did.
 pub struct Occlusion {
     pub pyramid: DepthPyramid,
-    pub pipeline: w::ComputePipeline,
+    pub pipeline: LazyCompute,
     pub layout: w::BindGroupLayout,
     /// Parameters of the early and the late phase.
     pub params: [w::Buffer; 2],
@@ -85,14 +86,13 @@ impl Occlusion {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label: Some("vela-lighting occlusion"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("cull"),
-            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            cache: vela_shader::pipeline_cache!(device),
-        });
+        let pipeline = lazy_compute(
+            device,
+            "vela-lighting occlusion",
+            &pipeline_layout,
+            &module,
+            "cull",
+        );
         let params = [0, 1].map(|_| {
             device.create_buffer(&w::BufferDescriptor {
                 label: Some("vela-lighting occlusion params"),

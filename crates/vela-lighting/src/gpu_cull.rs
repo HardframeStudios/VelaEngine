@@ -13,8 +13,9 @@ pub use dag::*;
 
 #[cfg(feature = "hdr")]
 use crate::gpu_targets::HDR_FORMAT;
-use crate::{OcclusionStats, gpu_pyramid::DepthPyramid};
+use crate::{OcclusionStats, gpu_prewarm::lazy_compute, gpu_pyramid::DepthPyramid};
 use std::sync::mpsc::{self, Receiver, SyncSender};
+use vela_shader::{LazyCompute, LazyPipeline, LazyRender};
 use wgpu as w;
 
 pub const CLUSTER_CULL_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/cluster_cull.wgsl"));
@@ -27,27 +28,27 @@ pub const INSTANCE_CULL_SHADER: &str =
 /// and virtual-pulling render pipelines owned by [`crate::gpu::LitRenderer`].
 pub struct GpuClusterCuller {
     pub layouts: CullLayouts,
-    pub reset_cull_pipeline: w::ComputePipeline,
-    pub cull_early_pipeline: w::ComputePipeline,
-    pub cull_late_pipeline: w::ComputePipeline,
-    pub prepare_early_pipeline: w::ComputePipeline,
-    pub prepare_late_pipeline: w::ComputePipeline,
-    pub compact_pipeline: w::ComputePipeline,
-    pub clamp_compact_pipeline: w::ComputePipeline,
+    pub reset_cull_pipeline: LazyCompute,
+    pub cull_early_pipeline: LazyCompute,
+    pub cull_late_pipeline: LazyCompute,
+    pub prepare_early_pipeline: LazyCompute,
+    pub prepare_late_pipeline: LazyCompute,
+    pub compact_pipeline: LazyCompute,
+    pub clamp_compact_pipeline: LazyCompute,
     #[cfg(feature = "gpu-driven")]
-    pub compact_inst_pipeline: w::ComputePipeline,
-    pub reset_inst_pipeline: w::ComputePipeline,
-    pub cull_inst_early_pipeline: w::ComputePipeline,
-    pub prepare_inst_late_pipeline: w::ComputePipeline,
-    pub cull_inst_late_pipeline: w::ComputePipeline,
+    pub compact_inst_pipeline: LazyCompute,
+    pub reset_inst_pipeline: LazyCompute,
+    pub cull_inst_early_pipeline: LazyCompute,
+    pub prepare_inst_late_pipeline: LazyCompute,
+    pub cull_inst_late_pipeline: LazyCompute,
     pub dag: DagCullPipelines,
-    pub lit_ldr_virtual: w::RenderPipeline,
+    pub lit_ldr_virtual: LazyRender,
     #[cfg(feature = "hdr")]
-    pub lit_hdr_virtual: w::RenderPipeline,
+    pub lit_hdr_virtual: LazyRender,
     #[cfg(feature = "hdr")]
-    pub prepass_virtual: w::RenderPipeline,
+    pub prepass_virtual: LazyRender,
     #[cfg(feature = "csm")]
-    pub shadow_virtual: w::RenderPipeline,
+    pub shadow_virtual: LazyRender,
     pub fallback_pyramid: w::TextureView,
     pub main_clusters: ClusterSlotBuffers,
     #[cfg(feature = "csm")]
@@ -196,13 +197,11 @@ impl GpuClusterCuller {
             bind_group_layouts: &[Some(pl.lit_bgl), Some(pl.instances_bgl), Some(&virtual_bgl)],
             immediate_size: 0,
         });
-        // The two forward pipelines compile the whole lighting model: build them on
-        // their own threads while the culling pipelines are made here.
-        let lit_job = |format, depth_write, depth_compare| {
-            let (device, layout, module) = (device.clone(), lit_v_pl.clone(), pl.lit_mod.clone());
-            vela_shader::Background::spawn(move || {
+        let lit = |format, depth_write, depth_compare| {
+            let (layout, module) = (lit_v_pl.clone(), pl.lit_mod.clone());
+            LazyPipeline::slow(device, move |device| {
                 create_lit_pipeline_virtual(
-                    &device,
+                    device,
                     &layout,
                     &module,
                     format,
@@ -211,9 +210,9 @@ impl GpuClusterCuller {
                 )
             })
         };
-        let lit_ldr_virtual = lit_job(pl.surface_format, true, w::CompareFunction::Greater);
+        let lit_ldr_virtual = lit(pl.surface_format, true, w::CompareFunction::Greater);
         #[cfg(feature = "hdr")]
-        let lit_hdr_virtual = lit_job(HDR_FORMAT, false, w::CompareFunction::GreaterEqual);
+        let lit_hdr_virtual = lit(HDR_FORMAT, false, w::CompareFunction::GreaterEqual);
         #[cfg(feature = "hdr")]
         let prepass_virtual = {
             let pre_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
@@ -225,7 +224,10 @@ impl GpuClusterCuller {
                 ],
                 immediate_size: 0,
             });
-            create_prepass_pipeline_virtual(device, &pre_pl, pl.prepass_mod)
+            let module = pl.prepass_mod.clone();
+            LazyPipeline::new(device, move |device| {
+                create_prepass_pipeline_virtual(device, &pre_pl, &module)
+            })
         };
         #[cfg(feature = "csm")]
         let shadow_virtual = {
@@ -238,7 +240,10 @@ impl GpuClusterCuller {
                 ],
                 immediate_size: 0,
             });
-            create_shadow_pipeline_virtual(device, &shd_pl, pl.shadow_mod)
+            let module = pl.shadow_mod.clone();
+            LazyPipeline::new(device, move |device| {
+                create_shadow_pipeline_virtual(device, &shd_pl, &module)
+            })
         };
 
         let fallback_tex = device.create_texture(&w::TextureDescriptor {
@@ -272,49 +277,49 @@ impl GpuClusterCuller {
         let (stats_tx, stats_rx) = mpsc::sync_channel(1);
 
         Self {
-            reset_cull_pipeline: make_compute(
+            reset_cull_pipeline: lazy_compute(
                 device,
                 "reset_cull",
                 &cull_pl,
                 &cull_mod,
                 "reset_cull",
             ),
-            cull_early_pipeline: make_compute(
+            cull_early_pipeline: lazy_compute(
                 device,
                 "cull_clusters_early",
                 &cull_pl,
                 &cull_mod,
                 "cull_clusters_early",
             ),
-            cull_late_pipeline: make_compute(
+            cull_late_pipeline: lazy_compute(
                 device,
                 "cull_clusters_late",
                 &cull_pl,
                 &cull_mod,
                 "cull_clusters_late",
             ),
-            prepare_early_pipeline: make_compute(
+            prepare_early_pipeline: lazy_compute(
                 device,
                 "prepare_early_compact",
                 &cull_prepare_pl,
                 &cull_mod,
                 "prepare_early_compact",
             ),
-            prepare_late_pipeline: make_compute(
+            prepare_late_pipeline: lazy_compute(
                 device,
                 "prepare_late_compact",
                 &cull_prepare_pl,
                 &cull_mod,
                 "prepare_late_compact",
             ),
-            compact_pipeline: make_compute(
+            compact_pipeline: lazy_compute(
                 device,
                 "compact_cluster_tris",
                 &compact_pl,
                 &compact_mod,
                 "compact_cluster_tris",
             ),
-            clamp_compact_pipeline: make_compute(
+            clamp_compact_pipeline: lazy_compute(
                 device,
                 "clamp_compact_args",
                 &compact_pl,
@@ -322,35 +327,35 @@ impl GpuClusterCuller {
                 "clamp_compact_args",
             ),
             #[cfg(feature = "gpu-driven")]
-            compact_inst_pipeline: make_compute(
+            compact_inst_pipeline: lazy_compute(
                 device,
                 "compact_inst_draws",
                 &inst_pl,
                 &inst_mod,
                 "compact_inst_draws",
             ),
-            reset_inst_pipeline: make_compute(
+            reset_inst_pipeline: lazy_compute(
                 device,
                 "reset_inst_draws",
                 &inst_pl,
                 &inst_mod,
                 "reset_inst_draws",
             ),
-            cull_inst_early_pipeline: make_compute(
+            cull_inst_early_pipeline: lazy_compute(
                 device,
                 "cull_instances_early",
                 &inst_pl,
                 &inst_mod,
                 "cull_instances_early",
             ),
-            prepare_inst_late_pipeline: make_compute(
+            prepare_inst_late_pipeline: lazy_compute(
                 device,
                 "prepare_inst_late",
                 &inst_prepare_pl,
                 &inst_mod,
                 "prepare_inst_late",
             ),
-            cull_inst_late_pipeline: make_compute(
+            cull_inst_late_pipeline: lazy_compute(
                 device,
                 "cull_instances_late",
                 &inst_pl,
@@ -358,9 +363,9 @@ impl GpuClusterCuller {
                 "cull_instances_late",
             ),
             dag,
-            lit_ldr_virtual: lit_ldr_virtual.finish(),
+            lit_ldr_virtual,
             #[cfg(feature = "hdr")]
-            lit_hdr_virtual: lit_hdr_virtual.finish(),
+            lit_hdr_virtual,
             #[cfg(feature = "hdr")]
             prepass_virtual,
             #[cfg(feature = "csm")]

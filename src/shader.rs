@@ -37,6 +37,9 @@ pub mod gpu_bridge {
     use crate::gpu::wgpu as w;
     use vela_shader::{CompiledShader, ShaderContract};
 
+    pub use vela_shader::pipeline::{
+        AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineKind, PipelineSet,
+    };
     pub use vela_shader::wgpu_ext::{
         FAST_PIPELINE_OPTIONS, create_checked_shader_module, create_trusted_shader_module,
         wgpu_attr_format, wgpu_binding_entry, wgpu_stages, wgpu_step_mode, wgpu_storage_format,

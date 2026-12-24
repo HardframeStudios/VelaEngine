@@ -27,6 +27,8 @@ use crate::{
     gpu_timers::SLOT_LIGHTING,
 };
 use glam::Vec3;
+#[cfg(feature = "csm")]
+use vela_shader::LazyRender;
 use wgpu as w;
 
 #[cfg(feature = "csm")]
@@ -70,8 +72,8 @@ pub fn draw_mesh_stream(pass: &mut w::RenderPass<'_>, stream: &MeshStreamRef<'_>
 pub fn draw_shadow_stream(
     pass: &mut w::RenderPass<'_>,
     stream: &MeshStreamRef<'_>,
-    opaque: &w::RenderPipeline,
-    masked: &w::RenderPipeline,
+    opaque: &LazyRender,
+    masked: &LazyRender,
 ) {
     let split = stream.draws.partition_point(|d| !d.lod_masked);
     if split != 0 || stream.indirect.is_some() {
@@ -211,7 +213,9 @@ impl LitRenderer {
         hdr_on: bool,
     ) {
         // Legacy occlusion path for devices without INDIRECT_FIRST_INSTANCE or manual candidates.
-        let mut occlusion = self.occlusion.take();
+        let occlusion = self.occlusion.take();
+        #[cfg(feature = "hdr")]
+        let mut occlusion = occlusion;
         let phases = occlusion
             .as_ref()
             .filter(|_| hdr_on && main_stream.candidates.is_some())

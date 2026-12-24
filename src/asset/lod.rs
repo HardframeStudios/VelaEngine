@@ -156,6 +156,14 @@ impl<'a> Scope<'a> {
     }
 }
 
+/// Index of the parent. Assets list parents before their children; a parent that
+/// is not an earlier node counts as none.
+pub fn parent_of(nodes: &[(Node, impl Sized)], i: usize) -> Option<usize> {
+    (nodes[i].0.parent as usize)
+        .checked_sub(1)
+        .filter(|&parent| parent < i)
+}
+
 /// Match levels with their base.
 ///
 /// - The base is the bare name, else `_LOD0`, else the finest rank there is.
@@ -166,6 +174,8 @@ impl<'a> Scope<'a> {
 /// - Parts match by material. Those left over match in order if both objects have
 ///   as many parts.
 /// - The offset between the named nodes is taken for a layout and ignored.
+///
+/// Takes any `nodes`: one whose parent is not an earlier node counts as a root.
 pub fn plan<N: AsRef<str>>(nodes: &[(Node, N)], materials: &[Surface]) -> LodPlan {
     let mut plan = LodPlan::default();
     let wanted: HashSet<&str> = nodes
@@ -240,7 +250,8 @@ pub fn plan<N: AsRef<str>>(nodes: &[(Node, N)], materials: &[Surface]) -> LodPla
             }
         }
         // Slot 0 stands for the scene.
-        if let Some(parent) = i.checked_sub(1).map(|n| nodes[n].0.parent as usize) {
+        if let Some(node) = i.checked_sub(1) {
+            let parent = parent_of(nodes, node).map_or(0, |parent| parent + 1);
             match &mut scopes[parent] {
                 Some(above) => above.merge(*scope),
                 empty => *empty = Some(scope),
@@ -248,13 +259,13 @@ pub fn plan<N: AsRef<str>>(nodes: &[(Node, N)], materials: &[Surface]) -> LodPla
         }
     }
     // `X` next to `X_LOD0`: both claim to be the finest one.
-    let bare: HashSet<(u32, &str)> = groups
+    let bare: HashSet<(Option<usize>, &str)> = groups
         .iter()
         .filter(|g| g.grade == 0 && !g.parts.is_empty())
-        .map(|g| (nodes[g.node].0.parent, g.name))
+        .map(|g| (parent_of(nodes, g.node), g.name))
         .collect();
     for g in groups.iter().filter(|g| g.grade == 1 && g.ranks.is_empty()) {
-        if bare.contains(&(nodes[g.node].0.parent, g.name)) {
+        if bare.contains(&(parent_of(nodes, g.node), g.name)) {
             plan.stray.extend(&g.parts);
         }
     }
@@ -288,8 +299,8 @@ fn collect_groups<'a, N: AsRef<str>>(
                 ranks: Vec::new(),
             });
             owner[i] = groups.len();
-        } else if let Some(parent) = n.parent.checked_sub(1) {
-            owner[i] = owner[parent as usize];
+        } else if let Some(parent) = parent_of(nodes, i) {
+            owner[i] = owner[parent];
         }
         if n.geometry != 0
             && let Some(g) = owner[i].checked_sub(1)
@@ -299,10 +310,8 @@ fn collect_groups<'a, N: AsRef<str>>(
     }
     for g in &mut groups {
         let head = g.node;
-        let is_part = |&i: &usize| {
-            let (n, name) = &nodes[i];
-            n.parent as usize == head + 1 && name.as_ref().is_empty()
-        };
+        let is_part =
+            |&i: &usize| parent_of(nodes, i) == Some(head) && nodes[i].1.as_ref().is_empty();
         if g.parts.first() == Some(&head) {
             g.parts.truncate(1);
         } else if g.parts.iter().any(is_part) {
@@ -324,8 +333,8 @@ fn placements<N>(nodes: &[(Node, N)], groups: &[Group<'_>]) -> Vec<Affine3A> {
             Quat::from_array(n.rotation),
             Vec3::from(n.translation),
         );
-        if let Some(parent) = n.parent.checked_sub(1) {
-            place = places[parent as usize] * place;
+        if let Some(parent) = parent_of(nodes, i) {
+            place = places[parent] * place;
         }
         if heads.next_if_eq(&i).is_some() {
             place.translation = Vec3A::ZERO;

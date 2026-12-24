@@ -3,7 +3,7 @@ use crate::{skipped_data::TRIANGLE, skipped_data::kinds, vertices::Doc, vertices
 use anyhow::{Context, Result, ensure};
 use std::collections::HashSet;
 use vela::{
-    asset::{Asset, LodInstantiateOptions, LodInstantiation, LodTierThreshold, Node},
+    asset::{Asset, LodInstantiateOptions, LodInstantiation, LodTierThreshold, Node, lod},
     geometry::Mesh,
     glam::{Affine3A, Vec3},
     scene::{Object, Scene},
@@ -688,6 +688,37 @@ fn a_chain_of_levels_keeps_the_base_at_its_end() -> Result<()> {
     let (all, result, _) = drawn(&bake)?;
     ensure!(all == [vec![1, 2], vec![4, 3], vec![5]], "{all:?}");
     ensure!(result.plan.folds.len() == 2);
+    Ok(())
+}
+
+/// `plan` takes nodes from anywhere. A parent that is no earlier node is none.
+#[test]
+fn a_plan_of_broken_trees_treats_them_as_roots() -> Result<()> {
+    let bake = bake(&[Item("T", &[0], "")], "0")?;
+    let part = bake.nodes[0].0;
+    let mut random = Random(5);
+    for _ in 0..2000 {
+        let mut nodes: Vec<(Node, &str)> = (0..1 + random.below(9))
+            .map(|_| {
+                let name = random.pick(&["T", "T_LOD1", "T_LOD0", "U_LOD1", "", "U"]);
+                let parent = random.pick(&[0, 1, 2, 3, 5, 8, 9, 10, 100_001, u32::MAX]);
+                let geometry = random.below(2) as u32;
+                let node = Node {
+                    parent,
+                    geometry,
+                    ..part
+                };
+                (node, name)
+            })
+            .collect();
+        let broken = lod::plan(&nodes, &bake.materials);
+        for (i, (n, _)) in nodes.iter_mut().enumerate() {
+            if n.parent as usize > i {
+                n.parent = 0;
+            }
+        }
+        ensure!(broken == lod::plan(&nodes, &bake.materials), "{nodes:?}");
+    }
     Ok(())
 }
 

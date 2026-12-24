@@ -152,6 +152,8 @@ impl Geometry {
     pub fn new(vertices: Vec<Vertex>, indices: Vec<u32>) -> Result<Self, GeometryError> {
         Self::new_with_attributes(vertices, indices, VertexAttributes::default())
     }
+    /// `bounds` covers every given vertex, used by a triangle or not, and all of
+    /// them are uploaded. Pass only the vertices the indices refer to.
     pub fn new_with_attributes(
         vertices: Vec<Vertex>,
         indices: Vec<u32>,

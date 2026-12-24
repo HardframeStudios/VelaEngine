@@ -2,7 +2,10 @@
 //! is supplied; relative resources must stay inside that directory.
 #[cfg(feature = "scene")]
 use crate::LightUnits;
-use crate::{Bake, BakeOptions};
+use crate::{
+    Bake, BakeOptions,
+    weld::{Weld, compact, gather},
+};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use gltf::{
@@ -10,7 +13,7 @@ use gltf::{
     accessor::{DataType as D, Dimensions as Dim},
     mesh::{Mode, Semantic},
 };
-use std::{borrow::Cow, path::Path, sync::Arc};
+use std::{borrow::Cow, collections::HashMap, path::Path, sync::Arc};
 use vela::{
     asset::{Node, Surface},
     geometry::{Geometry, Vertex, VertexAttributes},
@@ -19,6 +22,9 @@ use vela::{
 
 #[path = "gltf_materials.rs"]
 pub mod materials;
+#[path = "gltf_read.rs"]
+pub mod read;
+use read::column;
 
 pub fn resource(uri: &str, root: Option<&Path>) -> Result<Vec<u8>> {
     if let Some(data) = uri.strip_prefix("data:") {
@@ -134,19 +140,7 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
         );
     }
     for a in doc.accessors() {
-        ensure!(
-            (1..=u32::MAX as usize).contains(&a.count()),
-            "invalid accessor count"
-        );
-        if let Some(v) = a.view() {
-            check_span(&v, a.offset(), a.size(), a.count())?;
-        }
-        if let Some(s) = a.sparse() {
-            ensure!((1..=a.count()).contains(&s.count()), "invalid sparse count");
-            let i = s.indices();
-            check_span(&i.view(), i.offset(), i.index_type().size(), s.count())?;
-            check_span(&s.values().view(), s.values().offset(), a.size(), s.count())?;
-        }
+        read::check(&a, &buffers)?;
     }
     Ok((doc, buffers))
 }
@@ -222,6 +216,9 @@ pub fn static_scene_with_options(
     }
     let mut meshes = Vec::with_capacity(doc.meshes().len());
     let mut default = None;
+    // Geometries by position and index accessor, then by the whole key.
+    let mut known: HashMap<_, Vec<(GeometryKey, u32)>> =
+        HashMap::with_capacity(doc.meshes().map(|m| m.primitives().len()).sum());
     for mesh in doc.meshes() {
         if !used_mesh[mesh.index()] {
             meshes.push(Vec::new());
@@ -260,14 +257,25 @@ pub fn static_scene_with_options(
                     bake.materials.len() as u32
                 }),
             };
-            let g = primitive_with_options(&p, buffers, opts)
-                .with_context(|| format!("mesh {} primitive {}", mesh.index(), p.index()))?;
+            let place = || format!("mesh {} primitive {}", mesh.index(), p.index());
+            let key = GeometryKey::new(&p, opts).with_context(place)?;
+            let accessors = (p.get(&Semantic::Positions).map(|a| a.index()), key.indices);
+            let twins = known.entry(accessors).or_default();
+            let geometry = if let Some((_, id)) = twins.iter().find(|(k, _)| *k == key) {
+                *id
+            } else {
+                let g = primitive_with_options(&p, buffers, opts).with_context(place)?;
+                bake.geometries.push(g);
+                let id = u32::try_from(bake.geometries.len())?;
+                twins.push((key, id));
+                id
+            };
             ensure!(
-                g.uvs().is_some() || bake.materials[material as usize - 1].maps == [0; 4],
+                bake.geometries[geometry as usize - 1].uvs().is_some()
+                    || bake.materials[material as usize - 1].maps == [0; 4],
                 "mapped primitive lacks the selected TEXCOORD attribute"
             );
-            bake.geometries.push(g);
-            parts.push((u32::try_from(bake.geometries.len())?, material));
+            parts.push((geometry, material));
         }
         meshes.push(parts);
     }
@@ -411,7 +419,13 @@ pub fn primitive_with_options(
     geometry_with_options(p, buffers, None, opts)
 }
 
-/// When missing normals split indexed vertices, remap deformation streams too.
+/// Decode one primitive for a caller with vertex streams of its own.
+///
+/// Vertices the primitive does not draw are dropped, and missing normals split
+/// every corner. `corner_map` receives the accessor element of each resulting
+/// vertex. With a map, equal vertices are not merged, because their skin weights
+/// or morph deltas may differ: gather those streams through the map, then
+/// [`Weld`] all of them together. Without a map equal vertices are merged here.
 pub fn geometry(
     p: &Primitive<'_>,
     buffers: &[Cow<'_, [u8]>],
@@ -496,6 +510,49 @@ pub fn material_uv_transform(m: &gltf::Material<'_>) -> Result<MaterialUv> {
     Ok(selected.unwrap_or_default())
 }
 
+/// Attributes that end up in a geometry. Validation and [`GeometryKey`] use the
+/// same list, so no stream is read without being part of the key.
+pub fn is_read(semantic: &Semantic, uv: &MaterialUv) -> bool {
+    match semantic {
+        Semantic::Positions | Semantic::Normals | Semantic::Tangents | Semantic::Colors(0) => true,
+        Semantic::TexCoords(set) => *set == uv.set,
+        _ => false,
+    }
+}
+
+/// Everything the result of [`geometry_with_options`] depends on within one
+/// document. The resolved UV mapping counts, not the material it came from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GeometryKey {
+    /// Accessor of every attribute that is read.
+    pub attributes: Vec<(Semantic, usize)>,
+    pub indices: Option<usize>,
+    pub mode: Mode,
+    pub uv: MaterialUv,
+    pub morph_targets: usize,
+    pub strip_tangents: bool,
+}
+
+impl GeometryKey {
+    pub fn new(p: &Primitive<'_>, opts: &BakeOptions) -> Result<Self> {
+        let uv = material_uv_transform(&p.material())?;
+        let mut attributes = Vec::with_capacity(p.attributes().len());
+        attributes.extend(
+            p.attributes()
+                .filter(|(semantic, _)| is_read(semantic, &uv))
+                .map(|(semantic, a)| (semantic, a.index())),
+        );
+        Ok(Self {
+            attributes,
+            indices: p.indices().map(|a| a.index()),
+            mode: p.mode(),
+            uv,
+            morph_targets: p.morph_targets().len(),
+            strip_tangents: opts.strip_tangents,
+        })
+    }
+}
+
 pub fn geometry_with_options(
     p: &Primitive<'_>,
     buffers: &[Cow<'_, [u8]>],
@@ -507,18 +564,18 @@ pub fn geometry_with_options(
         .context("missing POSITION")?
         .count();
     let uv = material_uv_transform(&p.material())?;
-    for (semantic, a) in p.attributes() {
+    for (semantic, a) in p.attributes().filter(|(s, _)| is_read(s, &uv)) {
         let kind = (a.data_type(), a.dimensions());
         let valid = match semantic {
             Semantic::Positions | Semantic::Normals => kind == (D::F32, Dim::Vec3),
             Semantic::Tangents => kind == (D::F32, Dim::Vec4),
-            Semantic::TexCoords(set) if set == uv.set => {
+            Semantic::TexCoords(_) => {
                 matches!(kind, (D::F32 | D::U8 | D::U16, Dim::Vec2))
             }
-            Semantic::Colors(0) => matches!(kind, (D::F32 | D::U8 | D::U16, Dim::Vec3 | Dim::Vec4)),
-            _ => continue,
+            _ => matches!(kind, (D::F32 | D::U8 | D::U16, Dim::Vec3 | Dim::Vec4)),
         };
         ensure!(valid && a.count() == n, "invalid vertex attribute");
+        read::check(&a, buffers)?;
     }
     if let Some(a) = p.indices() {
         ensure!(
@@ -527,23 +584,38 @@ pub fn geometry_with_options(
         );
     }
     let reader = p.reader(|b| buffers.get(b.index()).map(AsRef::as_ref));
-    let positions: Vec<_> = reader
-        .read_positions()
-        .context("invalid positions")?
-        .collect();
     let mut indices: Vec<u32> = match p.indices() {
-        Some(_) => reader
-            .read_indices()
-            .context("invalid indices")?
-            .into_u32()
-            .collect(),
+        Some(a) if a.data_type() == D::U32 => column(&a, buffers, 0, a.count())?.into_owned(),
+        Some(a) if a.data_type() == D::U16 => {
+            let short = column::<u16>(&a, buffers, 0, a.count())?;
+            short.iter().map(|&i| i.into()).collect()
+        }
+        Some(a) => {
+            let byte = column::<u8>(&a, buffers, 0, a.count())?;
+            byte.iter().map(|&i| i.into()).collect()
+        }
         None => (0..u32::try_from(n)?).collect(),
     };
+    // Read only the part of a shared buffer that this primitive refers to.
+    let (first, last) = indices
+        .iter()
+        .fold((u32::MAX, 0), |(lo, hi), &i| (lo.min(i), hi.max(i)));
     ensure!(
-        indices.len() >= 3
-            && vela::asset::read::indices_valid(&indices, positions.len().try_into()?),
+        indices.len() >= 3 && (last as usize) < n,
         "invalid triangle index"
     );
+    let (skip, count) = (first as usize, (last - first) as usize + 1);
+    if first != 0 {
+        for i in &mut indices {
+            *i -= first;
+        }
+    }
+    let vectors = |semantic| {
+        p.get(&semantic)
+            .map(|a| column::<[f32; 3]>(&a, buffers, skip, count))
+            .transpose()
+    };
+    let positions = vectors(Semantic::Positions)?.context("invalid positions")?;
     match p.mode() {
         Mode::Triangles => ensure!(indices.len().is_multiple_of(3), "incomplete triangle"),
         Mode::TriangleFan | Mode::TriangleStrip => {
@@ -564,29 +636,47 @@ pub fn geometry_with_options(
         }
         _ => bail!("only triangle primitives are supported"),
     }
-    let uvs: Option<Arc<[[f32; 2]]>> = reader.read_tex_coords(uv.set).map(|v| {
-        if uv.transform == vela::glam::Affine2::IDENTITY {
-            v.into_f32().collect()
-        } else {
-            v.into_f32()
-                .map(|p| uv.transform.transform_point2(p.into()).to_array())
-                .collect()
+    let place = |v: [f32; 2]| uv.transform.transform_point2(v.into()).to_array();
+    let identity = uv.transform == vela::glam::Affine2::IDENTITY;
+    let uvs: Option<Arc<[[f32; 2]]>> = match p.get(&Semantic::TexCoords(uv.set)) {
+        Some(a) if a.data_type() == D::F32 => {
+            let v = column::<[f32; 2]>(&a, buffers, skip, count)?;
+            Some(if identity {
+                Arc::from(&*v)
+            } else {
+                v.iter().map(|&v| place(v)).collect()
+            })
         }
-    });
+        _ => reader.read_tex_coords(uv.set).map(|v| {
+            let v = v.into_f32().skip(skip).take(count);
+            if identity {
+                v.collect()
+            } else {
+                v.map(place).collect()
+            }
+        }),
+    };
     let mut attrs = VertexAttributes {
         uvs,
-        colors: reader.read_colors(0).map(|v| v.into_rgba_f32().collect()),
+        colors: reader
+            .read_colors(0)
+            .map(|v| v.into_rgba_f32().skip(skip).take(count).collect()),
         tangents: if opts.strip_tangents {
             None
         } else {
-            reader.read_tangents().map(Iterator::collect)
+            p.get(&Semantic::Tangents)
+                .map(|a| column(&a, buffers, skip, count))
+                .transpose()?
+                .map(|v| Arc::from(&*v))
         },
     };
-    let vertices = if let Some(normals) = reader.read_normals() {
+    // Element of every split corner, relative to `first`.
+    let mut corners = None;
+    let mut vertices: Vec<_> = if let Some(normals) = vectors(Semantic::Normals)? {
         positions
-            .into_iter()
-            .zip(normals)
-            .map(|(position, normal)| Vertex { position, normal })
+            .iter()
+            .zip(&*normals)
+            .map(|(&position, &normal)| Vertex { position, normal })
             .collect()
     } else {
         // glTF requires flat normals here. Split corners so hard edges survive.
@@ -599,14 +689,38 @@ pub fn geometry_with_options(
         attrs.uvs = expand(attrs.uvs, &indices);
         attrs.colors = expand(attrs.colors, &indices);
         attrs.tangents = None;
-        if let Some(map) = corner_map {
-            map.extend_from_slice(&indices);
-        }
-        for (i, next) in indices.iter_mut().zip(0u32..) {
-            *i = next;
-        }
+        let split = (0..u32::try_from(indices.len())?).collect();
+        corners = Some(std::mem::replace(&mut indices, split));
         vertices
     };
+    let kept = if corner_map.is_some() {
+        compact(&mut indices, vertices.len())
+    } else {
+        let mut weld = Weld::new(vertices.len()).stream(&vertices)?;
+        if let Some(uvs) = &attrs.uvs {
+            weld = weld.stream(uvs)?;
+        }
+        if let Some(colors) = &attrs.colors {
+            weld = weld.stream(colors)?;
+        }
+        if let Some(tangents) = &attrs.tangents {
+            weld = weld.stream(tangents)?;
+        }
+        weld.run(&mut indices)
+    };
+    if let Some(kept) = &kept {
+        gather(&mut vertices, kept);
+        attrs.uvs = expand(attrs.uvs, kept);
+        attrs.colors = expand(attrs.colors, kept);
+        attrs.tangents = expand(attrs.tangents, kept);
+    }
+    if let Some(map) = corner_map {
+        let element = |i: usize| {
+            let vertex = kept.as_ref().map_or(i, |k| k[i] as usize);
+            first + corners.as_ref().map_or(vertex as u32, |c| c[vertex])
+        };
+        map.extend((0..vertices.len()).map(element));
+    }
     Ok(Geometry::new_with_attributes(vertices, indices, attrs)?)
 }
 

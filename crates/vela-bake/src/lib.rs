@@ -16,6 +16,8 @@ pub mod map_filter;
 #[cfg(feature = "png")]
 pub mod maps;
 pub mod mesh;
+#[cfg(feature = "meshopt")]
+pub mod meshopt;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
 pub mod mobile;
 pub mod warning;
@@ -94,6 +96,9 @@ pub struct BakeOptions {
     /// Fail when the source holds data the bake cannot keep, instead of listing it
     /// in [`Bake::warnings`].
     pub strict: bool,
+    /// Largest total size in bytes of the compressed buffer views of a glTF, decoded.
+    /// Checked before any memory is allocated for them.
+    pub max_decompressed_size: usize,
 }
 
 impl Default for BakeOptions {
@@ -124,6 +129,8 @@ impl Default for BakeOptions {
             // The value three.js uses for such cameras.
             open_far: 2e6,
             strict: false,
+            // Around the largest amount of vertex data one file can hold.
+            max_decompressed_size: 2 << 30,
         }
     }
 }

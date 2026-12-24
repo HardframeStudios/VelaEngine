@@ -79,6 +79,15 @@ const picture = async (name) => {
   }
   return pixels;
 };
+// What the page itself gets of the canvas: the same picture, or nothing where headless
+// Chrome cannot share it (Linux).
+const onPage = async () => {
+  await frame();
+  await frame();
+  const paper = new OffscreenCanvas(canvas.width, canvas.height).getContext('2d');
+  paper.drawImage(canvas, 0, 0);
+  return paper.getImageData(4, 4, 1, 1).data;
+};
 const at = ({ data, width }, x, y) => [...data.slice((y * width + x) * 4, (y * width + x) * 4 + 3)];
 
 const fetched = async (page, name) => {
@@ -128,6 +137,8 @@ const checks = async () => {
   const sky = at(court, 4, 4);
   // `SKY` of the example after tone mapping, in sRGB. Without that last step it is 118, 157, 192.
   need([181, 206, 225].every((want, i) => Math.abs(want - sky[i]) < 4), `the sky is ${sky}`);
+  const seen = await onPage();
+  need(seen[3] === 0 || sky.every((value, i) => Math.abs(value - seen[i]) < 4), `the page shows ${seen}, the canvas holds ${sky}`);
   const colours = new Set();
   for (let i = 0; i < court.data.length; i += 4) colours.add((court.data[i] >> 3 << 10) | (court.data[i + 1] >> 3 << 5) | court.data[i + 2] >> 3);
   need(colours.size > 60, `only ${colours.size} colours`);
@@ -200,6 +211,7 @@ const checks = async () => {
   const software = (await gpu.requestAdapter()).info.isFallbackAdapter;
   return `First frame after ${drawn.toFixed(0)} ms (device ${device.toFixed(0)}, files ${loaded.toFixed(0)}, `
     + `pipelines ${compiled.toFixed(0)}), ${built.async} pipelines in all, none waited for, at ${panel.split('\n')[0]}`
+    + (seen[3] ? ', on the page too' : ', the page cannot copy it here')
     + (software ? ', on software' : '');
 };
 checks().then((seen) => say(`ok: ${seen}`), (error) => say(`FAILED: ${error.stack ?? error}. Console: ${loud.join(' | ')}`));

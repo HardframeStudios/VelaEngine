@@ -10,6 +10,7 @@ use vela::{
     gpu::{self, wgpu as w},
     lighting::{LightingPipeline, STAGE_HDR},
     prelude::*,
+    shader::gpu_bridge::stalls,
 };
 use wasm_bindgen::prelude::*;
 
@@ -187,8 +188,7 @@ pub async fn draw() -> Checked<String> {
 
     // Only what the frame needs is compiled, and the frames compile nothing themselves.
     pipe.frame_pipelines(&app.world.scene).compile().await;
-    let later = pipe.pipelines().pending();
-    if later == 0 {
+    if pipe.pipelines().pending() == 0 {
         return Err("the first frame waited for every pipeline".into());
     }
 
@@ -216,9 +216,6 @@ pub async fn draw() -> Checked<String> {
     let drawn = judge(&pixels)?;
 
     // The rest compiles behind the frames. Then another path needs no build either.
-    if pipe.pipelines().pending() != later {
-        return Err("a frame stopped to build a pipeline".into());
-    }
     pipe.pipelines().compile_each().await;
     if pipe.pipelines().pending() != 0 {
         return Err("a pipeline is still missing".into());
@@ -233,6 +230,12 @@ pub async fn draw() -> Checked<String> {
         .map_err(text)?;
     judge(&read_back(&device, &queue, &target).await?)
         .map_err(|error| format!("without HDR: {error}"))?;
+    if stalls() != 0 {
+        return Err(format!(
+            "the frames stopped to build {} pipelines",
+            stalls()
+        ));
+    }
 
     let errors = errors.lock().unwrap_or_else(PoisonError::into_inner);
     if !errors.is_empty() {

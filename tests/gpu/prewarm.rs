@@ -1,28 +1,29 @@
 //! A frame after `frame_pipelines` must not build a pipeline: in a browser each one it
 //! meets stops the picture.
-#![cfg(all(feature = "gpu", feature = "lighting", not(target_arch = "wasm32")))]
+#![cfg(all(feature = "lighting", feature = "pbr", not(target_arch = "wasm32")))]
 use crate::support;
 use anyhow::{Result, ensure};
 use vela::{
     gpu::{self, wgpu as w},
     lighting::{self, LightingPipeline, STAGE_HDR, gpu::LitRenderer},
     prelude::*,
+    shader::gpu_bridge,
 };
 
 const SIZE: u32 = 64;
 const FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 
-/// Clusters, whole instances, movable and static casters, a lamp: every kind of draw.
+/// Clusters reaching out of view, whole instances, movable and static casters, a lamp: every kind of draw.
 fn scene() -> Result<(Scene, Object)> {
     let mut scene = Scene::new();
     let camera = scene
         .add("camera")
         .at(0., 0., 8.)
-        .with(Camera::perspective(1., 0.1, 100.))
+        .with(Camera::perspective(50., 0.1, 100.))
         .id();
     let hills = Geometry::surface(48, 48, |u, v| {
-        let (x, z) = ((u - 0.5) * 6., (v - 0.5) * 6.);
-        Vertex::new(Vec3::new(x, (x * 2.).sin() * 0.3, z), Vec3::Y)
+        let (x, z) = ((u - 0.5) * 40., (v - 0.5) * 40.);
+        Vertex::new(Vec3::new(x, x.sin() * 0.3, z), Vec3::Y)
     })?;
     let block = Geometry::box_geometry(0.4, 0.4, 0.4)?;
     scene
@@ -37,7 +38,7 @@ fn scene() -> Result<(Scene, Object)> {
         scene
             .add("block")
             .at((i % 6) as f32 - 2.5, (i / 6) as f32 - 1.5, -1.)
-            .with(Mesh::new(block.clone(), Vec3::new(0.8, 0.4, 0.2)));
+            .with(Mesh::new(block.clone(), Vec3::new(0.8, 0.4, 0.2)).with_material_id(0));
     }
     scene
         .add("sun")
@@ -51,26 +52,37 @@ fn scene() -> Result<(Scene, Object)> {
 }
 
 /// Draw with nothing but `frame_pipelines` built, compare with an ordinary renderer.
-fn check(name: &str, setup: impl Fn(&mut LightingPipeline)) -> Result<()> {
+fn check(name: &str, setup: impl Fn(&mut LightingPipeline, &w::Queue) -> Result<()>) -> Result<()> {
     let Some(lease) = support::lease() else {
         return Ok(());
     };
     let (device, queue, _pipelines) = lease.open()?;
     let shot = |pipe: &mut LightingPipeline, ahead: bool| -> Result<_> {
-        setup(pipe);
+        setup(pipe, &queue)?;
         let (mut scene, camera) = scene()?;
         let target = support::target(&device, FORMAT, [SIZE; 2]);
         let view = target.create_view(&Default::default());
         if ahead {
             pollster::block_on(pipe.frame_pipelines(&scene).compile());
         }
-        let before = pipe.pipelines().pending();
+        let (left, stalls) = (pipe.pipelines().pending(), gpu_bridge::stalls());
         for _ in 0..3 {
             pipe.render(&queue, &mut scene, camera, &view)?;
         }
-        let built = before - pipe.pipelines().pending();
+        let built = gpu_bridge::stalls() - stalls;
+        let culler = &pipe.renderer.culler;
+        if pipe.supports_gpu_cull() {
+            let (flat, whole) = (&culler.main_clusters, &culler.whole_insts);
+            ensure!(flat.active_clusters > 0, "{name}: no flat clusters drawn");
+            ensure!(flat.active_dag_tiles > 0, "{name}: no cluster tree drawn");
+            let hdr = pipe.renderer.active_stages & STAGE_HDR != 0;
+            ensure!(
+                whole.active_batches > 0 || !hdr,
+                "{name}: no whole instances drawn"
+            );
+        }
         let pixels = support::read_pixels(&device, &queue, &target)?;
-        Ok((built, before, pixels))
+        Ok((built, left, pixels))
     };
     let mut pipe = Box::new(LightingPipeline::with_renderer(
         LitRenderer::deferred(&device, &queue, FORMAT, SIZE, SIZE, 256),
@@ -104,30 +116,70 @@ fn check(name: &str, setup: impl Fn(&mut LightingPipeline)) -> Result<()> {
 
 #[test]
 fn default_frame_is_ready() -> Result<()> {
-    check("default", |_| {})
+    check("default", |_, _| Ok(()))
 }
 
 #[test]
 fn frame_of_every_stage_is_ready() -> Result<()> {
-    check("every stage", |pipe| {
+    check("every stage", |pipe, _| {
         pipe.settings.stages = lighting::LightingSettings::compiled_stage_mask();
+        Ok(())
     })
 }
 
 #[test]
 fn frame_without_hdr_is_ready() -> Result<()> {
-    check("no HDR", |pipe| pipe.settings.set_stage(STAGE_HDR, false))
+    check("no HDR", |pipe, _| {
+        pipe.settings.set_stage(STAGE_HDR, false);
+        Ok(())
+    })
 }
 
 #[test]
 fn filtered_frame_is_ready() -> Result<()> {
-    check("edge AA", |pipe| pipe.settings.hdr.edge_aa = true)
+    check("edge AA", |pipe, _| {
+        pipe.settings.hdr.edge_aa = true;
+        Ok(())
+    })
+}
+
+#[cfg(feature = "post")]
+#[test]
+fn debug_view_past_the_filters_is_ready() -> Result<()> {
+    check("debug view", |pipe, _| {
+        pipe.settings.hdr.edge_aa = true;
+        pipe.settings.debug_view = lighting::DebugView::DirectOnly;
+        pipe.enable_post(vela::post::PostSettings::linear());
+        Ok(())
+    })
 }
 
 #[cfg(feature = "post")]
 #[test]
 fn post_processed_frame_is_ready() -> Result<()> {
-    check("post", |pipe| {
+    check("post", |pipe, _| {
         pipe.enable_post(vela::post::PostSettings::linear());
+        Ok(())
+    })
+}
+
+#[cfg(all(feature = "hdr-transparency", feature = "texture-rgba8"))]
+#[test]
+fn blended_frame_is_ready() -> Result<()> {
+    use vela::texture::{AlphaMode, MaterialTable, PbrMaterial, Texture, TextureLayout};
+    check("blending", |pipe, queue| {
+        let layout = TextureLayout {
+            size: w::Extent3d::default(),
+            format: w::TextureFormat::Rgba8UnormSrgb,
+            mip_count: 1,
+        };
+        let white = Texture::upload(&pipe.renderer.device, queue, layout, &[&[255; 4]])?;
+        let glass = PbrMaterial {
+            alpha: AlphaMode::Blend,
+            opacity: 0.5,
+            ..Default::default()
+        };
+        pipe.set_materials(MaterialTable::new(white, [glass]))?;
+        Ok(())
     })
 }

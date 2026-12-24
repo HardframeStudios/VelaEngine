@@ -1,8 +1,6 @@
 //! Direct queue writes; feature and adapter checks are shared with KTX2.
 use super::*;
-use crate::texture::{
-    SamplerCache, SamplerConfig, Texture, TextureError, TextureFormat as F, TextureLayout,
-};
+use crate::texture::{SamplerConfig, Texture, TextureError, TextureFormat as F, TextureLayout};
 use wgpu as w;
 
 impl ImageHeader {
@@ -384,7 +382,7 @@ impl Asset<'_> {
         device: &w::Device,
         queue: &w::Queue,
         options: MaterialUploadOptions,
-        samplers: &mut SamplerCache,
+        samplers: &mut crate::texture::SamplerCache,
     ) -> Result<crate::texture::MaterialTable, TextureError> {
         let shared = samplers.get_or_create(device, options.sampler);
         self.upload_materials_with_shared_sampler(device, queue, options, shared)

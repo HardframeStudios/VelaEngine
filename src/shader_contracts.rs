@@ -4,7 +4,12 @@
 //! Kept free of `wgpu` dependencies so both `build.rs` (via `#[path = "src/shader_contracts.rs"]`)
 //! and the library crate (`pub mod shader_contracts;`) share a single source of truth.
 
-#[cfg(any(feature = "hud", feature = "textures", feature = "debug-draw"))]
+#[cfg(any(
+    feature = "hud",
+    feature = "textures",
+    feature = "debug-draw",
+    all(feature = "gpu-skinning", feature = "post")
+))]
 use vela_shader::{AttrFormat, VertexAttrSpec, VertexStep};
 use vela_shader::{ShaderContract, StageMask};
 

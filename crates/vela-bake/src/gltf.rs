@@ -294,7 +294,7 @@ pub fn static_scene_with_options(
         visited.fill(false);
     }
     stack.reverse();
-    while let Some((n, parent, parent_world)) = stack.pop() {
+    while let Some((n, parent, world)) = stack.pop() {
         ensure!(
             !std::mem::replace(&mut visited[n.index()], true),
             "cycle or shared child node"
@@ -326,12 +326,10 @@ pub fn static_scene_with_options(
                 rot,
                 Vec3::from(translation),
             );
-            let world = parent_world * local;
+            let world = world * local;
             append_node_components(&mut bake, &n, id, world, opts)?;
             world
         };
-        #[cfg(not(feature = "scene"))]
-        let world = parent_world;
         let start = stack.len();
         stack.extend(n.children().map(|c| (c, id, world)));
         stack[start..].reverse();

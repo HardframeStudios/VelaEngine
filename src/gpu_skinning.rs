@@ -349,9 +349,6 @@ impl GpuSkin {
         pass.set_pipeline(&self.pipeline.pipeline);
         pass.set_bind_group(0, &*group, &[]);
         pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
-        let had_history = self.history;
-        self.history = true;
-        self.pending = false;
         #[cfg(feature = "post")]
         {
             use std::sync::atomic::{AtomicU64, Ordering};
@@ -361,7 +358,7 @@ impl GpuSkin {
                     revision: AtomicU64::new(0),
                 })
             });
-            if had_history
+            if self.history
                 && self.deformation_motion
                 && self.pose_moved(self.deformation_motion_threshold)
             {
@@ -371,6 +368,8 @@ impl GpuSkin {
                 );
             }
         }
+        self.history = true;
+        self.pending = false;
         Ok(())
     }
 

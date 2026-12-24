@@ -220,8 +220,8 @@ pub fn unpack(src: &[u8], dst: &mut [u8], bgra: bool) {
     #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     let (src, dst) = {
         use std::arch::x86_64::*;
-        let (input, tail) = src.as_chunks::<16>();
-        let (output, rest) = dst.as_chunks_mut::<12>();
+        let (input, _) = src.as_chunks::<16>();
+        let (output, _) = dst.as_chunks_mut::<12>();
         if input.len() >= 2 {
             // SAFETY: SSSE3 enabled; every iteration writes 16 bytes for 12-byte output except the
             // last chunk (safe because `output[..n-1]` always has >= 4 trailing bytes inside `dst`).
@@ -514,10 +514,10 @@ pub fn read_rgba(
 #[inline]
 pub fn swizzle_bgra_to_rgba(src: &[u8], dst: &mut [u8]) {
     let n = src.len().min(dst.len()) & !3;
-    let mut i = 0usize;
     #[cfg(target_arch = "aarch64")]
-    {
+    let done = {
         use core::arch::aarch64::*;
+        let mut i = 0usize;
         // SAFETY: NEON is mandatory on aarch64; `i + 64 <= n` and `i + 16 <= n` keep all loads/stores in bounds.
         unsafe {
             let shuf = vld1q_u8([2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15].as_ptr());
@@ -535,10 +535,12 @@ pub fn swizzle_bgra_to_rgba(src: &[u8], dst: &mut [u8]) {
                 i += 16;
             }
         }
-    }
+        i
+    };
     #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
-    {
+    let done = {
         use core::arch::x86_64::*;
+        let mut i = 0usize;
         // SAFETY: SSSE3 enabled via cfg; `i + 16 <= n` keeps all unaligned loads/stores in bounds.
         unsafe {
             let shuf = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
@@ -550,12 +552,18 @@ pub fn swizzle_bgra_to_rgba(src: &[u8], dst: &mut [u8]) {
                 i += 16;
             }
         }
-    }
-    for (s, d) in src[i..n]
+        i
+    };
+    #[cfg(not(any(
+        target_arch = "aarch64",
+        all(target_arch = "x86_64", target_feature = "ssse3")
+    )))]
+    let done = 0usize;
+    for (s, d) in src[done..n]
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(dst[i..n].as_chunks_mut::<4>().0.iter_mut())
+        .zip(dst[done..n].as_chunks_mut::<4>().0.iter_mut())
     {
         d[0] = s[2];
         d[1] = s[1];

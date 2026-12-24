@@ -220,8 +220,8 @@ pub fn unpack(src: &[u8], dst: &mut [u8], bgra: bool) {
     #[cfg(all(target_arch = "x86_64", target_feature = "ssse3"))]
     let (src, dst) = {
         use std::arch::x86_64::*;
-        let (input, tail) = src.as_chunks::<16>();
-        let (output, rest) = dst.as_chunks_mut::<12>();
+        let (input, _) = src.as_chunks::<16>();
+        let (output, _) = dst.as_chunks_mut::<12>();
         if input.len() >= 2 {
             // SAFETY: SSSE3 enabled; every iteration writes 16 bytes for 12-byte output except the
             // last chunk (safe because `output[..n-1]` always has >= 4 trailing bytes inside `dst`).

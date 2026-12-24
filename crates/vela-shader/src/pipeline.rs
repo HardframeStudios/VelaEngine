@@ -11,8 +11,19 @@
 use std::rc::Rc as Shared;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::Arc as Shared;
-use std::{future::Future, ops::Deref, sync::OnceLock};
+use std::{cell::Cell, future::Future, ops::Deref, sync::OnceLock};
 use wgpu as w;
+
+thread_local! {
+    /// See [`stalls`].
+    pub static STALLS: Cell<u64> = const { Cell::new(0) };
+}
+
+/// How many pipelines this thread had to build because something drew with them first. A
+/// frame that raises the number stopped for the driver: compile that pipeline ahead.
+pub fn stalls() -> u64 {
+    STALLS.get()
+}
 
 /// Creates exactly one pipeline on the device it is given, the same one every time.
 #[cfg(not(target_arch = "wasm32"))]
@@ -62,7 +73,12 @@ impl<T> Clone for LazyPipeline<T> {
 
 impl<T: PipelineKind> Deref for LazyPipeline<T> {
     type Target = T;
+    #[inline]
     fn deref(&self) -> &T {
+        if let Some(built) = self.0.built.get() {
+            return built;
+        }
+        STALLS.set(STALLS.get() + 1);
         self.build()
     }
 }

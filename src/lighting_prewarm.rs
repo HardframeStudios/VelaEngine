@@ -25,7 +25,8 @@ impl LightingPipeline {
         let blend = false;
         FrameNeeds {
             settings: self.settings,
-            intermediate: post || glass,
+            // Debug views bypass both.
+            intermediate: (post || glass) && self.settings.debug_view == super::DebugView::Lit,
             blend,
         }
     }

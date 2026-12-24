@@ -38,7 +38,7 @@ pub mod gpu_bridge {
     use vela_shader::{CompiledShader, ShaderContract};
 
     pub use vela_shader::pipeline::{
-        AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineKind, PipelineSet,
+        AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineKind, PipelineSet, stalls,
     };
     pub use vela_shader::wgpu_ext::{
         FAST_PIPELINE_OPTIONS, create_checked_shader_module, create_trusted_shader_module,

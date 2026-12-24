@@ -169,10 +169,12 @@ impl LitRenderer {
         }
         // The resolve writes the target itself unless something needs the picture first.
         let linear = needs.intermediate || settings.hdr.linear_output;
+        let filtered = settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit;
         #[cfg(feature = "mip-blur")]
-        let filtered = settings.hdr.edge_aa || settings.hdr.mip_blur.is_some();
-        #[cfg(not(feature = "mip-blur"))]
-        let filtered = settings.hdr.edge_aa;
+        let filtered = filtered || {
+            let (width, height) = (self.screen.width, self.screen.height);
+            crate::gpu_mip_blur::required_mip_levels(true, settings, width, height) > 0
+        };
         if linear || filtered || needs.blend {
             set.add(&self.vis_resolve.filtered_pipeline)
                 .add(&self.resolve_pipeline);

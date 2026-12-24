@@ -493,7 +493,8 @@ fn folding_keeps_children_and_one_distance() -> Result<()> {
     let largest = scene
         .iter::<Mesh>()
         .filter(|(_, mesh)| number(mesh.geometry()) <= 2)
-        .fold(0f32, |radius, (_, mesh)| radius.max(mesh.radius));
+        .map(|(_, mesh)| mesh.geometry().bounds().half_size.length())
+        .fold(0f32, f32::max);
     ensure!(
         errors == HashSet::from([(0.02 * largest).to_bits()]),
         "parts switch apart from each other"

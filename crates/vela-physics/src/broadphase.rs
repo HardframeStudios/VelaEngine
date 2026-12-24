@@ -600,11 +600,14 @@ pub struct SoaBoxes64<'a> {
     pub max_z: &'a [f32; 64],
 }
 
-/// SIMD 4-wide (NEON/SSE2) / 8-wide (AVX2) overlap test of one child AABB `[cmin, cmax]`
-/// against up to 64 active query boxes in SoA layout.
-#[inline(always)]
+/// 8-wide AVX2 body of [`test_soa_queries_64`], which picks it at runtime.
+///
+/// # Safety
+///
+/// The CPU must support AVX2. Every load stays inside the 64-lane arrays for any `limit`.
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
+#[inline]
 pub fn test_soa_queries_64_avx2(
     cmin: [f32; 3],
     cmax: [f32; 3],
@@ -661,6 +664,9 @@ pub fn test_soa_queries_64_avx2(
     }
 }
 
+/// SIMD 4-wide (NEON/SSE2) / 8-wide (AVX2) overlap test of one child AABB `[cmin, cmax]`
+/// against up to 64 active query boxes in SoA layout.
+#[inline(always)]
 pub fn test_soa_queries_64(
     cmin: [f32; 3],
     cmax: [f32; 3],

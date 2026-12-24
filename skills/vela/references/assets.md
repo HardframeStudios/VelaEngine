@@ -8,7 +8,7 @@
 
 - Vela bakes `offset + R(rotation) × (scale × uv)` into the vertices.
 
-- One UV stream per primitive: different sets or transforms across base, normal, AO, metallic/roughness and emissive maps require remapping before import.
+- One UV stream per primitive. The first map in the order base, emissive, metallic-roughness, normal, occlusion decides set and transform (`MaterialMaps`; emissive with a black factor comes last). Maps with another set or transform are left out with a `Material` warning: roughness/metallic take the mean of the map, emissive becomes 0, normal scale and occlusion strength 1. Remap them before export to keep them, `--strict` to refuse the file.
 
 Features: `asset`, `asset-scene` (V4), `texture-buckets`, `profile-{bc,astc,etc2}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`.
 

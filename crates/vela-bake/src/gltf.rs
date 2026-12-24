@@ -30,7 +30,7 @@ pub mod read;
 pub mod uv;
 pub use node::{node_rotation, node_transform};
 use read::column;
-pub use uv::{MaterialUv, material_uv_transform};
+pub use uv::{MapKind, MaterialMaps, MaterialUv, material_uv_transform};
 
 pub fn resource(uri: &str, root: Option<&Path>) -> Result<Vec<u8>> {
     if let Some(data) = uri.strip_prefix("data:") {

@@ -1,5 +1,5 @@
-//! The UV mapping a glTF material is baked with.
-use anyhow::{Context, Result, ensure};
+//! The UV mapping a glTF material is baked with, and the maps that fit it.
+use anyhow::{Context, Error, Result, ensure};
 use gltf::{
     Material,
     json::{Value, deserialize, extensions::texture::TextureTransform},
@@ -48,29 +48,93 @@ pub fn raw_mapping(set: u32, extension: Option<&Value>) -> Result<MaterialUv> {
     )
 }
 
-/// Resolve overrides before comparing maps, including the identity mapping of
-/// slots without the extension.
-pub fn material_uv_transform(m: &Material<'_>) -> Result<MaterialUv> {
-    let pbr = m.pbr_metallic_roughness();
-    let extension = "KHR_texture_transform";
-    let maps = [
-        pbr.base_color_texture().map(|t| info_mapping(&t)),
-        pbr.metallic_roughness_texture().map(|t| info_mapping(&t)),
-        m.emissive_texture().map(|t| info_mapping(&t)),
-        m.normal_texture()
-            .map(|t| raw_mapping(t.tex_coord(), t.extension_value(extension))),
-        m.occlusion_texture()
-            .map(|t| raw_mapping(t.tex_coord(), t.extension_value(extension))),
+/// Texture maps of a glTF material, the most visible first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(usize)]
+pub enum MapKind {
+    BaseColor,
+    Emissive,
+    MetallicRoughness,
+    Normal,
+    Occlusion,
+}
+impl MapKind {
+    pub const ALL: [Self; 5] = [
+        Self::BaseColor,
+        Self::Emissive,
+        Self::MetallicRoughness,
+        Self::Normal,
+        Self::Occlusion,
     ];
-    let mut selected = None;
-    for uv in maps.into_iter().flatten() {
-        let uv = uv?;
-        ensure!(
-            selected.is_none_or(|other| other == uv),
-            "material {:?} requires different UV sets or transforms; Vela stores one UV stream",
-            m.index()
-        );
-        selected = Some(uv);
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::BaseColor => "base colour",
+            Self::Emissive => "emissive",
+            Self::MetallicRoughness => "metallic-roughness",
+            Self::Normal => "normal",
+            Self::Occlusion => "occlusion",
+        }
     }
-    Ok(selected.unwrap_or_default())
+}
+
+/// The maps of a material that can share one UV stream.
+///
+/// The first map in the order of [`MapKind`] decides the mapping, and every map
+/// with another one is dropped. An emissive map under a black emissive factor is
+/// invisible and decides only if there is no other map.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MaterialMaps {
+    pub uv: MaterialUv,
+    /// Image of each map that is baked, by [`MapKind`].
+    pub kept: [Option<usize>; 5],
+    /// Image of each map that needs another UV set or transform.
+    pub dropped: [Option<usize>; 5],
+}
+impl MaterialMaps {
+    pub fn new(m: &Material<'_>) -> Result<Self> {
+        let pbr = m.pbr_metallic_roughness();
+        let extension = "KHR_texture_transform";
+        let info = |t: Option<Info<'_>>| {
+            t.map(|t| Ok::<_, Error>((t.texture().source().index(), info_mapping(&t)?)))
+                .transpose()
+        };
+        let normal = m.normal_texture().map(|t| {
+            let uv = raw_mapping(t.tex_coord(), t.extension_value(extension))?;
+            Ok::<_, Error>((t.texture().source().index(), uv))
+        });
+        let occlusion = m.occlusion_texture().map(|t| {
+            let uv = raw_mapping(t.tex_coord(), t.extension_value(extension))?;
+            Ok::<_, Error>((t.texture().source().index(), uv))
+        });
+        let maps = [
+            info(pbr.base_color_texture())?,
+            info(m.emissive_texture())?,
+            info(pbr.metallic_roughness_texture())?,
+            normal.transpose()?,
+            occlusion.transpose()?,
+        ];
+        let dark = m.emissive_factor() == [0.; 3];
+        let visible = |kind: &MapKind| !(dark && *kind == MapKind::Emissive);
+        let first = MapKind::ALL
+            .into_iter()
+            .filter(visible)
+            .chain([MapKind::Emissive])
+            .find_map(|kind| maps[kind as usize]);
+        let Some((_, uv)) = first else {
+            return Ok(Self::default());
+        };
+        let images = |fits: bool| {
+            maps.map(|map| map.filter(|m| (m.1 == uv) == fits).map(|(image, _)| image))
+        };
+        Ok(Self {
+            uv,
+            kept: images(true),
+            dropped: images(false),
+        })
+    }
+}
+
+/// The mapping of the UV stream of every primitive with this material.
+pub fn material_uv_transform(m: &Material<'_>) -> Result<MaterialUv> {
+    Ok(MaterialMaps::new(m)?.uv)
 }

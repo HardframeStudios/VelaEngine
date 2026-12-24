@@ -455,7 +455,7 @@ fn folding_keeps_children_and_one_distance() -> Result<()> {
     let bake = bake(
         &[
             Item("T", &[0, 1], ""),
-            Item("T_LOD1", &[0, 1], r#""children":[2]"#),
+            Item("T_LOD1", &[1, 0], r#""children":[2]"#),
             Item("Nest", &[2], r#""translation":[0,2,0]"#),
             Item("Low_LOD1", &[0], r#""translation":[5,0,0],"children":[4]"#),
             Item("Branch", &[], r#""translation":[0,3,0],"children":[5]"#),
@@ -465,7 +465,7 @@ fn folding_keeps_children_and_one_distance() -> Result<()> {
     )?;
     let (all, result, scene) = drawn(&bake)?;
     ensure!(
-        all == [vec![1, 3], vec![2, 4], vec![5], vec![7, 6]],
+        all == [vec![1, 4], vec![2, 3], vec![5], vec![7, 6]],
         "{all:?}"
     );
     let at = |name: &str| -> Result<Vec3> {
@@ -489,7 +489,15 @@ fn folding_keeps_children_and_one_distance() -> Result<()> {
                 .collect::<Vec<_>>()
         })
         .collect();
-    ensure!(errors.len() == 1, "parts switch apart from each other");
+    // The larger part decides, although the smaller one is folded last.
+    let largest = scene
+        .iter::<Mesh>()
+        .filter(|(_, mesh)| number(mesh.geometry()) <= 2)
+        .fold(0f32, |radius, (_, mesh)| radius.max(mesh.radius));
+    ensure!(
+        errors == HashSet::from([(0.02 * largest).to_bits()]),
+        "parts switch apart from each other"
+    );
     Ok(())
 }
 

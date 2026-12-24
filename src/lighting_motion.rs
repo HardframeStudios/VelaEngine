@@ -80,6 +80,8 @@ pub struct MotionHistory {
     pub deformation: deformation::DeformationHistory,
     pub table_id: u32,
     pub version: u64,
+    /// Full table rebuilds seen: a rebuild leaves no list of the rows it changed.
+    pub rebuilds: u64,
     pub poses: Vec<Pose>,
     pub transforms: Vec<MotionTransform>,
     /// Only populated on structural changes, never on ordinary animation.
@@ -213,14 +215,10 @@ impl MotionHistory {
             .get::<Mesh>()
             .map_or(&[][..], |column| column.ids.as_slice());
         let incremental = same_table
-            && self.poses.len() == table.len()
+            && self.rebuilds == table.rebuilds
             && self.version.wrapping_add(1) == table.version
-            && !table.dirty.is_empty()
-            && table.instanced_meta.is_empty()
-            && table
-                .dirty
-                .iter()
-                .all(|&r| self.poses[r as usize].object == ids[r as usize]);
+            && table.instanced_meta.is_empty();
+        self.rebuilds = table.rebuilds;
         self.table_id = table.id;
         self.version = table.version;
         let previous = previous.filter(|_| same_table);
@@ -270,11 +268,42 @@ impl MotionHistory {
             }
         };
         if incremental {
+            // Objects that changed rows leave their pose in a dirty row or past the end.
+            let old_len = self.poses.len();
+            let resident = |poses: &[Pose], row: usize| {
+                poses.get(row).is_some_and(|pose| pose.object == ids[row])
+            };
             for &r in &table.dirty {
                 let row = r as usize;
-                let old = std::mem::replace(&mut self.poses[row].rows, table.instances[row].rows);
-                record(row, Some(old));
+                if row < old_len && !resident(&self.poses, row) {
+                    let pose = &self.poses[row];
+                    self.displaced.insert((pose.object, 0), pose.rows);
+                }
             }
+            for pose in self.poses.drain(table.len().min(old_len)..) {
+                self.displaced.insert((pose.object, 0), pose.rows);
+            }
+            self.poses.extend((old_len..table.len()).map(|row| Pose {
+                object: ids[row],
+                instance: 0,
+                rows: table.instances[row].rows,
+            }));
+            for &r in &table.dirty {
+                let row = r as usize;
+                let object = ids[row];
+                let old = if row < old_len && self.poses[row].object == object {
+                    Some(self.poses[row].rows)
+                } else {
+                    self.displaced.get(&(object, 0)).copied()
+                };
+                self.poses[row] = Pose {
+                    object,
+                    instance: 0,
+                    rows: table.instances[row].rows,
+                };
+                record(row, old);
+            }
+            self.displaced.clear();
             return;
         }
         let mut owner = None;

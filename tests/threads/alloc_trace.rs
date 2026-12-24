@@ -731,3 +731,42 @@ fn trace_full_featured_steady_state_allocations() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn a_spawn_and_a_despawn_allocate_nothing_per_frame() -> Result<()> {
+    let _guard = exclusive_pool();
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 60.)
+        .with(Camera::perspective(50., 0.1, 200.))
+        .id();
+    let spawn = |scene: &mut Scene, i: usize| {
+        let i = i % 5000;
+        scene
+            .add("box")
+            .at((i % 71) as f32, (i / 71) as f32, 0.)
+            .with(Mesh::new(cube.clone(), Material::default()))
+            .id()
+    };
+    let mut ids: Vec<Object> = (0..5000).map(|i| spawn(&mut scene, i)).collect();
+    let mut list = RenderList::new();
+    for frame in 0..64 {
+        // The dead one is far from the end, so the last row moves.
+        let at = frame * 37;
+        scene.remove(ids[at])?;
+        ids[at] = spawn(&mut scene, at);
+        let (extracted, count, bytes) = trace_allocations(|| -> Result<()> {
+            scene.update_world();
+            list.capture(&mut scene, camera, 640, 360)?;
+            Ok(())
+        });
+        extracted?;
+        assert!(
+            frame < 8 || count == 0,
+            "frame {frame}: {count} allocations, {bytes} bytes"
+        );
+    }
+    Ok(())
+}

@@ -239,7 +239,11 @@ fn instance_buffer_uploads_only_changed_rows() -> Result<()> {
     assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 200);
     assert_ne!(list.table.caster_version, shadow_version);
     scene.add("late").with(Mesh::new(cube.clone(), Vec3::ONE));
-    assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 201);
+    assert_eq!(
+        frame(&mut scene, &mut list, &mut buffer)?,
+        1,
+        "a spawn is one row"
+    );
     // Growing past the capacity replaces the buffer: holders must rebind.
     let generation = buffer.generation;
     for _ in 0..1024 {
@@ -248,6 +252,84 @@ fn instance_buffer_uploads_only_changed_rows() -> Result<()> {
     assert_eq!(frame(&mut scene, &mut list, &mut buffer)?, 1225);
     assert!(buffer.generation > generation && buffer.capacity >= 1225);
     assert_eq!(list.rows().len(), list.instances().len());
+    Ok(())
+}
+
+/// Rows, shadow casters and uploads kept through births and deaths must draw the frame that
+/// a renderer without any history draws.
+#[cfg(feature = "lighting")]
+#[test]
+fn a_frame_after_spawns_and_despawns_matches_a_fresh_renderer() -> Result<()> {
+    const OBJECTS: usize = 1500;
+    const SIZE: [u32; 2] = [192, 128];
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let shapes = [
+        Geometry::box_geometry(0.8, 0.8, 0.8)?,
+        Geometry::sphere_geometry(0.5, 12, 8)?,
+    ];
+    let mut scene = Scene::new();
+    scene
+        .add("sun")
+        .at(6., 9., 5.)
+        .with(DirectionalLight::new(Vec3::ONE, 3.));
+    scene
+        .add("ground")
+        .at(0., -9., 0.)
+        .with(Mesh::new(Geometry::box_geometry(60., 1., 60.)?, 0x808080));
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 30.)
+        .with(Camera::perspective(50., 0.1, 200.))
+        .id();
+    // Irrational steps: no two objects coincide.
+    let mut born = 0usize;
+    let mut spawn = |scene: &mut Scene| {
+        let [x, y, z] = [0.618_034, 0.414_214, 0.732_051]
+            .map(|step: f64| ((born as f64 * step).fract() * 18. - 9.) as f32);
+        born += 1;
+        scene
+            .add("object")
+            .at(x, y, z)
+            .with(Mesh::new(
+                shapes[born % 2].clone(),
+                Vec3::new(x, y, z).abs() / 9.,
+            ))
+            .id()
+    };
+    let mut ids = std::collections::VecDeque::with_capacity(2 * OBJECTS);
+    ids.extend((0..OBJECTS).map(|_| spawn(&mut scene)));
+    let draw = |pipeline: &mut vela::lighting::LightingPipeline, scene: &mut Scene| {
+        let texture = support::target(&device, format, SIZE);
+        let view = texture.create_view(&Default::default());
+        pipeline.render(&queue, scene, camera, &view)?;
+        read_pixels(&device, &queue, &texture)
+    };
+    let fresh =
+        || vela::lighting::LightingPipeline::new(&device, &queue, format, SIZE[0], SIZE[1], 1024);
+    let mut kept = fresh();
+    let mut last = draw(&mut kept, &mut scene)?;
+    let mut changed = 0;
+    for frame in 0..24 {
+        for _ in 0..1 + frame % 9 {
+            // Neither the oldest nor the newest, so the last row fills the gap.
+            let id = ids.remove(ids.len() / 3).context("no objects")?;
+            scene.remove(id)?;
+        }
+        ids.extend((0..1 + frame % 7).map(|_| spawn(&mut scene)));
+        let shot = draw(&mut kept, &mut scene)?;
+        changed += u32::from(shot != last);
+        if frame % 12 == 11 {
+            let expected = draw(&mut fresh(), &mut scene)?;
+            let wrong = shot.iter().zip(&expected).filter(|(a, b)| a != b).count();
+            anyhow::ensure!(wrong == 0, "frame {frame}: {wrong} bytes differ");
+        }
+        last = shot;
+    }
+    anyhow::ensure!(changed > 12, "only {changed} of 24 frames show a change");
     Ok(())
 }
 

@@ -58,9 +58,14 @@ pub struct LodInstantiation {
     pub plan: LodPlan,
 }
 
-/// Split `name` into its base name and a rank of at least `lowest`.
+/// Split `name` into its base name and a rank of at least `lowest`. A number that
+/// does not fit makes it an ordinary name.
 pub fn parse_ranked(name: &str, lowest: usize) -> Option<(&str, usize)> {
-    let rank = |digits: &str| digits.parse::<usize>().ok().filter(|&r| r >= lowest);
+    // The last number is left out, so that the rank after a rank always exists.
+    let rank = |digits: &str| {
+        let rank = digits.parse::<usize>().ok()?;
+        (lowest..usize::MAX).contains(&rank).then_some(rank)
+    };
     let prefixed = name
         .strip_prefix("LOD")
         .or_else(|| name.strip_prefix("lod"))

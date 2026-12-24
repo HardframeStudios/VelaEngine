@@ -502,6 +502,24 @@ fn folding_keeps_children_and_one_distance() -> Result<()> {
     Ok(())
 }
 
+/// The largest number a rank can have is an ordinary name, like any larger one.
+#[test]
+fn ranks_past_the_number_range_are_ordinary_names() -> Result<()> {
+    for (rank, levels) in [
+        (usize::MAX.to_string(), 0),
+        (format!("{}0", usize::MAX), 0),
+        ((usize::MAX - 1).to_string(), 1),
+    ] {
+        let mut bake = bake(&[Item("T", &[0], ""), Item("U", &[0], "")], "0,1")?;
+        bake.nodes[1].1 = format!("T_LOD{rank}");
+        bake.report_levels();
+        let (all, result, _) = drawn(&bake)?;
+        ensure!(result.attached_levels == levels, "{rank}: {all:?}");
+        ensure!(all.len() == 2 - levels && bake.warnings.is_empty());
+    }
+    Ok(())
+}
+
 #[test]
 fn thresholds_follow_the_rank() -> Result<()> {
     let options = LodInstantiateOptions {

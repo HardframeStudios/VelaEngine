@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Usage: audit/core/run.sh churn 10000 100000 | fuzz_rows 0 60 | fuzz_motion | readers 100000
+# Usage: audit/core/run.sh churn 10000 100000 | fuzz_rows 0 60 | fuzz_motion | readers 100000 | neighbours
 # churn:   CASE="pair" one case, FRAMES=1500 length, LOG=1 adds the variant that never repairs the order.
 # readers: RESTING=1 makes the casters movable, so static shadow pages bake them.
 set -euo pipefail

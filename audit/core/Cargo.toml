@@ -15,7 +15,7 @@ pollster = "0.4"
 package = "vela-engine"
 path = "../.."
 default-features = false
-features = ["software", "diagnostics", "clouds", "virtual-geometry", "lighting", "motion-vectors", "gpu", "glsl"]
+features = ["software", "diagnostics", "clouds", "virtual-geometry", "lighting", "motion-vectors", "gpu", "glsl", "spatial", "particles", "pbr"]
 
 [dependencies.vela_old]
 package = "vela-engine"

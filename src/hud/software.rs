@@ -145,9 +145,14 @@ unsafe fn blend_span_sse2(span: &mut [u32], r: u8, g: u8, b: u8, a: u8) {
     let sb = (u16::from(b) * a16 + 128) as i16;
     let sg = (u16::from(g) * a16 + 128) as i16;
     let sr = (u16::from(r) * a16 + 128) as i16;
-    let zero = _mm_setzero_si128();
-    let src_v = _mm_set_epi16(0, sr, sg, sb, 0, sr, sg, sb);
-    let inv_v = _mm_set_epi16(0, inv, inv, inv, 0, inv, inv, inv);
+    // SAFETY: SSE2 is enabled for the whole build by this function's `cfg`.
+    let (zero, src_v, inv_v) = unsafe {
+        (
+            _mm_setzero_si128(),
+            _mm_set_epi16(0, sr, sg, sb, 0, sr, sg, sb),
+            _mm_set_epi16(0, inv, inv, inv, 0, inv, inv, inv),
+        )
+    };
     let mut ptr = span.as_mut_ptr().cast::<__m128i>();
     let chunks = span.len() / 4;
     for _ in 0..chunks {

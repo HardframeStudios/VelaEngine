@@ -15,6 +15,8 @@ pub mod effects;
 pub mod gameplay;
 pub mod lighting;
 pub mod lighting_brdf;
+#[cfg(all(feature = "pbr", feature = "texture-encode-bc"))]
+pub mod loader_mips;
 #[cfg(feature = "packed-vertices")]
 pub mod packed_vertices;
 pub mod regressions;

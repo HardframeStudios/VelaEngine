@@ -1,7 +1,7 @@
 //! glTF 2.0 material textures: streaming per-slot decode, content-hash dedup,
 //! optional constant-map folding, resolution capping, and Toksvig roughness mips.
-use super::resource;
-use crate::{Bake, BakeOptions, maps};
+use super::{MapKind, MaterialMaps, resource};
+use crate::{Bake, BakeOptions, Warning, WarningKind, maps};
 use anyhow::Result;
 use gltf::{Document, material::AlphaMode};
 use image::{
@@ -106,6 +106,59 @@ fn decode_image(
     Ok(image::load_from_memory(&data)?.into_rgba8())
 }
 
+/// Mean roughness and metalness of a metallic-roughness image, the value its
+/// smallest mip would have.
+pub fn mean_roughness_metallic(img: &RgbaImage) -> [f32; 2] {
+    let pixels = img.as_raw().as_chunks::<4>().0;
+    let sums = pixels.iter().fold([0u64; 2], |[g, b], px| {
+        [g + u64::from(px[1]), b + u64::from(px[2])]
+    });
+    sums.map(|sum| (sum as f64 / (pixels.len().max(1) as f64 * 255.)) as f32)
+}
+
+/// Take the maps a material had to give up out of its factors, which are meant to
+/// be multiplied by them, and say so.
+pub fn drop_maps(
+    m: &gltf::Material<'_>,
+    maps: &MaterialMaps,
+    surface: &mut Surface,
+    mut roughness_metallic: impl FnMut(usize) -> Result<[f32; 2]>,
+) -> Result<Option<Warning>> {
+    let mut names = Vec::with_capacity(maps.dropped.len());
+    for kind in MapKind::ALL {
+        let Some(image) = maps.dropped[kind as usize] else {
+            continue;
+        };
+        names.push(kind.name());
+        match kind {
+            // The first map in the order, so it always stays.
+            MapKind::BaseColor => {}
+            MapKind::Emissive => surface.emissive = [0.; 3],
+            MapKind::MetallicRoughness => {
+                let [roughness, metallic] = roughness_metallic(image)?;
+                surface.roughness *= roughness;
+                surface.metallic *= metallic;
+            }
+            MapKind::Normal => surface.normal_scale = 1.,
+            MapKind::Occlusion => surface.occlusion_strength = 1.,
+        }
+    }
+    Ok((!names.is_empty()).then(|| {
+        let index = m.index().unwrap_or_default();
+        Warning::new(
+            WarningKind::Material,
+            match m.name() {
+                Some(name) => format!("material {index} {name:?}"),
+                None => format!("material {index}"),
+            },
+            format!(
+                "left out for another UV set or transform than its other maps: {}",
+                names.join(", ")
+            ),
+        )
+    }))
+}
+
 pub fn import_selected_with_options(
     doc: &Document,
     buffers: &[Cow<'_, [u8]>],
@@ -129,38 +182,26 @@ pub fn import_selected_with_options(
         }) as u32
             + 1
     };
+    let mut means: HashMap<usize, [f32; 2]> = HashMap::new();
     for m in doc
         .materials()
         .filter(|m| m.index().is_none_or(|i| used_material[i]))
     {
         let pbr = m.pbr_metallic_roughness();
-        let base = pbr.base_color_texture();
         let normal = m.normal_texture();
         let ao = m.occlusion_texture();
-        let mr = pbr.metallic_roughness_texture();
-        let emissive = m.emissive_texture();
+        let sources = MaterialMaps::new(&m)?;
+        let kept = |kind: MapKind| sources.kept[kind as usize];
         let maps = [
-            layer(
-                &mut keys[0],
-                Sources(base.map(|t| t.texture().source().index()), None),
-            ),
-            layer(
-                &mut keys[1],
-                Sources(normal.as_ref().map(|t| t.texture().source().index()), None),
-            ),
+            layer(&mut keys[0], Sources(kept(MapKind::BaseColor), None)),
+            layer(&mut keys[1], Sources(kept(MapKind::Normal), None)),
             layer(
                 &mut keys[2],
-                Sources(
-                    ao.as_ref().map(|t| t.texture().source().index()),
-                    mr.map(|t| t.texture().source().index()),
-                ),
+                Sources(kept(MapKind::Occlusion), kept(MapKind::MetallicRoughness)),
             ),
-            layer(
-                &mut keys[3],
-                Sources(emissive.map(|t| t.texture().source().index()), None),
-            ),
+            layer(&mut keys[3], Sources(kept(MapKind::Emissive), None)),
         ];
-        bake.materials.push(Surface {
+        let mut surface = Surface {
             base: pbr.base_color_factor(),
             metallic: pbr.metallic_factor(),
             roughness: pbr.roughness_factor(),
@@ -177,7 +218,17 @@ pub fn import_selected_with_options(
             },
             cutoff: m.alpha_cutoff().unwrap_or(0.5),
             maps,
-        });
+        };
+        let warning = drop_maps(&m, &sources, &mut surface, |image| {
+            if let Some(mean) = means.get(&image) {
+                return Ok(*mean);
+            }
+            let mean = mean_roughness_metallic(&decode_image(doc, buffers, root, image)?);
+            means.insert(image, mean);
+            Ok(mean)
+        })?;
+        bake.warnings.extend(warning);
+        bake.materials.push(surface);
         bake.material_names.push(m.name().map_or_else(
             || format!("material_{}", bake.materials.len()),
             str::to_owned,
@@ -201,12 +252,31 @@ pub fn import_selected_with_options(
             continue;
         }
         let max_dim = opts.effective_max_size(slot);
+        let capture_var =
+            slot == Slot::Normal && opts.toksvig_strength > 0.0 && !keys[2].is_empty();
+        let alpha = maps::layer_alpha(slot, &bake.materials, sources.len());
+        // Mips average roughness as energy where normal variance is folded in.
+        // The size cap in front of them has to do the same.
+        let energy = |img_idx| {
+            opts.toksvig_strength > 0.0
+                && bake.materials.iter().zip(&orig_normal_maps).any(|(m, &n)| {
+                    n != 0
+                        && (m.maps[2] as usize)
+                            .checked_sub(1)
+                            .is_some_and(|i| keys[2][i].1 == Some(img_idx))
+                })
+        };
         // Base, normal and emissive source IDs are already unique. Only
         // ORM pairs can reuse an image. Release it at its last use instead
         // of retaining a second copy of every decoded layer.
-        let fetch = |img_idx| -> Result<RgbaImage> {
+        let fetch = |img_idx, alpha| -> Result<maps::MapLayer> {
             let img = decode_image(doc, buffers, root, img_idx)?;
-            Ok(maps::clamp_extent(&img, max_dim).unwrap_or(img))
+            let kind = maps::map_kind(slot, alpha, slot == Slot::Orm && energy(img_idx));
+            let mut layer = maps::cap_layer(&img, max_dim, kind).unwrap_or_else(|| img.into());
+            if !capture_var {
+                layer.normal_length = Vec::new();
+            }
+            Ok(layer)
         };
         let mut remaining = HashMap::with_capacity(sources.len());
         if slot == Slot::Orm {
@@ -218,13 +288,13 @@ pub fn import_selected_with_options(
         }
         let mut decoded = HashMap::with_capacity(remaining.len());
         let mut raw_layers = Vec::with_capacity(sources.len());
-        for &Sources(first, second) in sources {
-            let img = match (slot, first, second) {
+        for (&Sources(first, second), alpha) in sources.iter().zip(alpha) {
+            let layer = match (slot, first, second) {
                 (Slot::Orm, ao, mr) => {
                     for id in ao.into_iter().chain(mr) {
                         if let std::collections::hash_map::Entry::Vacant(entry) = decoded.entry(id)
                         {
-                            entry.insert(fetch(id)?);
+                            entry.insert(fetch(id, alpha)?.image);
                         }
                     }
                     let img = if opts.preserve_orm_height {
@@ -248,35 +318,39 @@ pub fn import_selected_with_options(
                             }
                         }
                     }
-                    img
+                    img.into()
                 }
                 // Vela reconstructs +dP/dv; glTF's tangent +Y is -dP/dv with upper-left origin.
                 (Slot::Normal, Some(i), _) => {
-                    let mut normal = fetch(i)?;
-                    flip_green(normal.as_mut());
+                    let mut normal = fetch(i, alpha)?;
+                    flip_green(normal.image.as_mut());
                     normal
                 }
-                (_, Some(i), _) => fetch(i)?,
+                (_, Some(i), _) => fetch(i, alpha)?,
                 _ => anyhow::bail!("missing image"),
             };
-            raw_layers.push(img);
+            raw_layers.push(layer);
         }
 
         // Content-hash deduplication + optional constant-map folding.
-        let mut unique_layers: Vec<RgbaImage> = Vec::with_capacity(raw_layers.len());
+        let mut unique_layers: Vec<maps::MapLayer> = Vec::with_capacity(raw_layers.len());
         let mut hash_to_idx: HashMap<u64, Vec<usize>> = HashMap::new();
         // 1-based remap from old layer index -> new 1-based index (0 = folded away).
         let mut dedup_remap = vec![0u32; raw_layers.len() + 1];
         let mut folded_const: Vec<Option<[u8; 4]>> = vec![None; raw_layers.len() + 1];
 
-        for (old_i, img) in raw_layers.into_iter().enumerate() {
+        for (old_i, layer) in raw_layers.into_iter().enumerate() {
             if opts.fold_constant_maps
-                && let Some(c) = constant_pixel(&img)
+                && let Some(c) = constant_pixel(&layer.image)
             {
                 let foldable = match slot {
-                    // Fold flat normals (~128,128,255) away completely.
+                    // Fold flat normals (~128,128,255) away completely, unless
+                    // the size cap flattened them: roughness still needs the bumps.
                     Slot::Normal => {
-                        c[0].abs_diff(128) <= 2 && c[1].abs_diff(128) <= 2 && c[2] >= 250
+                        !layer.lost_bumps()
+                            && c[0].abs_diff(128) <= 2
+                            && c[1].abs_diff(128) <= 2
+                            && c[2] >= 250
                     }
                     // Fold constant base/ORM/emissive maps into Surface scalar factors.
                     Slot::Base | Slot::Emissive => true,
@@ -295,18 +369,15 @@ pub fn import_selected_with_options(
                     continue;
                 }
             }
-            let h = image_content_hash(&img);
-            let existing = hash_to_idx.get(&h).and_then(|cand| {
-                cand.iter().copied().find(|&j| {
-                    unique_layers[j].dimensions() == img.dimensions()
-                        && unique_layers[j].as_raw() == img.as_raw()
-                })
-            });
+            let h = image_content_hash(&layer.image);
+            let existing = hash_to_idx
+                .get(&h)
+                .and_then(|cand| cand.iter().copied().find(|&j| unique_layers[j] == layer));
             if let Some(j) = existing {
                 dedup_remap[old_i + 1] = (j + 1) as u32;
             } else {
                 let new_j = unique_layers.len();
-                unique_layers.push(img);
+                unique_layers.push(layer);
                 hash_to_idx.entry(h).or_default().push(new_j);
                 dedup_remap[old_i + 1] = (new_j + 1) as u32;
             }
@@ -392,14 +463,21 @@ pub fn import_selected_with_options(
                 None
             };
 
-        let capture_var =
-            slot == Slot::Normal && opts.toksvig_strength > 0.0 && !keys[2].is_empty();
+        let layers: Vec<_> = unique_layers
+            .iter()
+            .zip(maps::layer_alpha(
+                slot,
+                &bake.materials,
+                unique_layers.len(),
+            ))
+            .map(|(layer, alpha)| layer.source(alpha))
+            .collect();
         let mut captured = capture_var.then(|| Vec::with_capacity(unique_layers.len()));
         #[cfg(feature = "texture-buckets")]
-        maps::bucket_with_options(
+        maps::bucket_sources(
             &mut bake,
             slot,
-            &unique_layers,
+            &layers,
             (effort, opts.compress_bc1, usize::from(opts.max_buckets)),
             maps::ToksvigArgs {
                 input: orm_toksvig.as_deref(),
@@ -409,14 +487,13 @@ pub fn import_selected_with_options(
         )?;
         #[cfg(not(feature = "texture-buckets"))]
         {
-            let cutoffs = maps::alpha_masks(slot, &bake.materials, unique_layers.len());
-            bake.textures[s_idx] = Some(maps::compress_layers_with_options(
+            bake.textures[s_idx] = Some(maps::compress_sources(
                 slot,
-                &unique_layers,
+                &layers,
                 &maps::CompressOptions {
                     profile,
                     effort,
-                    masks: &cutoffs,
+                    masks: &[],
                     toksvig_in: orm_toksvig.as_deref(),
                     toksvig_strength: opts.toksvig_strength,
                     compress_bc1: opts.compress_bc1,

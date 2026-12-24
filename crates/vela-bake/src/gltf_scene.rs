@@ -150,6 +150,37 @@ pub fn read_bool(
         .ok_or_else(|| anyhow::anyhow!("expected boolean for `{key}`"))
 }
 
+impl Bake {
+    /// Remember the names of a component that its node does not carry.
+    pub fn name_component(&mut self, node: u32, names: [Option<&str>; 2]) {
+        for name in names.into_iter().flatten() {
+            if self.nodes[node as usize - 1].1 != name {
+                self.component_names.push((node, name.into()));
+            }
+        }
+    }
+
+    /// Indices of the components of these kinds with this name. The name of the
+    /// baked node decides; the other glTF names count only if no node has it.
+    pub fn components_named(&self, kinds: &[u32], name: &str) -> Vec<usize> {
+        let find = |named: &dyn Fn(u32) -> bool| -> Vec<usize> {
+            (self.components.iter().enumerate())
+                .filter(|(_, c)| kinds.contains(&c.kind_code()) && named(c.node))
+                .map(|(i, _)| i)
+                .collect()
+        };
+        let by_node = find(&|node| {
+            self.nodes
+                .get((node as usize).wrapping_sub(1))
+                .is_some_and(|(_, n)| n == name)
+        });
+        if !by_node.is_empty() {
+            return by_node;
+        }
+        find(&|node| (self.component_names.iter()).any(|(id, other)| *id == node && other == name))
+    }
+}
+
 /// Import validated `VELA_scene` sidecar JSON into `bake` (`area_lights`, `world`,
 /// `view_color` / `color_management`, `active_camera`, and `light_shadows`).
 pub fn import_vela_scene_json(bake: &mut Bake, v: &serde_json::Value) -> Result<()> {
@@ -174,20 +205,11 @@ pub fn import_vela_scene_json(bake: &mut Bake, v: &serde_json::Value) -> Result<
         let Some(target_name) = active_val.as_str() else {
             bail!("expected string for `active_camera`");
         };
-        let mut matched = false;
-        for comp in &mut bake.components {
-            if comp.kind_code() == CAMERA {
-                let is_match = bake
-                    .nodes
-                    .get(comp.node.saturating_sub(1) as usize)
-                    .is_some_and(|(_, name)| name == target_name);
-                if is_match {
-                    *comp = comp.with_active(true);
-                    matched = true;
-                }
-            }
+        let cameras = bake.components_named(&[CAMERA], target_name);
+        for &i in &cameras {
+            bake.components[i] = bake.components[i].with_active(true);
         }
-        if !matched {
+        if cameras.is_empty() {
             bail!(
                 "`active_camera` {:?} did not match any baked CAMERA node",
                 target_name
@@ -316,19 +338,11 @@ pub fn import_vela_scene_json(bake: &mut Bake, v: &serde_json::Value) -> Result<
             let Some(enabled) = enabled_val.as_bool() else {
                 bail!("expected boolean for `light_shadows.{light_name}`");
             };
-            let mut matched = false;
-            for comp in &mut bake.components {
-                if matches!(comp.kind_code(), SUN | POINT | SPOT | AREA)
-                    && bake
-                        .nodes
-                        .get(comp.node.saturating_sub(1) as usize)
-                        .is_some_and(|(_, name)| name == light_name)
-                {
-                    *comp = comp.with_cast_shadow(enabled);
-                    matched = true;
-                }
+            let lights = bake.components_named(&[SUN, POINT, SPOT, AREA], light_name);
+            for &i in &lights {
+                bake.components[i] = bake.components[i].with_cast_shadow(enabled);
             }
-            if !matched {
+            if lights.is_empty() {
                 bail!("`light_shadows.{light_name}` did not match any baked light node");
             }
         }

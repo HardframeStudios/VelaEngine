@@ -280,19 +280,20 @@ fn embedded_gltf_and_glb_share_mesh_and_materials() -> Result<()> {
         .replace(r#"{"index":0}"#, r#"{"index":0,"extensions":{"KHR_texture_transform":{"texCoord":1,"rotation":1.57079632679,"offset":[0.25,0.5],"scale":[2,3]}}}"#);
     let rotated = import(transformed.as_bytes(), None)?;
     let uvs = rotated.geometries[0].uvs().context("transformed UVs")?;
-    for (actual, expected) in uvs.iter().zip([[0.25, 0.5], [0.25, 2.5], [-2.75, 0.5]]) {
+    for (actual, expected) in uvs.iter().zip([[0.25, 0.5], [0.25, -1.5], [3.25, 0.5]]) {
         assert!(Vec2::from_array(*actual).abs_diff_eq(Vec2::from_array(expected), 1e-6));
     }
-    let conflicting = transformed.replacen(r#""texCoord":1"#, r#""texCoord":0"#, 1);
-    assert!(
-        import(conflicting.as_bytes(), None)
-            .is_err_and(|e| format!("{e:#}").contains("different UV sets"))
-    );
-    let conflicting = transformed.replacen(r#""scale":[2,3]"#, r#""scale":[2,4]"#, 1);
-    assert!(
-        import(conflicting.as_bytes(), None)
-            .is_err_and(|e| format!("{e:#}").contains("different UV sets"))
-    );
+    // The first texture in the text is the normal map. Another set or another
+    // scale costs only that map.
+    for (from, to) in [
+        (r#""texCoord":1"#, r#""texCoord":0"#),
+        (r#""scale":[2,3]"#, r#""scale":[2,4]"#),
+    ] {
+        let conflicting = import(transformed.replacen(from, to, 1).as_bytes(), None)?;
+        assert_eq!(conflicting.materials[0].maps, [1, 0, 1, 0]);
+        assert_eq!(conflicting.warnings.len(), 1);
+        assert_eq!(conflicting.geometries[0].uvs(), Some(uvs));
+    }
     let mut chunk = json.replace("@URI@", "").into_bytes();
     chunk.resize(chunk.len().next_multiple_of(4), b' ');
     let size = 28 + chunk.len() + bin.len();

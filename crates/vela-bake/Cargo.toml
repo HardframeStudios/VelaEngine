@@ -18,7 +18,7 @@ test = false
 [features]
 profile-astc = ["png"]
 profile-etc2 = ["png"]
-profile-bc = ["png", "hdr", "dep:vela-texture"]
+profile-bc = ["png", "hdr", "vela-texture/encode-bc"]
 default = ["devtools", "obj", "gltf", "hdr", "png", "profile-bc"]
 devtools = ["dep:vela-devtools"]
 texture-buckets = ["vela/texture-buckets"]
@@ -32,14 +32,14 @@ audio = ["vela/audio-asset", "vela/audio-qoa", "vela/audio-wav"]
 vorbis = ["audio", "vela/audio-vorbis"]
 opus = ["audio", "vela/audio-opus"]
 flac = ["audio", "vela/audio-flac"]
-png = ["dep:image", "image/png", "dep:texture-compressor"]
+png = ["dep:image", "image/png", "dep:texture-compressor", "dep:vela-texture"]
 hdr = ["dep:image", "image/hdr", "dep:vela-ibl", "dep:texture-compressor"]
 
 [dependencies]
 vela = { package = "vela-engine", path = "../..", version = "0.1.12", default-features = false, features = ["asset", "dag-uv"] }
 vela-devtools = { path = "../vela-devtools", version = "0.1.6", optional = true, features = ["devtools"] }
 vela-ibl = { path = "../vela-ibl", version = "0.1.1", optional = true }
-vela-texture = { path = "../vela-texture", version = "0.1.5", optional = true, default-features = false, features = ["encode-bc"] }
+vela-texture = { path = "../vela-texture", version = "0.1.5", optional = true, default-features = false, features = ["mips"] }
 anyhow = "1"
 bytemuck = "1.25"
 image = { version = "0.25", optional = true, default-features = false }

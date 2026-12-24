@@ -12,10 +12,17 @@ pub mod gltf;
 #[cfg(feature = "scene")]
 pub mod gltf_scene;
 #[cfg(feature = "png")]
+pub mod map_filter;
+#[cfg(feature = "png")]
 pub mod maps;
 pub mod mesh;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
 pub mod mobile;
+pub mod warning;
+#[cfg(feature = "gltf")]
+pub mod weld;
+
+pub use warning::{Warning, WarningKind};
 
 /// Compression effort level for BC/mobile encoders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -81,6 +88,12 @@ pub struct BakeOptions {
     pub compress_bc1: bool,
     /// Maximum resolution buckets per material slot (`1..=4`, default `4` with `texture-buckets-4`, else `2`).
     pub max_buckets: u8,
+    /// Far distance of glTF cameras without `zfar`. The camera and the file need a
+    /// finite one; reverse-Z depth loses nothing by a large value.
+    pub open_far: f32,
+    /// Fail when the source holds data the bake cannot keep, instead of listing it
+    /// in [`Bake::warnings`].
+    pub strict: bool,
 }
 
 impl Default for BakeOptions {
@@ -108,6 +121,9 @@ impl Default for BakeOptions {
             } else {
                 2
             },
+            // The value three.js uses for such cameras.
+            open_far: 2e6,
+            strict: false,
         }
     }
 }
@@ -152,7 +168,13 @@ pub struct Bake {
     pub nodes: Vec<(Node, String)>,
     #[cfg(feature = "scene")]
     pub components: Vec<components::Component>,
+    /// Further glTF names of component nodes, as `(node, name)`: a camera or light
+    /// can be addressed by the name of its node and by its own.
+    #[cfg(feature = "scene")]
+    pub component_names: Vec<(u32, String)>,
     pub textures: [Option<TextureData>; IMAGE_SLOTS],
+    /// Data of the source that is missing here or is not drawn. Not written to the file.
+    pub warnings: Vec<Warning>,
 }
 
 impl Bake {
@@ -196,7 +218,13 @@ impl Bake {
         };
         match extension.as_str() {
             #[cfg(feature = "obj")]
-            "obj" => finish(Self::obj(&std::fs::read(path)?).map(|b| Self { profile, ..b })?),
+            "obj" => {
+                let bake = Self::obj(&std::fs::read(path)?)?;
+                if opts.strict {
+                    warning::deny(&bake.warnings)?;
+                }
+                finish(Self { profile, ..bake })
+            }
             #[cfg(feature = "gltf")]
             "gltf" | "glb" => finish(gltf::import_with_options(
                 &std::fs::read(path)?,
@@ -256,6 +284,16 @@ impl Bake {
                 group.name,
             ));
         }
+        if bytes
+            .split(|&b| b == b'\n')
+            .any(|line| line.trim_ascii_start().starts_with(b"usemtl"))
+        {
+            bake.warnings.push(Warning::new(
+                WarningKind::Material,
+                "OBJ",
+                "materials are not imported, every group uses the default one",
+            ));
+        }
         Ok(bake)
     }
 
@@ -274,15 +312,23 @@ impl Bake {
             slot != Slot::Environment,
             "use environment() for HDR cubemaps"
         );
-        let mut image = image::open(path)?.into_rgba8();
-        let max_dim = opts.effective_max_size(slot);
-        if let Some(scaled) = maps::clamp_extent(&image, max_dim) {
-            image = scaled;
-        }
+        let image = image::open(path)?.into_rgba8();
+        // The map goes to every material, so their alpha modes decide together.
+        let alpha = self
+            .materials
+            .iter()
+            .map(maps::surface_alpha)
+            .fold(vela_texture::AlphaMode::Opaque, maps::shared_alpha);
+        let layer = maps::cap_layer(
+            &image,
+            opts.effective_max_size(slot),
+            maps::map_kind(slot, alpha, false),
+        )
+        .unwrap_or_else(|| image.into());
         let idx = slot as usize;
-        self.textures[idx] = Some(maps::compress_layers_with_options(
+        self.textures[idx] = Some(maps::compress_sources(
             slot,
-            &[image],
+            &[layer.source(alpha)],
             &maps::CompressOptions {
                 profile: self.profile,
                 effort: opts.effort.to_compressor(),
@@ -331,6 +377,42 @@ impl Bake {
             effort.to_compressor(),
         )?);
         Ok(())
+    }
+
+    /// Add a warning for every mesh that is named like a level of detail but
+    /// cannot be one, see [`lod::plan`].
+    pub fn report_levels(&mut self) {
+        let plan = lod::plan(&self.nodes, &self.materials);
+        let recolored = plan.folds.iter().filter(|f| !f.same_material);
+        let found = (plan.hidden.iter())
+            .map(|f| {
+                (
+                    f.node,
+                    "no part of the base has its material and place, the finer mesh is drawn instead",
+                )
+            })
+            .chain(plan.stray.iter().map(|&node| {
+                (
+                    node,
+                    "another node has this level already, both are drawn",
+                )
+            }))
+            .chain(recolored.map(|f| (f.node, "is drawn with the material of its base")));
+        for (node, detail) in found {
+            let (n, name) = &self.nodes[node];
+            let (parent, material) = (n.parent as usize, n.material as usize);
+            // Parts of a mesh with several materials have no name of their own.
+            let name = match self.nodes.get(parent.wrapping_sub(1)) {
+                Some((_, above)) if name.is_empty() => above,
+                _ => name,
+            };
+            let place = match self.material_names.get(material.wrapping_sub(1)) {
+                Some(material) => format!("node {name:?}, material {material:?}"),
+                None => format!("node {name:?}"),
+            };
+            self.warnings
+                .push(Warning::new(WarningKind::Lod, place, detail));
+        }
     }
 
     pub fn encode(&self) -> Result<Vec<u8>> {

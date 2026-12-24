@@ -32,7 +32,9 @@ pbr = ["gpu"]
 parallax = ["pbr"]
 buckets = []
 buckets-4 = ["buckets"]
-encode-bc = []
+# RGBA8 mip chains and the filtering rules the baker shares with the loader.
+mips = []
+encode-bc = ["mips"]
 ktx2 = ["dep:ktx2"]
 zstd = ["ktx2", "dep:ruzstd"]
 

@@ -460,11 +460,7 @@ impl SpatialWorld {
                 q_min_z[i] = mn.z;
                 q_max_z[i] = mx.z;
             }
-            let init_mask = if count == 64 {
-                u64::MAX
-            } else {
-                (1u64 << count) - 1
-            };
+            let init_mask = lanes_below(count);
 
             if !self.nodes.is_empty() {
                 const DEPTH: usize = usize::BITS.div_ceil(2) as usize;
@@ -600,11 +596,23 @@ pub struct SoaBoxes64<'a> {
     pub max_z: &'a [f32; 64],
 }
 
-/// SIMD 4-wide (NEON/SSE2) / 8-wide (AVX2) overlap test of one child AABB `[cmin, cmax]`
-/// against up to 64 active query boxes in SoA layout.
+/// Mask of the first `limit` lanes of a 64-lane batch; every lane for `limit >= 64`.
 #[inline(always)]
+pub const fn lanes_below(limit: usize) -> u64 {
+    match limit {
+        0..64 => (1u64 << limit) - 1,
+        _ => u64::MAX,
+    }
+}
+
+/// 8-wide AVX2 body of [`test_soa_queries_64`], which picks it at runtime.
+///
+/// # Safety
+///
+/// The CPU must support AVX2. Every load stays inside the 64-lane arrays for any `limit`.
 #[cfg(all(feature = "simd", target_arch = "x86_64"))]
 #[target_feature(enable = "avx2")]
+#[inline]
 pub fn test_soa_queries_64_avx2(
     cmin: [f32; 3],
     cmax: [f32; 3],
@@ -613,8 +621,9 @@ pub fn test_soa_queries_64_avx2(
     q: &SoaBoxes64<'_>,
 ) -> u64 {
     use core::arch::x86_64::*;
-    let limit = limit.min(64);
-    // SAFETY: AVX2 enabled by target_feature; `g + 8 <= limit <= 64` keeps every 8-lane load in bounds.
+    // Lanes past `limit` are masked off, so the last group needs no scalar tail.
+    let active = active & lanes_below(limit);
+    // SAFETY: AVX2 enabled by target_feature; `g <= 56` keeps every 8-lane load inside 64 lanes.
     unsafe {
         let cminx = _mm256_set1_ps(cmin[0]);
         let cmaxx = _mm256_set1_ps(cmax[0]);
@@ -623,8 +632,7 @@ pub fn test_soa_queries_64_avx2(
         let cminz = _mm256_set1_ps(cmin[2]);
         let cmaxz = _mm256_set1_ps(cmax[2]);
         let mut out = 0u64;
-        let mut g = 0usize;
-        while g + 8 <= limit {
+        for g in (0..limit.min(64)).step_by(8) {
             let byte = (active >> g) & 0xFF;
             if byte != 0 {
                 let mx = _mm256_and_ps(
@@ -642,25 +650,14 @@ pub fn test_soa_queries_64_avx2(
                 let hit8 = _mm256_movemask_ps(_mm256_and_ps(mx, _mm256_and_ps(my, mz))) as u64;
                 out |= (hit8 & byte) << g;
             }
-            g += 8;
-        }
-        while g < limit {
-            if (active >> g) & 1 != 0
-                && cmin[0] <= q.max_x[g]
-                && cmax[0] >= q.min_x[g]
-                && cmin[1] <= q.max_y[g]
-                && cmax[1] >= q.min_y[g]
-                && cmin[2] <= q.max_z[g]
-                && cmax[2] >= q.min_z[g]
-            {
-                out |= 1u64 << g;
-            }
-            g += 1;
         }
         out
     }
 }
 
+/// SIMD 4-wide (NEON/SSE2) / 8-wide (AVX2) overlap test of one child AABB `[cmin, cmax]`
+/// against up to 64 active query boxes in SoA layout.
+#[inline(always)]
 pub fn test_soa_queries_64(
     cmin: [f32; 3],
     cmax: [f32; 3],
@@ -668,10 +665,10 @@ pub fn test_soa_queries_64(
     padded: usize,
     q: &SoaBoxes64<'_>,
 ) -> u64 {
-    let limit = padded.min(64);
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         use core::arch::aarch64::*;
+        let limit = padded.min(64);
         let mut out = 0u64;
         let mut g = 0usize;
         // SAFETY: NEON is enabled; `g + 4 <= limit <= 64` guarantees every 4-lane load stays in bounds.
@@ -724,6 +721,7 @@ pub fn test_soa_queries_64(
     }
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
+        let limit = padded.min(64);
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime detection confirmed AVX2 support.
             return unsafe { test_soa_queries_64_avx2(cmin, cmax, active, limit, q) };
@@ -783,9 +781,8 @@ pub fn test_soa_queries_64(
         )
     )))]
     {
-        let _ = padded;
         let mut out = 0u64;
-        let mut m = active;
+        let mut m = active & lanes_below(padded);
         while m != 0 {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;

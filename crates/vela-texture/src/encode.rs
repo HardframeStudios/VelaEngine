@@ -1,8 +1,8 @@
 //! Zero-dependency SIMD runtime block compression (BC1, BC4, BC5, BC7 Mode 6)
 //! and RGBA8 mipmap generation (`aarch64` NEON + `x86_64` SSE2/SSSE3 + scalar).
 
-use crate::{TextureError, TextureFormat};
-use std::sync::LazyLock;
+pub use crate::mips::*;
+use crate::{AlphaMode, TextureError, TextureFormat};
 
 /// Remap linear quantized 3-bit index (0 = min/e1 .. 7 = max/e0) to BC4 palette order.
 pub const BC4_REMAP: [u8; 8] = [1, 7, 6, 5, 4, 3, 2, 0];
@@ -39,238 +39,25 @@ pub const BC4_RECIP: [u32; 256] = {
     t
 };
 
-pub struct SrgbLuts {
-    pub to_lin: [f32; 256],
-    pub to_srgb: [u8; 4096],
-}
-
-pub fn srgb_luts() -> &'static SrgbLuts {
-    static LUTS: LazyLock<SrgbLuts> = LazyLock::new(|| {
-        let mut to_lin = [0.0f32; 256];
-        for (i, slot) in to_lin.iter_mut().enumerate() {
-            let x = i as f32 * (1.0 / 255.0);
-            *slot = if x <= 0.04045 {
-                x / 12.92
-            } else {
-                ((x + 0.055) / 1.055).powf(2.4)
-            };
-        }
-        let mut to_srgb = [0u8; 4096];
-        for (i, slot) in to_srgb.iter_mut().enumerate() {
-            let x = i as f32 * (1.0 / 4095.0);
-            let s = if x <= 0.0031308 {
-                x * 12.92
-            } else {
-                1.055 * x.powf(1.0 / 2.4) - 0.055
-            };
-            *slot = (s.clamp(0.0, 1.0) * 255.0 + 0.5) as u8;
-        }
-        SrgbLuts { to_lin, to_srgb }
-    });
-    &LUTS
-}
-
-/// Generate a complete RGBA8 mipmap chain (largest-first) using SIMD linear box
-/// reduction or LUT-accelerated sRGB linear-space averaging.
+/// RGBA8 mip chain of an image that belongs to no material: `srgb` colour with
+/// straight alpha, weighted by it, or independent linear channels. Name the map
+/// to [`generate_mips`] when it is a normal map, a cut-out, or opaque colour
+/// with unrelated data in alpha.
 pub fn generate_mips_rgba8(
     width: u32,
     height: u32,
     base_rgba: &[u8],
     srgb: bool,
 ) -> Result<Vec<Vec<u8>>, TextureError> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(4))
-        .ok_or(TextureError::InvalidSize)?;
-    if width == 0 || height == 0 || base_rgba.len() != expected {
-        return Err(TextureError::InvalidSize);
-    }
-    let mip_count = 32 - width.max(height).leading_zeros();
-    let mut mips = Vec::with_capacity(mip_count as usize);
-    mips.push(base_rgba.to_vec());
-    let mut w = width as usize;
-    let mut h = height as usize;
-    while w > 1 || h > 1 {
-        let nw = (w >> 1).max(1);
-        let nh = (h >> 1).max(1);
-        let prev = mips.last().map(Vec::as_slice).unwrap_or(&[]);
-        let next = if (w > 1 && !w.is_multiple_of(2)) || (h > 1 && !h.is_multiple_of(2)) {
-            downsample_odd(prev, w, h, nw, nh, srgb)
-        } else if srgb {
-            downsample_rgba8_srgb(prev, w, h, nw, nh)
-        } else {
-            downsample_rgba8_linear(prev, w, h, nw, nh)
-        };
-        mips.push(next);
-        w = nw;
-        h = nh;
-    }
-    Ok(mips)
-}
-
-/// Exact box overlap for odd extents. For 2n+1 -> n the output
-/// interval i overlaps texels 2i..=2i+2 in the ratio (n-i):n:(i+1).
-pub fn downsample_odd(
-    src: &[u8],
-    sw: usize,
-    sh: usize,
-    dw: usize,
-    dh: usize,
-    srgb: bool,
-) -> Vec<u8> {
-    let weights = |size: usize, i: usize| match size {
-        1 => [1, 0, 0],
-        s if s.is_multiple_of(2) => [1, 1, 0],
-        s => [s / 2 - i, s / 2, i + 1],
+    let kind = if srgb {
+        MapKind::Color {
+            srgb,
+            alpha: AlphaMode::Blend,
+        }
+    } else {
+        MapKind::Orm { energy: false }
     };
-    let luts = srgb.then(srgb_luts);
-    let mut dst = Vec::with_capacity(dw * dh * 4);
-    for y in 0..dh {
-        let wy = weights(sh, y);
-        for x in 0..dw {
-            let wx = weights(sw, x);
-            let mut sum = [0.0; 4];
-            let mut total = 0.0;
-            for (dy, &v) in wy.iter().enumerate().take_while(|&(_, &v)| v != 0) {
-                for (dx, &u) in wx.iter().enumerate().take_while(|&(_, &u)| u != 0) {
-                    let pos = ((2 * y + dy) * sw + 2 * x + dx) * 4;
-                    let weight = (u * v) as f32;
-                    total += weight;
-                    for (c, value) in sum.iter_mut().enumerate() {
-                        let byte = src[pos + c];
-                        *value += weight
-                            * match luts {
-                                Some(lut) if c < 3 => lut.to_lin[byte as usize],
-                                _ => f32::from(byte),
-                            };
-                    }
-                }
-            }
-            for (c, value) in sum.into_iter().enumerate() {
-                let avg = value / total;
-                dst.push(match luts {
-                    Some(lut) if c < 3 => lut.to_srgb[(avg.clamp(0., 1.) * 4095.).round() as usize],
-                    _ => avg.round() as u8,
-                });
-            }
-        }
-    }
-    dst
-}
-
-fn downsample_rgba8_linear(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
-    let mut dst = vec![0u8; dw * dh * 4];
-    let row_bytes = sw * 4;
-    let even_grid = sw == dw * 2 && sh == dh * 2;
-    for y in 0..dh {
-        let y0 = y * 2;
-        let y1 = (y0 + 1).min(sh - 1);
-        let r0 = &src[y0 * row_bytes..(y0 + 1) * row_bytes];
-        let r1 = &src[y1 * row_bytes..(y1 + 1) * row_bytes];
-        let out = &mut dst[y * dw * 4..(y + 1) * dw * 4];
-        let mut x = 0usize;
-        #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-        if even_grid {
-            use core::arch::aarch64::*;
-            while x + 4 <= dw {
-                // SAFETY: `even_grid` guarantees `x * 8 + 32 <= r0.len()` and `x * 4 + 16 <= out.len()`.
-                unsafe {
-                    let s0 = vld4_u8(r0.as_ptr().add(x * 8));
-                    let s1 = vld4_u8(r1.as_ptr().add(x * 8));
-                    let avg_ch = |a: uint8x8_t, b: uint8x8_t| -> uint8x8_t {
-                        let sum = vaddl_u8(a, b);
-                        let pairs = vpaddlq_u16(sum);
-                        let rounded = vrshrn_n_u32::<2>(pairs);
-                        vmovn_u16(vcombine_u16(rounded, rounded))
-                    };
-                    let r = avg_ch(s0.0, s1.0);
-                    let g = avg_ch(s0.1, s1.1);
-                    let b = avg_ch(s0.2, s1.2);
-                    let a = avg_ch(s0.3, s1.3);
-                    let mut tmp = [0u8; 32];
-                    vst4_u8(tmp.as_mut_ptr(), uint8x8x4_t(r, g, b, a));
-                    out[x * 4..x * 4 + 16].copy_from_slice(&tmp[..16]);
-                }
-                x += 4;
-            }
-        }
-        #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-        if even_grid {
-            use core::arch::x86_64::*;
-            while x + 4 <= dw {
-                // SAFETY: SSE2 is enabled; `even_grid` bounds both 32-byte source spans and 16-byte dest.
-                unsafe {
-                    let p00 = _mm_loadu_si128(r0.as_ptr().add(x * 8).cast());
-                    let p01 = _mm_loadu_si128(r0.as_ptr().add(x * 8 + 16).cast());
-                    let p10 = _mm_loadu_si128(r1.as_ptr().add(x * 8).cast());
-                    let p11 = _mm_loadu_si128(r1.as_ptr().add(x * 8 + 16).cast());
-                    // Widen before adding. Two rounded byte averages bias
-                    // 2x2 footprints upward relative to scalar and NEON.
-                    let reduce = |a, b| {
-                        let zero = _mm_setzero_si128();
-                        let lo =
-                            _mm_add_epi16(_mm_unpacklo_epi8(a, zero), _mm_unpacklo_epi8(b, zero));
-                        let hi =
-                            _mm_add_epi16(_mm_unpackhi_epi8(a, zero), _mm_unpackhi_epi8(b, zero));
-                        let pair = |v| _mm_add_epi16(v, _mm_srli_si128::<8>(v));
-                        let sums = _mm_unpacklo_epi64(pair(lo), pair(hi));
-                        _mm_srli_epi16::<2>(_mm_add_epi16(sums, _mm_set1_epi16(2)))
-                    };
-                    let avg = _mm_packus_epi16(reduce(p00, p10), reduce(p01, p11));
-                    _mm_storeu_si128(out.as_mut_ptr().add(x * 4).cast(), avg);
-                }
-                x += 4;
-            }
-        }
-        let _ = even_grid;
-        while x < dw {
-            let x0 = (x * 2) * 4;
-            let x1 = ((x * 2 + 1).min(sw - 1)) * 4;
-            let o = x * 4;
-            for c in 0..4 {
-                let s = u32::from(r0[x0 + c])
-                    + u32::from(r0[x1 + c])
-                    + u32::from(r1[x0 + c])
-                    + u32::from(r1[x1 + c]);
-                out[o + c] = ((s + 2) >> 2) as u8;
-            }
-            x += 1;
-        }
-    }
-    dst
-}
-
-fn downsample_rgba8_srgb(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) -> Vec<u8> {
-    let luts = srgb_luts();
-    let mut dst = vec![0u8; dw * dh * 4];
-    let row_bytes = sw * 4;
-    for y in 0..dh {
-        let y0 = y * 2;
-        let y1 = (y0 + 1).min(sh - 1);
-        let r0 = &src[y0 * row_bytes..(y0 + 1) * row_bytes];
-        let r1 = &src[y1 * row_bytes..(y1 + 1) * row_bytes];
-        let out = &mut dst[y * dw * 4..(y + 1) * dw * 4];
-        for x in 0..dw {
-            let x0 = (x * 2) * 4;
-            let x1 = ((x * 2 + 1).min(sw - 1)) * 4;
-            let o = x * 4;
-            for c in 0..3 {
-                let avg = (luts.to_lin[r0[x0 + c] as usize]
-                    + luts.to_lin[r0[x1 + c] as usize]
-                    + luts.to_lin[r1[x0 + c] as usize]
-                    + luts.to_lin[r1[x1 + c] as usize])
-                    * 0.25;
-                let idx = (avg.clamp(0.0, 1.0) * 4095.0 + 0.5) as usize;
-                out[o + c] = luts.to_srgb[idx.min(4095)];
-            }
-            let a = u32::from(r0[x0 + 3])
-                + u32::from(r0[x1 + 3])
-                + u32::from(r1[x0 + 3])
-                + u32::from(r1[x1 + 3]);
-            out[o + 3] = ((a + 2) >> 2) as u8;
-        }
-    }
-    dst
+    generate_mips(width, height, base_rgba, kind)
 }
 
 /// Encode 16 single-channel texels into one 8-byte BC4 block using SIMD min/max + remap.

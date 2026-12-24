@@ -98,6 +98,33 @@ impl BakedLight {
         }
     }
 
+    /// Light the instances: words of the vertices, a record per instance row, the maps.
+    pub fn set(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        vertices: &[u32],
+        rows: &[BakedInstance],
+        maps: &w::Texture,
+    ) {
+        let sampler = &self.sampler;
+        #[cfg(feature = "baked-light-resolve")]
+        {
+            let bgl =
+                crate::passes::vis_resolve_contract().create_bind_group_layout(device, 3, None);
+            self.resolve_bg = Self::bind(device, queue, &bgl, sampler, None, rows, maps);
+        }
+        self.bg = Self::bind(
+            device,
+            queue,
+            &self.bgl,
+            sampler,
+            Some(vertices),
+            rows,
+            maps,
+        );
+    }
+
     pub fn maps(device: &w::Device, side: u32, layers: u32) -> w::Texture {
         device.create_texture(&w::TextureDescriptor {
             label: Some("vela-lighting baked light maps"),

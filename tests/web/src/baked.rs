@@ -125,16 +125,9 @@ pub async fn baked(device: &w::Device, queue: &w::Queue, target: &w::Texture) ->
         row(by_map, 0, [0.; 4]),
         row(by_map, 0, weights),
     ];
-    let state = &pipe.renderer.baked;
-    pipe.renderer.baked.bg = BakedLight::bind(
-        device,
-        queue,
-        &state.bgl,
-        &state.sampler,
-        Some(&vertices),
-        &rows,
-        &maps,
-    );
+    pipe.renderer
+        .baked
+        .set(device, queue, &vertices, &rows, &maps);
     for _ in 0..2 {
         pipe.render(queue, &mut scene, camera, &view)
             .map_err(text)?;

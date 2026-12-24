@@ -1862,16 +1862,9 @@ fn voxel_cache_doorway_dynamic_support_and_simd_bench() {
 }
 
 #[test]
-fn oriented_capsule_query_batch_surface_and_voxel_dynamic_culling() {
-    use glam::{Quat, Vec3A};
-    use vela_physics::{
-        OrientedBox, OrientedCapsule, PlanePatchCache, PlanePatchConfig, SpatialHash3D,
-        TriangleSurface,
-        crawlers::chain::{
-            ChainContactOptions, ChainLocomotionConfig, ChainState, ChainStepInput,
-            StackedContactConfig, project_chain_contacts_with, step_chain_locomotion,
-        },
-    };
+fn oriented_capsule_surface_tags_and_query_batch_parity() {
+    use glam::Quat;
+    use vela_physics::{OrientedBox, OrientedCapsule, TriangleSurface};
 
     // 1. Collider::surface fits in existing padding (zero size bloat vs Shape + 16B).
     assert!(core::mem::size_of::<Collider>() <= core::mem::size_of::<Shape>() + 16);
@@ -1985,8 +1978,15 @@ fn oriented_capsule_query_batch_surface_and_voxel_dynamic_culling() {
     batch_pairs.sort_unstable();
     assert_eq!(single_pairs, batch_pairs);
     assert!(!batch_pairs.is_empty());
+}
 
-    // 4. PlanePatchCache: SIMD dynamic culling parity, min_wall_rise bevel reject, scratch cap.
+#[cfg(feature = "voxel-cache")]
+#[test]
+fn voxel_cache_dynamic_culling_bevel_reject_and_batch_parity() {
+    use glam::{Quat, Vec3A};
+    use vela_physics::{OrientedBox, PlanePatchCache, PlanePatchConfig};
+
+    // PlanePatchCache: SIMD dynamic culling parity, min_wall_rise bevel reject, scratch cap.
     let mut door_world = SpatialWorld::new(vec![
         Collider::new(
             1,
@@ -2083,8 +2083,21 @@ fn oriented_capsule_query_batch_surface_and_voxel_dynamic_culling() {
         &mut sup_batch,
     );
     assert!(sup_batch[0].is_some());
+}
 
-    // 5. Crawlers: speed_scale & severed chunk contact discontinuity + dead mask
+#[cfg(feature = "crawlers")]
+#[test]
+fn chain_speed_scale_and_severed_chunk_contacts() {
+    use glam::Vec3A;
+    use vela_physics::{
+        SpatialHash3D,
+        crawlers::chain::{
+            ChainContactOptions, ChainLocomotionConfig, ChainState, ChainStepInput,
+            StackedContactConfig, project_chain_contacts_with, step_chain_locomotion,
+        },
+    };
+
+    // Crawlers: speed_scale & severed chunk contact discontinuity + dead mask
     let cfg = ChainLocomotionConfig::default();
     let mut p_fast = vec![
         Vec3A::new(0.0, 0.05, 0.0),

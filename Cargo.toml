@@ -314,6 +314,11 @@ required-features = ["devtools", "glsl", "taa", "preview"]
 name = "volumetrics"
 required-features = ["taa", "lighting", "devtools", "software", "input", "ui", "preview"]
 
+[[example]]
+name = "audit_post"
+path = "audit/post/main.rs"
+required-features = ["devtools", "lighting", "taa", "dynamic-resolution", "motion-vectors", "ssr", "textured-geometry"]
+
 [lints]
 workspace = true
 

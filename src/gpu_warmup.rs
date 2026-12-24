@@ -12,16 +12,7 @@ impl LightingPipeline {
             .scatter
             .get_or_insert_with(|| InstanceScatterState::new(device));
         #[cfg(feature = "hdr")]
-        r.vis_resolve.filtered_pipeline.get_or_insert_with(|| {
-            crate::lighting::gpu_vis::create_vis_resolve_pipeline(
-                device,
-                &r.lit_bgl,
-                &r.instances_bgl,
-                &r.vis_resolve.bgl,
-                &r.vis_resolve.shader,
-                crate::lighting::gpu_targets::HDR_FORMAT,
-            )
-        });
+        r.vis_resolve.filtered_pipeline.build();
         #[cfg(feature = "clouds")]
         if clouds {
             // Prewarming is idempotent even after rendering to a linear target.

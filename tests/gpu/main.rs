@@ -17,6 +17,7 @@ pub mod optics;
 pub mod packed_vertices;
 pub mod particles;
 pub mod post;
+pub mod prewarm;
 pub mod renderer;
 pub mod shader_backends;
 pub mod shaders;

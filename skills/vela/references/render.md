@@ -29,6 +29,23 @@ let target = output.create_view(&Default::default());
 // Full lit: let mut p = LightingPipeline::new(&device, &queue, format, 640, 360, 1024); p.render(&queue, &mut scene, cam, &target)?;
 ```
 
+## First Frame in a Browser
+
+A browser compiles `create_render_pipeline` on the thread that draws, one after another: 10 ms to 2 s each. There `LightingPipeline::new` builds none; each is built at its first use unless compiled before.
+
+```rust
+let mut pipe = LightingPipeline::new(&device, &queue, format, w, h, 1024);
+// Settings, `set_materials`, `enable_post` first: they decide what the frame needs.
+pipe.frame_pipelines(&scene).compile().await; // together; starts at the call, so load assets meanwhile
+pipe.render(&queue, &mut scene, cam, &target)?;
+wasm_bindgen_futures::spawn_local(pipe.pipelines().compile_each()); // the rest, one at a time
+```
+
+- `PipelineSet`: `compile()` all at once (shortest, frames stutter), `compile_each()` one at a time (frames keep pace), `build()` waits here, `pending()` counts. `vela::shader::gpu_bridge::stalls()` counts the pipelines this thread had to build in the middle of a frame. Skip `pipelines()` and the first switch of HDR, edge AA or blending stops the picture for up to 2 s.
+- Not covered, still built where they are made: post graph, glass, water, clouds, particles, HUD, `gpu::Renderer`.
+- Natively `new` builds everything on threads. Opt out: `LightingPipeline::with_renderer(LitRenderer::deferred(..), scene_gpu)`.
+- Own pipelines: `LazyPipeline::new(&device, move |device| device.create_render_pipeline(..))` (`vela::shader::gpu_bridge`; `slow` for a thread of its own) derefs to the pipeline. The closure creates **exactly one** pipeline, the same each call: in a browser it runs twice.
+
 ## Hooks & Telemetry
 
 - **Post-tonemap overlay (HUD):** `pipe.render_with(&queue, &mut scene, cam, &target, |enc: &mut w::CommandEncoder| { /* Load target */ })?;`

@@ -8,8 +8,9 @@ use std::{
 use vela::{
     devtools::Inspector,
     gpu::{self, wgpu as w},
-    lighting::LightingPipeline,
+    lighting::{LightingPipeline, STAGE_HDR},
     prelude::*,
+    shader::gpu_bridge::stalls,
 };
 use wasm_bindgen::prelude::*;
 
@@ -25,6 +26,20 @@ const POLL_MS: i32 = 2;
 /// Brightest and darkest a channel may be to count as off and as lit.
 const DARK: u8 = 8;
 const LIT: u8 = 150;
+
+/// Counts the pipelines the browser is told to create at once, and returns the counter.
+/// It wraps the methods of the prototype, below what the engine replaces on a device.
+const COUNT_BUILDS: &str = "
+    let built = 0;
+    for (const name of ['createRenderPipeline', 'createComputePipeline']) {
+        const create = GPUDevice.prototype[name];
+        GPUDevice.prototype[name] = function (descriptor) {
+            built += 1;
+            return create.call(this, descriptor);
+        };
+    }
+    return () => built;
+";
 
 type Checked<T> = Result<T, String>;
 
@@ -129,6 +144,11 @@ pub async fn read_back(
 }
 
 pub async fn draw() -> Checked<String> {
+    let built: js_sys::Function = js_sys::Function::new_no_args(COUNT_BUILDS)
+        .call0(&JsValue::NULL)
+        .ok()
+        .and_then(|counter| counter.dyn_into().ok())
+        .ok_or("cannot count pipelines")?;
     let adapter = adapter().await?;
     let (device, queue) = adapter
         .request_device(&gpu::device_descriptor(&adapter))
@@ -185,6 +205,12 @@ pub async fn draw() -> Checked<String> {
         .with(DirectionalLight::new(Vec3::ONE, 6.));
     app.add_system(Stage::Update, |_| {});
 
+    // Only what the frame needs is compiled, and the frames compile nothing themselves.
+    pipe.frame_pipelines(&app.world.scene).compile().await;
+    if pipe.pipelines().pending() == 0 {
+        return Err("the first frame waited for every pipeline".into());
+    }
+
     let mut inspector = Inspector::new(FRAMES as usize);
     let mut clock = vela_time::Clock::new();
     clock.start();
@@ -206,10 +232,46 @@ pub async fn draw() -> Checked<String> {
     }
 
     let pixels = read_back(&device, &queue, &target).await?;
+    let drawn = judge(&pixels)?;
+
+    // The rest compiles behind the frames. Then another path needs no build either.
+    pipe.pipelines().compile_each().await;
+    if pipe.pipelines().pending() != 0 {
+        return Err("a pipeline is still missing".into());
+    }
+    let raw: &JsValue = device.as_webgpu().ok_or("not WebGPU")?.as_ref();
+    let own = js_sys::Object::keys(raw.unchecked_ref::<js_sys::Object>());
+    if own.length() != 0 {
+        return Err(format!("the device object keeps {own:?}"));
+    }
+    pipe.settings.set_stage(STAGE_HDR, false);
+    pipe.render(&queue, &mut app.world.scene, camera, &view)
+        .map_err(text)?;
+    judge(&read_back(&device, &queue, &target).await?)
+        .map_err(|error| format!("without HDR: {error}"))?;
+    if stalls() != 0 {
+        return Err(format!(
+            "the frames stopped to build {} pipelines",
+            stalls()
+        ));
+    }
+
+    let built = built.call0(&JsValue::NULL).ok().and_then(|n| n.as_f64());
+    if built != Some(0.) {
+        return Err(format!("the browser built {built:?} pipelines at once"));
+    }
+
     let errors = errors.lock().unwrap_or_else(PoisonError::into_inner);
     if !errors.is_empty() {
         return Err(format!("WebGPU errors: {}", errors.join("; ")));
     }
+    let software = adapter.get_info().device_type == w::DeviceType::Cpu;
+    let renderer = if software { "software" } else { "GPU" };
+    Ok(format!("{drawn} on {renderer}"))
+}
+
+/// Says what is in the picture, or that it is not the scene.
+pub fn judge(pixels: &[u8]) -> Checked<String> {
     let pixel = |x: u32, y: u32| {
         let at = (y * SIZE + x) as usize * 4;
         [pixels[at], pixels[at + 1], pixels[at + 2]]
@@ -223,7 +285,5 @@ pub async fn draw() -> Checked<String> {
     if !right {
         return Err(format!("wrong pixels: {drawn}"));
     }
-    let software = adapter.get_info().device_type == w::DeviceType::Cpu;
-    let renderer = if software { "software" } else { "GPU" };
-    Ok(format!("{drawn} on {renderer}"))
+    Ok(drawn)
 }

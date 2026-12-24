@@ -17,6 +17,8 @@ use crate::{
     },
 };
 use glam::Mat4;
+#[cfg(feature = "volumetric-fog")]
+use vela_shader::LazyCompute;
 use wgpu as w;
 
 #[cfg(feature = "volumetric-fog")]
@@ -197,11 +199,11 @@ pub struct VolumetricGpuState {
     pub froxel_scatter_bgl: w::BindGroupLayout,
     pub froxel_integrate_bgl: w::BindGroupLayout,
     #[cfg(feature = "volumetric-fog")]
-    pub god_rays_pipeline: w::ComputePipeline,
+    pub god_rays_pipeline: LazyCompute,
     #[cfg(feature = "volumetric-fog")]
-    pub froxel_scatter_pipeline: w::ComputePipeline,
+    pub froxel_scatter_pipeline: LazyCompute,
     #[cfg(feature = "volumetric-fog")]
-    pub froxel_integrate_pipeline: w::ComputePipeline,
+    pub froxel_integrate_pipeline: LazyCompute,
     pub god_rays_bg: Option<w::BindGroup>,
     pub froxel_scatter_bgs: Option<[w::BindGroup; 2]>,
     pub froxel_integrate_bgs: Option<[w::BindGroup; 2]>,
@@ -261,14 +263,13 @@ impl VolumetricGpuState {
                 bind_group_layouts: &[Some(&god_rays_bgl)],
                 immediate_size: 0,
             });
-            let god_rays_pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-                label: Some("vela-lighting god rays cs"),
-                layout: Some(&gr_pl),
-                module: &gr_mod,
-                entry_point: Some("god_rays_cs"),
-                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-                cache: vela_shader::pipeline_cache!(device),
-            });
+            let god_rays_pipeline = crate::gpu_prewarm::lazy_compute(
+                device,
+                "vela-lighting god rays cs",
+                &gr_pl,
+                &gr_mod,
+                "god_rays_cs",
+            );
 
             // SAFETY: Build-time Naga-validated GLSL shader matching froxel_scatter_contract().
             let fs_mod = unsafe {
@@ -283,15 +284,13 @@ impl VolumetricGpuState {
                 bind_group_layouts: &[Some(&froxel_scatter_bgl)],
                 immediate_size: 0,
             });
-            let froxel_scatter_pipeline =
-                device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-                    label: Some("vela-lighting froxel scatter cs"),
-                    layout: Some(&fs_pl),
-                    module: &fs_mod,
-                    entry_point: Some("froxel_scatter_cs"),
-                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-                    cache: vela_shader::pipeline_cache!(device),
-                });
+            let froxel_scatter_pipeline = crate::gpu_prewarm::lazy_compute(
+                device,
+                "vela-lighting froxel scatter cs",
+                &fs_pl,
+                &fs_mod,
+                "froxel_scatter_cs",
+            );
 
             // SAFETY: Build-time Naga-validated GLSL shader matching froxel_integrate_contract().
             let fi_mod = unsafe {
@@ -306,15 +305,13 @@ impl VolumetricGpuState {
                 bind_group_layouts: &[Some(&froxel_integrate_bgl)],
                 immediate_size: 0,
             });
-            let froxel_integrate_pipeline =
-                device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-                    label: Some("vela-lighting froxel integrate cs"),
-                    layout: Some(&fi_pl),
-                    module: &fi_mod,
-                    entry_point: Some("froxel_integrate_cs"),
-                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-                    cache: vela_shader::pipeline_cache!(device),
-                });
+            let froxel_integrate_pipeline = crate::gpu_prewarm::lazy_compute(
+                device,
+                "vela-lighting froxel integrate cs",
+                &fi_pl,
+                &fi_mod,
+                "froxel_integrate_cs",
+            );
 
             (
                 god_rays_pipeline,

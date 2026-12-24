@@ -179,6 +179,20 @@ impl LightingPipeline {
         self.hdr_target()
     }
 
+    /// Capture once, run streaming decisions, then submit with `render_captured`.
+    pub fn capture_view(
+        &mut self,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        target: &w::TextureView,
+    ) -> Result<(), RenderError> {
+        self.capture_extent(
+            scene,
+            camera,
+            [target.texture().width(), target.texture().height()],
+        )
+    }
+
     /// Capture once for an explicit `[width, height]` without allocating a
     /// display target view, then submit with [`Self::render_captured_hdr`] or
     /// [`Self::render_captured`].
@@ -320,13 +334,17 @@ impl LightingPipeline {
             std::mem::take(&mut self.list),
             std::mem::take(&mut self.extractor),
         );
-        let mut settings = self.settings;
+        let settings = self.settings;
         #[cfg(feature = "hdr")]
-        if target.is_none() {
-            settings.hdr.enabled = true;
-            settings.hdr.linear_output = true;
-            settings.stages |= STAGE_HDR;
-        }
+        let settings = {
+            let mut settings = settings;
+            if target.is_none() {
+                settings.hdr.enabled = true;
+                settings.hdr.linear_output = true;
+                settings.stages |= STAGE_HDR;
+            }
+            settings
+        };
         #[cfg(feature = "post")]
         let (settings, post_active) = {
             let mut settings = settings;

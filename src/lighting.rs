@@ -153,12 +153,18 @@ impl LightingPipeline {
         shadow_size: u32,
         scene_gpu: SharedGpuScene,
     ) -> Self {
-        let renderer =
-            gpu::LitRenderer::new(device, queue, surface_format, width, height, shadow_size);
+        Self::with_renderer(
+            gpu::LitRenderer::new(device, queue, surface_format, width, height, shadow_size),
+            scene_gpu,
+        )
+    }
+
+    /// Around a renderer made elsewhere, such as [`gpu::LitRenderer::deferred`].
+    pub fn with_renderer(renderer: gpu::LitRenderer, scene_gpu: SharedGpuScene) -> Self {
         let (group, bound_instances) = {
             let gpu = lock_scene(&scene_gpu);
             (
-                instances_group(device, &renderer, &gpu.instances),
+                instances_group(&renderer.device, &renderer, &gpu.instances),
                 gpu.instances.generation,
             )
         };
@@ -273,19 +279,6 @@ impl LightingPipeline {
         let _ = extractor;
     }
 
-    /// Capture once, run streaming decisions, then submit with `render_captured`.
-    pub fn capture_view(
-        &mut self,
-        scene: &mut crate::scene::Scene,
-        camera: crate::scene::Object,
-        target: &w::TextureView,
-    ) -> Result<(), RenderError> {
-        self.capture_extent(
-            scene,
-            camera,
-            [target.texture().width(), target.texture().height()],
-        )
-    }
     /// Draw the scene into `target` through every stage enabled in `settings` and
     /// submit, like three.js `renderer.render(scene, camera)`.
     pub fn render(
@@ -975,6 +968,9 @@ impl LightingPipeline {
     }
 }
 
+#[cfg(feature = "gpu")]
+#[path = "lighting_prewarm.rs"]
+pub mod prewarm;
 #[cfg(feature = "gpu")]
 #[path = "lighting_stream.rs"]
 pub mod stream;

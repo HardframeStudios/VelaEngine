@@ -5,6 +5,7 @@
 pub use crate::gpu_cull::*;
 pub use crate::gpu_layouts::*;
 pub use crate::gpu_occlusion::*;
+pub use crate::gpu_prewarm::*;
 pub use crate::gpu_pyramid::*;
 pub use crate::gpu_targets::reverse_z_shadow_sampler;
 pub use crate::gpu_volumetric::*;
@@ -19,7 +20,13 @@ use crate::{
 };
 #[cfg(feature = "hdr")]
 use crate::{gpu_targets::HDR_FORMAT, gpu_vis::VisResolveState};
-use vela_shader::Background;
+#[cfg(any(
+    feature = "gtao",
+    feature = "contact-shadows",
+    feature = "clustered-lights"
+))]
+use vela_shader::LazyCompute;
+use vela_shader::{LazyPipeline, LazyRender};
 use wgpu as w;
 
 /// World-to-unit spheres in light space; last column carries optical depth
@@ -49,7 +56,7 @@ pub struct LitRenderer {
     #[cfg(feature = "materials")]
     pub mesh_bgl: w::BindGroupLayout,
     #[cfg(feature = "hdr-transparency")]
-    pub blend_pipeline: w::RenderPipeline,
+    pub blend_pipeline: LazyRender,
     #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
     pub blend_ssr_bgl: w::BindGroupLayout,
     #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
@@ -76,9 +83,9 @@ pub struct LitRenderer {
     /// Layout of group 1 of every mesh pipeline: the caller's instance storage buffer.
     pub instances_bgl: w::BindGroupLayout,
     pub lit_bg: w::BindGroup,
-    pub lit_ldr_pipeline: w::RenderPipeline,
+    pub lit_ldr_pipeline: LazyRender,
     #[cfg(feature = "hdr")]
-    pub lit_hdr_pipeline: w::RenderPipeline,
+    pub lit_hdr_pipeline: LazyRender,
     #[cfg(feature = "csm")]
     pub shadow_uniform: w::Buffer,
     #[cfg(feature = "csm")]
@@ -86,15 +93,15 @@ pub struct LitRenderer {
     #[cfg(feature = "csm")]
     pub shadow_bg: w::BindGroup,
     #[cfg(feature = "csm")]
-    pub shadow_pipeline: w::RenderPipeline,
+    pub shadow_pipeline: LazyRender,
     #[cfg(feature = "csm")]
-    pub shadow_masked: w::RenderPipeline,
+    pub shadow_masked: LazyRender,
     #[cfg(feature = "hdr")]
     pub prepass_uniform: w::Buffer,
     #[cfg(feature = "hdr")]
     pub prepass_bg: w::BindGroup,
     #[cfg(feature = "hdr")]
-    pub prepass_pipeline: w::RenderPipeline,
+    pub prepass_pipeline: LazyRender,
     #[cfg(feature = "hdr")]
     pub resolve_uniform: w::Buffer,
     #[cfg(feature = "hdr")]
@@ -102,7 +109,7 @@ pub struct LitRenderer {
     #[cfg(feature = "hdr")]
     pub resolve_bg: w::BindGroup,
     #[cfg(feature = "hdr")]
-    pub resolve_pipeline: w::RenderPipeline,
+    pub resolve_pipeline: LazyRender,
     #[cfg(feature = "hdr")]
     pub vis_resolve: VisResolveState,
     #[cfg(feature = "gtao")]
@@ -116,9 +123,9 @@ pub struct LitRenderer {
     #[cfg(feature = "gtao")]
     pub gtao_filter_bg: w::BindGroup,
     #[cfg(feature = "gtao")]
-    pub gtao_pipeline: w::ComputePipeline,
+    pub gtao_pipeline: LazyCompute,
     #[cfg(feature = "gtao")]
-    pub gtao_filter_pipeline: w::ComputePipeline,
+    pub gtao_filter_pipeline: LazyCompute,
     #[cfg(feature = "gtao")]
     pub gtao_spatial_filter: bool,
     #[cfg(feature = "gtao")]
@@ -130,7 +137,7 @@ pub struct LitRenderer {
     #[cfg(feature = "contact-shadows")]
     pub contact_bg: w::BindGroup,
     #[cfg(feature = "contact-shadows")]
-    pub contact_pipeline: w::ComputePipeline,
+    pub contact_pipeline: LazyCompute,
     #[cfg(feature = "clustered-lights")]
     pub grid_uniform: w::Buffer,
     #[cfg(feature = "clustered-lights")]
@@ -152,9 +159,9 @@ pub struct LitRenderer {
     #[cfg(feature = "clustered-lights")]
     pub grid_bg: w::BindGroup,
     #[cfg(feature = "clustered-lights")]
-    pub grid_reset_pipeline: w::ComputePipeline,
+    pub grid_reset_pipeline: LazyCompute,
     #[cfg(feature = "clustered-lights")]
-    pub grid_inject_pipeline: w::ComputePipeline,
+    pub grid_inject_pipeline: LazyCompute,
     #[cfg(feature = "clustered-lights")]
     pub active_grid_dims: [u32; 3],
     #[cfg(feature = "clustered-lights")]
@@ -171,7 +178,26 @@ pub struct LitRenderer {
 }
 
 impl LitRenderer {
+    /// Builds every pipeline the passes use, side by side. In a browser, which has no
+    /// threads for that, this is [`Self::deferred`].
     pub fn new(
+        device: &w::Device,
+        queue: &w::Queue,
+        surface_format: w::TextureFormat,
+        width: u32,
+        height: u32,
+        shadow_size: u32,
+    ) -> Self {
+        let renderer = Self::deferred(device, queue, surface_format, width, height, shadow_size);
+        if cfg!(not(target_arch = "wasm32")) {
+            renderer.constructor_pipelines().build();
+        }
+        renderer
+    }
+
+    /// Without building pipelines. Compile [`Self::frame_pipelines`] before the first
+    /// frame, or the frame stops at each one it meets.
+    pub fn deferred(
         device: &w::Device,
         queue: &w::Queue,
         surface_format: w::TextureFormat,
@@ -227,13 +253,11 @@ impl LitRenderer {
             bind_group_layouts: &[Some(&lit_bgl), Some(&instances_bgl)],
             immediate_size: 0,
         });
-        // Every pipeline whose fragment stage is the lighting model costs the driver
-        // most of a second. They compile side by side while the rest is set up.
-        let lit_job = |format, depth_write, depth_compare, blend| {
-            let (device, layout, module) = (device.clone(), lit_layout.clone(), lit_mod.clone());
-            Background::spawn(move || {
+        let lit = |format, depth_write, depth_compare, blend| {
+            let (layout, module) = (lit_layout.clone(), lit_mod.clone());
+            LazyPipeline::slow(device, move |device| {
                 create_lit_pipeline(
-                    &device,
+                    device,
                     &layout,
                     &module,
                     format,
@@ -252,10 +276,10 @@ impl LitRenderer {
                 bind_group_layouts: &[Some(&lit_bgl), Some(&instances_bgl), Some(&blend_ssr_bgl)],
                 immediate_size: 0,
             });
-            let (device, module) = (device.clone(), lit_mod.clone());
-            Background::spawn(move || {
+            let module = lit_mod.clone();
+            LazyPipeline::slow(device, move |device| {
                 create_lit_pipeline_spec(
-                    &device,
+                    device,
                     LitPipelineSpec {
                         layout: &blend_layout,
                         shader: &module,
@@ -269,38 +293,15 @@ impl LitRenderer {
             })
         };
         #[cfg(all(feature = "hdr-transparency", not(feature = "ssr")))]
-        let blend_pipeline = lit_job(
+        let blend_pipeline = lit(
             HDR_FORMAT,
             false,
             w::CompareFunction::Greater,
             Some(w::BlendState::ALPHA_BLENDING),
         );
-        let lit_ldr_pipeline = lit_job(surface_format, true, w::CompareFunction::Greater, None);
+        let lit_ldr_pipeline = lit(surface_format, true, w::CompareFunction::Greater, None);
         #[cfg(feature = "hdr")]
-        let lit_hdr_pipeline = lit_job(HDR_FORMAT, false, w::CompareFunction::GreaterEqual, None);
-        #[cfg(feature = "hdr")]
-        let (vis_resolve_bgl, vis_resolve_pipeline) = {
-            let bgl = crate::gpu_vis::create_vis_resolve_bgl(device);
-            let (device, lit_bgl, instances_bgl, vis_bgl, module) = (
-                device.clone(),
-                lit_bgl.clone(),
-                row_bgl.clone(),
-                bgl.clone(),
-                lit_mod.clone(),
-            );
-            let pipeline = Background::spawn(move || {
-                crate::gpu_vis::create_vis_resolve_pipeline(
-                    &device,
-                    &lit_bgl,
-                    &instances_bgl,
-                    &vis_bgl,
-                    &module,
-                    surface_format,
-                )
-            });
-            (bgl, pipeline)
-        };
-
+        let lit_hdr_pipeline = lit(HDR_FORMAT, false, w::CompareFunction::GreaterEqual, None);
         #[cfg(feature = "csm")]
         let (
             shadow_uniform,
@@ -344,8 +345,13 @@ impl LitRenderer {
                     SHADOW_DEPTH_SHADER,
                 )
             };
-            let pipe = create_shadow_pipeline(device, &pl, &sm);
-            let masked = shadow_depth_pipeline(device, &pl, &sm, true);
+            let shadow = |masked| {
+                let (layout, module) = (pl.clone(), sm.clone());
+                LazyPipeline::new(device, move |device| {
+                    shadow_depth_pipeline(device, &layout, &module, masked)
+                })
+            };
+            let (pipe, masked) = (shadow(cfg!(feature = "materials")), shadow(true));
             (buf, stride, bgl, bg, sm, pipe, masked)
         };
         #[cfg(feature = "local-shadows")]
@@ -376,7 +382,10 @@ impl LitRenderer {
                 bind_group_layouts: &[Some(&bgl), Some(&instances_bgl)],
                 immediate_size: 0,
             });
-            let pipe = create_prepass_pipeline(device, &pl, &sm);
+            let module = sm.clone();
+            let pipe = LazyPipeline::new(device, move |device| {
+                create_prepass_pipeline(device, &pl, &module)
+            });
             let bg = device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("vela-lighting prepass bg"),
                 layout: &bgl,
@@ -430,17 +439,19 @@ impl LitRenderer {
                     TONEMAP_SHADER,
                 )
             };
-            let pipe = create_resolve_pipeline(device, &pl, &sm, surface_format);
+            let pipe = LazyPipeline::new(device, move |device| {
+                create_resolve_pipeline(device, &pl, &sm, surface_format)
+            });
             (buf, bgl, pipe)
         };
         #[cfg(feature = "hdr")]
-        let vis_resolve = VisResolveState::with_pipeline(
+        let vis_resolve = VisResolveState::new(
             device,
+            &lit_bgl,
             &row_bgl,
             &lit_mod,
+            surface_format,
             &screen,
-            vis_resolve_bgl,
-            vis_resolve_pipeline.finish(),
         );
 
         #[cfg(feature = "gtao")]
@@ -460,8 +471,8 @@ impl LitRenderer {
                     GTAO_SHADER,
                 )
             };
-            let p1 = create_compute_pipeline(device, "vela-lighting gtao_cs", &bgl, &sm, "gtao_cs");
-            let p2 = create_compute_pipeline(
+            let p1 = lazy_compute_with_group(device, "vela-lighting gtao_cs", &bgl, &sm, "gtao_cs");
+            let p2 = lazy_compute_with_group(
                 device,
                 "vela-lighting gtao_filter_cs",
                 &fbgl,
@@ -487,7 +498,7 @@ impl LitRenderer {
                     CONTACT_SHADER,
                 )
             };
-            let pipe = create_compute_pipeline(
+            let pipe = lazy_compute_with_group(
                 device,
                 "vela-lighting contact_shadows_cs",
                 &bgl,
@@ -536,14 +547,14 @@ impl LitRenderer {
                     LIGHT_GRID_SHADER,
                 )
             };
-            let reset = create_compute_pipeline(
+            let reset = lazy_compute_with_group(
                 device,
                 "vela-lighting light_grid_reset",
                 &bgl,
                 &sm,
                 "light_grid_reset_cs",
             );
-            let inject = create_compute_pipeline(
+            let inject = lazy_compute_with_group(
                 device,
                 "vela-lighting light_grid_inject",
                 &bgl,
@@ -714,7 +725,7 @@ impl LitRenderer {
             #[cfg(feature = "spot-cookies")]
             spot_cookies: None,
             #[cfg(feature = "hdr-transparency")]
-            blend_pipeline: blend_pipeline.finish(),
+            blend_pipeline,
             #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
             blend_ssr_bgl,
             #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
@@ -722,9 +733,9 @@ impl LitRenderer {
             #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
             blend_ssr_key: (0, 0),
             lit_bg,
-            lit_ldr_pipeline: lit_ldr_pipeline.finish(),
+            lit_ldr_pipeline,
             #[cfg(feature = "hdr")]
-            lit_hdr_pipeline: lit_hdr_pipeline.finish(),
+            lit_hdr_pipeline,
             #[cfg(feature = "csm")]
             shadow_uniform,
             #[cfg(feature = "csm")]

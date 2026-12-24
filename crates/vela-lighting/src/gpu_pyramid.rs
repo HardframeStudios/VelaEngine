@@ -1,5 +1,7 @@
 //! Depth pyramid (hierarchical Z) for occlusion tests against the previous frame.
+use crate::gpu_prewarm::lazy_compute;
 use glam::Mat4;
+use vela_shader::LazyCompute;
 use wgpu as w;
 
 pub const DEPTH_PYRAMID_SHADER: &str =
@@ -16,7 +18,7 @@ pub fn halved(size: [u32; 2]) -> [u32; 2] {
 /// texels it covers, so a box whose nearest depth is smaller than the texel
 /// over its screen footprint is hidden.
 pub struct DepthPyramid {
-    pub pipeline: w::ComputePipeline,
+    pub pipeline: LazyCompute,
     pub layout: w::BindGroupLayout,
     pub texture: Option<w::Texture>,
     /// Full mip-chain view across all levels for shared HZB sampling (e.g. volumetrics).
@@ -59,14 +61,13 @@ impl DepthPyramid {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label: Some("vela-lighting depth pyramid"),
-            layout: Some(&pipeline_layout),
-            module: &module,
-            entry_point: Some("reduce"),
-            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            cache: vela_shader::pipeline_cache!(device),
-        });
+        let pipeline = lazy_compute(
+            device,
+            "vela-lighting depth pyramid",
+            &pipeline_layout,
+            &module,
+            "reduce",
+        );
         Self {
             pipeline,
             layout,

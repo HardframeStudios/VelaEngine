@@ -38,6 +38,10 @@ pub mod ir_link;
 #[cfg(feature = "glsl")]
 pub mod ir_remap;
 pub mod material;
+#[cfg(feature = "wgpu")]
+pub mod pipeline;
+#[cfg(all(feature = "wgpu", target_arch = "wasm32"))]
+pub mod pipeline_web;
 pub mod reflect;
 pub mod tsl;
 pub mod tsl_ctrl;
@@ -60,6 +64,8 @@ pub use glsl::{
     shared_include_dir,
 };
 pub use material::{MaterialContext, NodeMaterial, VertexContext, scene_contract};
+#[cfg(feature = "wgpu")]
+pub use pipeline::{AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineKind, PipelineSet};
 pub use reflect::{ReflectedBlock, ReflectedMember};
 #[cfg(feature = "wgpu")]
 pub use wgpu_ext::{

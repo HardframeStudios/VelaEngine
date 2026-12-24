@@ -1,9 +1,44 @@
 //! Bulk reads of accessor elements. The gltf crate decodes one element per
 //! iterator step; whole columns of plain numbers can be borrowed instead.
+use super::check_span;
 use anyhow::{Context, Result, ensure};
 use bytemuck::{AnyBitPattern, NoUninit};
-use gltf::accessor::{Accessor, Item, Iter};
+use gltf::{
+    accessor::{Accessor, Item, Iter},
+    buffer::View,
+};
 use std::borrow::Cow;
+
+/// Every element lies inside its buffer view, every view inside its buffer, and
+/// no offset overflows.
+///
+/// The gltf crate and [`column`] do plain arithmetic on these numbers, so check
+/// each accessor before reading it. Costs a few integer operations.
+pub fn check(a: &Accessor<'_>, buffers: &[Cow<'_, [u8]>]) -> Result<()> {
+    let span = |v: &View<'_>, offset, size, count| {
+        let end = v.offset().checked_add(v.length());
+        let data = buffers.get(v.buffer().index());
+        ensure!(
+            end.zip(data).is_some_and(|(end, data)| end <= data.len()),
+            "invalid buffer view"
+        );
+        check_span(v, offset, size, count)
+    };
+    ensure!(
+        (1..=u32::MAX as usize).contains(&a.count()),
+        "invalid accessor count"
+    );
+    if let Some(v) = a.view() {
+        span(&v, a.offset(), a.size(), a.count())?;
+    }
+    if let Some(s) = a.sparse() {
+        ensure!((1..=a.count()).contains(&s.count()), "invalid sparse count");
+        let (i, v) = (s.indices(), s.values());
+        span(&i.view(), i.offset(), i.index_type().size(), s.count())?;
+        span(&v.view(), v.offset(), a.size(), s.count())?;
+    }
+    Ok(())
+}
 
 /// Elements `skip..skip + count` of an accessor whose element type is `T`.
 ///
@@ -24,6 +59,7 @@ where
             && skip.checked_add(count).is_some_and(|end| end <= a.count()),
         "invalid accessor range"
     );
+    check(a, buffers)?;
     let view = a.view().filter(|_| a.sparse().is_none());
     let Some(view) = view.filter(|_| cfg!(target_endian = "little")) else {
         let items = Iter::<T>::new(a.clone(), |b| buffers.get(b.index()).map(AsRef::as_ref));

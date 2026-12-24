@@ -3,7 +3,7 @@
 //! The animation stream stores positions, normals, optional UVs and optional V4
 //! primitive materials (`PrimitiveMaterial`), but omits tangents and tangent deltas.
 use crate::{
-    gltf::read::column,
+    gltf::read::{check, column},
     weld::{Weld, gather},
 };
 use anyhow::{Context, Result, ensure};
@@ -301,6 +301,8 @@ pub fn primitive(
                         || (w.normalized() && matches!(w.data_type(), D::U8 | D::U16))),
                 "invalid influences in set {set}"
             );
+            check(&j, buffers)?;
+            check(&w, buffers)?;
             let joints: Vec<_> = reader
                 .read_joints(set)
                 .context("invalid joints")?

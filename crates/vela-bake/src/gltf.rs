@@ -140,19 +140,7 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
         );
     }
     for a in doc.accessors() {
-        ensure!(
-            (1..=u32::MAX as usize).contains(&a.count()),
-            "invalid accessor count"
-        );
-        if let Some(v) = a.view() {
-            check_span(&v, a.offset(), a.size(), a.count())?;
-        }
-        if let Some(s) = a.sparse() {
-            ensure!((1..=a.count()).contains(&s.count()), "invalid sparse count");
-            let i = s.indices();
-            check_span(&i.view(), i.offset(), i.index_type().size(), s.count())?;
-            check_span(&s.values().view(), s.values().offset(), a.size(), s.count())?;
-        }
+        read::check(&a, &buffers)?;
     }
     Ok((doc, buffers))
 }
@@ -587,6 +575,7 @@ pub fn geometry_with_options(
             _ => matches!(kind, (D::F32 | D::U8 | D::U16, Dim::Vec3 | Dim::Vec4)),
         };
         ensure!(valid && a.count() == n, "invalid vertex attribute");
+        read::check(&a, buffers)?;
     }
     if let Some(a) = p.indices() {
         ensure!(

@@ -25,7 +25,8 @@ pub fn run(save: bool) -> Result<()> {
             .collect::<Vec<_>>(),
     );
     let mut block = [[0.; 2]; 256];
-    let mut results = Vec::with_capacity(17 + usize::from(cfg!(feature = "audio-occlusion")));
+    let mut wet = block;
+    let mut results = Vec::with_capacity(18 + usize::from(cfg!(feature = "audio-occlusion")));
     let mut app = vela::runtime::App::new();
     let [p50, p95] = measure(|| {
         for _ in 0..1024 {
@@ -37,7 +38,9 @@ pub fn run(save: bool) -> Result<()> {
         ("spatial", 256, None),
         ("spatial, 240 muted", 16, Some(16)),
         ("spatial, 16 winners", 256, Some(16)),
+        ("sends, 16 winners", 256, Some(16)),
     ] {
+        let sends = name == "sends, 16 winners";
         let mut spatial = Mixer::new(48000, 256);
         spatial.budget = limit.map(vela::audio::VoiceBudget::new);
         for i in 0..256 {
@@ -47,10 +50,18 @@ pub fn run(save: bool) -> Result<()> {
             if i >= audible {
                 v.gain = 0.;
             }
+            if sends {
+                v.send = vela::audio::SendGain::new(0.71, 0.43);
+            }
             spatial.voices.push(v);
         }
         let [p50, p95] = measure(|| {
-            spatial.render(black_box(&mut block));
+            if sends {
+                spatial.render_with_sends(black_box(&mut block), black_box(&mut wet));
+                black_box(&wet);
+            } else {
+                spatial.render(black_box(&mut block));
+            }
             black_box(&block);
         });
         if let Some(budget) = &spatial.budget {

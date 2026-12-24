@@ -2494,6 +2494,51 @@ fn articulated_spatial_dot_nan_padding_and_solver_invariants() {
 }
 
 #[test]
+fn soa_batch_mask_matches_scalar_overlap_for_every_limit() {
+    use vela_physics::broadphase::{SoaBoxes64, test_soa_queries_64};
+
+    // Irregular coordinates from a small LCG; limits of every residue reach each SIMD tail.
+    let mut seed = 0x9E37_79B9u32;
+    let mut next = |scale: f32| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        ((seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5) * scale
+    };
+    let mut hits = 0u32;
+    for round in 0..32u64 {
+        let mut min = [[0f32; 64]; 3];
+        let mut max = [[0f32; 64]; 3];
+        for (min, max) in min.iter_mut().zip(&mut max) {
+            for (min, max) in min.iter_mut().zip(max) {
+                *min = next(7.3);
+                *max = *min + next(2.9).abs();
+            }
+        }
+        let cmin = [next(5.1), next(5.1), next(5.1)];
+        let cmax = cmin.map(|v| v + 2.37);
+        let q = SoaBoxes64 {
+            min_x: &min[0],
+            max_x: &max[0],
+            min_y: &min[1],
+            max_y: &max[1],
+            min_z: &min[2],
+            max_z: &max[2],
+        };
+        // Bits above `limit` stay set on purpose: they must never be reported.
+        let active = !(0x8421_0842_1084_2108u64 >> (round % 5));
+        for limit in 0..=65usize {
+            let expected = (0..limit.min(64))
+                .filter(|&i| active >> i & 1 != 0)
+                .filter(|&i| (0..3).all(|a| cmin[a] <= max[a][i] && cmax[a] >= min[a][i]))
+                .fold(0u64, |mask, i| mask | 1 << i);
+            let mask = test_soa_queries_64(cmin, cmax, active, limit, &q);
+            assert_eq!(mask, expected, "round {round}, limit {limit}");
+            hits += mask.count_ones();
+        }
+    }
+    assert!(hits > 0);
+}
+
+#[test]
 fn oriented_capsule_ray_narrowphase_sweep_long_and_soa_clamp() {
     use glam::Quat;
     use vela_physics::broadphase::{SoaBoxes64, test_soa_queries_64};

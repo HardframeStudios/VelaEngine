@@ -616,8 +616,12 @@ pub fn test_soa_queries_64_avx2(
     q: &SoaBoxes64<'_>,
 ) -> u64 {
     use core::arch::x86_64::*;
-    let limit = limit.min(64);
-    // SAFETY: AVX2 enabled by target_feature; `g + 8 <= limit <= 64` keeps every 8-lane load in bounds.
+    // Lanes past `limit` are masked off, so the last group needs no scalar tail.
+    let active = match limit {
+        0..64 => active & ((1u64 << limit) - 1),
+        _ => active,
+    };
+    // SAFETY: AVX2 enabled by target_feature; `g <= 56` keeps every 8-lane load inside 64 lanes.
     unsafe {
         let cminx = _mm256_set1_ps(cmin[0]);
         let cmaxx = _mm256_set1_ps(cmax[0]);
@@ -626,8 +630,7 @@ pub fn test_soa_queries_64_avx2(
         let cminz = _mm256_set1_ps(cmin[2]);
         let cmaxz = _mm256_set1_ps(cmax[2]);
         let mut out = 0u64;
-        let mut g = 0usize;
-        while g + 8 <= limit {
+        for g in (0..limit.min(64)).step_by(8) {
             let byte = (active >> g) & 0xFF;
             if byte != 0 {
                 let mx = _mm256_and_ps(
@@ -645,20 +648,6 @@ pub fn test_soa_queries_64_avx2(
                 let hit8 = _mm256_movemask_ps(_mm256_and_ps(mx, _mm256_and_ps(my, mz))) as u64;
                 out |= (hit8 & byte) << g;
             }
-            g += 8;
-        }
-        while g < limit {
-            if (active >> g) & 1 != 0
-                && cmin[0] <= q.max_x[g]
-                && cmax[0] >= q.min_x[g]
-                && cmin[1] <= q.max_y[g]
-                && cmax[1] >= q.min_y[g]
-                && cmin[2] <= q.max_z[g]
-                && cmax[2] >= q.min_z[g]
-            {
-                out |= 1u64 << g;
-            }
-            g += 1;
         }
         out
     }

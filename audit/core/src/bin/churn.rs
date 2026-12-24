@@ -66,6 +66,7 @@ macro_rules! engine {
                 g: Geometry,
                 r: Rng,
                 base: u64,
+                side: f32,
             }
             impl World {
                 pub fn new(n: usize) -> Res<Self> {
@@ -99,13 +100,17 @@ macro_rules! engine {
                         g: g[0].clone(),
                         r,
                         base: 0,
+                        side,
                     })
                 }
                 fn spawn(&mut self, g: Geometry) {
+                    // Born where the others stand, so the view keeps its load.
+                    let side = self.side;
+                    let [x, y, z] = [0; 3].map(|_| self.r.range(-side, side));
                     let id = self
                         .s
                         .add("new")
-                        .at(1., 2., -30.)
+                        .at(x, y, z)
                         .with(Mesh::new(g, 0xffffff))
                         .id();
                     self.ids.push(id);

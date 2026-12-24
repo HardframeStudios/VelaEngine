@@ -1,0 +1,206 @@
+<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin: 0; }
+  /* An odd size, so that 1.5 pixels per CSS pixel do not come out whole. */
+  #view { display: block; width: 401px; height: 267px; }
+</style>
+<div id="room"><canvas id="view"></canvas></div>
+<script type="module">
+const say = (said) => fetch('/', { method: 'POST', body: said });
+const wait = (ms) => new Promise((done) => setTimeout(done, ms));
+const frame = () => new Promise(requestAnimationFrame);
+const need = (truth, what) => { if (!truth) throw new Error(what); };
+const same = (got, wanted, what) =>
+  need(JSON.stringify(got) === JSON.stringify(wanted), `${what}: ${JSON.stringify(got)}, not ${JSON.stringify(wanted)}`);
+const fails = async (run) => {
+  try { await run(); } catch (error) { return error; }
+  throw new Error(`no error from ${run}`);
+};
+const until = async (what, ready, ms = 20000) => {
+  for (const end = performance.now() + ms; performance.now() < end; await frame()) {
+    const got = await ready();
+    if (got) return got;
+  }
+  throw new Error(`waited ${ms} ms for ${what}`);
+};
+const canvas = document.getElementById('view');
+const loud = [];
+const { error: tell } = console;
+console.error = (...words) => { loud.push(words.join(' ')); tell(...words); };
+addEventListener('unhandledrejection', (event) => loud.push(`unhandled: ${event.reason}`));
+
+// What the host may not do: compile while the page waits.
+const built = { sync: 0, async: 0 };
+for (const kind of ['Render', 'Compute']) {
+  const device = globalThis.GPUDevice?.prototype;
+  if (!device) break;
+  for (const [name, count] of [[`create${kind}Pipeline`, 'sync'], [`create${kind}PipelineAsync`, 'async']]) {
+    const made = device[name];
+    device[name] = function (...all) { built[count] += 1; return made.apply(this, all); };
+  }
+}
+
+// A page cannot read this canvas everywhere: headless Chrome on Linux copies it empty. So
+// the check asks for a canvas texture that can be copied, and copies the texture itself.
+let shown;
+const { configure } = globalThis.GPUCanvasContext?.prototype ?? {};
+if (configure) GPUCanvasContext.prototype.configure = function (wish) {
+  shown = { context: this, device: wish.device, format: wish.format };
+  return configure.call(this, { ...wish, usage: (wish.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC });
+};
+
+// The texture holds the picture only until the end of the animation frame that drew it. The
+// host asks for its next frame inside its own, so one that is asked for here runs after it.
+const picture = async (name) => {
+  await frame();
+  await frame();
+  const { context, device, format } = shown;
+  const texture = context.getCurrentTexture();
+  const { width, height } = texture;
+  const bytesPerRow = Math.ceil(width * 4 / 256) * 256;
+  const buffer = device.createBuffer({ size: bytesPerRow * height, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = device.createCommandEncoder();
+  encoder.copyTextureToBuffer({ texture }, { buffer, bytesPerRow }, [width, height]);
+  device.queue.submit([encoder.finish()]);
+  await buffer.mapAsync(GPUMapMode.READ);
+  const rows = new Uint8Array(buffer.getMappedRange());
+  const pixels = new ImageData(width, height);
+  const [red, blue] = format.startsWith('bgra') ? [2, 0] : [0, 2];
+  for (let y = 0; y < height; y++) for (let x = 0; x < width; x++) {
+    const [from, to] = [y * bytesPerRow + x * 4, (y * width + x) * 4];
+    pixels.data.set([rows[from + red], rows[from + 1], rows[from + blue], 255], to);
+  }
+  buffer.destroy();
+  if (name) {
+    const copy = new OffscreenCanvas(width, height);
+    copy.getContext('2d').putImageData(pixels, 0, 0);
+    await fetch(`/shot/${name}.png`, { method: 'POST', body: await copy.convertToBlob() });
+  }
+  return pixels;
+};
+const at = ({ data, width }, x, y) => [...data.slice((y * width + x) * 4, (y * width + x) * 4 + 3)];
+
+const fetched = async (page, name) => {
+  page.fetch(name);
+  return until(name, () => page.fetched());
+};
+
+const checks = async () => {
+  const { default: start, open } = await import('/page.js');
+  await start();
+
+  // A browser without WebGPU gets an error with a name, not a panic.
+  const { gpu } = navigator;
+  Object.defineProperty(navigator, 'gpu', { value: undefined, configurable: true });
+  same((await fails(() => open(canvas, '/'))).code, 'no-webgpu', 'without WebGPU');
+
+  // Refused for good, then refused only at first, as Chrome does while its GPU process starts.
+  let refuse = Infinity, asked = 0;
+  Object.defineProperty(navigator, 'gpu', { configurable: true, value: new Proxy(gpu, { get(_, name) {
+    const value = gpu[name];
+    if (name !== 'requestAdapter') return typeof value === 'function' ? value.bind(gpu) : value;
+    return async (wish) => (++asked <= refuse ? null : gpu.requestAdapter(wish));
+  } }) });
+  same((await fails(() => open(canvas, '/'))).code, 'no-adapter', 'without an adapter');
+
+  // The first file missing: the application does not start, and the page knows why.
+  refuse = 0;
+  const missing = await fails(() => open(canvas, '/nowhere/'));
+  same([missing.code, missing.status, missing.url.startsWith('/nowhere/court.')], ['http', 404, true], 'a missing first file');
+
+  [refuse, asked] = [3, 0];
+  Object.assign(built, { sync: 0, async: 0 });
+  let page = await open(canvas, '/');
+  same(asked, 4, 'requests for an adapter');
+  const [device, loaded, compiled, drawn] = page.stats();
+  need(built.async > 0 && built.sync === 0, `before the first frame ${built.sync} pipelines were built the slow way`);
+
+  // The rest compiles behind, and the picture moves meanwhile.
+  const first = page.stats()[4];
+  await until('frames', () => page.stats()[4] > first + 10);
+  await until('the other pipelines', async () => { const n = built.async; await wait(500); return built.async === n; }, 40000);
+  same([page.stats()[5], built.sync], [0, 0], 'pipelines a frame waited for');
+
+  // The file is on the canvas, in the right colours.
+  await page.tool('control', '{"action":"pause"}');
+  const court = await picture('court');
+  const sky = at(court, 4, 4);
+  // `SKY` of the example after tone mapping, in sRGB. Without that last step it is 118, 157, 192.
+  need([181, 206, 225].every((want, i) => Math.abs(want - sky[i]) < 4), `the sky is ${sky}`);
+  const colours = new Set();
+  for (let i = 0; i < court.data.length; i += 4) colours.add((court.data[i] >> 3 << 10) | (court.data[i + 1] >> 3 << 5) | court.data[i + 2] >> 3);
+  need(colours.size > 60, `only ${colours.size} colours`);
+
+  // Sizes: exact pixels, a change, nothing at all, back again.
+  const box = (width, height) => Object.assign(canvas.style, { width: `${width}px`, height: `${height}px` });
+  const size = () => [...page.size()].map((side) => Math.round(side * 100) / 100);
+  const [width, height, ratio] = size();
+  need(devicePixelRatio === 1.5 && Math.abs(width - 601.5) < 1 && Math.abs(height - 400.5) < 1 && Math.abs(ratio - 1.5) < 0.01, `the picture is ${size()}`);
+  box(200, 100);
+  await until('a smaller picture', () => size()[0] === 300);
+  same(size(), [300, 150, 1.5], 'size');
+  canvas.style.display = 'none';
+  await wait(150);
+  const hidden = page.stats()[4];
+  await wait(150);
+  same(page.stats()[4], hidden, 'frames of a hidden canvas');
+  canvas.style.display = 'block';
+  box(401, 267);
+  await until('frames again', () => page.stats()[4] > hidden);
+
+  // Failures on the way reach the page, and the picture goes on.
+  const errors = {};
+  for (const where of ['nothing', 'cut/statue', 'garbage/statue']) {
+    const before = page.stats()[4];
+    errors[where] = await fails(() => fetched(page, where));
+    need(errors[where].url.includes(where) && errors[where].message.includes(where), `${errors[where]} names no file`);
+    await until('frames after an error', () => page.stats()[4] > before + 2);
+  }
+  same(Object.values(errors).map((error) => error.code), ['http', 'network', 'asset'], 'errors');
+
+  // A file on demand: nobody asked for it until now.
+  const requests = async () => (await (await fetch('/asked')).text()).split('\n');
+  need(!(await requests()).some((path) => /^\/statue/.test(path)), 'the statue was loaded too early');
+  const count = async () => (await page.tool('scene', '{}')).split('statue').length;
+  const slow = page.stats()[4];
+  same(await fetched(page, 'slow/statue'), 3, 'new objects');
+  need(page.stats()[4] > slow + 10, 'the picture stood still during the transfer');
+  const statue = await picture('statue');
+  let changed = 0;
+  for (let i = 0; i < court.data.length; i += 4) changed += [0, 1, 2].some((c) => Math.abs(court.data[i + c] - statue.data[i + c]) > 24);
+  need(changed > 200, `the statue changed ${changed} pixels`);
+
+  // DevTools holds the court, and lets it go one step at a time.
+  const moved = async () => {
+    const next = await picture();
+    const count = still.data.reduce((sum, value, i) => sum + (value !== next.data[i]), 0);
+    still = next;
+    return count;
+  };
+  let still = await picture();
+  same(await moved(), 0, 'values that changed during the pause');
+  await page.tool('control', '{"action":"step"}');
+  need(await moved() > 100, 'the step moved nothing');
+  same(await moved(), 0, 'values that changed after the step');
+  await page.tool('control', '{"action":"resume"}');
+  const panel = await until('numbers', () => document.body.innerText.match(/\d+ fps[^]*stalls \d+/)?.[0]);
+
+  // Closing frees the canvas for the next one, also in the middle of a transfer.
+  page.fetch('slow/statue');
+  await wait(100);
+  page.free();
+  need(!document.body.innerText.includes('fps'), 'the panel stayed');
+  refuse = 0;
+  page = await open(canvas, '/');
+  await until('frames of the second court', () => page.stats()[4] > 5);
+  page.free();
+
+  same(loud, [], 'errors in the console');
+  const software = (await gpu.requestAdapter()).info.isFallbackAdapter;
+  return `First frame after ${drawn.toFixed(0)} ms (device ${device.toFixed(0)}, files ${loaded.toFixed(0)}, `
+    + `pipelines ${compiled.toFixed(0)}), ${built.async} pipelines in all, none waited for, at ${panel.split('\n')[0]}`
+    + (software ? ', on software' : '');
+};
+checks().then((seen) => say(`ok: ${seen}`), (error) => say(`FAILED: ${error.stack ?? error}. Console: ${loud.join(' | ')}`));
+</script>

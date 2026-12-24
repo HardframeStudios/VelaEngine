@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vela in a browser</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #10151c; color: #dfe7f0; font: 15px/1.5 system-ui, sans-serif; }
+  /* The host draws at the size CSS gives the canvas. */
+  #view { display: block; width: 100%; height: 100%; }
+  #cover { position: fixed; inset: 0; display: grid; place-items: center; text-align: center; background: #10151c; }
+  #cover[hidden] { display: none; }
+  #bar { position: fixed; right: 12px; bottom: 12px; display: flex; gap: 8px; align-items: center; }
+  button { font: inherit; padding: 6px 12px; }
+</style>
+<canvas id="view"></canvas>
+<div id="cover">Loading the court…</div>
+<div id="bar">
+  <output id="said"></output>
+  <button id="statue">Bring the statue</button>
+  <button id="missing">Ask for a missing file</button>
+</div>
+<script type="module">
+import start, { open } from './page.js';
+const at = (id) => document.getElementById(id);
+const words = {
+  'no-webgpu': 'This browser cannot show the court: it has no WebGPU. Try a current Chrome, Edge or Safari.',
+  'no-adapter': 'The browser found no graphics card it can use.',
+};
+let page;
+const load = async (name) => {
+  page.fetch(name);
+  at('said').textContent = 'Loading…';
+  for (;;) {
+    try {
+      const added = page.fetched();
+      if (added !== undefined) return void (at('said').textContent = `${added} new objects`);
+    } catch (error) {
+      return void (at('said').textContent = error.message);
+    }
+    await new Promise(requestAnimationFrame);
+  }
+};
+at('statue').onclick = () => load('statue');
+at('missing').onclick = () => load('nothing');
+try {
+  await start();
+  page = await open(at('view'), './');
+  // For the console: `await court.tool('scene', '{}')`.
+  globalThis.court = page;
+  at('cover').hidden = true;
+} catch (error) {
+  at('cover').textContent = words[error.code] ?? error.message;
+}
+</script>

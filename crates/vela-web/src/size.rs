@@ -1,0 +1,132 @@
+//! How many pixels a canvas really covers.
+use crate::{Result, WebError, dom};
+use js_sys::{Array, Function, Reflect};
+use std::{cell::Cell, rc::Rc};
+use wasm_bindgen::{JsCast, JsValue, closure::Closure};
+use web_sys::{
+    HtmlCanvasElement, ResizeObserver, ResizeObserverBoxOptions, ResizeObserverEntry,
+    ResizeObserverOptions, ResizeObserverSize,
+};
+
+/// The size the page gives the canvas.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Layout {
+    /// In CSS pixels.
+    pub css: [f64; 2],
+    /// In pixels of the screen, exactly, where the browser tells (Safari does not).
+    pub device: Option<[f64; 2]>,
+}
+
+impl Layout {
+    /// The size to draw at, and the pixels drawn per CSS pixel. At most `max_ratio` of
+    /// them, and no side above `max_side`. A hidden or collapsed canvas has size zero.
+    pub fn pixels(self, device_ratio: f64, max_ratio: f32, max_side: u32) -> ([u32; 2], f32) {
+        let [width, height] = self.css;
+        // `!(a > 0)` also catches what is not a number.
+        if !(width > 0. && height > 0.) {
+            return ([0; 2], 0.);
+        }
+        let full = self
+            .device
+            .unwrap_or(self.css.map(|side| side * device_ratio));
+        let ratio = full[0] / width;
+        let largest = full[0].max(full[1]);
+        let scale = (f64::from(max_ratio) / ratio)
+            .min(f64::from(max_side) / largest)
+            .min(1.);
+        let size = full.map(|side| ((side * scale).round() as u32).clamp(1, max_side));
+        (size, (ratio * scale) as f32)
+    }
+}
+
+/// Follows the size of a canvas without asking the page for its layout every frame.
+pub struct CanvasSize {
+    pub canvas: HtmlCanvasElement,
+    pub layout: Rc<Cell<Layout>>,
+    pub observer: ResizeObserver,
+    pub changed: Closure<dyn FnMut(Array)>,
+}
+
+impl CanvasSize {
+    pub fn observe(canvas: &HtmlCanvasElement) -> Result<Self> {
+        pin_size(canvas)?;
+        let layout = Rc::new(Cell::new(Layout {
+            css: [canvas.client_width(), canvas.client_height()].map(f64::from),
+            device: None,
+        }));
+        let seen = Rc::clone(&layout);
+        let changed = Closure::<dyn FnMut(Array)>::new(move |entries: Array| {
+            // Only the last entry still holds.
+            let entry: ResizeObserverEntry = entries.get(entries.length() - 1).unchecked_into();
+            seen.set(measure(&entry));
+        });
+        let observer =
+            ResizeObserver::new(changed.as_ref().unchecked_ref()).map_err(WebError::js)?;
+        let options = ResizeObserverOptions::new();
+        options.set_box(ResizeObserverBoxOptions::DevicePixelContentBox);
+        // A browser throws on a box it does not know. The bindings do not catch that, a
+        // plain call does.
+        let exact = Reflect::get(&observer, &"observe".into())
+            .and_then(|observe| observe.dyn_into::<Function>())
+            .and_then(|observe| observe.call2(&observer, canvas, &options));
+        if exact.is_err() {
+            observer.observe(canvas);
+        }
+        Ok(Self {
+            canvas: canvas.clone(),
+            layout,
+            observer,
+            changed,
+        })
+    }
+
+    /// See [`Layout::pixels`].
+    pub fn pixels(&self, max_ratio: f32, max_side: u32) -> Result<([u32; 2], f32)> {
+        let ratio = dom::window()?.device_pixel_ratio();
+        Ok(self.layout.get().pixels(ratio, max_ratio, max_side))
+    }
+}
+
+impl Drop for CanvasSize {
+    fn drop(&mut self) {
+        self.observer.disconnect();
+    }
+}
+
+pub fn measure(entry: &ResizeObserverEntry) -> Layout {
+    let rect = entry.content_rect();
+    let device = Reflect::get(entry, &"devicePixelContentBoxSize".into())
+        .ok()
+        .and_then(|sizes| sizes.dyn_into::<Array>().ok())
+        .map(|sizes| sizes.get(0))
+        .filter(JsValue::is_object)
+        .map(|size| {
+            let size: ResizeObserverSize = size.unchecked_into();
+            [size.inline_size(), size.block_size()]
+        });
+    Layout {
+        css: [rect.width(), rect.height()],
+        device,
+    }
+}
+
+/// Without a size from CSS a canvas is as large as the picture in it: it would grow by the
+/// pixel ratio with every resize, for ever. Give such a side the size it has now.
+pub fn pin_size(canvas: &HtmlCanvasElement) -> Result<()> {
+    let (width, height) = (canvas.width(), canvas.height());
+    let before = [canvas.client_width(), canvas.client_height()];
+    canvas.set_width(width + 1);
+    canvas.set_height(height + 1);
+    let after = [canvas.client_width(), canvas.client_height()];
+    canvas.set_width(width);
+    canvas.set_height(height);
+    for ((name, before), after) in ["width", "height"].into_iter().zip(before).zip(after) {
+        if before != after {
+            canvas
+                .style()
+                .set_property(name, &format!("{before}px"))
+                .map_err(WebError::js)?;
+        }
+    }
+    Ok(())
+}

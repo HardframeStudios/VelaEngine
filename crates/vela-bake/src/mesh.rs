@@ -3,7 +3,8 @@ use bytemuck::Pod;
 use vela::{
     asset::{COLOR, DAG, DagClusterRecord, DagGroupRecord, DagHeader, MeshHeader, TANGENT, UV},
     dag::{ClusterDag, DagBuildConfig, build_lod0_meshlets},
-    geometry::Geometry,
+    geometry::{Bounds, Geometry},
+    glam::Vec3,
 };
 
 /// Keep all vertex streams in the same first-use order. Unreferenced vertices
@@ -53,14 +54,15 @@ pub fn write_with_dag(
         | (u32::from(g.colors().is_some()) * COLOR)
         | (u32::from(g.tangents().is_some()) * TANGENT)
         | (u32::from(dag.is_some()) * DAG);
+    let bounds = written_bounds(g, &order);
     let h = MeshHeader {
         vertices: order.len().try_into()?,
         attributes: attrs,
         clusters: clusters.len().try_into()?,
         local_vertices: clusters.local_verts.len().try_into()?,
         triangles: clusters.local_tris.len().try_into()?,
-        center: g.bounds().center.to_array(),
-        half: g.bounds().half_size.to_array(),
+        center: bounds.center.to_array(),
+        half: bounds.half_size.to_array(),
     };
     out.extend_from_slice(bytemuck::bytes_of(&h));
     reordered(out, g.vertices(), &order);
@@ -91,6 +93,26 @@ pub fn write_with_dag(
         write_dag(out, dag)?;
     }
     Ok(())
+}
+
+/// Box of the vertices that reach the file. A geometry may hold vertices no
+/// triangle uses; its own box covers them, and culling by that box draws a mesh
+/// that is out of view. A box that was widened on purpose stays as it is.
+pub fn written_bounds(g: &Geometry, order: &[usize]) -> Bounds {
+    let (vertices, whole) = (g.vertices(), g.bounds());
+    if order.len() == vertices.len() {
+        return whole;
+    }
+    let grow = |(lo, hi): (Vec3, Vec3), p: [f32; 3]| (lo.min(p.into()), hi.max(p.into()));
+    let empty = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+    let (lo, hi) = vertices.iter().map(|v| v.position).fold(empty, grow);
+    let all = Bounds::from_min_max(lo, hi);
+    if (all.center, all.half_size) != (whole.center, whole.half_size) {
+        return whole;
+    }
+    let used = order.iter().map(|&i| vertices[i].position);
+    let (lo, hi) = used.fold(empty, grow);
+    Bounds::from_min_max(lo, hi)
 }
 
 fn write_dag(out: &mut Vec<u8>, dag: &ClusterDag) -> Result<()> {

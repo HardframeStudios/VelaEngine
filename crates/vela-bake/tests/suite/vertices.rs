@@ -1,7 +1,11 @@
 //! A glTF primitive keeps the vertices it draws, each once, and nothing else changes.
 use anyhow::{Context, Result, ensure};
 use std::collections::HashSet;
-use vela::{asset::Asset, geometry::Geometry, glam::Vec3};
+use vela::{
+    asset::Asset,
+    geometry::{Bounds, Geometry, Vertex},
+    glam::Vec3,
+};
 use vela_bake::{Bake, BakeOptions, gltf::import, gltf::import_with_options};
 
 /// Collects accessors over one GLB binary chunk.
@@ -514,6 +518,37 @@ fn one_geometry_serves_all_materials_that_decode_it_alike() -> Result<()> {
             .len(),
         7
     );
+    Ok(())
+}
+
+/// The file drops vertices no triangle uses, so its box must not cover them.
+#[test]
+fn a_written_box_covers_the_written_vertices() -> Result<()> {
+    let (p, n, indices) = tile(3.3);
+    let mut vertices: Vec<_> = p
+        .iter()
+        .zip(&n)
+        .map(|(&position, &normal)| Vertex { position, normal })
+        .collect();
+    let written = |g: &Geometry| -> Result<Bounds> {
+        let bake = Bake {
+            geometries: vec![g.clone()],
+            ..Bake::default()
+        };
+        Ok(Asset::read(&bake.encode()?)?.geometries[0].bounds())
+    };
+    let same = |a: Bounds, b: Bounds| (a.center, a.half_size) == (b.center, b.half_size);
+    let tight = Geometry::new(vertices.clone(), indices.clone())?;
+    vertices.push(Vertex::new(Vec3::splat(77.7), Vec3::X));
+    let mut loose = Geometry::new(vertices, indices)?;
+    ensure!(same(written(&tight)?, tight.bounds()), "all vertices used");
+    ensure!(same(written(&loose)?, tight.bounds()), "spare vertex");
+    // A box the caller widened, for example to an animation envelope, stays.
+    let wide = Bounds::from_min_max(Vec3::splat(-90.), Vec3::splat(91.));
+    std::sync::Arc::get_mut(&mut loose.0)
+        .context("shared geometry")?
+        .bounds = wide;
+    ensure!(same(written(&loose)?, wide), "widened box");
     Ok(())
 }
 

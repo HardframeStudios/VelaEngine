@@ -8,7 +8,7 @@ use std::{
 use vela::{
     devtools::Inspector,
     gpu::{self, wgpu as w},
-    lighting::LightingPipeline,
+    lighting::{LightingPipeline, STAGE_HDR},
     prelude::*,
 };
 use wasm_bindgen::prelude::*;
@@ -185,6 +185,13 @@ pub async fn draw() -> Checked<String> {
         .with(DirectionalLight::new(Vec3::ONE, 6.));
     app.add_system(Stage::Update, |_| {});
 
+    // Only what the frame needs is compiled, and the frames compile nothing themselves.
+    pipe.frame_pipelines(&app.world.scene).compile().await;
+    let later = pipe.pipelines().pending();
+    if later == 0 {
+        return Err("the first frame waited for every pipeline".into());
+    }
+
     let mut inspector = Inspector::new(FRAMES as usize);
     let mut clock = vela_time::Clock::new();
     clock.start();
@@ -206,10 +213,38 @@ pub async fn draw() -> Checked<String> {
     }
 
     let pixels = read_back(&device, &queue, &target).await?;
+    let drawn = judge(&pixels)?;
+
+    // The rest compiles behind the frames. Then another path needs no build either.
+    if pipe.pipelines().pending() != later {
+        return Err("a frame stopped to build a pipeline".into());
+    }
+    pipe.pipelines().compile_each().await;
+    if pipe.pipelines().pending() != 0 {
+        return Err("a pipeline is still missing".into());
+    }
+    let raw: &JsValue = device.as_webgpu().ok_or("not WebGPU")?.as_ref();
+    let own = js_sys::Object::keys(raw.unchecked_ref::<js_sys::Object>());
+    if own.length() != 0 {
+        return Err(format!("the device object keeps {own:?}"));
+    }
+    pipe.settings.set_stage(STAGE_HDR, false);
+    pipe.render(&queue, &mut app.world.scene, camera, &view)
+        .map_err(text)?;
+    judge(&read_back(&device, &queue, &target).await?)
+        .map_err(|error| format!("without HDR: {error}"))?;
+
     let errors = errors.lock().unwrap_or_else(PoisonError::into_inner);
     if !errors.is_empty() {
         return Err(format!("WebGPU errors: {}", errors.join("; ")));
     }
+    let software = adapter.get_info().device_type == w::DeviceType::Cpu;
+    let renderer = if software { "software" } else { "GPU" };
+    Ok(format!("{drawn} on {renderer}"))
+}
+
+/// Says what is in the picture, or that it is not the scene.
+pub fn judge(pixels: &[u8]) -> Checked<String> {
     let pixel = |x: u32, y: u32| {
         let at = (y * SIZE + x) as usize * 4;
         [pixels[at], pixels[at + 1], pixels[at + 2]]
@@ -223,7 +258,5 @@ pub async fn draw() -> Checked<String> {
     if !right {
         return Err(format!("wrong pixels: {drawn}"));
     }
-    let software = adapter.get_info().device_type == w::DeviceType::Cpu;
-    let renderer = if software { "software" } else { "GPU" };
-    Ok(format!("{drawn} on {renderer}"))
+    Ok(drawn)
 }

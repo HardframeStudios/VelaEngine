@@ -19,7 +19,7 @@ test = false
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
-vela = { package = "vela-engine", path = "../..", default-features = false, features = ["advanced-lighting", "crawlers", "csm", "devtools-capture", "shadow-cache", "texture-rgba8", "time"] }
+vela = { package = "vela-engine", path = "../..", default-features = false, features = ["advanced-lighting", "crawlers", "csm", "devtools-capture", "hdr", "shadow-cache", "texture-rgba8", "time"] }
 vela-time = { path = "../../crates/vela-time" }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

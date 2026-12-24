@@ -608,6 +608,8 @@ fn main() -> Result<()> {
             sensor.update(black_box(&scene), false, &mut events);
             black_box(sensor.focus);
         });
+        let spawn_objects = 100_000;
+        let [camera_us, pair_us] = measure_spawn(spawn_objects, 120)?;
         let payload = json!({
             "offset_cell_ns": offset_cell_ns, "offset_scalar_ns": offset_scalar_ns,
             "direction_ns": direction_ns, "sensor_ns": sensor_ns,
@@ -617,6 +619,7 @@ fn main() -> Result<()> {
             "steer_ns": steer_ns, "moving_ns": moving_ns,
             "tap_ns_small": tap_ns_small, "tap_ns_large": tap_ns_large,
             "label_ns": [short_ns, long_ns, multiline_ns],
+            "spawn": {"objects": spawn_objects, "camera_us": camera_us, "pair_us": pair_us},
         });
         println!("{payload}");
         if demo.opts.save {
@@ -631,4 +634,45 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Median extraction time of a frame that only turns the camera, and of one in which an
+/// object also dies and another is born. The two kinds of frame alternate.
+fn measure_spawn(objects: usize, frames: usize) -> Result<[f64; 2]> {
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
+    let mut scene = Scene::new();
+    scene.reserve(objects + 1);
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(60., 0.1, 500.))
+        .id();
+    let side = (objects as f32).cbrt().ceil() as usize;
+    let spawn = |scene: &mut Scene, i: usize| {
+        let [x, y, z] = [i % side, i / side % side, i / side / side]
+            .map(|cell| 3. * (cell as f32 - 0.5 * side as f32));
+        scene
+            .add("object")
+            .at(x, y, z)
+            .with(Mesh::new(cube.clone(), Vec3::ONE))
+            .id()
+    };
+    let mut ids: Vec<_> = (0..objects).map(|i| spawn(&mut scene, i)).collect();
+    let mut list = RenderList::new();
+    list.capture(&mut scene, camera, 1920, 1080)?;
+    let mut samples = [Vec::with_capacity(frames), Vec::with_capacity(frames)];
+    for frame in 0..2 * frames {
+        scene.transform_mut(camera)?.rotation = Quat::from_rotation_y(frame as f32 * 0.01);
+        if frame % 2 == 1 {
+            let at = frame * 7919 % objects;
+            scene.remove(ids[at])?;
+            ids[at] = spawn(&mut scene, at);
+        }
+        let start = Instant::now();
+        list.capture(&mut scene, camera, 1920, 1080)?;
+        samples[frame % 2].push(start.elapsed().as_secs_f64() * 1e6);
+    }
+    Ok(samples.map(|mut samples| {
+        samples.sort_by(f64::total_cmp);
+        samples[frames / 2]
+    }))
 }

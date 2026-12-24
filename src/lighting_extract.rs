@@ -398,11 +398,8 @@ impl SceneLightingExtractor {
         // Digest all static casters so multi-camera `update_world()` calls or material edits
         // never spuriously invalidate cached static CSM/local shadows.
         let mut static_count = 0usize;
-        let mut static_digest = 0xCBF2_9CE4_8422_2325u64;
-        let mut mix = |v: u64| {
-            static_digest ^= v;
-            static_digest = static_digest.wrapping_mul(0x0000_0100_0000_01B3);
-        };
+        // A sum of one hash per caster: rows may trade places when something else despawns.
+        let mut static_digest = 0u64;
         self.movable_rows.clear();
         self.row_caster_meta.clear();
         if let Some(meshes) = meshes {
@@ -412,6 +409,10 @@ impl SceneLightingExtractor {
                 self.row_caster_meta.push(meta);
                 if meta.static_caster {
                     static_count += 1;
+                    let mut caster = 0xCBF2_9CE4_8422_2325u64;
+                    let mut mix = |v: u64| {
+                        caster = (caster ^ v).wrapping_mul(0x0000_0100_0000_01B3);
+                    };
                     mix((u64::from(id.generation) << 32) | u64::from(id.slot));
                     mix(meta.geometry_key as u64);
                     #[cfg(feature = "advanced-lighting")]
@@ -431,6 +432,9 @@ impl SceneLightingExtractor {
                             }
                         }
                     }
+                    // FNV leaves the high input bits weak: finish before adding.
+                    caster = (caster ^ caster >> 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                    static_digest = static_digest.wrapping_add(caster ^ caster >> 29);
                 } else if meta.cast_shadows {
                     self.movable_rows.push(row as u32);
                 }

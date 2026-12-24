@@ -20,6 +20,7 @@ pub mod loader_mips;
 #[cfg(feature = "packed-vertices")]
 pub mod packed_vertices;
 pub mod regressions;
+pub mod rows;
 #[path = "../shared/scene.rs"]
 pub mod scene;
 pub mod shadow_settle;

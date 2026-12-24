@@ -791,6 +791,15 @@ pub fn render_markdown(root: &Value) -> String {
             );
         }
     }
+    if let Some(r) = root.pointer("/gameplay/spawn") {
+        let _ = writeln!(
+            out,
+            "\nExtraction of {} objects (median): {} us turning the camera, {} us when one also dies and one is born.",
+            r["objects"],
+            opt_f(r.get("camera_us"), 1),
+            opt_f(r.get("pair_us"), 1)
+        );
+    }
     if let Some(ns) = root.pointer("/gameplay/label_ns") {
         let _ = writeln!(
             out,

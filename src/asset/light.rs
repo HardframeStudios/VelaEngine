@@ -3,7 +3,9 @@
 //! A layer holds the light a white matte surface sends out, in linear RGB, never negative.
 //! Light by vertex is kept beside the geometry: nodes that differ only in light share one mesh.
 //! References are one-based as everywhere in the asset, zero means absent.
-use super::AssetError;
+use super::{AssetError, read::Reader};
+use crate::geometry::Geometry;
+use bytemuck::{Pod, Zeroable};
 use std::sync::Arc;
 
 /// Most layers of an asset: the texture array layers every WebGPU device has.
@@ -170,6 +172,56 @@ pub struct LitGeometry {
     pub vertices: u32,
     pub light_uvs: bool,
 }
+impl From<&Geometry> for LitGeometry {
+    fn from(g: &Geometry) -> Self {
+        Self {
+            vertices: g.vertices().len() as u32,
+            light_uvs: g.light_uvs().is_some(),
+        }
+    }
+}
+
+/// Start of the light section. Then come the layers, each with its name and the name of its
+/// map, the groups, the surfaces, the streams and the planes, layer by layer.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct LightHeader {
+    pub layers: u32,
+    pub groups: u32,
+    pub surfaces: u32,
+    pub streams: u32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct LayerRecord {
+    pub contains: u32,
+    pub name_len: u32,
+    /// Zero without a map. Then the other fields are zero too.
+    pub file_len: u32,
+    pub size: u32,
+    /// Zero for a linear map, else the range of a square-root one.
+    pub range: f32,
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct GroupRecord {
+    pub layers: [u32; MAX_ACTIVE_LAYERS],
+    pub weights: [f32; MAX_ACTIVE_LAYERS],
+}
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
+pub struct SurfaceRecord {
+    pub node: u32,
+    pub group: u32,
+    /// Zero when lit by map. The fields below belong to the map.
+    pub stream: u32,
+    pub texels_per_metre: f32,
+    pub rect: [f32; 4],
+}
+/// Words of a stream record: its geometry, then a bit for each layer whose plane is stored.
+pub const fn stream_words(layers: usize) -> usize {
+    1 + layers.div_ceil(32)
+}
 
 impl AssetLight {
     pub fn is_empty(&self) -> bool {
@@ -234,6 +286,176 @@ impl AssetLight {
             }
         }
         Ok(())
+    }
+}
+
+impl AssetLight {
+    /// Append the light section, once [`Self::check`] has passed.
+    pub fn write(
+        &self,
+        out: &mut Vec<u8>,
+        nodes: &[u32],
+        geometries: &[LitGeometry],
+    ) -> Result<(), AssetError> {
+        self.check(nodes, geometries)?;
+        let words = stream_words(self.layers.len());
+        let planes = self.streams.iter().flat_map(|s| s.planes.iter().flatten());
+        out.reserve(
+            size_of::<LightHeader>()
+                + self.layers.len() * size_of::<LayerRecord>()
+                + self.groups.len() * size_of::<GroupRecord>()
+                + self.surfaces.len() * size_of::<SurfaceRecord>()
+                + self.streams.len() * words * 4
+                + planes.map(|p| size_of_val(&**p)).sum::<usize>(),
+        );
+        out.extend_from_slice(bytemuck::bytes_of(&LightHeader {
+            layers: self.layers.len() as u32,
+            groups: self.groups.len() as u32,
+            surfaces: self.surfaces.len() as u32,
+            streams: self.streams.len() as u32,
+        }));
+        for layer in &self.layers {
+            let map = layer.map.as_ref();
+            let file = map.map_or("", |m| &m.file);
+            out.extend_from_slice(bytemuck::bytes_of(&LayerRecord {
+                contains: layer.contains.0,
+                name_len: layer.name.len() as u32,
+                file_len: file.len() as u32,
+                size: map.map_or(0, |m| m.size),
+                range: match map.map(|m| m.encoding) {
+                    Some(LightEncoding::SquareRoot { range }) => range,
+                    _ => 0.,
+                },
+            }));
+            out.extend_from_slice(layer.name.as_bytes());
+            out.extend_from_slice(file.as_bytes());
+        }
+        for group in &self.groups {
+            out.extend_from_slice(bytemuck::bytes_of(&GroupRecord {
+                layers: group.active.map(|(layer, _)| layer),
+                weights: group.active.map(|(_, weight)| weight),
+            }));
+        }
+        for &LightSurface { node, group, light } in &self.surfaces {
+            let record = match light {
+                BakedSurface::Vertices { stream } => SurfaceRecord {
+                    stream,
+                    ..SurfaceRecord::default()
+                },
+                BakedSurface::Maps {
+                    rect,
+                    texels_per_metre,
+                } => SurfaceRecord {
+                    rect,
+                    texels_per_metre,
+                    ..SurfaceRecord::default()
+                },
+            };
+            out.extend_from_slice(bytemuck::bytes_of(&SurfaceRecord {
+                node,
+                group,
+                ..record
+            }));
+        }
+        let mut record = vec![0u32; words];
+        for stream in &self.streams {
+            record.fill(0);
+            record[0] = stream.geometry;
+            for (layer, _) in (stream.planes.iter().enumerate()).filter(|(_, p)| p.is_some()) {
+                record[1 + layer / 32] |= 1 << (layer % 32);
+            }
+            out.extend_from_slice(bytemuck::cast_slice(&record));
+        }
+        // One layer of the whole asset is one range of the file.
+        for layer in 0..self.layers.len() {
+            for plane in (self.streams.iter()).filter_map(|s| s.planes[layer].as_ref()) {
+                out.extend_from_slice(bytemuck::cast_slice(plane));
+            }
+        }
+        Ok(())
+    }
+
+    /// Read what [`Self::write`] wrote. [`Self::check`] is up to the caller.
+    pub fn read(r: &mut Reader<'_>, geometries: &[LitGeometry]) -> Result<Self, AssetError> {
+        let h: LightHeader = r.pod()?;
+        let count = h.layers as usize;
+        if count > MAX_LAYERS {
+            return Err(AssetError::Light);
+        }
+        let text = |bytes| std::str::from_utf8(bytes).map_err(|_| AssetError::Light);
+        let mut layers = Vec::with_capacity(count);
+        for _ in 0..count {
+            let l: LayerRecord = r.pod()?;
+            let name = text(r.take(l.name_len as usize)?)?.into();
+            let file: String = text(r.take(l.file_len as usize)?)?.into();
+            if file.is_empty() && (l.size != 0 || l.range != 0.) {
+                return Err(AssetError::Light);
+            }
+            layers.push(LightLayer {
+                name,
+                contains: LightContent(l.contains),
+                map: (!file.is_empty()).then_some(LightMap {
+                    file,
+                    size: l.size,
+                    encoding: if l.range == 0. {
+                        LightEncoding::Linear
+                    } else {
+                        LightEncoding::SquareRoot { range: l.range }
+                    },
+                }),
+            });
+        }
+        let groups = r.array::<GroupRecord>(h.groups)?;
+        let surfaces = r.array::<SurfaceRecord>(h.surfaces)?;
+        let words = stream_words(count);
+        let records = r.array::<u32>(
+            h.streams
+                .checked_mul(words as u32)
+                .ok_or(AssetError::Size)?,
+        )?;
+        let mut streams = Vec::with_capacity(h.streams as usize);
+        for record in records.chunks_exact(words) {
+            // Bits past the last layer.
+            let unknown = !count.is_multiple_of(32) && record[words - 1] >> (count % 32) != 0;
+            if unknown {
+                return Err(AssetError::Light);
+            }
+            streams.push(LightStream {
+                geometry: record[0],
+                planes: vec![None; count],
+            });
+        }
+        for layer in 0..count {
+            for (stream, record) in streams.iter_mut().zip(records.chunks_exact(words)) {
+                if record[1 + layer / 32] >> (layer % 32) & 1 != 0 {
+                    let vertices = item(geometries, stream.geometry)?.vertices;
+                    stream.planes[layer] = Some(r.shared(vertices)?);
+                }
+            }
+        }
+        Ok(Self {
+            layers,
+            groups: (groups.into_iter())
+                .map(|g| LightGroup {
+                    active: std::array::from_fn(|i| (g.layers[i], g.weights[i])),
+                })
+                .collect(),
+            surfaces: (surfaces.into_iter())
+                .map(|s| LightSurface {
+                    node: s.node,
+                    group: s.group,
+                    light: if s.stream == 0 {
+                        BakedSurface::Maps {
+                            rect: s.rect,
+                            texels_per_metre: s.texels_per_metre,
+                        }
+                    } else {
+                        BakedSurface::Vertices { stream: s.stream }
+                    },
+                })
+                .collect(),
+            streams,
+        })
     }
 }
 

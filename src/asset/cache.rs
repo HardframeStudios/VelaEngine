@@ -183,6 +183,10 @@ impl ResourceCache {
                     .as_deref()
                     .map(bytemuck::cast_slice),
                 data.attributes.colors.as_deref().map(bytemuck::cast_slice),
+                #[cfg(feature = "asset-light")]
+                (data.attributes.light_uvs)
+                    .as_deref()
+                    .map(bytemuck::cast_slice),
             ] {
                 key = key.rotate_left(13) ^ stream.map_or(0, fingerprint);
             }
@@ -237,6 +241,14 @@ impl ResourceCache {
     }
 }
 
+/// Whether the second UV sets are equal, always so in a build without them.
+pub fn same_light_uvs(_a: &Data, _b: &Data) -> bool {
+    #[cfg(feature = "asset-light")]
+    return _a.attributes.light_uvs == _b.attributes.light_uvs;
+    #[cfg(not(feature = "asset-light"))]
+    true
+}
+
 /// Native assets reconstruct the remaining cluster fields from these streams.
 pub fn same_mesh(a: &Data, b: &Data) -> bool {
     let (Some(c), Some(d)) = (&a.clusters, &b.clusters) else {
@@ -249,6 +261,7 @@ pub fn same_mesh(a: &Data, b: &Data) -> bool {
         && a.attributes.uvs == b.attributes.uvs
         && a.attributes.colors == b.attributes.colors
         && a.attributes.tangents == b.attributes.tangents
+        && same_light_uvs(a, b)
         && c.dag == d.dag
         && c.local_verts == d.local_verts
         && c.local_tris == d.local_tris

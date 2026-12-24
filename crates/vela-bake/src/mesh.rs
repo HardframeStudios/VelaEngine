@@ -10,17 +10,18 @@ use vela::{
 /// Keep all vertex streams in the same first-use order. Unreferenced vertices
 /// disappear, but seams remain distinct and picking retains original face IDs.
 pub fn write(out: &mut Vec<u8>, g: &Geometry) -> Result<()> {
-    write_with_dag(out, g, false, false)
+    write_with_dag(out, g, false, false)?;
+    Ok(())
 }
 
 /// Write a meshlet-packed geometry, optionally embedding an offline-built
-/// Stage 3/4 [`ClusterDag`] (VELA V5).
+/// Stage 3/4 [`ClusterDag`] (VELA V5). Returns the source of every stored vertex.
 pub fn write_with_dag(
     out: &mut Vec<u8>,
     g: &Geometry,
     build_dag: bool,
     dag_quality: bool,
-) -> Result<()> {
+) -> Result<Vec<usize>> {
     let (_, _, mut clusters) = build_lod0_meshlets(
         g.vertices(),
         g.indices(),
@@ -54,6 +55,8 @@ pub fn write_with_dag(
         | (u32::from(g.colors().is_some()) * COLOR)
         | (u32::from(g.tangents().is_some()) * TANGENT)
         | (u32::from(dag.is_some()) * DAG);
+    #[cfg(feature = "baked-light")]
+    let attrs = attrs | (u32::from(g.light_uvs().is_some()) * vela::asset::LIGHT_UV);
     let bounds = written_bounds(g, &order);
     let h = MeshHeader {
         vertices: order.len().try_into()?,
@@ -75,6 +78,10 @@ pub fn write_with_dag(
     if let Some(stream) = g.tangents() {
         reordered(out, stream, &order);
     }
+    #[cfg(feature = "baked-light")]
+    if let Some(stream) = g.light_uvs() {
+        reordered(out, stream, &order);
+    }
     let source = clusters
         .source_triangles
         .as_deref()
@@ -92,7 +99,7 @@ pub fn write_with_dag(
     if let Some(dag) = dag {
         write_dag(out, dag)?;
     }
-    Ok(())
+    Ok(order)
 }
 
 /// Box of the vertices that reach the file. A geometry may hold vertices no

@@ -1,0 +1,368 @@
+{
+ "asset": {
+  "version": "2.0"
+ },
+ "scene": 0,
+ "scenes": [
+  {
+   "nodes": [
+    0,
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    11,
+    12
+   ]
+  }
+ ],
+ "nodes": [
+  {
+   "name": "ground",
+   "mesh": 0,
+   "translation": [
+    0,
+    -0.25,
+    0
+   ],
+   "scale": [
+    16,
+    0.5,
+    16
+   ]
+  },
+  {
+   "name": "wall north",
+   "mesh": 1,
+   "translation": [
+    0,
+    1.5,
+    -8
+   ],
+   "scale": [
+    16,
+    3,
+    0.4
+   ]
+  },
+  {
+   "name": "wall south",
+   "mesh": 1,
+   "translation": [
+    0,
+    1.5,
+    8
+   ],
+   "scale": [
+    16,
+    3,
+    0.4
+   ]
+  },
+  {
+   "name": "wall east",
+   "mesh": 1,
+   "translation": [
+    8,
+    1.5,
+    0
+   ],
+   "scale": [
+    0.4,
+    3,
+    16
+   ]
+  },
+  {
+   "name": "wall west",
+   "mesh": 1,
+   "translation": [
+    -8,
+    1.5,
+    0
+   ],
+   "scale": [
+    0.4,
+    3,
+    16
+   ]
+  },
+  {
+   "name": "divide left",
+   "mesh": 1,
+   "translation": [
+    -4.4,
+    1.5,
+    0
+   ],
+   "scale": [
+    7.2,
+    3,
+    0.4
+   ]
+  },
+  {
+   "name": "divide right",
+   "mesh": 1,
+   "translation": [
+    4.4,
+    1.5,
+    0
+   ],
+   "scale": [
+    7.2,
+    3,
+    0.4
+   ]
+  },
+  {
+   "name": "lintel",
+   "mesh": 1,
+   "translation": [
+    0,
+    2.7,
+    0
+   ],
+   "scale": [
+    1.6,
+    0.6,
+    0.4
+   ]
+  },
+  {
+   "name": "threshold",
+   "mesh": 2,
+   "translation": [
+    0,
+    0.04,
+    0
+   ],
+   "scale": [
+    1.6,
+    0.08,
+    0.4
+   ]
+  },
+  {
+   "name": "step",
+   "mesh": 2,
+   "translation": [
+    0,
+    0.1,
+    -5.6
+   ],
+   "scale": [
+    4,
+    0.2,
+    2.4
+   ]
+  },
+  {
+   "name": "plinth",
+   "mesh": 2,
+   "translation": [
+    0,
+    0.45,
+    -5.6
+   ],
+   "scale": [
+    1,
+    0.9,
+    1
+   ]
+  },
+  {
+   "name": "bench",
+   "mesh": 2,
+   "translation": [
+    -4.5,
+    0.25,
+    4
+   ],
+   "scale": [
+    2.4,
+    0.5,
+    0.7
+   ]
+  },
+  {
+   "name": "pillar",
+   "mesh": 1,
+   "translation": [
+    4,
+    1.5,
+    4
+   ],
+   "scale": [
+    0.7,
+    3,
+    0.7
+   ]
+  }
+ ],
+ "meshes": [
+  {
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0,
+      "NORMAL": 1,
+      "TEXCOORD_0": 2
+     },
+     "indices": 3,
+     "material": 0
+    }
+   ]
+  },
+  {
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0,
+      "NORMAL": 1,
+      "TEXCOORD_0": 2
+     },
+     "indices": 3,
+     "material": 1
+    }
+   ]
+  },
+  {
+   "primitives": [
+    {
+     "attributes": {
+      "POSITION": 0,
+      "NORMAL": 1,
+      "TEXCOORD_0": 2
+     },
+     "indices": 3,
+     "material": 2
+    }
+   ]
+  }
+ ],
+ "materials": [
+  {
+   "name": "tiles",
+   "pbrMetallicRoughness": {
+    "baseColorFactor": [
+     1,
+     1,
+     1,
+     1
+    ],
+    "metallicFactor": 0,
+    "roughnessFactor": 0.8,
+    "baseColorTexture": {
+     "index": 0
+    }
+   }
+  },
+  {
+   "name": "plaster",
+   "pbrMetallicRoughness": {
+    "baseColorFactor": [
+     0.78,
+     0.7,
+     0.6,
+     1
+    ],
+    "metallicFactor": 0,
+    "roughnessFactor": 0.8
+   }
+  },
+  {
+   "name": "stone",
+   "pbrMetallicRoughness": {
+    "baseColorFactor": [
+     0.34,
+     0.42,
+     0.48,
+     1
+    ],
+    "metallicFactor": 0,
+    "roughnessFactor": 0.8
+   }
+  }
+ ],
+ "buffers": [
+  {
+   "byteLength": 840,
+   "uri": "data:application/octet-stream;base64,AAAAPwAAAL8AAAA/AAAAPwAAAL8AAAC/AAAAPwAAAD8AAAC/AAAAPwAAAD8AAAA/AAAAvwAAAL8AAAC/AAAAvwAAAL8AAAA/AAAAvwAAAD8AAAA/AAAAvwAAAD8AAAC/AAAAvwAAAD8AAAA/AAAAPwAAAD8AAAA/AAAAPwAAAD8AAAC/AAAAvwAAAD8AAAC/AAAAvwAAAL8AAAC/AAAAPwAAAL8AAAC/AAAAPwAAAL8AAAA/AAAAvwAAAL8AAAA/AAAAvwAAAL8AAAA/AAAAPwAAAL8AAAA/AAAAPwAAAD8AAAA/AAAAvwAAAD8AAAA/AAAAPwAAAL8AAAC/AAAAvwAAAL8AAAC/AAAAvwAAAD8AAAC/AAAAPwAAAD8AAAC/AACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAPwAAAAAAAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAACAvwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAgL8AAAAAAAAAAAAAgL8AAAAAAAAAAAAAgL8AAAAAAAAAAAAAgL8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIA/AAAAAAAAAAAAAIC/AAAAAAAAAAAAAIC/AAAAAAAAAAAAAIC/AAAAAAAAAAAAAIC/AAAAAAAAgD8AAIA/AACAPwAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAgD8AAIA/AACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AACAPwAAgD8AAIA/AAAAAAAAAAAAAAAAAAAAAAAAgD8AAIA/AACAPwAAgD8AAAAAAAAAAAAAAAAAAAAAAACAPwAAgD8AAIA/AACAPwAAAAAAAAAAAAAAAAAAAAAAAIA/AACAPwAAgD8AAIA/AAAAAAAAAAAAAAAAAAABAAIAAAACAAMABAAFAAYABAAGAAcACAAJAAoACAAKAAsADAANAA4ADAAOAA8AEAARABIAEAASABMAFAAVABYAFAAWABcA"
+  }
+ ],
+ "bufferViews": [
+  {
+   "buffer": 0,
+   "byteOffset": 0,
+   "byteLength": 288
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 288,
+   "byteLength": 288
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 576,
+   "byteLength": 192
+  },
+  {
+   "buffer": 0,
+   "byteOffset": 768,
+   "byteLength": 72
+  }
+ ],
+ "accessors": [
+  {
+   "bufferView": 0,
+   "componentType": 5126,
+   "count": 24,
+   "type": "VEC3",
+   "min": [
+    -0.5,
+    -0.5,
+    -0.5
+   ],
+   "max": [
+    0.5,
+    0.5,
+    0.5
+   ]
+  },
+  {
+   "bufferView": 1,
+   "componentType": 5126,
+   "count": 24,
+   "type": "VEC3"
+  },
+  {
+   "bufferView": 2,
+   "componentType": 5126,
+   "count": 24,
+   "type": "VEC2"
+  },
+  {
+   "bufferView": 3,
+   "componentType": 5123,
+   "count": 36,
+   "type": "SCALAR"
+  }
+ ],
+ "images": [
+  {
+   "uri": "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEAAAABACAIAAAAlC+aJAAAAbElEQVR42u3XoQ0AIAxFQUZnADSjMQCKMVigqBoIlyArOPXyS281fGuO8N12XwAAAAAAUoBXPnq6BwAAAADIAZQYAAAAwB5QYgAAAAB7QIkBAAAA7AElBgAAALAHlBgAAADAHlBiAAAAgG8AG5l9Ef913zsEAAAAAElFTkSuQmCC"
+  }
+ ],
+ "textures": [
+  {
+   "source": 0
+  }
+ ]
+}

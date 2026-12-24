@@ -78,11 +78,17 @@ same bytes as before.
 - `vela-bake` reads glTF files with `EXT_meshopt_compression` (new feature `meshopt`, on
   by default, no dependency) and `KHR_mesh_quantization`, also when the buffer for other
   loaders is a placeholder. `BakeOptions::max_decompressed_size` limits the decoded size.
+- Crate `vela-web`: runs an application on a canvas with WebGPU. It opens the device,
+  compiles what the first frame needs without blocking the page, follows the size of the
+  canvas, loads files by URL and hands every failure to the application.
+  `examples/web` uses it, `cargo run -p vela-web-tests -- serve` shows it.
+- `CachedAsset::{upload_materials, upload_environment}` and `SharedImage::image`: an asset
+  that owns its bytes uploads its textures at once, like a borrowed `Asset`.
 - `vela_time::Instant` (`vela::time::Instant`): `std::time::Instant`, or
   `Performance.now()` in a browser.
 - `vela_devtools::Hub::submit` queues a command without waiting for its reply.
-- `cargo run -p vela-web-tests` checks a browser build: a lint, tests in Node and one
-  frame in headless Chrome.
+- `cargo run -p vela-web-tests` checks a browser build: a lint, tests in Node, one
+  frame and the web host in headless Chrome.
 - `Bake::warnings` lists what an import left out. `vela-bake` prints it,
   `--report` stores it under `warnings`, and `--strict` turns it into an error.
 - `OwnedExtraLayer::from_rgba8_with_alpha` for blended and cut-out layers.

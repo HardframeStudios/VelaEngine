@@ -2,6 +2,10 @@
 //! outside a skin, and map palette entries independently of traversal order.
 //! The animation stream stores positions, normals, optional UVs and optional V4
 //! primitive materials (`PrimitiveMaterial`), but omits tangents and tangent deltas.
+use crate::{
+    gltf::read::column,
+    weld::{Weld, gather},
+};
 use anyhow::{Context, Result, ensure};
 use gltf::{
     accessor::{DataType as D, Dimensions as Dim},
@@ -225,6 +229,23 @@ pub fn append_channel(
     Ok(())
 }
 
+/// One component of a morph target.
+pub enum Offsets<'a> {
+    /// As in the file, from the first element the primitive uses.
+    PerElement(Option<Cow<'a, [[f32; 3]]>>),
+    /// Computed for the vertices of a primitive without normals.
+    PerVertex(Vec<[f32; 3]>),
+}
+
+impl Offsets<'_> {
+    pub fn at(&self, vertex: usize, element: usize) -> Vec3 {
+        match self {
+            Self::PerElement(v) => v.as_ref().map_or(Vec3::ZERO, |v| v[element].into()),
+            Self::PerVertex(v) => v[vertex].into(),
+        }
+    }
+}
+
 pub fn primitive(
     p: &gltf::Primitive<'_>,
     buffers: &[Cow<'_, [u8]>],
@@ -235,14 +256,20 @@ pub fn primitive(
         .get(&Semantic::Positions)
         .context("missing positions")?
         .count();
-    let mut corners = Vec::with_capacity(if p.get(&Semantic::Normals).is_some() {
-        0
-    } else {
+    let split = p.get(&Semantic::Normals).is_none();
+    let mut corners = Vec::with_capacity(if split {
         p.indices().map_or(n, |a| a.count())
+    } else {
+        n
     });
     let g = crate::gltf::geometry(p, buffers, Some(&mut corners))?;
-    let source = |i: usize| corners.get(i).map_or(i, |&v| v as usize);
-    let vertices: Vec<_> = g
+    // Deformation streams are read only where this primitive refers to them.
+    let (first, last) = corners
+        .iter()
+        .fold((u32::MAX, 0), |(lo, hi), &i| (lo.min(i), hi.max(i)));
+    let (skip, count) = (first as usize, (last - first) as usize + 1);
+    let source = |i: usize| (corners[i] - first) as usize;
+    let mut vertices: Vec<_> = g
         .vertices()
         .iter()
         .map(|v| SurfacePoint {
@@ -253,10 +280,10 @@ pub fn primitive(
     let reader = p.reader(|b| Some(&buffers[b.index()]));
     let mut influences = Vec::with_capacity(if skin.is_some() { vertices.len() } else { 0 });
     if let Some(s) = &skin {
-        let count = s.joints().len();
+        let joint_count = s.joints().len();
         let mut set = 0u32;
-        type JointSet = (Vec<[u16; 4]>, Vec<[f32; 4]>);
-        let mut sets: Vec<JointSet> = Vec::new();
+        type JointSet<'a> = (Vec<[u16; 4]>, Cow<'a, [[f32; 4]]>);
+        let mut sets: Vec<JointSet<'_>> = Vec::new();
         while p.get(&Semantic::Joints(set)).is_some() || p.get(&Semantic::Weights(set)).is_some() {
             let j = p
                 .get(&Semantic::Joints(set))
@@ -278,36 +305,39 @@ pub fn primitive(
                 .read_joints(set)
                 .context("invalid joints")?
                 .into_u16()
+                .skip(skip)
+                .take(count)
                 .collect();
-            let weights: Vec<_> = reader
-                .read_weights(set)
-                .context("invalid weights")?
-                .into_f32()
-                .collect();
+            let weights = if w.data_type() == D::F32 {
+                column::<[f32; 4]>(&w, buffers, skip, count)?
+            } else {
+                let packed = reader.read_weights(set).context("invalid weights")?;
+                Cow::Owned(packed.into_f32().skip(skip).take(count).collect())
+            };
             ensure!(
-                joints.len() == n && weights.len() == n,
+                joints.len() == count && weights.len() == count,
                 "missing influences"
             );
             sets.push((joints, weights));
             set += 1;
         }
         ensure!(!sets.is_empty(), "missing JOINTS_0");
-        let mut original = Vec::with_capacity(n);
+        let mut original = Vec::with_capacity(count);
         if sets.len() == 1 {
             let (joints, weights) = &sets[0];
-            for (&j, &w) in joints.iter().zip(weights) {
+            for (&j, &w) in joints.iter().zip(weights.iter()) {
                 original.push(
                     Influence {
                         joints: j,
                         weights: w,
                     }
-                    .normalized(count)?,
+                    .normalized(joint_count)?,
                 );
             }
         } else {
             // Auto top-4 influence pruning with duplicate-joint merging & exact renormalization.
             let mut merged: Vec<(u16, f32)> = Vec::with_capacity(sets.len() * 4);
-            for v in 0..n {
+            for v in 0..count {
                 merged.clear();
                 for (joints, weights) in &sets {
                     for (&joint, &weight) in joints[v].iter().zip(&weights[v]) {
@@ -328,7 +358,7 @@ pub fn primitive(
                     joints[slot] = j;
                     weights[slot] = w;
                 }
-                original.push(Influence { joints, weights }.normalized(count)?);
+                original.push(Influence { joints, weights }.normalized(joint_count)?);
             }
         }
         influences.extend((0..vertices.len()).map(|i| original[source(i)]));
@@ -338,54 +368,88 @@ pub fn primitive(
         target_count == 0 || target_count == binding.count,
         "inconsistent morph count"
     );
-    let mut deltas = Vec::with_capacity(
-        vertices
-            .len()
-            .checked_mul(target_count)
-            .context("oversized morph data")?,
-    );
+    // Missing base normals split each triangle into three independent corners.
+    // Rebuild the face at unit morph weight in that same order.
+    let face_offsets = |moved: Option<&[[f32; 3]]>| -> Vec<[f32; 3]> {
+        let mut offsets = Vec::with_capacity(vertices.len());
+        for (face, base) in vertices.as_chunks::<3>().0.iter().enumerate() {
+            let [a, b, c] = std::array::from_fn(|i| {
+                let delta = moved.map_or([0.; 3], |m| m[source(face * 3 + i)]);
+                base[i].position + Vec3::from(delta)
+            });
+            let normal = (b - a).cross(c - a).normalize_or(base[0].normal);
+            offsets.extend(base.iter().map(|point| (normal - point.normal).to_array()));
+        }
+        offsets
+    };
+    let mut targets = Vec::with_capacity(target_count);
     for target in p.morph_targets() {
-        let start = deltas.len();
-        deltas.resize(start + vertices.len(), SurfacePoint::default());
-        for (is_normal, accessor) in [(false, target.positions()), (true, target.normals())] {
-            let Some(a) = accessor else { continue };
+        let read = |accessor: Option<gltf::Accessor<'_>>| {
+            let Some(a) = accessor else { return Ok(None) };
             ensure!(
                 a.count() == n && a.data_type() == D::F32 && a.dimensions() == Dim::Vec3,
                 "invalid morph data"
             );
-            let values: Vec<_> =
-                gltf::accessor::Iter::<[f32; 3]>::new(a, |b| Some(&buffers[b.index()]))
-                    .context("invalid morph accessor")?
-                    .map(Vec3::from)
-                    .collect();
+            let values = column::<[f32; 3]>(&a, buffers, skip, count)?;
             ensure!(
-                values.len() == n && values.iter().all(|v| v.is_finite()),
+                values.as_flattened().iter().all(|v| v.is_finite()),
                 "invalid morph deltas"
             );
-            for (i, d) in deltas[start..].iter_mut().enumerate() {
-                if is_normal {
-                    d.normal = values[source(i)]
-                } else {
-                    d.position = values[source(i)]
-                }
+            Ok(Some(values))
+        };
+        let positions = read(target.positions())?;
+        let normals = if split && target.normals().is_none() {
+            Offsets::PerVertex(face_offsets(positions.as_deref()))
+        } else {
+            Offsets::PerElement(read(target.normals())?)
+        };
+        targets.push((Offsets::PerElement(positions), normals));
+    }
+    let mut indices = g.indices().to_vec();
+    let mut uvs = g.uvs().map(<[[f32; 2]]>::to_vec).unwrap_or_default();
+    // The key holds every stream that is stored. Corners of one flat face are
+    // equal here only if every morph target keeps them equal.
+    let mut weld = Weld::new(vertices.len()).stream(g.vertices())?;
+    if !uvs.is_empty() {
+        weld = weld.stream(&uvs)?;
+    }
+    if skin.is_some() {
+        weld = weld
+            .stream_by(&influences, |i| i.joints)?
+            .stream_by(&influences, |i| i.weights)?;
+    }
+    if target_count != 0 {
+        weld = weld.narrow();
+    }
+    for offsets in targets.iter().flat_map(|(p, n)| [p, n]) {
+        weld = match offsets {
+            Offsets::PerVertex(v) => weld.stream(v)?,
+            Offsets::PerElement(Some(v)) => {
+                weld.stream_by(&corners, |&element| v[(element - first) as usize])?
             }
-        }
-        // Missing base normals split each triangle into three independent
-        // corners. Rebuild the face at unit morph weight in that same order.
-        if !corners.is_empty() && target.normals().is_none() {
-            for (base, delta) in vertices
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .zip(deltas[start..].as_chunks_mut::<3>().0)
-            {
-                let [a, b, c] = std::array::from_fn(|i| base[i].position + delta[i].position);
-                let normal = (b - a).cross(c - a).normalize_or(base[0].normal);
-                for (point, offset) in base.iter().zip(delta) {
-                    offset.normal = normal - point.normal;
-                }
+            Offsets::PerElement(None) => weld,
+        };
+    }
+    let kept = weld.run(&mut indices);
+    let stored = kept.as_ref().map_or(vertices.len(), Vec::len);
+    let mut deltas = Vec::with_capacity(
+        stored
+            .checked_mul(target_count)
+            .context("oversized morph data")?,
+    );
+    for (positions, normals) in &targets {
+        deltas.extend((0..stored).map(|i| {
+            let vertex = kept.as_ref().map_or(i, |k| k[i] as usize);
+            SurfacePoint {
+                position: positions.at(vertex, source(vertex)),
+                normal: normals.at(vertex, source(vertex)),
             }
-        }
+        }));
+    }
+    if let Some(kept) = &kept {
+        gather(&mut vertices, kept);
+        gather(&mut influences, kept);
+        gather(&mut uvs, kept);
     }
     Ok(Primitive {
         node: binding.node,
@@ -393,13 +457,13 @@ pub fn primitive(
         skin: skin.map(|s| s.index() as u32),
         weight_offset: binding.offset,
         morphs: MorphTargets {
-            vertices: vertices.len(),
+            vertices: stored,
             deltas,
         },
         vertices,
-        indices: g.indices().to_vec(),
+        indices,
         influences,
-        uvs: g.uvs().map(<[[f32; 2]]>::to_vec).unwrap_or_default(),
+        uvs,
         material: p.material().index().map(|_| {
             let m = p.material();
             let pbr = m.pbr_metallic_roughness();

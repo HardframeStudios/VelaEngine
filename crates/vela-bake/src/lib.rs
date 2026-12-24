@@ -16,6 +16,8 @@ pub mod maps;
 pub mod mesh;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
 pub mod mobile;
+#[cfg(feature = "gltf")]
+pub mod weld;
 
 /// Compression effort level for BC/mobile encoders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -901,6 +901,52 @@ impl Mixer {
         }
     }
 
+    /// Add resident voices to equally sized `dry` and `rev` blocks by each voice's [`SendGain`],
+    /// respecting the optional voice budget.
+    #[inline]
+    pub fn render_voices_with_sends(&mut self, dry: &mut [Frame], rev: &mut [Frame]) {
+        #[cfg(feature = "voices")]
+        if let Some(budget) = &mut self.budget {
+            return budget.mix_with_sends(&mut self.voices, dry, rev, &self.bus);
+        }
+        let len = dry.len().min(rev.len());
+        let (dry, rev) = (&mut dry[..len], &mut rev[..len]);
+        let mut scratch = [[0.0f32; 2]; 256];
+        for voice in &mut self.voices {
+            let dry_g = if voice.send.dry.is_finite() {
+                voice.send.dry
+            } else {
+                0.
+            };
+            let rev_g = if voice.send.reverb.is_finite() {
+                voice.send.reverb
+            } else {
+                0.
+            };
+            if rev_g == 0. && dry_g == 1. {
+                voice.mix(dry, &self.bus);
+                continue;
+            }
+            let Some(params) = voice.prepare(&self.bus) else {
+                continue;
+            };
+            let mut off = 0usize;
+            while off < len && voice.playing {
+                let n = (len - off).min(scratch.len());
+                let sub = &mut scratch[..n];
+                sub.fill([0.; 2]);
+                voice.mix_prepared(sub, &self.bus, params);
+                if dry_g != 0. {
+                    simd::add(&mut dry[off..off + n], sub, [dry_g; 2]);
+                }
+                if rev_g != 0. {
+                    simd::add(&mut rev[off..off + n], sub, [rev_g; 2]);
+                }
+                off += n;
+            }
+        }
+    }
+
     /// Overwrite an arbitrary-sized block. Leaves headroom unclipped for downstream effects.
     pub fn render(&mut self, output: &mut [Frame]) {
         output.fill([0.; 2]);
@@ -928,48 +974,7 @@ impl Mixer {
         if self.bus.rate == 0 || len == 0 {
             return;
         }
-        let mut budgeted = false;
-        #[cfg(feature = "voices")]
-        if let Some(budget) = &mut self.budget {
-            budget.mix_with_sends(&mut self.voices, dry, rev, &self.bus);
-            budgeted = true;
-        }
-        if !budgeted {
-            let mut scratch = [[0.0f32; 2]; 256];
-            for voice in &mut self.voices {
-                let dry_g = if voice.send.dry.is_finite() {
-                    voice.send.dry
-                } else {
-                    0.
-                };
-                let rev_g = if voice.send.reverb.is_finite() {
-                    voice.send.reverb
-                } else {
-                    0.
-                };
-                if rev_g == 0. && dry_g == 1. {
-                    voice.mix(dry, &self.bus);
-                    continue;
-                }
-                let Some(params) = voice.prepare(&self.bus) else {
-                    continue;
-                };
-                let mut off = 0usize;
-                while off < len && voice.playing {
-                    let n = (len - off).min(scratch.len());
-                    let sub = &mut scratch[..n];
-                    sub.fill([0.; 2]);
-                    voice.mix_prepared(sub, &self.bus, params);
-                    if dry_g != 0. {
-                        simd::add(&mut dry[off..off + n], sub, [dry_g; 2]);
-                    }
-                    if rev_g != 0. {
-                        simd::add(&mut rev[off..off + n], sub, [rev_g; 2]);
-                    }
-                    off += n;
-                }
-            }
-        }
+        self.render_voices_with_sends(dry, rev);
         #[cfg(feature = "stream")]
         for music in &mut self.music {
             let gain = self.bus.gain;

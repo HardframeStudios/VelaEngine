@@ -1,0 +1,55 @@
+{
+  "gameplay": {
+    "direction_ns": 17.28324,
+    "expanded": 78,
+    "frames": 90,
+    "label_ns": [
+      5.43878,
+      9.12006,
+      14.1758
+    ],
+    "moving_ns": 12.28949,
+    "nearest_ns": 411.3118896484375,
+    "offset_cell_ns": 3.91336,
+    "offset_scalar_ns": 7.440195,
+    "resolution": [
+      1100,
+      640
+    ],
+    "route_ns": 2468.6405029296875,
+    "scalar_ns": 3747.081787109375,
+    "sensor_ns": 18.985135,
+    "spawn": {
+      "camera_us": 150.614,
+      "objects": 100000,
+      "pair_us": 150.63199999999998
+    },
+    "steer_ns": 6.61961,
+    "tap_ns_large": 85.22412,
+    "tap_ns_small": 22.15254,
+    "targets": 4099,
+    "wall_ms": 0.11448953333333332
+  },
+  "metadata": {
+    "commit": "ffc62beb9628052c9a410a4ec3aad00b68a290715ed13330cc400ed476f73873",
+    "commit_short": "ffc62be",
+    "date": "2026-12-24",
+    "dirty": false,
+    "hardware": {
+      "adapter": "NVIDIA GeForce RTX 4060 Ti",
+      "arch": "x86_64",
+      "backend": "Vulkan",
+      "cores": 32,
+      "cpu": "Intel(R) Core(TM) i9-14900K",
+      "device_type": "DiscreteGpu",
+      "driver": "NVIDIA (615.71.09)",
+      "os": "linux",
+      "resolution": [
+        1100,
+        640
+      ],
+      "simd": "AVX2 x8",
+      "slug": "nvidia-geforce-rtx-4060-ti-vulkan-x86-64"
+    }
+  }
+}

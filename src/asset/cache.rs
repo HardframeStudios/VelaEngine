@@ -213,6 +213,8 @@ impl ResourceCache {
             geometries,
             images,
             diffuse: asset.diffuse,
+            #[cfg(feature = "asset-light")]
+            light: asset.light,
             #[cfg(feature = "asset-scene")]
             components: asset.components,
             nodes: asset
@@ -247,10 +249,19 @@ pub fn same_mesh(a: &Data, b: &Data) -> bool {
         && a.attributes.uvs == b.attributes.uvs
         && a.attributes.colors == b.attributes.colors
         && a.attributes.tangents == b.attributes.tangents
+        && same_light_uvs(a, b)
         && c.dag == d.dag
         && c.local_verts == d.local_verts
         && c.local_tris == d.local_tris
         && c.source_triangles == d.source_triangles
         && bytemuck::cast_slice::<_, u8>(&c.gpu_clusters)
             == bytemuck::cast_slice::<_, u8>(&d.gpu_clusters)
+}
+
+/// Streams of [`same_mesh`] that only exist with baked light.
+pub fn same_light_uvs(_a: &Data, _b: &Data) -> bool {
+    #[cfg(feature = "asset-light")]
+    return _a.attributes.light_uvs == _b.attributes.light_uvs;
+    #[cfg(not(feature = "asset-light"))]
+    true
 }

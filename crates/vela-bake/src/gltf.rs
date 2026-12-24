@@ -265,6 +265,8 @@ pub fn static_scene_with_options(
     // Geometries by position and index accessor, then by the whole key.
     let mut known: HashMap<_, Vec<(GeometryKey, u32)>> =
         HashMap::with_capacity(doc.meshes().map(|m| m.primitives().len()).sum());
+    #[cfg(feature = "baked-light")]
+    let mut lit = Lit::new(doc, opts, &used_mesh)?;
     let mut colored = (0usize, String::new());
     for mesh in doc.meshes() {
         if !used_mesh[mesh.index()] {
@@ -303,21 +305,28 @@ pub fn static_scene_with_options(
             let key = GeometryKey::new(&p, opts).with_context(place)?;
             let accessors = (p.get(&Semantic::Positions).map(|a| a.index()), key.indices);
             let twins = known.entry(accessors).or_default();
-            let geometry = if let Some((_, id)) = twins.iter().find(|(k, _)| *k == key) {
-                *id
-            } else {
-                let g = primitive_with_options(&p, buffers, opts).with_context(place)?;
-                bake.geometries.push(g);
-                let id = u32::try_from(bake.geometries.len())?;
-                twins.push((key, id));
-                id
-            };
+            let geometry =
+                if let Some((_, id)) = twins.iter().find(|(k, _)| *k == key && !inside(opts)) {
+                    *id
+                } else {
+                    #[cfg(not(feature = "baked-light"))]
+                    bake.geometries
+                        .push(primitive_with_options(&p, buffers, opts).with_context(place)?);
+                    #[cfg(feature = "baked-light")]
+                    lit.geometry(&mut bake, &p, &key, buffers, opts)
+                        .with_context(place)?;
+                    let id = u32::try_from(bake.geometries.len())?;
+                    twins.push((key, id));
+                    id
+                };
             ensure!(
                 bake.geometries[geometry as usize - 1].uvs().is_some()
                     || bake.materials[material as usize - 1].maps == [0; 4],
                 "mapped primitive lacks the selected TEXCOORD attribute"
             );
             parts.push((geometry, material));
+            #[cfg(feature = "baked-light")]
+            lit.parts[mesh.index()].push(p.index());
         }
         meshes.push(parts);
     }
@@ -379,6 +388,8 @@ pub fn static_scene_with_options(
         if parts.len() > 1 {
             append_parts(&mut bake, parts, id);
         }
+        #[cfg(feature = "baked-light")]
+        lit.place(&mut bake, &n, id);
         #[cfg(feature = "scene")]
         let world = {
             let local =
@@ -420,6 +431,134 @@ pub fn static_scene_with_options(
         crate::warning::deny(&bake.warnings)?;
     }
     Ok(bake)
+}
+
+/// Whether every light gets a geometry of its own.
+pub fn inside(_opts: &BakeOptions) -> bool {
+    #[cfg(feature = "baked-light")]
+    return _opts.light.as_ref().is_some_and(|l| l.inside);
+    #[cfg(not(feature = "baked-light"))]
+    false
+}
+
+/// Which light belongs to which geometry and node while a document is read.
+#[cfg(feature = "baked-light")]
+pub struct Lit {
+    /// Lit places of every geometry: glTF node and primitive.
+    pub users: HashMap<(Option<usize>, Option<usize>), Vec<(GeometryKey, Vec<(usize, usize)>)>>,
+    pub streams: HashMap<(usize, usize), u32>,
+    /// Primitive of every part, by mesh.
+    pub parts: Vec<Vec<usize>>,
+    pub nodes: Vec<Vec<usize>>,
+}
+#[cfg(feature = "baked-light")]
+impl Lit {
+    pub fn new(doc: &Document, opts: &BakeOptions, used: &[bool]) -> Result<Self> {
+        let mut nodes = vec![Vec::new(); used.len()];
+        for n in doc.nodes() {
+            if let Some(mesh) = n.mesh() {
+                nodes[mesh.index()].push(n.index());
+            }
+        }
+        let mut users: HashMap<_, Vec<(GeometryKey, Vec<_>)>> = HashMap::new();
+        if let Some(light) = &opts.light {
+            for mesh in doc.meshes().filter(|m| used[m.index()]) {
+                for p in mesh.primitives().filter(|p| is_triangles(p.mode())) {
+                    let key = GeometryKey::new(&p, opts)?;
+                    let at = (p.get(&Semantic::Positions).map(|a| a.index()), key.indices);
+                    let lit = (nodes[mesh.index()].iter().map(|&n| (n, p.index())))
+                        .filter(|place| light.by_vertex.contains_key(place));
+                    let twins = users.entry(at).or_default();
+                    if let Some((_, all)) = twins.iter_mut().find(|(k, _)| *k == key) {
+                        all.extend(lit);
+                    } else {
+                        let lit = lit.collect();
+                        twins.push((key, lit));
+                    }
+                }
+            }
+        }
+        let parts = vec![Vec::new(); used.len()];
+        Ok(Self {
+            users,
+            streams: HashMap::new(),
+            parts,
+            nodes,
+        })
+    }
+
+    pub fn geometry(
+        &mut self,
+        bake: &mut Bake,
+        p: &Primitive<'_>,
+        key: &GeometryKey,
+        buffers: &[Cow<'_, [u8]>],
+        opts: &BakeOptions,
+    ) -> Result<()> {
+        let at = (p.get(&Semantic::Positions).map(|a| a.index()), key.indices);
+        let users = (self.users.get(&at).into_iter().flatten()).find(|(k, _)| k == key);
+        let (Some((_, users)), Some(light)) = (users, &opts.light) else {
+            bake.geometries
+                .push(primitive_with_options(p, buffers, opts)?);
+            return Ok(());
+        };
+        // Lights of twins come in document order, as the twins themselves do.
+        let next = || {
+            users
+                .iter()
+                .find(|u| !self.streams.contains_key(u))
+                .copied()
+        };
+        let users: Vec<_> = if light.inside {
+            next().into_iter().collect()
+        } else {
+            users.clone()
+        };
+        if users.is_empty() {
+            bake.geometries
+                .push(primitive_with_options(p, buffers, opts)?);
+            return Ok(());
+        }
+        let mut elements = Vec::new();
+        let g = geometry_with_options(p, buffers, Some(&mut elements), opts)?;
+        let count = p.get(&Semantic::Positions).map_or(0, |a| a.count());
+        let lights: Vec<_> = users.iter().map(|place| &light.by_vertex[place]).collect();
+        for l in &lights {
+            ensure!(
+                l.planes.len() == light.layers.len() && l.planes.iter().all(|p| p.len() == count),
+                "light does not match the vertices of the primitive"
+            );
+        }
+        let (g, planes) = crate::light::weld(&g, &elements, &lights)?;
+        bake.geometries.push(g);
+        let geometry = u32::try_from(bake.geometries.len())?;
+        for (place, planes) in users.iter().zip(planes) {
+            bake.light
+                .streams
+                .push(vela::asset::light::LightStream { geometry, planes });
+            self.streams
+                .insert(*place, u32::try_from(bake.light.streams.len())?);
+        }
+        if bake.light.layers.is_empty() {
+            bake.light.layers.clone_from(&light.layers);
+            bake.light.groups.clone_from(&light.groups);
+        }
+        Ok(())
+    }
+
+    /// Light the baked nodes `id..` that came from the parts of `n`.
+    pub fn place(&self, bake: &mut Bake, n: &gltf::Node<'_>, id: u32) {
+        let Some(mesh) = n.mesh() else { return };
+        let parts = &self.parts[mesh.index()];
+        for (i, primitive) in (1..).zip(parts) {
+            if let Some(&stream) = self.streams.get(&(n.index(), *primitive)) {
+                let node = if parts.len() == 1 { id } else { id + i };
+                bake.light
+                    .surfaces
+                    .push(crate::light::by_vertex(node, 1, stream));
+            }
+        }
+    }
 }
 
 pub fn append_parts(bake: &mut Bake, parts: &[(u32, u32)], parent: u32) {
@@ -508,6 +647,8 @@ pub struct GeometryKey {
     pub uv: MaterialUv,
     pub morph_targets: usize,
     pub strip_tangents: bool,
+    /// Accessor of the UV set for light maps.
+    pub light_uv: Option<usize>,
 }
 
 impl GeometryKey {
@@ -526,6 +667,12 @@ impl GeometryKey {
             uv,
             morph_targets: p.morph_targets().len(),
             strip_tangents: opts.strip_tangents,
+            #[cfg(feature = "baked-light")]
+            light_uv: (opts.light_uv)
+                .and_then(|set| p.get(&Semantic::TexCoords(set)))
+                .map(|a| a.index()),
+            #[cfg(not(feature = "baked-light"))]
+            light_uv: None,
         })
     }
 }
@@ -646,6 +793,11 @@ pub fn geometry_with_options(
                 .transpose()?
                 .map(|v| Arc::from(&*v))
         },
+        #[cfg(feature = "baked-light")]
+        light_uvs: opts
+            .light_uv
+            .and_then(|set| reader.read_tex_coords(set))
+            .map(|v| v.into_u16().skip(skip).take(count).collect()),
     };
     // Element of every split corner, relative to `first`.
     let mut corners = None;
@@ -666,6 +818,10 @@ pub fn geometry_with_options(
         attrs.uvs = expand(attrs.uvs, &indices);
         attrs.colors = expand(attrs.colors, &indices);
         attrs.tangents = None;
+        #[cfg(feature = "baked-light")]
+        {
+            attrs.light_uvs = expand(attrs.light_uvs, &indices);
+        }
         let split = (0..u32::try_from(indices.len())?).collect();
         corners = Some(std::mem::replace(&mut indices, split));
         vertices
@@ -683,6 +839,10 @@ pub fn geometry_with_options(
         if let Some(tangents) = &attrs.tangents {
             weld = weld.stream(tangents)?;
         }
+        #[cfg(feature = "baked-light")]
+        if let Some(uvs) = &attrs.light_uvs {
+            weld = weld.stream(uvs)?;
+        }
         weld.run(&mut indices)
     };
     if let Some(kept) = &kept {
@@ -690,6 +850,10 @@ pub fn geometry_with_options(
         attrs.uvs = expand(attrs.uvs, kept);
         attrs.colors = expand(attrs.colors, kept);
         attrs.tangents = expand(attrs.tangents, kept);
+        #[cfg(feature = "baked-light")]
+        {
+            attrs.light_uvs = expand(attrs.light_uvs, kept);
+        }
     }
     if let Some(map) = corner_map {
         let element = |i: usize| {

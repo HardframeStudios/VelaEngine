@@ -2,6 +2,8 @@
 #[cfg(feature = "gltf")]
 pub mod accessors;
 pub mod animation;
+#[cfg(feature = "baked-light")]
+pub mod baked_light;
 pub mod map_filter;
 pub mod roundtrip;
 #[cfg(feature = "scene")]

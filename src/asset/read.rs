@@ -7,6 +7,11 @@ use crate::{
 use AssetError::{Geometry as BadMesh, Size, Truncated};
 use std::sync::Arc;
 
+/// Attribute bits this build reads.
+pub const KNOWN_ATTRIBUTES: u32 =
+    UV | COLOR | TANGENT | DAG | if cfg!(feature = "asset-light") { 16 } else { 0 };
+pub const LIGHT_VERSION: u32 = 6;
+
 pub struct Reader<'a>(pub &'a [u8]);
 impl<'a> Reader<'a> {
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], AssetError> {
@@ -51,7 +56,7 @@ impl<'a> Reader<'a> {
         if n == 0
             || h.triangles == 0
             || h.triangles > u32::MAX / 3
-            || h.attributes & !(UV | COLOR | TANGENT | DAG) != 0
+            || h.attributes & !KNOWN_ATTRIBUTES != 0
             || !valid_box(h.center, h.half)
             || h.clusters > h.triangles
             || h.local_vertices >= crate::dag::FULL_VERT_FLAG
@@ -68,6 +73,12 @@ impl<'a> Reader<'a> {
             uvs: self.attribute(n, h.attributes & UV != 0)?,
             colors: self.attribute(n, h.attributes & COLOR != 0)?,
             tangents: self.attribute(n, h.attributes & TANGENT != 0)?,
+            #[cfg(feature = "asset-light")]
+            light_uvs: if h.attributes & light::LIGHT_UV != 0 {
+                Some(self.shared(n)?)
+            } else {
+                None
+            },
         };
         let descriptors = self.array::<GpuClusterDesc>(h.clusters)?;
         let verts = self.array::<u32>(h.local_vertices)?;
@@ -367,6 +378,8 @@ impl<'a> Asset<'a> {
             #[cfg(feature = "asset-scene")]
             components::SCENE_VERSION => IMAGE_SLOTS,
             BUCKET_VERSION if cfg!(feature = "texture-buckets") => IMAGE_SLOTS,
+            #[cfg(all(feature = "asset-light", feature = "asset-scene"))]
+            light::LIGHT_VERSION => IMAGE_SLOTS,
             version => return Err(AssetError::UnsupportedVersion(version)),
         };
         if h.textures as usize > slots {
@@ -408,7 +421,10 @@ impl<'a> Asset<'a> {
             }
         }
         #[cfg(feature = "asset-scene")]
-        let components = if h.version == components::SCENE_VERSION || h.version == DAG_VERSION {
+        let components = if matches!(
+            h.version,
+            components::SCENE_VERSION | DAG_VERSION | LIGHT_VERSION
+        ) {
             let count: u32 = r.pod()?;
             if count > h.nodes {
                 return Err(AssetError::Node);
@@ -425,6 +441,24 @@ impl<'a> Asset<'a> {
             records
         } else {
             Vec::default()
+        };
+        #[cfg(feature = "asset-light")]
+        let light = if h.version == light::LIGHT_VERSION {
+            let sizes: Vec<_> = geometries
+                .iter()
+                .map(|g| {
+                    (
+                        g.vertices().len() as u32,
+                        g.attributes().light_uvs.is_some(),
+                    )
+                })
+                .collect();
+            let read = light::AssetLight::read(&mut r, &sizes)?;
+            let placed: Vec<_> = nodes.iter().map(|(n, _)| n.geometry).collect();
+            read.check(&placed, &sizes)?;
+            read
+        } else {
+            light::AssetLight::default()
         };
         let mut images = [const { None }; IMAGE_SLOTS];
         let mut diffuse = None;
@@ -517,6 +551,8 @@ impl<'a> Asset<'a> {
             #[cfg(feature = "asset-scene")]
             components,
             images,
+            #[cfg(feature = "asset-light")]
+            light,
             diffuse,
         })
     }

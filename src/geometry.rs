@@ -118,6 +118,9 @@ pub struct VertexAttributes {
     pub uvs: Option<Arc<[[f32; 2]]>>,
     pub colors: Option<Arc<[[f32; 4]]>>,
     pub tangents: Option<Arc<[[f32; 4]]>>,
+    /// Place of every vertex in a light map, 0..1 as unorm16.
+    #[cfg(feature = "asset-light")]
+    pub light_uvs: Option<Arc<[[u16; 2]]>>,
 }
 
 /// Shared payload of a [`Geometry`]. Build it through [`Geometry::new`]: the
@@ -184,6 +187,14 @@ impl Geometry {
         }
         if let Some(tangents) = &attributes.tangents
             && (tangents.len() != n || tangents.iter().any(|t| t.iter().any(|x| !x.is_finite())))
+        {
+            return Err(GeometryError::InvalidVertex);
+        }
+        #[cfg(feature = "asset-light")]
+        if attributes
+            .light_uvs
+            .as_ref()
+            .is_some_and(|uvs| uvs.len() != n)
         {
             return Err(GeometryError::InvalidVertex);
         }

@@ -11,6 +11,8 @@ pub mod environment;
 pub mod gltf;
 #[cfg(feature = "scene")]
 pub mod gltf_scene;
+#[cfg(feature = "baked-light")]
+pub mod light;
 #[cfg(feature = "png")]
 pub mod map_filter;
 #[cfg(feature = "png")]
@@ -94,6 +96,11 @@ pub struct BakeOptions {
     /// Fail when the source holds data the bake cannot keep, instead of listing it
     /// in [`Bake::warnings`].
     pub strict: bool,
+    #[cfg(feature = "baked-light")]
+    pub light: Option<std::sync::Arc<light::LightInput>>,
+    #[cfg(feature = "baked-light")]
+    /// `TEXCOORD` set that places the vertices in a light map.
+    pub light_uv: Option<u32>,
 }
 
 impl Default for BakeOptions {
@@ -124,6 +131,10 @@ impl Default for BakeOptions {
             // The value three.js uses for such cameras.
             open_far: 2e6,
             strict: false,
+            #[cfg(feature = "baked-light")]
+            light: None,
+            #[cfg(feature = "baked-light")]
+            light_uv: None,
         }
     }
 }
@@ -173,6 +184,8 @@ pub struct Bake {
     #[cfg(feature = "scene")]
     pub component_names: Vec<(u32, String)>,
     pub textures: [Option<TextureData>; IMAGE_SLOTS],
+    #[cfg(feature = "baked-light")]
+    pub light: vela::asset::light::AssetLight,
     /// Data of the source that is missing here or is not drawn. Not written to the file.
     pub warnings: Vec<Warning>,
 }
@@ -443,6 +456,18 @@ impl Bake {
         if has_dag {
             version = DAG_VERSION;
         }
+        #[cfg(feature = "baked-light")]
+        let lit = !self.light.layers.is_empty()
+            || self
+                .geometries
+                .iter()
+                .any(|g| g.attributes().light_uvs.is_some());
+        #[cfg(feature = "baked-light")]
+        if lit {
+            version = vela::asset::light::LIGHT_VERSION;
+        }
+        #[cfg(not(feature = "baked-light"))]
+        let lit = false;
         let header = Header {
             magic: MAGIC,
             version,
@@ -455,8 +480,12 @@ impl Bake {
         out.reserve(size_of::<Header>() + size_of_val(self.materials.as_slice()));
         out.extend_from_slice(bytemuck::bytes_of(&header));
         out.extend_from_slice(bytemuck::cast_slice(&self.materials));
+        #[cfg(feature = "baked-light")]
+        let mut orders = Vec::with_capacity(self.geometries.len());
         for g in &self.geometries {
-            mesh::write_with_dag(out, g, self.build_dag, self.dag_quality)?;
+            let _order = mesh::write_with_dag(out, g, self.build_dag, self.dag_quality)?;
+            #[cfg(feature = "baked-light")]
+            orders.push(_order);
         }
         for (node, name) in &self.nodes {
             let n = Node {
@@ -468,13 +497,17 @@ impl Bake {
             out.extend_from_slice(name.as_bytes());
         }
         #[cfg(feature = "scene")]
-        if !self.components.is_empty() || has_dag {
+        if !self.components.is_empty() || has_dag || lit {
             out.extend_from_slice(&u32::try_from(self.components.len())?.to_le_bytes());
             out.extend_from_slice(bytemuck::cast_slice(&self.components));
         }
         #[cfg(not(feature = "scene"))]
         if has_dag {
             out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        #[cfg(feature = "baked-light")]
+        if lit {
+            light::stored(&self.light, &orders)?.write(out);
         }
         for texture in self.textures.iter().flatten() {
             out.reserve(

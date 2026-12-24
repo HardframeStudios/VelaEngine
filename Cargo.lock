@@ -2566,6 +2566,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vela-compare"
+version = "0.0.0"
+
+[[package]]
 name = "vela-devtools"
 version = "0.1.6"
 dependencies = [

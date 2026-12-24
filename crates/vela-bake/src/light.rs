@@ -2,15 +2,11 @@
 //! attached before vertices are welded: after that, neighbours with other light are one.
 use crate::{
     Bake, BakeOptions, Warning, WarningKind,
-    gltf::{expand, geometry_with_options, primitive_with_options},
+    gltf::{expand, geometry_with_options, primitive_with_options, quantized},
     weld::{Weld, gather},
 };
 use anyhow::{Context, Result, ensure};
-use gltf::{
-    Primitive,
-    accessor::{DataType, Dimensions},
-    mesh::Semantic,
-};
+use gltf::{Primitive, mesh::Semantic};
 use std::{
     borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
@@ -269,29 +265,21 @@ pub fn light_uvs(
     let Some(a) = p.get(&Semantic::TexCoords(set)) else {
         return Ok(None);
     };
-    let float = a.data_type() == DataType::F32;
-    let whole = matches!(a.data_type(), DataType::U8 | DataType::U16) && a.normalized();
     let count = p.get(&Semantic::Positions).map_or(0, |a| a.count());
     ensure!(
-        a.dimensions() == Dimensions::Vec2 && (float || whole) && a.count() == count,
+        quantized::is_valid(&Semantic::TexCoords(set), &a) && a.count() == count,
         "invalid light UV accessor"
     );
-    let reader = p.reader(|b| buffers.get(b.index()).map(AsRef::as_ref));
-    let values = reader.read_tex_coords(set).context("light UV")?;
-    let all: Vec<[u16; 2]> = if float {
-        let inside = -RECT_TOLERANCE..=1. + RECT_TOLERANCE;
-        let unorm = |x: f32| {
-            let value = (x.clamp(0., 1.) * 65535.).round() as u16;
-            inside.contains(&x).then_some(value)
-        };
-        (values.into_f32())
-            .map(|[u, v]| Some([unorm(u)?, unorm(v)?]))
-            .collect::<Option<_>>()
-            .context("the light UV set leaves its map")?
-    } else {
-        values.into_u16().collect()
+    let inside = -RECT_TOLERANCE..=1. + RECT_TOLERANCE;
+    let unorm = |x: f32| {
+        let value = (x.clamp(0., 1.) * 65535.).round() as u16;
+        inside.contains(&x).then_some(value)
     };
-    ensure!(all.len() == count, "truncated light UV set");
+    let all: Vec<[u16; 2]> = quantized::vectors::<2>(&a, buffers, 0, count)?
+        .iter()
+        .map(|&[u, v]| Some([unorm(u)?, unorm(v)?]))
+        .collect::<Option<_>>()
+        .context("the light UV set leaves its map")?;
     Ok(Some(elements.iter().map(|&e| all[e as usize]).collect()))
 }
 

@@ -5,6 +5,8 @@ pub mod animation;
 #[cfg(feature = "baked-light")]
 pub mod baked_light;
 pub mod map_filter;
+#[cfg(feature = "meshopt")]
+pub mod meshopt;
 pub mod roundtrip;
 #[cfg(feature = "scene")]
 pub mod scene_cameras;

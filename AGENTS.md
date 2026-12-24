@@ -2,6 +2,7 @@
 
 - **Speed comes first.** Benchmark hot paths before and after changes. Use any measured optimization, including custom allocators, SIMD, assembly or `unsafe`. Document safety invariants and provide portable fallbacks. Keep builds fast.
 - **Preallocate.** Reserve known sizes (`with_capacity`), reuse buffers instead of reallocating, and never grow `Vec::new()` by pushing. Benchmark it.
+- **No commit makes the engine slower.** Before committing engine code or shaders, run `cargo run -p vela-compare -- garden` (or the examples the edit touches). It builds the base and the working copy, runs them in turns for up to 90 s per example and answers `no difference`, `faster`, `SLOWER` (exit code 1) or `too noisy to tell`. `--base REV` picks another base; `--seconds N` buys a finer answer.
 - **Commit before benchmarking.** Commit code first, then run `--benchmark --save` so the tested commit hash enters `benchmarks/<date>_<commit>_<hardware>.{json,md}`, then commit the results.
 - **One technology = one Rust crate.** Keep the core in one crate. Gate optional capabilities and dependencies behind additive Cargo features. Preserve `--no-default-features`.
 - **Open, Three.js-style API.** Favor scene graphs, composable objects and fluent methods. Make every engine type, field, function and method publicly reachable. No private or crate-only APIs. Expose native handles and hooks directly.

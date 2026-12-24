@@ -4,7 +4,11 @@
 
 `vela-bake` enables CPU-only `dag-uv` so V5 virtual meshes retain UVs even without a renderer. `ResourceCache` differentiates flat and virtual bakes of identical indexed data.
 
-`KHR_texture_transform`: the extension's `texCoord` overrides each map's fallback set. Vela bakes `offset + R(rotation) × (scale × uv)` into one stream; different sets or transforms across base, normal, AO, metallic/roughness and emissive maps require remapping before import.
+`KHR_texture_transform`: the extension's `texCoord` overrides each map's fallback set.
+
+- Vela bakes `offset + R(rotation) × (scale × uv)` into the vertices.
+
+- One UV stream per primitive: different sets or transforms across base, normal, AO, metallic/roughness and emissive maps require remapping before import.
 
 Features: `asset`, `asset-scene` (V4), `texture-buckets`, `profile-{bc,astc,etc2}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`.
 

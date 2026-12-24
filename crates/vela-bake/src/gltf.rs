@@ -24,7 +24,10 @@ use vela::{
 pub mod materials;
 #[path = "gltf_read.rs"]
 pub mod read;
+#[path = "gltf_uv.rs"]
+pub mod uv;
 use read::column;
+pub use uv::{MaterialUv, material_uv_transform};
 
 pub fn resource(uri: &str, root: Option<&Path>) -> Result<Vec<u8>> {
     if let Some(data) = uri.strip_prefix("data:") {
@@ -432,82 +435,6 @@ pub fn geometry(
     corner_map: Option<&mut Vec<u32>>,
 ) -> Result<Geometry> {
     geometry_with_options(p, buffers, corner_map, &BakeOptions::default())
-}
-
-/// Vela stores one UV stream per primitive. Resolve overrides before comparing
-/// maps, including the identity mapping of slots without the extension.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct MaterialUv {
-    pub set: u32,
-    pub transform: vela::glam::Affine2,
-}
-
-pub fn material_uv_transform(m: &gltf::Material<'_>) -> Result<MaterialUv> {
-    use gltf::json::{deserialize, extensions::texture::TextureTransform};
-    use vela::glam::Affine2;
-
-    let mut selected = None;
-    let mut select = |set, offset: [f32; 2], rotation, scale: [f32; 2]| -> Result<()> {
-        let transform =
-            Affine2::from_scale_angle_translation(scale.into(), rotation, offset.into());
-        ensure!(transform.is_finite(), "non-finite KHR_texture_transform");
-        let uv = MaterialUv { set, transform };
-        ensure!(
-            selected.is_none_or(|other| other == uv),
-            "material {:?} requires different UV sets or transforms; Vela stores one UV stream",
-            m.index()
-        );
-        selected = Some(uv);
-        Ok(())
-    };
-    let pbr = m.pbr_metallic_roughness();
-    for t in [
-        pbr.base_color_texture(),
-        pbr.metallic_roughness_texture(),
-        m.emissive_texture(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if let Some(xf) = t.texture_transform() {
-            select(
-                xf.tex_coord().unwrap_or(t.tex_coord()),
-                xf.offset(),
-                xf.rotation(),
-                xf.scale(),
-            )?;
-        } else {
-            select(t.tex_coord(), [0.; 2], 0., [1.; 2])?;
-        }
-    }
-    // gltf exposes normal and occlusion transforms as untyped extensions.
-    let normal = m.normal_texture();
-    let ao = m.occlusion_texture();
-    let extension = "KHR_texture_transform";
-    for (set, value) in [
-        normal
-            .as_ref()
-            .map(|t| (t.tex_coord(), t.extension_value(extension))),
-        ao.as_ref()
-            .map(|t| (t.tex_coord(), t.extension_value(extension))),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let xf: TextureTransform = value
-            .cloned()
-            .map(deserialize::from_value)
-            .transpose()
-            .context("invalid KHR_texture_transform")?
-            .unwrap_or_default();
-        select(
-            xf.tex_coord.unwrap_or(set),
-            xf.offset.0,
-            xf.rotation.0,
-            xf.scale.0,
-        )?;
-    }
-    Ok(selected.unwrap_or_default())
 }
 
 /// Attributes that end up in a geometry. Validation and [`GeometryKey`] use the

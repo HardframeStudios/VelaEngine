@@ -22,10 +22,13 @@ use vela::{
 
 #[path = "gltf_materials.rs"]
 pub mod materials;
+#[path = "gltf_node.rs"]
+pub mod node;
 #[path = "gltf_read.rs"]
 pub mod read;
 #[path = "gltf_uv.rs"]
 pub mod uv;
+pub use node::{node_rotation, node_transform};
 use read::column;
 pub use uv::{MaterialUv, material_uv_transform};
 
@@ -167,15 +170,6 @@ pub fn is_triangles(mode: Mode) -> bool {
         mode,
         Mode::Triangles | Mode::TriangleFan | Mode::TriangleStrip
     )
-}
-
-pub fn node_rotation(q: [f32; 4]) -> Result<vela::glam::Quat> {
-    let q = vela::glam::Quat::from_array(q);
-    ensure!(
-        (q.length_squared() - 1.).abs() <= 0.016,
-        "invalid node rotation"
-    );
-    Ok(q.normalize())
 }
 
 pub fn static_scene(
@@ -359,13 +353,13 @@ pub fn static_scene_with_options(
             "cycle or shared child node"
         );
         ensure!(n.skin().is_none(), "skinning requires a static pose export");
-        let (translation, rotation, scale) = n.transform().decomposed();
-        let rot = node_rotation(rotation)?;
+        let (translation, rot, scale) =
+            node_transform(&n).with_context(|| format!("node {}", n.index()))?;
         let mut node = Node {
             parent,
-            translation,
+            translation: translation.to_array(),
             rotation: rot.to_array(),
-            scale,
+            scale: scale.to_array(),
             ..Node::default()
         };
         let parts = n.mesh().map_or(&[][..], |m| meshes[m.index()].as_slice());
@@ -380,11 +374,8 @@ pub fn static_scene_with_options(
         }
         #[cfg(feature = "scene")]
         let world = {
-            let local = vela::glam::Affine3A::from_scale_rotation_translation(
-                Vec3::from(scale),
-                rot,
-                Vec3::from(translation),
-            );
+            let local =
+                vela::glam::Affine3A::from_scale_rotation_translation(scale, rot, translation);
             let world = world * local;
             append_node_components(&mut bake, &n, id, world, opts)?;
             world
@@ -722,7 +713,18 @@ pub fn append_node_components(
     if !has_camera && !has_light {
         return Ok(());
     }
-    let (_, world_rot, world_pos) = world.to_scale_rotation_translation();
+    let axes = [
+        world.matrix3.x_axis,
+        world.matrix3.y_axis,
+        world.matrix3.z_axis,
+    ]
+    .map(Vec3::from);
+    let world_rot = if node::is_flat(axes) {
+        node::decompose(axes)?.0
+    } else {
+        world.to_scale_rotation_translation().1
+    };
+    let world_pos = Vec3::from(world.translation);
     let base_node = Node {
         translation: world_pos.to_array(),
         rotation: world_rot.normalize().to_array(),

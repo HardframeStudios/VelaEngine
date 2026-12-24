@@ -245,10 +245,10 @@ pub fn decode_i16_le_bytes_to_frames(payload: &[u8], channels: usize, out: &mut 
     if channels == 0 || channels > 2 {
         return;
     }
+    let n = out.len().min(payload.len() / (channels * 2));
+    let out = &mut out[..n];
     #[cfg(target_endian = "little")]
     {
-        let n = out.len().min(payload.len() / (channels * 2));
-        let out = &mut out[..n];
         // Fast zero-copy path on little-endian CPUs with unaligned SIMD loads (`vld1q_s16` / `_mm_loadu_si128`).
         #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
         {

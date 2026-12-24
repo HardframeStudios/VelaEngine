@@ -118,17 +118,26 @@ pub fn resolve_blocks_with_limit(
     neg_tol: f32,
     max_back_pen: f32,
 ) -> PatchResolve {
-    let sweep = SphereSweep {
-        old_p,
-        radius: r,
-        neg_tol,
-        max_back_pen,
-    };
-    let mut acc = ResolveAcc {
-        p,
-        normal_sum: Vec3::ZERO,
-        hits: 0,
-    };
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
+    ))]
+    let (sweep, mut acc) = (
+        SphereSweep {
+            old_p,
+            radius: r,
+            neg_tol,
+            max_back_pen,
+        },
+        ResolveAcc {
+            p,
+            normal_sum: Vec3::ZERO,
+            hits: 0,
+        },
+    );
 
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
@@ -317,7 +326,7 @@ pub fn resolve_blocks_with_limit(
             all(target_arch = "x86_64", target_feature = "sse2")
         )
     )))]
-    resolve_blocks_scalar(blocks, old_p, acc.p, r, neg_tol, max_back_pen)
+    resolve_blocks_scalar(blocks, old_p, p, r, neg_tol, max_back_pen)
 }
 
 /// Accumulator tracking the best wall-over-floor support candidate around a sphere.

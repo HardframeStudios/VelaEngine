@@ -460,11 +460,7 @@ impl SpatialWorld {
                 q_min_z[i] = mn.z;
                 q_max_z[i] = mx.z;
             }
-            let init_mask = if count == 64 {
-                u64::MAX
-            } else {
-                (1u64 << count) - 1
-            };
+            let init_mask = lanes_below(count);
 
             if !self.nodes.is_empty() {
                 const DEPTH: usize = usize::BITS.div_ceil(2) as usize;
@@ -600,6 +596,15 @@ pub struct SoaBoxes64<'a> {
     pub max_z: &'a [f32; 64],
 }
 
+/// Mask of the first `limit` lanes of a 64-lane batch; every lane for `limit >= 64`.
+#[inline(always)]
+pub const fn lanes_below(limit: usize) -> u64 {
+    match limit {
+        0..64 => (1u64 << limit) - 1,
+        _ => u64::MAX,
+    }
+}
+
 /// 8-wide AVX2 body of [`test_soa_queries_64`], which picks it at runtime.
 ///
 /// # Safety
@@ -617,10 +622,7 @@ pub fn test_soa_queries_64_avx2(
 ) -> u64 {
     use core::arch::x86_64::*;
     // Lanes past `limit` are masked off, so the last group needs no scalar tail.
-    let active = match limit {
-        0..64 => active & ((1u64 << limit) - 1),
-        _ => active,
-    };
+    let active = active & lanes_below(limit);
     // SAFETY: AVX2 enabled by target_feature; `g <= 56` keeps every 8-lane load inside 64 lanes.
     unsafe {
         let cminx = _mm256_set1_ps(cmin[0]);
@@ -663,10 +665,10 @@ pub fn test_soa_queries_64(
     padded: usize,
     q: &SoaBoxes64<'_>,
 ) -> u64 {
-    let limit = padded.min(64);
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         use core::arch::aarch64::*;
+        let limit = padded.min(64);
         let mut out = 0u64;
         let mut g = 0usize;
         // SAFETY: NEON is enabled; `g + 4 <= limit <= 64` guarantees every 4-lane load stays in bounds.
@@ -719,6 +721,7 @@ pub fn test_soa_queries_64(
     }
     #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "sse2"))]
     {
+        let limit = padded.min(64);
         if std::arch::is_x86_feature_detected!("avx2") {
             // SAFETY: runtime detection confirmed AVX2 support.
             return unsafe { test_soa_queries_64_avx2(cmin, cmax, active, limit, q) };
@@ -778,9 +781,8 @@ pub fn test_soa_queries_64(
         )
     )))]
     {
-        let _ = padded;
         let mut out = 0u64;
-        let mut m = active;
+        let mut m = active & lanes_below(padded);
         while m != 0 {
             let i = m.trailing_zeros() as usize;
             m &= m - 1;

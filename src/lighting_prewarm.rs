@@ -140,7 +140,9 @@ impl LightingPipeline {
     /// `lighting.frame_pipelines(&scene).compile().await`.
     pub fn frame_pipelines(&self, scene: &Scene) -> PipelineSet {
         let needs = self.frame_needs(scene);
-        let mut set = self.renderer.frame_pipelines(&needs);
+        let set = self.renderer.frame_pipelines(&needs);
+        #[cfg(any(feature = "post", feature = "transmission", feature = "clouds"))]
+        let mut set = set;
         #[cfg(all(
             feature = "hdr",
             any(feature = "post", feature = "transmission", feature = "clouds")

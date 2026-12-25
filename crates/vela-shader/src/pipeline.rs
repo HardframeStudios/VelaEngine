@@ -133,6 +133,14 @@ impl<T: PipelineKind> LazyPipeline<T> {
         recipe.built.get_or_init(|| (recipe.build)(&recipe.device))
     }
 
+    /// Build now, except in a browser: there it would stop the picture, and the pipeline
+    /// waits for a [`PipelineSet`] or its first use.
+    pub fn ahead(self) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.build();
+        self
+    }
+
     /// Compile in the browser's own threads. The work starts now, not at the first poll,
     /// and the page keeps drawing. A use before the end builds a second time on the spot.
     #[cfg(target_arch = "wasm32")]
@@ -232,6 +240,18 @@ impl PipelineSet {
             .filter(|item| !item.is_slow())
             .for_each(AnyPipeline::build);
         slow.into_iter().for_each(crate::Background::finish);
+    }
+
+    /// [`Self::build`], except in a browser: see [`LazyPipeline::ahead`].
+    pub fn ahead(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.build();
+    }
+
+    /// Add everything of `other`.
+    pub fn append(&mut self, mut other: Self) -> &mut Self {
+        self.items.append(&mut other.items);
+        self
     }
 
     /// Compile what is missing, all at the same time: the shortest way to a first frame.

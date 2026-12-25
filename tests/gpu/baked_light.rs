@@ -674,6 +674,28 @@ fn an_unlit_view_is_drawn_as_before() -> Result<()> {
     Ok(())
 }
 
+/// The records lead to vertices, and these get their place when they are first seen.
+#[test]
+fn geometry_that_comes_later_is_lit() -> Result<()> {
+    let Some(mut b) = Bench::new()? else {
+        return Ok(());
+    };
+    let (here, there) = (quad()?, quad()?);
+    let light = by_vertex(&[DAY], here.vertices().len(), &[&[Vec3::X], &[Vec3::Y]]);
+    let group = b.group(&light, &[(1, 1.)])?;
+    let left = b.panel(-2., &here, matte(1.));
+    let far = b.panel(100., &there, matte(1.));
+    b.scene.insert(left, BakedLight::new(group, stream(1)))?;
+    b.scene.insert(far, BakedLight::new(group, stream(2)))?;
+    let [first, _] = b.shot()?;
+    ensure!(first.x > 0.9 && first.y == 0., "{first}");
+    b.scene.transform_mut(far)?.position.x = 2.;
+    let [left, right] = b.shot()?;
+    ensure!(left == first, "{left} for {first}");
+    ensure!(right.y > 0.9 && right.x == 0., "{right}");
+    Ok(())
+}
+
 #[test]
 fn mistakes_have_names() -> Result<()> {
     let Some(mut b) = Bench::new()? else {

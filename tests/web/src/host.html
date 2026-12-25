@@ -28,6 +28,8 @@ const canvas = document.getElementById('view');
 const loud = [];
 const { error: tell } = console;
 console.error = (...words) => { loud.push(words.join(' ')); tell(...words); };
+const quiet = [];
+console.debug = (...words) => quiet.push(words.join(' '));
 addEventListener('unhandledrejection', (event) => loud.push(`unhandled: ${event.reason}`));
 
 // What the host may not do: compile while the page waits.
@@ -174,14 +176,30 @@ const life = async (open, memory) => {
   await mouse('mouseMoved', 160, 100);
   await frames(3);
   same(visitor().yaw, start.yaw, 'yaw after passing by');
-  await mouse('mousePressed', 200, 130, { button: 'left', buttons: 1, clickCount: 1 });
-  await mouse('mouseReleased', 200, 130, { button: 'left', clickCount: 1 });
-  await until('the lock', () => page.locked());
-  await mouse('mouseMoved', 260, 140);
-  await until('a turn', () => visitor().yaw < start.yaw - 0.1);
+  const turn = async (what, from) => {
+    const before = visitor().yaw;
+    await mouse('mouseMoved', from + 60, 140, { buttons: 1 });
+    await until(what, () => visitor().yaw < before - 0.1);
+  };
+  const click = () => mouse('mousePressed', 200, 130, { button: 'left', buttons: 1, clickCount: 1 });
+  const release = () => mouse('mouseReleased', 200, 130, { button: 'left', clickCount: 1 });
+  await chrome('Page.bringToFront');
+  await chrome('Emulation.setFocusEmulationEnabled', { enabled: true });
+  await click();
+  await until('an answer to the lock', () => page.locked() || quiet.length > 0);
   need(document.activeElement === canvas, 'the click did not focus the canvas');
-  document.exitPointerLock();
-  await until('the mouse to be free', () => !page.locked());
+  if (page.locked()) {
+    await release();
+    await turn('a turn of the locked mouse', 200);
+    document.exitPointerLock();
+    await until('the mouse to be free', () => !page.locked());
+  } else {
+    // Headless Chrome on macOS has no active window and refuses. Then the button does it.
+    said.push(`the mouse was not locked (${quiet[0]})`);
+    await turn('a turn with the button held', 200);
+    await release();
+  }
+  await chrome('Emulation.setFocusEmulationEnabled', { enabled: false });
   const turned = visitor().yaw;
   await mouse('mouseMoved', 100, 100);
   await mouse('mouseMoved', 200, 100);
@@ -433,5 +451,5 @@ const checks = async () => {
     + (seen[3] ? ', on the page too' : ', the page cannot copy it here')
     + (software ? ', on software' : '');
 };
-checks().then((seen) => say(`ok: ${seen}`), (error) => say(`FAILED: ${error.stack ?? error}. Console: ${loud.join(' | ')}`));
+checks().then((seen) => say(`ok: ${seen}`), (error) => say(`FAILED: ${error.stack ?? error}. Console: ${[...loud, ...quiet].join(' | ')}`));
 </script>

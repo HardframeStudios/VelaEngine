@@ -810,3 +810,49 @@ fn light_of_an_asset_follows_folded_levels() -> Result<()> {
     }
     Ok(())
 }
+
+/// From the file to the picture: `vela-bake` wrote it, its test keeps it up to date.
+#[test]
+fn a_baked_file_is_lit() -> Result<()> {
+    let Some(mut b) = Bench::new()? else {
+        return Ok(());
+    };
+    let bytes = include_bytes!("baked_light.vela");
+    let mut asset = vela::asset::Asset::read(bytes)?;
+    let light = Arc::new(std::mem::take(&mut asset.light));
+    ensure!(light.layers.len() == 2 && light.surfaces.len() == 2);
+    // Two strips of six quads, a metre each, at the height 0 and 3.
+    let objects = asset.instantiate(&mut b.scene)?;
+    let groups = asset.attach_light(&mut b.scene, &light, &objects, &Default::default())?;
+    ensure!(groups.len() == 2, "{groups:?}");
+    for &object in &objects {
+        b.scene.get_mut::<Mesh>(object).context("mesh")?.material = matte(1.);
+    }
+    b.scene.transform_mut(b.camera)?.position = Vec3::new(3., 2., 4.);
+    ensure!(
+        b.draw()
+            == Err(RenderError::BakedLight(BakedLightError::Map {
+                group: groups[1],
+                layer: 1
+            })),
+        "drawn without its maps"
+    );
+    b.load(&light, 1, 4, &[Vec3::X])?;
+    b.load(&light, 2, 4, &[Vec3::new(0.5, 0., 1.)])?;
+    b.draw()?;
+    // 8 pixels per metre, the picture from x = -1 and down from y = 4.
+    let share = b.at([12, 28])?.y / 3.;
+    ensure!((0.9..1.).contains(&share), "diffuse share {share}");
+    for quad in 0..6u16 {
+        let x = 12 + 8 * u32::from(quad);
+        let q = f32::from(quad);
+        let (found, expected) = (b.at([x, 28])?, Vec3::new(q + 1., 6. - q, 0.) / 2. * share);
+        ensure!(near(found, expected), "quad {quad}: {found} for {expected}");
+        let (found, expected) = (b.at([x, 4])?, Vec3::new(2.5, 0., 2.) * share);
+        ensure!(
+            near(found, expected),
+            "mapped {quad}: {found} for {expected}"
+        );
+    }
+    Ok(())
+}

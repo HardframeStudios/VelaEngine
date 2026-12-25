@@ -13,7 +13,7 @@ pub fn full_precision(g: &Geometry) -> Result<Geometry> {
     })?)
 }
 
-#[cfg(feature = "textured-geometry")]
+#[cfg(feature = "dag-uv")]
 #[test]
 fn quantized_pages_preserve_normalized_and_tiled_charts() -> Result<()> {
     let plane = Geometry::plane_geometry(2., 2.)?;
@@ -56,13 +56,9 @@ fn full_vertices_survive_every_level_without_source_indices() -> Result<()> {
         .collect();
     for (ci, c) in dag.clusters.iter().enumerate() {
         assert!(!c.quantized);
-        let stride = if cfg!(feature = "textured-geometry") {
-            8
-        } else {
-            6
-        };
+        let stride = if cfg!(feature = "dag-uv") { 8 } else { 6 };
         assert_eq!(c.vert_word_count, stride * u32::from(c.vert_count));
-        #[cfg(feature = "textured-geometry")]
+        #[cfg(feature = "dag-uv")]
         {
             let uvs = dag.cluster_uvs(ci).context("missing UV plane")?;
             assert_eq!(uvs.len(), usize::from(c.vert_count));

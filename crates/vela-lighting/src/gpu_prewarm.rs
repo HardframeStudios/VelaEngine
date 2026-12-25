@@ -99,11 +99,16 @@ impl FrameNeeds {
         self.sun || self.settings.debug_view != crate::DebugView::Lit
     }
 
-    /// Whether the first frame draws solid surfaces with shaders of their own. A browser has
-    /// it wait for as few pipelines as can be: where there are cutouts, their shader draws
-    /// everything until [`LitRenderer::solid_ready`].
+    /// Whether the first frame draws solid surfaces of the prepass with shaders of their own. A
+    /// browser has it wait for as few pipelines as can be: where there are cutouts, their shader
+    /// draws everything until [`LitRenderer::solid_ready`].
     pub fn solid_now(&self) -> bool {
-        !self.cutouts || self.settings.split_cutouts && !cfg!(target_arch = "wasm32")
+        self.settings.split_cutouts && (!self.cutouts || !cfg!(target_arch = "wasm32"))
+    }
+
+    /// [`Self::solid_now`] for shadows, until [`LitRenderer::solid_shadows_ready`].
+    pub fn solid_shadows_now(&self) -> bool {
+        self.settings.split_shadow_cutouts && (!self.cutouts || !cfg!(target_arch = "wasm32"))
     }
 
     /// [`Self::sunlit`] for the lamps.
@@ -163,6 +168,11 @@ impl GpuClusterCuller {
     }
 }
 
+/// Whether nothing waits for `solid`: it is there, or `cutout` is not in use either.
+pub fn solid_beside(solid: &LazyRender, cutout: &LazyRender) -> bool {
+    !cutout.is_built() || solid.ready()
+}
+
 impl LitRenderer {
     /// What a frame with these settings can draw with, whatever is in view. A stage that
     /// is off adds nothing. Few of these are slow, and those compile side by side.
@@ -185,16 +195,18 @@ impl LitRenderer {
         if on(crate::STAGE_CSM) && needs.sunlit()
             || on(crate::STAGE_CLUSTERED_LIGHTS) && needs.lamplit()
         {
-            if needs.solid_now() {
+            let solid = needs.solid_shadows_now();
+            let masked = needs.cutouts || !settings.split_shadow_cutouts;
+            if solid {
                 set.add(&self.shadow_pipeline);
             }
-            if needs.solid_now() && virtual_draws {
+            if solid && virtual_draws {
                 set.add(&self.culler.shadow_virtual);
             }
-            if needs.cutouts || needs.masked_casters {
+            if masked || needs.masked_casters {
                 set.add(&self.shadow_masked);
             }
-            if needs.cutouts && virtual_draws {
+            if masked && virtual_draws {
                 set.add(&self.culler.shadow_virtual_masked);
             }
         }
@@ -235,7 +247,7 @@ impl LitRenderer {
             if used && needs.solid_now() {
                 set.add(&pipelines.solid);
             }
-            if used && needs.cutouts {
+            if used && (needs.cutouts || !settings.split_cutouts) {
                 set.add(&pipelines.cutout);
             }
         }
@@ -363,29 +375,30 @@ impl LitRenderer {
                 && (self.culler.prepass_virtual).is_built_as(&baked.prepass_virtual)
     }
 
-    /// Whether solid surfaces can be drawn apart from cutouts. Where the pipelines for cutouts
-    /// came first, those for solid surfaces are asked for here and compiled beside the frames;
-    /// without a browser they are built at once.
+    /// Whether the prepass can draw solid surfaces apart from cutouts. Where the pipelines for
+    /// cutouts came first, those for solid surfaces are asked for here and compiled beside the
+    /// frames; without a browser they are built at once.
+    #[cfg(feature = "hdr")]
     pub fn solid_ready(&self) -> bool {
-        let ready = |solid: &LazyRender, cutout: &LazyRender| !cutout.is_built() || solid.ready();
         let mut all = true;
-        #[cfg(feature = "csm")]
-        {
-            all &= ready(&self.shadow_pipeline, &self.shadow_masked);
-            let culler = &self.culler;
-            all &= ready(&culler.shadow_virtual, &culler.shadow_virtual_masked);
-        }
-        #[cfg(feature = "hdr")]
         for pair in [&self.prepass_pipeline, &self.culler.prepass_virtual] {
-            all &= ready(&pair.solid, &pair.cutout);
+            all &= solid_beside(&pair.solid, &pair.cutout);
         }
         #[cfg(feature = "baked-light")]
         if let Some(baked) = self.baked.get() {
             for pair in [&baked.prepass_pipeline, &baked.prepass_virtual] {
-                all &= ready(&pair.solid, &pair.cutout);
+                all &= solid_beside(&pair.solid, &pair.cutout);
             }
         }
         all
+    }
+
+    /// [`Self::solid_ready`] for shadows.
+    #[cfg(feature = "csm")]
+    pub fn solid_shadows_ready(&self) -> bool {
+        let culler = &self.culler;
+        let whole = solid_beside(&self.shadow_pipeline, &self.shadow_masked);
+        solid_beside(&culler.shadow_virtual, &culler.shadow_virtual_masked) && whole
     }
 
     /// Every pipeline of the engine's own passes, whatever the settings become.

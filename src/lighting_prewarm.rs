@@ -148,7 +148,7 @@ impl LightingPipeline {
             clusters,
             cluster_trees,
             whole,
-            cutouts: fading || masked || !settings.split_cutouts,
+            cutouts: fading || masked,
             masked_casters: whole && see_through,
             // Debug views bypass both.
             intermediate: (post || glass) && self.settings.debug_view == super::DebugView::Lit,

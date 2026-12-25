@@ -23,6 +23,8 @@ const FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 const SOLID: u32 = 0;
 const FENCE: u32 = 1;
 const GLASS: u32 = 2;
+/// Pixels, and levels of 255, that a prepass without `discard` may change on Metal.
+const METAL: [usize; 2] = [0; 2];
 
 /// Opaque, masked and transparent, all with one map whose every other square is a hole.
 fn materials(device: &w::Device, queue: &w::Queue) -> Result<MaterialTable> {
@@ -121,81 +123,104 @@ fn scene(kinds: &[u32]) -> Result<(Scene, Object)> {
     Ok((scene, camera))
 }
 
-#[test]
-fn cutouts_and_solid_surfaces_look_as_with_one_shader() -> Result<()> {
+/// The scene of `kinds` with solid surfaces drawn apart and together. Whatever draws the shadows
+/// and, but for Metal, the prepass, the picture stays to the bit.
+fn check(kinds: &[u32], expected: Coverage) -> Result<()> {
     let Some(lease) = support::lease() else {
         return Ok(());
     };
     let (device, queue, _pipelines) = lease.open()?;
-    for (name, kinds, expected) in [
-        ("solid", &[SOLID, SOLID, SOLID][..], Coverage::Solid),
-        ("fences", &[FENCE, FENCE], Coverage::Cutout),
-        (
-            "mixed",
-            &[FENCE, GLASS, SOLID, FENCE, SOLID],
-            Coverage::Split,
-        ),
-    ] {
-        for fade in [0., 0.4] {
-            let mut pictures = Vec::with_capacity(4);
+    let metal = device.adapter_info().backend == w::Backend::Metal;
+    for fade in [0., 0.4] {
+        let mut exact = Vec::with_capacity(2);
+        for (prepass, shadows) in [(false, false), (false, true), (true, true)] {
+            let mut pipe = LightingPipeline::new(&device, &queue, FORMAT, SIZE[0], SIZE[1], 256);
+            pipe.settings.stages = STAGE_HDR | STAGE_CSM;
+            // Once with the layers of standing casters kept apart.
+            pipe.settings.set_stage(STAGE_SHADOW_CACHE, fade > 0.);
+            pipe.settings.split_cutouts = prepass;
+            pipe.settings.split_shadow_cutouts = shadows;
+            pipe.list.lod_fade = fade;
+            pipe.set_materials(materials(&device, &queue)?)?;
+            let (mut scene, camera) = scene(kinds)?;
+            let target = support::target(&device, FORMAT, SIZE);
+            let view = target.create_view(&Default::default());
+            let mut pictures = Vec::with_capacity(2);
             let mut fading = false;
-            for apart in [true, false] {
-                let mut pipe =
-                    LightingPipeline::new(&device, &queue, FORMAT, SIZE[0], SIZE[1], 256);
-                pipe.settings.stages = STAGE_HDR | STAGE_CSM;
-                // Once with the layers of standing casters kept apart.
-                pipe.settings.set_stage(STAGE_SHADOW_CACHE, fade > 0.);
-                pipe.list.lod_fade = fade;
-                pipe.set_materials(materials(&device, &queue)?)?;
-                if !apart {
-                    pipe.settings.split_cutouts = false;
+            for lod_pixels in [1., 2.5] {
+                scene
+                    .get_mut::<Camera>(camera)
+                    .context("camera")?
+                    .lod_pixels = lod_pixels;
+                // The second frame culls by the depth of the first.
+                for _ in 0..3 {
+                    pipe.render(&queue, &mut scene, camera, &view)?;
                 }
-                let (mut scene, camera) = scene(kinds)?;
-                let target = support::target(&device, FORMAT, SIZE);
-                let view = target.create_view(&Default::default());
-                for lod_pixels in [1., 2.5] {
-                    scene
-                        .get_mut::<Camera>(camera)
-                        .context("camera")?
-                        .lod_pixels = lod_pixels;
-                    // The second frame culls by the depth of the first.
-                    for _ in 0..3 {
-                        pipe.render(&queue, &mut scene, camera, &view)?;
-                    }
-                    fading |= pipe.list.stats().fading > 0;
-                    pictures.push(support::read_pixels(&device, &queue, &target)?);
-                }
-                if apart && pipe.supports_gpu_cull() {
-                    let seen = pipe.renderer.culler.main_clusters.coverage;
-                    let expected = if fade > 0. && expected == Coverage::Solid {
-                        Coverage::Split
-                    } else {
-                        expected
-                    };
-                    ensure!(seen == expected, "{name}, fade {fade}: {seen:?}");
-                    let shadows = pipe.shadow_coverages;
-                    let drawn = if fade > 0. {
-                        [shadows.fixed, shadows.movable].concat()
-                    } else {
-                        shadows.combined.to_vec()
-                    };
-                    // An empty cascade is solid.
-                    ensure!(
-                        drawn.contains(&expected),
-                        "{name}, fade {fade}: shadows {drawn:?}"
-                    );
-                }
+                fading |= pipe.list.stats().fading > 0;
+                pictures.push(support::read_pixels(&device, &queue, &target)?);
             }
             ensure!(
                 fading == (fade > 0.),
-                "{name}, fade {fade}: no whole mesh between two levels"
+                "fade {fade}: no whole mesh between two levels"
             );
-            for (i, (a, b)) in pictures[..2].iter().zip(&pictures[2..]).enumerate() {
-                let off = a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 2).count();
-                println!("{name}, fade {fade}, {i}: {off} values differ");
-                ensure!(off == 0, "{name}, fade {fade}, {i}: {off} values differ");
+            if pipe.supports_gpu_cull() {
+                let split = if fade > 0. && expected == Coverage::Solid {
+                    Coverage::Split
+                } else {
+                    expected
+                };
+                let seen = pipe.renderer.culler.main_clusters.coverage;
+                let wanted = if prepass { split } else { Coverage::Cutout };
+                ensure!(seen == wanted, "fade {fade}: {seen:?}");
+                let coverages = pipe.shadow_coverages;
+                let drawn = if fade > 0. {
+                    [coverages.fixed, coverages.movable].concat()
+                } else {
+                    coverages.combined.to_vec()
+                };
+                // An empty cascade is solid.
+                let wanted = if shadows { split } else { Coverage::Cutout };
+                ensure!(drawn.contains(&wanted), "fade {fade}: shadows {drawn:?}");
+            }
+            if exact.is_empty() {
+                exact = pictures;
+                continue;
+            }
+            for (i, (a, b)) in pictures.iter().zip(&exact).enumerate() {
+                let off = differ(a, b);
+                println!("prepass {prepass}, fade {fade}, {i}: {off:?}");
+                let bound = if metal && prepass { METAL } else { [0; 2] };
+                ensure!(
+                    off[0] <= bound[0] && off[1] <= bound[1],
+                    "prepass {prepass}, fade {fade}, {i}: {off:?} pixels and levels differ"
+                );
             }
         }
     }
     Ok(())
+}
+
+/// How many pixels differ, and by how many levels at most.
+fn differ(a: &[u8], b: &[u8]) -> [usize; 2] {
+    let pixels = a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0);
+    pixels.fold([0; 2], |[count, most], (a, b)| {
+        let levels = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max();
+        let levels = usize::from(levels.unwrap_or(0));
+        [count + usize::from(levels > 0), most.max(levels)]
+    })
+}
+
+#[test]
+fn solid_surfaces_look_as_with_the_shader_for_cutouts() -> Result<()> {
+    check(&[SOLID, SOLID, SOLID], Coverage::Solid)
+}
+
+#[test]
+fn cutouts_look_as_with_one_shader() -> Result<()> {
+    check(&[FENCE, FENCE], Coverage::Cutout)
+}
+
+#[test]
+fn cutouts_between_solid_surfaces_look_as_with_one_shader() -> Result<()> {
+    check(&[FENCE, GLASS, SOLID, FENCE, SOLID], Coverage::Split)
 }

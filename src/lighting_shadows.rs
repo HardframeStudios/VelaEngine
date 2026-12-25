@@ -58,7 +58,7 @@ pub struct ShadowSlotPrepCtx<'a> {
 
 /// Bundled context for resolving CSM shadow cluster & DAG cuts.
 pub struct ShadowResolveCtx<'a> {
-    /// [`LightingSettings::split_cutouts`].
+    /// [`LightingSettings::split_shadow_cutouts`].
     pub split_cutouts: bool,
     pub device: &'a w::Device,
     pub queue: &'a w::Queue,
@@ -537,7 +537,7 @@ impl LightingPipeline {
         let by_material = self.materials.has_cutouts;
         #[cfg(not(feature = "advanced-lighting"))]
         let by_material = false;
-        by_material || !self.splits_cutouts
+        by_material || !self.splits_shadow_cutouts
     }
 
     /// [`resolve_shadow_draws`] of every cascade that is drawn: static, movable and combined

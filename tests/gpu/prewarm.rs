@@ -180,7 +180,9 @@ fn check_with(
         &device, &queue, FORMAT, SIZE, SIZE, 256,
     ));
     let (.., expected) = shot(&mut ordinary, false)?;
-    ensure!(ahead == expected, "{name}: another picture");
+    // There the prepass without `discard` is not the same twice.
+    let varies = pipe.settings.split_cutouts && device.adapter_info().backend == w::Backend::Metal;
+    ensure!(ahead == expected || varies, "{name}: another picture");
     ensure!(
         expected.iter().any(|&byte| byte != expected[0]),
         "{name}: an empty picture"
@@ -193,6 +195,21 @@ fn check_with(
 #[test]
 fn default_frame_is_ready() -> Result<()> {
     check("default", |_, _| Ok(()))
+}
+
+#[test]
+fn frame_with_solid_surfaces_apart_is_ready() -> Result<()> {
+    for (prepass, shadows) in [(true, true), (true, false), (false, false)] {
+        check(
+            &format!("prepass {prepass}, shadows {shadows}"),
+            |pipe, _| {
+                pipe.settings.split_cutouts = prepass;
+                pipe.settings.split_shadow_cutouts = shadows;
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "baked-light")]

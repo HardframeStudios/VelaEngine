@@ -519,10 +519,13 @@ pub struct LightingSettings {
     pub exposure: f32,
     /// Toggle for per-cascade cluster culling in shadow caster passes (used by Stage 2).
     pub clustered_shadows: bool,
-    /// Draw solid surfaces of the prepass and of shadows with a shader that cannot discard. It
-    /// makes the same picture, sooner on a tile-based GPU; `false` draws everything with the
-    /// one for cutouts.
+    /// Draw solid surfaces of the prepass with a shader that cannot discard, sooner on a
+    /// tile-based GPU. On an Apple GPU the picture is then almost the same, not the same: face
+    /// normals come out otherwise in some pixels and change from frame to frame. Without it,
+    /// the default, everything is drawn with the shader for cutouts.
     pub split_cutouts: bool,
+    /// The same for shadows, whose solid casters then have no fragment shader at all.
+    pub split_shadow_cutouts: bool,
     pub fog: volumetric::FogSettings,
     pub god_rays: volumetric::GodRayConfig,
     pub froxel_fog: volumetric::FroxelFogConfig,
@@ -555,7 +558,8 @@ impl Default for LightingSettings {
             debug_view: DebugView::Lit,
             exposure: 1.0,
             clustered_shadows: true,
-            split_cutouts: true,
+            split_cutouts: false,
+            split_shadow_cutouts: true,
             fog: volumetric::FogSettings::default(),
             god_rays: volumetric::GodRayConfig::default(),
             froxel_fog: volumetric::FroxelFogConfig::default(),

@@ -22,7 +22,8 @@ pub enum RowCoverage {
 #[derive(Clone, Copy)]
 pub struct RowCoverages<'a> {
     pub table: &'a InstanceTable,
-    /// [`super::LightingSettings::split_cutouts`]: without it everything is a cutout.
+    /// [`super::LightingSettings::split_cutouts`] or, for shadows,
+    /// [`super::LightingSettings::split_shadow_cutouts`]: without it everything is a cutout.
     pub split: bool,
     /// The materials, if one of them is not opaque.
     #[cfg(feature = "advanced-lighting")]
@@ -120,6 +121,21 @@ pub struct ShadowCoverages {
 }
 
 impl LightingPipeline {
+    /// Leave `settings` to split only what has its pipelines, and remember it.
+    pub fn settle_split(&mut self, settings: &mut super::LightingSettings) {
+        #[cfg(feature = "hdr")]
+        {
+            settings.split_cutouts = settings.split_cutouts && self.renderer.solid_ready();
+        }
+        #[cfg(feature = "csm")]
+        {
+            settings.split_shadow_cutouts =
+                settings.split_shadow_cutouts && self.renderer.solid_shadows_ready();
+        }
+        self.splits_cutouts = settings.split_cutouts;
+        self.splits_shadow_cutouts = settings.split_shadow_cutouts;
+    }
+
     pub fn row_coverages<'a>(&'a self, view: &'a RenderList, split: bool) -> RowCoverages<'a> {
         RowCoverages {
             table: &view.table,

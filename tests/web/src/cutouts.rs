@@ -17,6 +17,7 @@ pub async fn check(device: &w::Device, queue: &w::Queue, target: &w::Texture) ->
     let view = target.create_view(&Default::default());
     let mut pipe = LightingPipeline::new(device, queue, target.format(), SIZE, SIZE, 64);
     pipe.settings.stages = STAGE_HDR | STAGE_CSM;
+    pipe.settings.split_cutouts = true;
     let layout = TextureLayout {
         size: w::Extent3d::default(),
         format: w::TextureFormat::Rgba8UnormSrgb,
@@ -56,12 +57,12 @@ pub async fn check(device: &w::Device, queue: &w::Queue, target: &w::Texture) ->
     pipe.frame_pipelines(&scene).compile().await;
     pipe.render(queue, &mut scene, camera, &view)
         .map_err(text)?;
-    if pipe.splits_cutouts {
+    if pipe.splits_cutouts || pipe.splits_shadow_cutouts {
         return Err("the first frame waited for the shaders of solid surfaces".into());
     }
     let first = read_back(device, queue, target).await?;
     let mut frames = 1;
-    while !pipe.splits_cutouts {
+    while !(pipe.splits_cutouts && pipe.splits_shadow_cutouts) {
         if frames == PATIENCE {
             return Err("the shaders of solid surfaces never came".into());
         }

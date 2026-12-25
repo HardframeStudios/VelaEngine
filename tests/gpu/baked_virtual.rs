@@ -96,10 +96,11 @@ struct Sheets {
     light: Arc<AssetLight>,
 }
 
-fn sheets() -> Result<Sheets> {
+fn sheets(quantize_vertices: bool) -> Result<Sheets> {
     let (whole, planes) = sheet()?;
     let cfg = DagBuildConfig {
         max_triangles: 32,
+        quantize_vertices,
         ..Default::default()
     };
     let slices: Vec<_> = planes.iter().map(Vec::as_slice).collect();
@@ -252,10 +253,20 @@ fn maps(b: &mut Bench) -> Result<(Arc<AssetLight>, f32)> {
 /// near as their cut allows.
 #[test]
 fn a_hierarchy_shows_the_light_of_its_source() -> Result<()> {
+    hierarchy_against_source(true)
+}
+
+/// Such clusters have words of another layout before their light UVs.
+#[test]
+fn clusters_with_full_vertices_show_it_too() -> Result<()> {
+    hierarchy_against_source(false)
+}
+
+fn hierarchy_against_source(quantize_vertices: bool) -> Result<()> {
     let Some(mut b) = Bench::new()? else {
         return Ok(());
     };
-    let sheets = sheets()?;
+    let sheets = sheets(quantize_vertices)?;
     materials(&mut b)?;
     let texels_per_metre = MAP as f32 / METRES;
     let by_place = BakedSurface::Maps {
@@ -329,7 +340,7 @@ fn transparent_surfaces_take_baked_light() -> Result<()> {
     let Some(mut b) = Bench::new()? else {
         return Ok(());
     };
-    let sheets = sheets()?;
+    let sheets = sheets(true)?;
     materials(&mut b)?;
     let (mapped, _) = maps(&mut b)?;
     let layers = [(1, 1.), (2, 0.5)];
@@ -391,7 +402,7 @@ fn glass_with_live_light_stays_as_it_is() -> Result<()> {
     let Some(mut b) = Bench::new()? else {
         return Ok(());
     };
-    let sheets = sheets()?;
+    let sheets = sheets(true)?;
     materials(&mut b)?;
     b.environment(Vec3::new(0.2, 0.6, 1.));
     put(&mut b, -2., &sheets.whole, GLASS);
@@ -420,7 +431,7 @@ fn a_frame_without_hdr_is_refused() -> Result<()> {
     let Some(mut b) = Bench::new()? else {
         return Ok(());
     };
-    let sheets = sheets()?;
+    let sheets = sheets(true)?;
     materials(&mut b)?;
     let group = b.group(&sheets.light, &[(1, 1.)])?;
     for (geometry, stream) in [(&sheets.whole, 1), (&sheets.paged, 3)] {
@@ -486,7 +497,7 @@ fn light_comes_and_goes_with_its_pages() -> Result<()> {
     if !b.pipe.supports_gpu_cull() {
         return Ok(());
     }
-    let (first, second) = (sheets()?, sheets()?);
+    let (first, second) = (sheets(true)?, sheets(true)?);
     // What one sheet shows here with its two planes fits beside the roots of the other, but
     // not what both show.
     let dag = first.paged.dag().context("hierarchy")?;
@@ -559,7 +570,7 @@ fn resident_pages_can_become_lit() -> Result<()> {
     let Some(mut b) = Bench::new()? else {
         return Ok(());
     };
-    let sheets = sheets()?;
+    let sheets = sheets(true)?;
     detail(&mut b, 0.05)?;
     b.environment(Vec3::ONE);
     let object = put(&mut b, 2., &sheets.paged, OPAQUE);

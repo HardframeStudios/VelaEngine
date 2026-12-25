@@ -15,7 +15,10 @@ use std::{collections::HashSet, panic::AssertUnwindSafe, path::Path};
 use vela::{
     gpu::wgpu as w,
     prelude::*,
-    shader::{self, BindingKind, CompiledShader, ShaderError, StageMask, compile_glsl_str},
+    shader::{
+        self, BindingKind, CompiledShader, ShaderError, StageMask, compile_glsl_str,
+        glsl::PreprocessedGlsl,
+    },
     workers,
 };
 
@@ -414,6 +417,8 @@ pub fn shader_sets() -> Vec<ShaderSet> {
                 vec![
                     vela::lighting::baked_contracts::prepass_baked_contract(),
                     vela::lighting::baked_contracts::vis_resolve_baked_contract(),
+                    #[cfg(feature = "hdr-transparency")]
+                    vela::lighting::baked_contracts::blend_baked_contract(),
                 ],
                 #[cfg(feature = "surface-shader")]
                 vec![
@@ -444,7 +449,7 @@ pub const APP_SURFACE_BAKED: &str = "\n#define VELA_BAKED 1\n#define VELA_APP_SU
 pub fn variant(contract: &str) -> (&str, &'static str) {
     match contract {
         "prepass_baked" => ("prepass", "\n#define VELA_BAKED 1"),
-        "vis_resolve_baked" => ("forward_lit", "\n#define VELA_BAKED 1"),
+        "vis_resolve_baked" | "blend_baked" => ("forward_lit", "\n#define VELA_BAKED 1"),
         "surface_resolve" => ("forward_lit", APP_SURFACE),
         "surface_resolve_baked" => ("forward_lit", APP_SURFACE_BAKED),
         name => (name, ""),
@@ -479,12 +484,12 @@ pub fn require_contracts(directory: &Path, contracts: &[ShaderContract]) -> Test
     Ok(())
 }
 
-/// Keep full exhaustive coverage up to 512 valid masks; for huge switch sets
+/// Keep full exhaustive coverage up to `exhaustive` valid masks; for huge switch sets
 /// (e.g. 15+ switches = 12,800+ variants) select a deterministic pairwise (t=2)
 /// covering array plus all-off, all-on, and leave-one-out masks so every pair of
 /// switches is still tested across all GPU backends in seconds instead of minutes.
-fn select_covering_masks(valid: &[u32], bits: usize) -> Vec<u32> {
-    if valid.len() <= 512 || bits < 2 {
+fn select_covering_masks(valid: &[u32], bits: usize, exhaustive: usize) -> Vec<u32> {
+    if valid.len() <= exhaustive || bits < 2 {
         return valid.to_vec();
     }
     let mut pairs = Vec::with_capacity(bits * (bits - 1) * 2);
@@ -551,8 +556,17 @@ fn select_covering_masks(valid: &[u32], bits: usize) -> Vec<u32> {
     chosen
 }
 
-#[test]
-fn every_entry_point_translates_to_every_backend() -> TestResult {
+/// Combinations of switches that naga translates one by one.
+pub const EXHAUSTIVE: usize = 512;
+/// Chrome takes as long for twenty shaders as naga for hundreds.
+pub const IN_CHROME: usize = 16;
+
+/// A shader with its switches set, before it is compiled.
+pub type Variant = (String, PreprocessedGlsl, ShaderContract);
+
+/// Every contract with the switches of the enabled features on and off: all combinations
+/// where there are at most `exhaustive`, else every pair of switches.
+pub fn variants(exhaustive: usize) -> TestResult<Vec<Variant>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut jobs = Vec::with_capacity(128);
     for (directory, contracts, switches) in shader_sets() {
@@ -596,7 +610,7 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
                     valid_masks.push(mask);
                 }
             }
-            let selected = select_covering_masks(&valid_masks, enabled.len());
+            let selected = select_covering_masks(&valid_masks, enabled.len(), exhaustive);
             let mut covered = HashSet::with_capacity(enabled.len());
             for mask in selected {
                 let chosen: Vec<_> = enabled
@@ -621,15 +635,12 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
             }
         }
     }
-    let mut results = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
-        let (name, source, contract) = &jobs[index];
-        match shader::glsl::compile_preprocessed(source.clone(), contract.clone()) {
-            Ok(compiled) => translate(name, &compiled.wgsl),
-            Err(error) => (0, vec![format!("{name}: {error}")]),
-        }
-    });
-    // Shaders that users and node graphs build at runtime, with every `inout` argument form.
-    let extra = [
+    Ok(jobs)
+}
+
+/// Shaders that users and node graphs build at runtime, with every `inout` argument form.
+pub fn built_at_runtime() -> TestResult<Vec<(&'static str, CompiledShader)>> {
+    Ok(vec![
         ("node_material", NodeMaterial::standard().compile()?),
         ("argument_forms", argument_forms()?),
         #[cfg(feature = "optics")]
@@ -648,7 +659,48 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
             "user_display_transform",
             vela::post::graph::display_transform_shader(USER_DISPLAY_TRANSFORM)?,
         ),
-    ];
+    ])
+}
+
+/// Writes what `cargo run -p vela-web-tests -- shaders` gives to Chrome, whose rules for WGSL
+/// are stricter than those of naga: a file for each text into the directory `VELA_WGSL`.
+#[test]
+#[ignore = "a step of vela-web-tests"]
+fn write_every_shader() -> TestResult {
+    let directory = std::env::var_os("VELA_WGSL").ok_or("VELA_WGSL names no directory")?;
+    let directory = Path::new(&directory);
+    let jobs = variants(IN_CHROME)?;
+    let compiled = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
+        let (name, source, contract) = &jobs[index];
+        shader::glsl::compile_preprocessed(source.clone(), contract.clone())
+            .map(|compiled| (name.as_str(), compiled.wgsl))
+            .map_err(|error| format!("{name}: {error}"))
+    });
+    let compiled = compiled.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let runtime = built_at_runtime()?;
+    let runtime = runtime.iter().map(|(name, built)| (*name, &built.wgsl));
+    let mut texts = HashSet::with_capacity(compiled.len() + runtime.len());
+    let all = compiled.iter().map(|(name, wgsl)| (*name, wgsl));
+    for (name, wgsl) in all.chain(runtime) {
+        if texts.insert(wgsl) {
+            let file = directory.join(format!("{:04}.wgsl", texts.len()));
+            std::fs::write(file, format!("// {name}\n{wgsl}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_entry_point_translates_to_every_backend() -> TestResult {
+    let jobs = variants(EXHAUSTIVE)?;
+    let mut results = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
+        let (name, source, contract) = &jobs[index];
+        match shader::glsl::compile_preprocessed(source.clone(), contract.clone()) {
+            Ok(compiled) => translate(name, &compiled.wgsl),
+            Err(error) => (0, vec![format!("{name}: {error}")]),
+        }
+    });
+    let extra = built_at_runtime()?;
     results.extend(
         extra
             .iter()

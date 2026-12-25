@@ -139,7 +139,12 @@ pub fn capped_extent([w, h]: [u32; 2], max_dim: u32) -> Option<[u32; 2]> {
 /// follow: the capped image is what a mip of the full one would be.
 pub fn cap_layer(img: &RgbaImage, max_dim: u32, kind: MapKind) -> Option<MapLayer> {
     let (w, h) = img.dimensions();
-    let [nw, nh] = capped_extent([w, h], max_dim)?;
+    Some(resize_layer(img, capped_extent([w, h], max_dim)?, kind))
+}
+
+/// `img` at another extent, by the rules of `kind`. The aspect ratio may change: a map
+/// that shares an array with square ones keeps more texels than [`cap_layer`] leaves it.
+pub fn resize_layer(img: &RgbaImage, [nw, nh]: [u32; 2], kind: MapKind) -> MapLayer {
     let kind = kind.simplified(img.as_raw());
     let texels = resample(img, [nw, nh], kind);
     let scale = match kind {
@@ -162,10 +167,10 @@ pub fn cap_layer(img: &RgbaImage, max_dim: u32, kind: MapKind) -> Option<MapLaye
             .collect(),
         _ => Vec::new(),
     };
-    Some(MapLayer {
+    MapLayer {
         image,
         normal_length,
-    })
+    }
 }
 
 /// [`cap_layer`] for a colour map with straight alpha.

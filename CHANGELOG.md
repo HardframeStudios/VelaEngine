@@ -23,6 +23,10 @@ same bytes as before, except with `--profile astc`.
   device with the 16 sampled textures WebGPU guarantees this refuses
   `texture-buckets-4`. `texture-buckets` with `ibl` now fits, and so does everything
   else together without `texture-buckets`.
+- `spot-cookies` work in a browser: Chrome refused the lighting shader and the frame stayed
+  black. The mip level of a cookie follows from the plane of the surface, so it is right at
+  the edges of objects and at a reduced resolution, where it was too coarse.
+  `eval_clustered_local_lights` in GLSL takes the geometric normal after the shading normal.
 - Transparent surfaces of `LightingPipeline` have a group 0 without the ambient occlusion
   and contact shadows of what is behind them, which they never read. Draw with
   `LitRenderer::blend_pipeline` after binding `prepare_blend()` in place of `lit_bg`.
@@ -105,6 +109,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
+  that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal
   or emission of a surface in `LightingPipeline` before it is lit, by its place in the world or
   the object, by a mask and by the direction of the eye. `SurfaceDetail::App(id)` picks the

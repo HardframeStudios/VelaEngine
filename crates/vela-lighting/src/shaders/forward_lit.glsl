@@ -713,7 +713,7 @@ Lighting shade(Surface i, vec4 reflection) {
     uint cell_light_count = 0u;
 #ifdef VELA_CLUSTERED_LIGHTS
     cell_light_count = eval_clustered_local_lights(
-        i.pixel, view_depth, energy, f0, rough, i.p, n, v, direct_diff, direct_spec
+        i.pixel, view_depth, energy, f0, rough, i.p, n, ng, v, direct_diff, direct_spec
     );
 #endif
 

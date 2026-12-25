@@ -295,6 +295,7 @@ void main() {
         rough,
         v_p,
         n,
+        n,
         v,
         direct_diff,
         direct_spec

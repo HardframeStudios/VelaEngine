@@ -1,10 +1,12 @@
-//! `cargo run -p vela-web-tests [-- lint|cpu|chrome|chrome-software|host|host-software|costs|site|serve ...]`
+//! `cargo run -p vela-web-tests [-- lint|cpu|shaders|chrome|chrome-software|host|host-software|costs|site|serve ...]`
 //!
 //! `cargo check` for wasm32 stays green over calls that panic in a browser, so this runs
-//! what it cannot see. Without arguments: all of `lint`, `cpu`, `chrome` and `host`.
+//! what it cannot see. Without arguments: all of `lint`, `cpu`, `shaders`, `chrome` and `host`.
 //!
 //! - `lint`: Clippy for the browser target, with `clippy/clippy.toml` next to this package.
 //! - `cpu`: `tests/cpu.rs` on wasm32 in Node.
+//! - `shaders`: Chrome compiles the WGSL of every shader with the switches of all features on
+//!   and off. It refuses some that naga takes, and then a frame stays black without a panic.
 //! - `chrome`: one lit frame in headless Chrome, read back. `chrome-software` draws it
 //!   without a GPU. `CHROME` names another browser binary.
 //! - `host`: `examples/web` on `vela-web` in headless Chrome: files over the network, their
@@ -42,7 +44,9 @@ const VERDICT: Duration = Duration::from_secs(240);
 fn main() -> ExitCode {
     let mut steps: Vec<String> = env::args().skip(1).collect();
     if steps.is_empty() {
-        steps = ["lint", "cpu", "chrome", "host"].map(String::from).into();
+        steps = ["lint", "cpu", "shaders", "chrome", "host"]
+            .map(String::from)
+            .into();
     }
     let mut code = ExitCode::SUCCESS;
     for step in &steps {
@@ -50,6 +54,7 @@ fn main() -> ExitCode {
         let outcome = match step.as_str() {
             "lint" => lint(),
             "cpu" => cpu(),
+            "shaders" => shaders(),
             "chrome" => chrome(false),
             "chrome-software" => chrome(true),
             "host" => host::check(false),
@@ -58,7 +63,7 @@ fn main() -> ExitCode {
             "site" => host::site().map(|site| site.display().to_string()),
             "serve" => host::serve(),
             _ => Err(
-                "expected lint, cpu, chrome, host, costs, site, serve, or -software after a browser"
+                "expected lint, cpu, shaders, chrome, host, costs, site, serve, or -software after a browser"
                     .into(),
             ),
         };
@@ -148,6 +153,34 @@ fn build_page(package: &str, features: &[&str], site: &Path) -> Outcome {
 
 fn target() -> PathBuf {
     env::var_os("CARGO_TARGET_DIR").map_or_else(|| package().join("../../target"), PathBuf::from)
+}
+
+fn shaders() -> Outcome<String> {
+    let site = target().join("web-shaders");
+    if site.exists() {
+        fs::remove_dir_all(&site)?;
+    }
+    fs::create_dir_all(&site)?;
+    run(
+        Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .current_dir(package().join("../.."))
+            .args(["test", "-q", "-j", "6", "--all-features", "--test", "gpu"])
+            .args(["--", "--ignored", "--exact"])
+            .arg("shader_backends::write_every_shader")
+            .env("VELA_WGSL", fs::canonicalize(&site)?),
+    )?;
+    let count = fs::read_dir(&site)?.count();
+    if count == 0 {
+        return Err("no shader was written".into());
+    }
+    let server = Server::start(Site {
+        index: include_str!("shaders.html").replace("COUNT = 0", &format!("COUNT = {count}")),
+        dir: site.clone(),
+        shots: None,
+    })?;
+    let said = judge(&server, false, false, &[])?;
+    fs::remove_dir_all(site)?;
+    Ok(said)
 }
 
 fn chrome(software: bool) -> Outcome<String> {

@@ -1,10 +1,13 @@
 //! CSM shadow stream upload, cache-coherent far-cascade movable staggering, and GPU cluster/DAG
 //! slot preparation extracted from [`crate::lighting::LightingPipeline`].
 
-use super::{LightingPipeline, LightingSettings, SceneLightingExtractor, SunLight, csm, gpu};
+use super::{
+    LightingPipeline, LightingSettings, SceneLightingExtractor, SunLight, coverage::RowCoverages,
+    csm, gpu, gpu_coverage::Coverage,
+};
 use crate::{
     gpu::{BufferTooLarge, GeometryPool, Stream, wgpu as w},
-    view::RenderList,
+    view::{RenderList, lod::ROW_MASK},
 };
 
 /// Identity of a movable depth layer. Even during a stagger interval we
@@ -55,6 +58,8 @@ pub struct ShadowSlotPrepCtx<'a> {
 
 /// Bundled context for resolving CSM shadow cluster & DAG cuts.
 pub struct ShadowResolveCtx<'a> {
+    /// [`LightingSettings::split_cutouts`].
+    pub split_cutouts: bool,
     pub device: &'a w::Device,
     pub queue: &'a w::Queue,
     pub pool: &'a GeometryPool,
@@ -208,6 +213,12 @@ impl LightingPipeline {
         );
         let ds = &ctx.view.table.double_sided;
         let shd_dir = -ctx.sun.direction.normalize_or_zero();
+        let rows = RowCoverages {
+            table: &ctx.view.table,
+            split: ctx.split_cutouts,
+            #[cfg(feature = "advanced-lighting")]
+            materials: (self.materials.table.as_ref()).filter(|_| self.materials.has_cutouts),
+        };
         for i in 0..state.count {
             let bit = 1u8 << i;
             let shd_hint = crate::gpu::DagCameraHint {
@@ -236,6 +247,8 @@ impl LightingPipeline {
                             ..shd_hint
                         }),
                     );
+                    self.shadow_coverages.fixed[i] =
+                        rows.mark(&mut self.static_streams[i], state.lod_fade);
                 }
                 if (state.movable_update_mask & bit) != 0 {
                     self.movable_streams[i].resolve_clusters_with_camera(
@@ -245,6 +258,8 @@ impl LightingPipeline {
                         ds,
                         Some(shd_hint),
                     );
+                    self.shadow_coverages.movable[i] =
+                        rows.mark(&mut self.movable_streams[i], state.lod_fade);
                 }
             } else {
                 self.combined_streams[i].resolve_clusters_with_camera(
@@ -254,6 +269,8 @@ impl LightingPipeline {
                     ds,
                     Some(shd_hint),
                 );
+                self.shadow_coverages.combined[i] =
+                    rows.mark(&mut self.combined_streams[i], state.lod_fade);
             }
         }
     }
@@ -326,7 +343,10 @@ impl LightingPipeline {
                     self.static_idle_frames[i] = 0;
                     prepare_one_shadow_slot(
                         &mut self.renderer.culler.shadow_static_clusters[i],
-                        &self.static_streams[i],
+                        ShadowJobs {
+                            stream: &self.static_streams[i],
+                            coverage: self.shadow_coverages.fixed[i],
+                        },
                         &self.renderer.culler.layouts,
                         &self.renderer.culler.stats_buf,
                         &self.renderer.culler.fallback_pyramid,
@@ -353,7 +373,10 @@ impl LightingPipeline {
                 if (ctx.state.movable_update_mask & bit) != 0 {
                     prepare_one_shadow_slot(
                         &mut self.renderer.culler.shadow_movable_clusters[i],
-                        &self.movable_streams[i],
+                        ShadowJobs {
+                            stream: &self.movable_streams[i],
+                            coverage: self.shadow_coverages.movable[i],
+                        },
                         &self.renderer.culler.layouts,
                         &self.renderer.culler.stats_buf,
                         &self.renderer.culler.fallback_pyramid,
@@ -366,7 +389,10 @@ impl LightingPipeline {
                 self.renderer.culler.shadow_movable_clusters[i].shrink_to_idle(ctx.device);
                 prepare_one_shadow_slot(
                     &mut self.renderer.culler.shadow_combined_clusters[i],
-                    &self.combined_streams[i],
+                    ShadowJobs {
+                        stream: &self.combined_streams[i],
+                        coverage: self.shadow_coverages.combined[i],
+                    },
                     &self.renderer.culler.layouts,
                     &self.renderer.culler.stats_buf,
                     &self.renderer.culler.fallback_pyramid,
@@ -378,10 +404,17 @@ impl LightingPipeline {
     }
 }
 
+/// Cluster jobs of one cascade, and which of them may discard.
+#[derive(Clone, Copy)]
+pub struct ShadowJobs<'a> {
+    pub stream: &'a Stream,
+    pub coverage: Coverage,
+}
+
 /// Prepare one shadow cascade slot's flat clusters and virtual DAG tiles.
 pub fn prepare_one_shadow_slot(
     slot: &mut gpu::ClusterSlotBuffers,
-    stream: &Stream,
+    ShadowJobs { stream, coverage }: ShadowJobs<'_>,
     layouts: &gpu::CullLayouts,
     stats_buf: &w::Buffer,
     fallback_pyramid: &w::TextureView,
@@ -405,7 +438,7 @@ pub fn prepare_one_shadow_slot(
             cam: shd_cam,
             pyramid: None,
             record_stats: false,
-            coverage: super::gpu_coverage::Coverage::Cutout,
+            coverage,
         },
         gpu::GpuDagJobsRef {
             jobs: &stream.dag_jobs,
@@ -475,20 +508,71 @@ pub fn shadow_page_state(pool: &GeometryPool, stream: &Stream, width: f32) -> Sh
     state
 }
 
-/// Only blended batches need a fragment stage. Resolve then partition the
-/// small draw list, without reordering per-instance or cluster job buffers.
+/// Resolve the draws of a caster list. Those that may discard follow the others, which need no
+/// fragment stage; per-instance and cluster job buffers keep their order. `masked`: any may, by
+/// its material. Else those between two levels of detail do.
 pub fn resolve_shadow_draws(
     stream: &Stream,
     list: &super::CasterList,
     pool: &GeometryPool,
+    masked: bool,
     draws: &mut Vec<gpu::IndexedDraw>,
 ) {
     super::resolve_draws(stream, pool, draws);
-    if list.fading > 0 {
+    if masked {
+        draws.iter_mut().for_each(|draw| draw.lod_masked = true);
+    } else if list.fading > 0 {
         for draw in draws.iter_mut() {
-            draw.lod_masked =
-                list.lod_rows[draw.instances.start as usize] > crate::view::lod::ROW_MASK;
+            draw.lod_masked = list.lod_rows[draw.instances.start as usize] > ROW_MASK;
         }
         draws.sort_unstable_by_key(|d| d.lod_masked);
+    }
+}
+
+impl LightingPipeline {
+    /// Whether whole meshes cast shadows with the fragment stage that can discard: some
+    /// material is not opaque. Clusters tell it for each one, see [`RowCoverages::mark`].
+    pub fn masks_shadows(&self) -> bool {
+        #[cfg(feature = "advanced-lighting")]
+        let by_material = self.materials.has_cutouts;
+        #[cfg(not(feature = "advanced-lighting"))]
+        let by_material = false;
+        by_material || !self.settings.split_cutouts
+    }
+
+    /// [`resolve_shadow_draws`] of every cascade that is drawn: static, movable and combined
+    /// lists, four of each.
+    pub fn resolve_cascade_draws(
+        &self,
+        extracted: &SceneLightingExtractor,
+        pool: &GeometryPool,
+        masked: bool,
+        draws: &mut [Vec<gpu::IndexedDraw>],
+    ) {
+        #[cfg(feature = "shadow-cache")]
+        let (caching, rebuild) = (
+            extracted.cache_plan.caching_active,
+            extracted.cache_plan.rebuild_static_mask,
+        );
+        #[cfg(not(feature = "shadow-cache"))]
+        let (caching, rebuild) = (false, 0x0Fu8);
+        let (fixed, movable, combined) = (
+            (&self.static_streams, &extracted.static_lists),
+            (&self.movable_streams, &extracted.movable_lists),
+            (&self.combined_streams, &extracted.combined_lists),
+        );
+        for i in 0..extracted.cascades.map_or(0, |c| c.count) {
+            let bit = 1 << i;
+            for (first, (streams, lists), drawn) in [
+                (0, fixed, caching && rebuild & bit != 0),
+                (4, movable, caching && self.movable_update_mask & bit != 0),
+                (8, combined, !caching),
+            ] {
+                if drawn {
+                    let out = &mut draws[first + i];
+                    resolve_shadow_draws(&streams[i], &lists[i], pool, masked, out);
+                }
+            }
+        }
     }
 }

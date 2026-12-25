@@ -375,7 +375,7 @@ impl LitRenderer {
                     shadow_depth_pipeline(device, &layout, &module, masked, wraps.options())
                 })
             };
-            let (pipe, masked) = (shadow(cfg!(feature = "materials")), shadow(true));
+            let (pipe, masked) = (shadow(false), shadow(true));
             (buf, stride, bgl, bg, sm, pipe, masked)
         };
         #[cfg(feature = "local-shadows")]

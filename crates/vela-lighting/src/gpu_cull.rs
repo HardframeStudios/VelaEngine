@@ -54,6 +54,8 @@ pub struct GpuClusterCuller {
     pub prepass_virtual: PrepassPipelines,
     #[cfg(feature = "csm")]
     pub shadow_virtual: LazyRender,
+    #[cfg(feature = "csm")]
+    pub shadow_virtual_masked: LazyRender,
     pub fallback_pyramid: w::TextureView,
     pub main_clusters: ClusterSlotBuffers,
     #[cfg(feature = "csm")]
@@ -238,7 +240,7 @@ impl GpuClusterCuller {
             PrepassPipelines::new(device, &pre_pl, pl.prepass_mod, pl.map_wraps, kind)
         };
         #[cfg(feature = "csm")]
-        let shadow_virtual = {
+        let (shadow_virtual, shadow_virtual_masked) = {
             let shd_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("vela-lighting shadow virtual pl"),
                 bind_group_layouts: &[
@@ -248,10 +250,15 @@ impl GpuClusterCuller {
                 ],
                 immediate_size: 0,
             });
-            let (module, wraps) = (pl.shadow_mod.clone(), pl.map_wraps.clone());
-            LazyPipeline::new(device, move |device| {
-                create_shadow_pipeline_virtual(device, &shd_pl, &module, wraps.options())
-            })
+            let shadow = |masked| {
+                let (layout, module) = (shd_pl.clone(), pl.shadow_mod.clone());
+                let wraps = pl.map_wraps.clone();
+                LazyPipeline::new(device, move |device| {
+                    let options = wraps.options();
+                    create_shadow_pipeline_virtual(device, &layout, &module, masked, options)
+                })
+            };
+            (shadow(false), shadow(true))
         };
 
         let fallback_tex = device.create_texture(&w::TextureDescriptor {
@@ -378,6 +385,8 @@ impl GpuClusterCuller {
             prepass_virtual,
             #[cfg(feature = "csm")]
             shadow_virtual,
+            #[cfg(feature = "csm")]
+            shadow_virtual_masked,
             fallback_pyramid,
             main_clusters: ClusterSlotBuffers::new(device, true, &prepare),
             #[cfg(feature = "csm")]
@@ -914,6 +923,20 @@ impl GpuClusterCuller {
         {
             pass.set_pipeline(&self.compact_inst_pipeline);
             pass.dispatch_workgroups(self.whole_insts.active_batches.div_ceil(64), 1, 1);
+        }
+    }
+
+    /// Draw the clusters of a shadow pass, each with the pipeline for its [`Coverage`].
+    #[cfg(feature = "csm")]
+    pub fn draw_shadow_slot(&self, pass: &mut w::RenderPass<'_>, slot: &ClusterSlotBuffers) {
+        for (cutout, pipeline) in [
+            (false, &self.shadow_virtual),
+            (true, &self.shadow_virtual_masked),
+        ] {
+            if slot.coverage.has(cutout) {
+                pass.set_pipeline(pipeline);
+                Self::draw_virtual_part(pass, slot, false, cutout);
+            }
         }
     }
 

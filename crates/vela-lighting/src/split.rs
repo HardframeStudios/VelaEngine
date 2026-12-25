@@ -76,9 +76,6 @@ pub struct HdrConfig {
     /// Opt into exposing untonemapped scene-linear HDR in `screen.hdr_view`
     /// for an external post-processing chain. Overrides `edge_aa`.
     pub linear_output: bool,
-    /// Draw the prepass of solid surfaces with a shader that cannot discard. It makes the same
-    /// picture, sooner on a tile-based GPU; `false` draws everything with the one for cutouts.
-    pub split_prepass: bool,
 }
 
 impl Default for HdrConfig {
@@ -96,7 +93,6 @@ impl Default for HdrConfig {
             #[cfg(feature = "mip-blur")]
             blur_mips: None,
             linear_output: false,
-            split_prepass: true,
         }
     }
 }

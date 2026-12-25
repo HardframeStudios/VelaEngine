@@ -11,7 +11,9 @@ use crate::support;
 use anyhow::{Context, Result, ensure};
 use vela::{
     gpu::wgpu as w,
-    lighting::{LightingPipeline, STAGE_CSM, STAGE_HDR, gpu_coverage::Coverage},
+    lighting::{
+        LightingPipeline, STAGE_CSM, STAGE_HDR, STAGE_SHADOW_CACHE, gpu_coverage::Coverage,
+    },
     prelude::*,
     texture::{AlphaMode, MaterialTable, PbrMaterial, Texture, TextureLayout},
 };
@@ -139,10 +141,12 @@ fn cutouts_and_solid_surfaces_look_as_with_one_shader() -> Result<()> {
                 let mut pipe =
                     LightingPipeline::new(&device, &queue, FORMAT, SIZE[0], SIZE[1], 256);
                 pipe.settings.stages = STAGE_HDR | STAGE_CSM;
+                // Once with the layers of standing casters kept apart.
+                pipe.settings.set_stage(STAGE_SHADOW_CACHE, fade > 0.);
                 pipe.list.lod_fade = fade;
                 pipe.set_materials(materials(&device, &queue)?)?;
                 if !apart {
-                    pipe.settings.hdr.split_prepass = false;
+                    pipe.settings.split_cutouts = false;
                 }
                 let (mut scene, camera) = scene(kinds)?;
                 let target = support::target(&device, FORMAT, SIZE);
@@ -166,6 +170,17 @@ fn cutouts_and_solid_surfaces_look_as_with_one_shader() -> Result<()> {
                         expected
                     };
                     ensure!(seen == expected, "{name}, fade {fade}: {seen:?}");
+                    let shadows = pipe.shadow_coverages;
+                    let drawn = if fade > 0. {
+                        [shadows.fixed, shadows.movable].concat()
+                    } else {
+                        shadows.combined.to_vec()
+                    };
+                    // An empty cascade is solid.
+                    ensure!(
+                        drawn.contains(&expected),
+                        "{name}, fade {fade}: shadows {drawn:?}"
+                    );
                 }
             }
             for (i, (a, b)) in pictures[..2].iter().zip(&pictures[2..]).enumerate() {

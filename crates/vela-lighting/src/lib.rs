@@ -519,6 +519,10 @@ pub struct LightingSettings {
     pub exposure: f32,
     /// Toggle for per-cascade cluster culling in shadow caster passes (used by Stage 2).
     pub clustered_shadows: bool,
+    /// Draw solid surfaces of the prepass and of shadows with a shader that cannot discard. It
+    /// makes the same picture, sooner on a tile-based GPU; `false` draws everything with the
+    /// one for cutouts.
+    pub split_cutouts: bool,
     pub fog: volumetric::FogSettings,
     pub god_rays: volumetric::GodRayConfig,
     pub froxel_fog: volumetric::FroxelFogConfig,
@@ -551,6 +555,7 @@ impl Default for LightingSettings {
             debug_view: DebugView::Lit,
             exposure: 1.0,
             clustered_shadows: true,
+            split_cutouts: true,
             fog: volumetric::FogSettings::default(),
             god_rays: volumetric::GodRayConfig::default(),
             froxel_fog: volumetric::FroxelFogConfig::default(),

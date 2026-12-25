@@ -49,9 +49,8 @@ impl LitRenderer {
         renew(&mut self.culler.lit_ldr_virtual);
         #[cfg(feature = "csm")]
         {
-            renew(&mut self.shadow_pipeline);
             renew(&mut self.shadow_masked);
-            renew(&mut self.culler.shadow_virtual);
+            renew(&mut self.culler.shadow_virtual_masked);
         }
         #[cfg(feature = "hdr")]
         {

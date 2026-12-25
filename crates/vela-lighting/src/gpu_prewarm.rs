@@ -174,9 +174,15 @@ impl LitRenderer {
         if on(crate::STAGE_CSM) && needs.sunlit()
             || on(crate::STAGE_CLUSTERED_LIGHTS) && needs.lamplit()
         {
-            set.add(&self.shadow_pipeline).add(&self.shadow_masked);
+            set.add(&self.shadow_pipeline);
             if virtual_draws {
                 set.add(&self.culler.shadow_virtual);
+            }
+            if needs.cutouts {
+                set.add(&self.shadow_masked);
+            }
+            if needs.cutouts && virtual_draws {
+                set.add(&self.culler.shadow_virtual_masked);
             }
         }
         #[cfg(feature = "clustered-lights")]
@@ -381,7 +387,8 @@ impl LitRenderer {
         #[cfg(feature = "csm")]
         set.add(&self.shadow_pipeline)
             .add(&self.shadow_masked)
-            .add(&self.culler.shadow_virtual);
+            .add(&self.culler.shadow_virtual)
+            .add(&self.culler.shadow_virtual_masked);
         #[cfg(feature = "hdr")]
         {
             self.prepass_pipeline.add_to(&mut set);

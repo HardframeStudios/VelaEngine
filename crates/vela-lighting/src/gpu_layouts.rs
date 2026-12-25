@@ -40,7 +40,8 @@ pub struct IndexedDraw {
     pub base_vertex: i32,
     /// Range in the row stream of the pass.
     pub instances: Range<u32>,
-    /// Shadow batches with partial coverage follow the opaque draws.
+    /// May discard: between two levels of detail, or of a material that is not opaque. In a
+    /// shadow stream such draws follow the others.
     pub lod_masked: bool,
 }
 
@@ -65,7 +66,7 @@ pub struct MeshStreamRef<'a> {
     /// More draws as tightly packed `DrawIndexedIndirectArgs` and their number:
     /// index ranges of the shared buffers for single instances (clusters).
     pub indirect: Option<(&'a w::Buffer, u32)>,
-    /// None of it discards a pixel.
+    /// None of it discards a pixel. In a shadow stream this is about `indirect` alone.
     pub solid: bool,
     /// The draws of `indirect` with their world boxes, for [`crate::gpu::Occlusion`].
     pub candidates: Option<crate::gpu_occlusion::Candidates<'a>>,
@@ -549,13 +550,7 @@ pub fn create_shadow_pipeline(
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
 ) -> w::RenderPipeline {
-    shadow_depth_pipeline(
-        device,
-        layout,
-        shader,
-        cfg!(feature = "materials"),
-        FAST_PIPELINE_OPTIONS,
-    )
+    shadow_depth_pipeline(device, layout, shader, false, FAST_PIPELINE_OPTIONS)
 }
 
 #[cfg(feature = "csm")]

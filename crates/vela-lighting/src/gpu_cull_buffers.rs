@@ -961,11 +961,13 @@ pub fn create_lit_pipeline_virtual(
     })
 }
 
+/// Clusters of a shadow pass; `masked` ones may have holes.
 #[cfg(feature = "csm")]
 pub fn create_shadow_pipeline_virtual(
     device: &w::Device,
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
+    masked: bool,
     options: w::PipelineCompilationOptions<'static>,
 ) -> w::RenderPipeline {
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -980,7 +982,7 @@ pub fn create_shadow_pipeline_virtual(
         primitive: Default::default(),
         depth_stencil: Some(virtual_depth_state(true, w::CompareFunction::Greater)),
         multisample: Default::default(),
-        fragment: Some(crate::gpu_layouts::shadow_coverage(shader, options)),
+        fragment: masked.then(|| crate::gpu_layouts::shadow_coverage(shader, options)),
         multiview_mask: None,
         cache: vela_shader::pipeline_cache!(device),
     })

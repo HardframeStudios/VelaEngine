@@ -11,6 +11,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- The prepass and shadows draw solid surfaces with shaders that cannot discard, and only masked
+  materials and what fades between levels of detail with the one that can: Apple GPUs then skip
+  hidden pixels. `LightingSettings::split_cutouts = false` draws as before. Pipelines come in
+  pairs: `prepass_pipeline.solid` and `.cutout`, `shadow_virtual` and `shadow_virtual_masked`.
 - `SurfaceDetail` has a variant with a field, so `as u8` is now `code()`.
 - `asset::Surface::double_sided` is a `u16`: the upper half of its word is now `wrap`. Files
   baked before read as they did. An older engine refuses a file with a mirrored or clamped

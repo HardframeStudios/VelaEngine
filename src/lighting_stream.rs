@@ -23,13 +23,14 @@ pub fn stream_ref<'a>(
     buffers: Option<gpu::MeshBuffers<'a>>,
     stream: &'a Stream,
     draws: &'a [gpu::IndexedDraw],
+    solid: bool,
 ) -> gpu::MeshStreamRef<'a> {
     gpu::MeshStreamRef {
         buffers,
         rows: stream.buffer.as_ref(),
         draws,
         indirect: stream.multi_draw(),
-        solid: false,
+        solid,
         candidates: stream
             .candidates()
             .map(|(draws, boxes, count)| gpu::Candidates {

@@ -89,6 +89,8 @@ pub struct LightingPipeline {
     #[cfg(feature = "csm")]
     pub movable_layer_valid: [bool; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
+    pub shadow_coverages: coverage::ShadowCoverages,
+    #[cfg(feature = "csm")]
     pub movable_layers: [MovableLayer; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub movable_layer_nonempty: [bool; csm::MAX_CASCADES],
@@ -212,6 +214,8 @@ impl LightingPipeline {
             movable_layer_valid: [false; csm::MAX_CASCADES],
             #[cfg(feature = "csm")]
             movable_layers: Default::default(),
+            #[cfg(feature = "csm")]
+            shadow_coverages: Default::default(),
             #[cfg(feature = "csm")]
             movable_layer_nonempty: [false; csm::MAX_CASCADES],
             #[cfg(feature = "csm")]
@@ -493,6 +497,7 @@ impl LightingPipeline {
         if let Some(cascades) = &extracted.cascades {
             self.resolve_csm_clusters(
                 ShadowResolveCtx {
+                    split_cutouts: settings.split_cutouts,
                     device: &device,
                     queue,
                     pool: &gpu.pool,
@@ -680,7 +685,7 @@ impl LightingPipeline {
                 && let Some(rows_buf) = &self.color.buffer
             {
                 let mut whole = std::mem::take(&mut self.whole_batches);
-                let rows = self.row_coverages(view, settings.hdr.split_prepass);
+                let rows = self.row_coverages(view, settings.split_cutouts);
                 whole.build(&self.color, &gpu.pool, view, rows);
                 self.whole_batches = whole;
                 let whole = &self.whole_batches;
@@ -781,8 +786,10 @@ impl LightingPipeline {
                 instances: &self.instances_group,
             });
             let (main_draws, shadow_draws) = draws.split_at_mut(1);
-            let mut main_ref = stream_ref(buffers, &self.color, &main_draws[0]);
-            main_ref.solid = self.whole_batches.all_solid;
+            let all_solid = self.whole_batches.all_solid;
+            let main_ref = stream_ref(buffers, &self.color, &main_draws[0], all_solid);
+            #[cfg(feature = "csm")]
+            let masked = self.masks_shadows();
             #[cfg(not(feature = "csm"))]
             let _ = shadow_draws;
 
@@ -800,34 +807,7 @@ impl LightingPipeline {
                 let (caching_active, rebuild_static_mask, composite_clean_mask, hit_mask) =
                     (false, 0x0Fu8, 0u8, 0u8);
 
-                for i in 0..cascade_count {
-                    let bit = 1 << i;
-                    if !caching_active {
-                        resolve_shadow_draws(
-                            &self.combined_streams[i],
-                            &extracted.combined_lists[i],
-                            pool,
-                            &mut shadow_draws[8 + i],
-                        );
-                    } else {
-                        if rebuild_static_mask & bit != 0 {
-                            resolve_shadow_draws(
-                                &self.static_streams[i],
-                                &extracted.static_lists[i],
-                                pool,
-                                &mut shadow_draws[i],
-                            );
-                        }
-                        if self.movable_update_mask & bit != 0 {
-                            resolve_shadow_draws(
-                                &self.movable_streams[i],
-                                &extracted.movable_lists[i],
-                                pool,
-                                &mut shadow_draws[4 + i],
-                            );
-                        }
-                    }
-                }
+                self.resolve_cascade_draws(extracted, pool, masked, shadow_draws);
                 gpu::ShadowPassInputs {
                     cascade_count,
                     caching_active,
@@ -837,13 +817,18 @@ impl LightingPipeline {
                     movable_update_mask: self.movable_update_mask,
                     receiver_rects: extracted.receiver_rects(),
                     static_streams: std::array::from_fn(|i| {
-                        stream_ref(buffers, &self.static_streams[i], &shadow_draws[i])
+                        let solid = !masked && extracted.static_lists[i].fading == 0;
+                        stream_ref(buffers, &self.static_streams[i], &shadow_draws[i], solid)
                     }),
                     movable_streams: std::array::from_fn(|i| {
-                        stream_ref(buffers, &self.movable_streams[i], &shadow_draws[4 + i])
+                        let solid = !masked && extracted.movable_lists[i].fading == 0;
+                        let draws = &shadow_draws[4 + i];
+                        stream_ref(buffers, &self.movable_streams[i], draws, solid)
                     }),
                     combined_streams: std::array::from_fn(|i| {
-                        stream_ref(buffers, &self.combined_streams[i], &shadow_draws[8 + i])
+                        let solid = !masked && extracted.combined_lists[i].fading == 0;
+                        let draws = &shadow_draws[8 + i];
+                        stream_ref(buffers, &self.combined_streams[i], draws, solid)
                     }),
                 }
             };
@@ -864,7 +849,7 @@ impl LightingPipeline {
                     while m != 0 {
                         let slot = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        resolve_shadow_draws(&s[slot], &l[slot], pool, &mut d[slot]);
+                        resolve_shadow_draws(&s[slot], &l[slot], pool, masked, &mut d[slot]);
                     }
                 };
                 resolve_mask(
@@ -888,6 +873,7 @@ impl LightingPipeline {
                         buffers,
                         &self.local_shadow_streams[slot],
                         &static_draws[slot],
+                        !masked && ls.static_lists[slot].fading == 0,
                     );
                     buf[count].write(PassIn {
                         slot,
@@ -907,6 +893,7 @@ impl LightingPipeline {
                         buffers,
                         &self.local_movable_streams[slot],
                         &movable_draws[slot],
+                        !masked && ls.movable_lists[slot].fading == 0,
                     );
                     buf[count].write(PassIn {
                         slot,

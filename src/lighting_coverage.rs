@@ -1,9 +1,12 @@
-//! Which draws of the main view may discard pixels, see [`super::gpu_coverage`].
+//! Which draws of a view or a shadow may discard pixels, see [`super::gpu_coverage`].
 use super::{
     LightingPipeline,
     gpu_coverage::{CLUSTER_JOB_CUTOUT, Coverage, DAG_JOB_CUTOUT},
 };
-use crate::view::{InstanceTable, RenderList, lod::ROW_MASK};
+use crate::{
+    gpu::Stream,
+    view::{InstanceTable, RenderList, lod::ROW_MASK},
+};
 
 /// How an instance takes part in the prepass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11,7 +14,7 @@ pub enum RowCoverage {
     Solid,
     /// A masked material, or an instance between two levels of detail.
     Cutout,
-    /// A transparent material: the prepass draws nothing of it.
+    /// A transparent material: neither the prepass nor a shadow has any of it.
     Nothing,
 }
 
@@ -19,7 +22,7 @@ pub enum RowCoverage {
 #[derive(Clone, Copy)]
 pub struct RowCoverages<'a> {
     pub table: &'a InstanceTable,
-    /// [`super::HdrConfig::split_prepass`]: without it everything is a cutout.
+    /// [`super::LightingSettings::split_cutouts`]: without it everything is a cutout.
     pub split: bool,
     /// The materials, if one of them is not opaque.
     #[cfg(feature = "advanced-lighting")]
@@ -66,44 +69,17 @@ impl RowCoverages<'_> {
             && !self.by_material()
             && rows.iter().fold(0, |all, row| all | row) & !ROW_MASK == 0
     }
-}
-
-impl LightingPipeline {
-    pub fn row_coverages<'a>(&'a self, view: &'a RenderList, split: bool) -> RowCoverages<'a> {
-        RowCoverages {
-            table: &view.table,
-            split,
-            #[cfg(feature = "advanced-lighting")]
-            materials: (self.materials.table.as_ref()).filter(|_| self.materials.has_cutouts),
-        }
-    }
-
-    /// Mark the cluster jobs of the main view that may discard, and leave out the flat ones
-    /// that the prepass draws nothing of. `lod_fade` is the one the jobs are culled with.
-    /// Without HDR there is no prepass, and what blends is drawn as a cutout.
-    pub fn split_coverage(
-        &mut self,
-        view: &RenderList,
-        settings: &super::LightingSettings,
-        lod_fade: f32,
-    ) -> Coverage {
-        #[cfg(feature = "hdr")]
-        let prepass = settings.hdr.enabled && settings.stage_enabled(super::STAGE_HDR);
-        #[cfg(not(feature = "hdr"))]
-        let prepass = false;
-        let split = settings.hdr.split_prepass;
-        self.whole_batches.all_solid =
-            prepass && self.row_coverages(view, split).all_solid(view.rows());
-        if !prepass {
+    /// Mark the cluster jobs of a stream that may discard, and leave out the flat ones that
+    /// draw nothing. `lod_fade` is the one the jobs are culled with.
+    pub fn mark(&self, stream: &mut Stream, lod_fade: f32) -> Coverage {
+        if !self.split {
             return Coverage::Cutout;
         }
-        let mut stream = std::mem::take(&mut self.color);
-        let rows = self.row_coverages(view, split);
         let (mut solid, mut cutout) = (false, lod_fade > 0. && !stream.dag_jobs.is_empty());
         let mut left_out = 0;
         stream.cluster_jobs.retain_mut(|job| {
             job[3] -= left_out;
-            match rows.of(job[0]) {
+            match self.of(job[0]) {
                 RowCoverage::Solid => solid = true,
                 RowCoverage::Cutout => {
                     cutout = true;
@@ -118,18 +94,58 @@ impl LightingPipeline {
         });
         stream.total_gpu_clusters -= left_out;
         for [first, last] in stream.dag_jobs.as_chunks_mut::<2>().0 {
-            if rows.of(first[0]) == RowCoverage::Solid {
+            if self.of(first[0]) == RowCoverage::Solid {
                 solid = true;
             } else {
                 cutout = true;
                 last[3] |= DAG_JOB_CUTOUT;
             }
         }
-        self.color = stream;
         match (solid, cutout) {
             (_, false) => Coverage::Solid,
             (true, true) => Coverage::Split,
             (false, true) => Coverage::Cutout,
         }
+    }
+}
+
+/// Coverage of the cluster jobs of every cascade.
+#[cfg(feature = "csm")]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ShadowCoverages {
+    pub fixed: [Coverage; super::csm::MAX_CASCADES],
+    pub movable: [Coverage; super::csm::MAX_CASCADES],
+    pub combined: [Coverage; super::csm::MAX_CASCADES],
+}
+
+impl LightingPipeline {
+    pub fn row_coverages<'a>(&'a self, view: &'a RenderList, split: bool) -> RowCoverages<'a> {
+        RowCoverages {
+            table: &view.table,
+            split,
+            #[cfg(feature = "advanced-lighting")]
+            materials: (self.materials.table.as_ref()).filter(|_| self.materials.has_cutouts),
+        }
+    }
+
+    /// [`RowCoverages::mark`] for the main view. Without HDR there is no prepass, and what
+    /// blends is drawn as a cutout.
+    pub fn split_coverage(
+        &mut self,
+        view: &RenderList,
+        settings: &super::LightingSettings,
+        lod_fade: f32,
+    ) -> Coverage {
+        #[cfg(feature = "hdr")]
+        let prepass = settings.hdr.enabled && settings.stage_enabled(super::STAGE_HDR);
+        #[cfg(not(feature = "hdr"))]
+        let prepass = false;
+        let mut stream = std::mem::take(&mut self.color);
+        let rows = self.row_coverages(view, prepass && settings.split_cutouts);
+        let all_solid = rows.all_solid(view.rows());
+        let coverage = rows.mark(&mut stream, lod_fade);
+        self.color = stream;
+        self.whole_batches.all_solid = all_solid;
+        coverage
     }
 }

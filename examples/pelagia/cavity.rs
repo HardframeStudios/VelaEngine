@@ -34,6 +34,9 @@ impl Cavity {
         let mut water = Liquid::new(BULK, 0.45).context("bulk water")?;
         water.iterations = 2;
         water.cohesion = 11.;
+        // `Liquid::step` has a table of its own and leaves this one empty: `advance` files the
+        // bulk here and `entrain` looks the spray up.
+        water.buckets = vec![None; (BULK * 2).next_power_of_two()];
         Ok(Self {
             water,
             bounds: Vec::with_capacity(BULK.div_ceil(4)),

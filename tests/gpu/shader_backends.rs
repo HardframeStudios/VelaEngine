@@ -375,15 +375,15 @@ pub fn shader_sets() -> Vec<ShaderSet> {
         #[cfg(any(feature = "csm", feature = "hdr"))]
         (
             "crates/vela-lighting/src/shaders",
-            {
-                let mut contracts = vela::lighting::contracts::all_lighting_contracts();
+            [
+                vela::lighting::contracts::all_lighting_contracts(),
                 #[cfg(feature = "baked-light")]
-                contracts.extend([
+                vec![
                     vela::lighting::baked_contracts::prepass_baked_contract(),
                     vela::lighting::baked_contracts::vis_resolve_baked_contract(),
-                ]);
-                contracts
-            },
+                ],
+            ]
+            .concat(),
             LIGHTING_SWITCHES,
         ),
         #[cfg(feature = "post")]

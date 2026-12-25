@@ -4,6 +4,7 @@ pub use crate::contracts::*;
 use crate::{PostSettings, gpu::PostInputs};
 use vela_shader::{CompiledShader, ShaderError};
 use vela_shader::{FAST_PIPELINE_OPTIONS, create_checked_shader_module};
+use vela_shader::{LazyCompute, LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
 
 pub const HDR: w::TextureFormat = w::TextureFormat::Rgba16Float;
@@ -22,6 +23,9 @@ pub fn bloom_format(device: &w::Device) -> w::TextureFormat {
     }
 }
 
+/// Room for every pass and both hooks.
+pub const MAX_PIPELINES: usize = 11;
+
 pub struct Pipelines {
     pub device: w::Device,
     pub layout: w::BindGroupLayout,
@@ -31,22 +35,22 @@ pub struct Pipelines {
     pub uniform: w::Buffer,
     pub motion: crate::MotionBindings,
     pub output_format: w::TextureFormat,
-    pub custom: Option<w::RenderPipeline>,
-    pub display_transform: Option<w::RenderPipeline>,
+    pub custom: Option<LazyRender>,
+    pub display_transform: Option<LazyRender>,
     pub custom_user_group: Option<w::BindGroup>,
     pub display_user_group: Option<w::BindGroup>,
     #[cfg(feature = "motion-vectors")]
-    pub velocity: w::RenderPipeline,
+    pub velocity: LazyRender,
     #[cfg(feature = "taa")]
-    pub temporal: w::RenderPipeline,
+    pub temporal: LazyRender,
     #[cfg(all(feature = "taa", feature = "motion-vectors"))]
-    pub temporal_velocity: w::RenderPipeline,
-    pub shutter: w::RenderPipeline,
-    pub meter: w::ComputePipeline,
-    pub prefilter: w::RenderPipeline,
-    pub reduce: w::RenderPipeline,
-    pub expand: w::RenderPipeline,
-    pub composite: w::RenderPipeline,
+    pub temporal_velocity: LazyRender,
+    pub shutter: LazyRender,
+    pub meter: LazyCompute,
+    pub prefilter: LazyRender,
+    pub reduce: LazyRender,
+    pub expand: LazyRender,
+    pub composite: LazyRender,
 }
 
 impl Pipelines {
@@ -61,22 +65,28 @@ impl Pipelines {
             immediate_size: 0,
         });
         // All shared histogram counters are initialized before the first barrier.
-        let meter = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label: Some("post meter"),
-            layout: Some(&compute_layout),
-            module: &shader,
-            entry_point: Some("meter_cs"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            cache: vela_shader::pipeline_cache!(device),
-        });
+        let meter = {
+            let shader = shader.clone();
+            LazyPipeline::slow(device, move |device| {
+                device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                    label: Some("post meter"),
+                    layout: Some(&compute_layout),
+                    module: &shader,
+                    entry_point: Some("meter_cs"),
+                    compilation_options: FAST_PIPELINE_OPTIONS,
+                    cache: vela_shader::pipeline_cache!(device),
+                })
+            })
+        };
         let render_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("post fullscreen"),
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
         let bloom = bloom_format(device);
-        let pass = |entry, format| fullscreen(device, &render_layout, &shader, entry, format);
-        Self {
+        let pass =
+            |entry, format| deferred_fullscreen(device, &render_layout, &shader, entry, format);
+        let pipelines = Self {
             device: device.clone(),
             layout,
             meter_layout,
@@ -111,7 +121,68 @@ impl Pipelines {
             expand: pass("expand_fs", bloom),
             composite: pass("composite_fs", output),
             render_layout,
+        };
+        pipelines.all().ahead();
+        pipelines
+    }
+
+    /// Every pass, whatever the settings become.
+    pub fn all(&self) -> PipelineSet {
+        let mut set = PipelineSet::with_capacity(MAX_PIPELINES);
+        #[cfg(feature = "motion-vectors")]
+        set.add(&self.velocity);
+        #[cfg(feature = "taa")]
+        set.add(&self.temporal);
+        #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+        set.add(&self.temporal_velocity);
+        set.add(&self.shutter)
+            .add(&self.meter)
+            .add(&self.prefilter)
+            .add(&self.reduce)
+            .add(&self.expand)
+            .add(&self.composite);
+        for hook in self.custom.iter().chain(&self.display_transform) {
+            set.add(hook);
         }
+        set
+    }
+
+    /// The passes that [`Targets::plan`] can schedule for `topology`.
+    pub fn of(&self, topology: Topology) -> PipelineSet {
+        let mut set = PipelineSet::with_capacity(MAX_PIPELINES);
+        if let Some(custom) = self.custom.as_ref().filter(|_| topology.custom) {
+            set.add(custom);
+        }
+        #[cfg(feature = "motion-vectors")]
+        let exported = topology.export_motion;
+        #[cfg(not(feature = "motion-vectors"))]
+        let exported = false;
+        #[cfg(feature = "taa")]
+        if topology.taa && !exported {
+            set.add(&self.temporal);
+        }
+        #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+        if topology.taa && exported {
+            set.add(&self.temporal_velocity);
+        }
+        #[cfg(feature = "motion-vectors")]
+        if exported && !topology.taa {
+            set.add(&self.velocity);
+        }
+        if topology.meter {
+            set.add(&self.meter);
+        }
+        if topology.blur {
+            set.add(&self.shutter);
+        }
+        if topology.levels > 0 {
+            set.add(&self.prefilter);
+        }
+        if topology.levels > 1 {
+            set.add(&self.reduce).add(&self.expand);
+        }
+        set.add(self.display_transform.as_ref().unwrap_or(&self.composite));
+        set
     }
 
     pub fn pipeline_layout_with_user(
@@ -132,7 +203,7 @@ impl Pipelines {
     }
 
     /// Build the pre-tonemap pass from an already-created [`w::ShaderModule`] (`fullscreen_vs` + `custom_fs`).
-    pub fn custom_tonemap_module(&self, module: &w::ShaderModule) -> w::RenderPipeline {
+    pub fn custom_tonemap_module(&self, module: &w::ShaderModule) -> LazyRender {
         self.custom_tonemap_module_with_layout(module, None)
     }
 
@@ -141,18 +212,19 @@ impl Pipelines {
         &self,
         module: &w::ShaderModule,
         user_layout: Option<&w::BindGroupLayout>,
-    ) -> w::RenderPipeline {
-        if let Some(extra) = user_layout {
+    ) -> LazyRender {
+        let pass = if let Some(extra) = user_layout {
             let layout = self.pipeline_layout_with_user("post custom user layout", Some(extra));
-            fullscreen(&self.device, &layout, module, "custom_fs", HDR)
+            deferred_fullscreen(&self.device, &layout, module, "custom_fs", HDR)
         } else {
-            fullscreen(&self.device, &self.render_layout, module, "custom_fs", HDR)
-        }
+            deferred_fullscreen(&self.device, &self.render_layout, module, "custom_fs", HDR)
+        };
+        pass.ahead()
     }
 
     /// Build the pre-tonemap pass from precompiled WGSL (e.g. compiled in `build.rs` with `vela-shader`,
     /// requiring zero runtime `glsl` feature).
-    pub fn custom_tonemap_wgsl(&self, wgsl: &str) -> Result<w::RenderPipeline, ShaderError> {
+    pub fn custom_tonemap_wgsl(&self, wgsl: &str) -> Result<LazyRender, ShaderError> {
         let compiled =
             CompiledShader::from_wgsl(crate::contracts::pre_tonemap_contract(), wgsl.to_owned())?;
         let module = compiled.create_shader_module(&self.device, Some("post custom tone map"));
@@ -160,7 +232,7 @@ impl Pipelines {
     }
 
     /// Build the final display pass from an already-created [`w::ShaderModule`] (`fullscreen_vs` + `composite_fs`).
-    pub fn display_transform_module(&self, module: &w::ShaderModule) -> w::RenderPipeline {
+    pub fn display_transform_module(&self, module: &w::ShaderModule) -> LazyRender {
         self.display_transform_module_with_layout(module, None)
     }
 
@@ -169,10 +241,10 @@ impl Pipelines {
         &self,
         module: &w::ShaderModule,
         user_layout: Option<&w::BindGroupLayout>,
-    ) -> w::RenderPipeline {
-        if let Some(extra) = user_layout {
+    ) -> LazyRender {
+        let pass = if let Some(extra) = user_layout {
             let layout = self.pipeline_layout_with_user("post display user layout", Some(extra));
-            fullscreen(
+            deferred_fullscreen(
                 &self.device,
                 &layout,
                 module,
@@ -180,19 +252,20 @@ impl Pipelines {
                 self.output_format,
             )
         } else {
-            fullscreen(
+            deferred_fullscreen(
                 &self.device,
                 &self.render_layout,
                 module,
                 "composite_fs",
                 self.output_format,
             )
-        }
+        };
+        pass.ahead()
     }
 
     /// Build the final display pass from precompiled WGSL (e.g. compiled in `build.rs` with `vela-shader`,
     /// requiring zero runtime `glsl` feature).
-    pub fn display_transform_wgsl(&self, wgsl: &str) -> Result<w::RenderPipeline, ShaderError> {
+    pub fn display_transform_wgsl(&self, wgsl: &str) -> Result<LazyRender, ShaderError> {
         let compiled = CompiledShader::from_wgsl(
             crate::contracts::display_transform_contract(),
             wgsl.to_owned(),
@@ -203,7 +276,7 @@ impl Pipelines {
 
     /// Build the pass for [`custom_tonemap_shader`].
     #[cfg(feature = "glsl")]
-    pub fn custom_tonemap(&self, body: &str) -> Result<w::RenderPipeline, ShaderError> {
+    pub fn custom_tonemap(&self, body: &str) -> Result<LazyRender, ShaderError> {
         let compiled = custom_tonemap_shader(body)?;
         let module = compiled.create_shader_module(&self.device, Some("post custom tone map"));
         Ok(self.custom_tonemap_module(&module))
@@ -211,7 +284,7 @@ impl Pipelines {
 
     /// Build the final display pass for [`display_transform_shader`].
     #[cfg(feature = "glsl")]
-    pub fn display_transform_pipeline(&self, body: &str) -> Result<w::RenderPipeline, ShaderError> {
+    pub fn display_transform_pipeline(&self, body: &str) -> Result<LazyRender, ShaderError> {
         let compiled = display_transform_shader(body)?;
         let module = compiled.create_shader_module(&self.device, Some("post display transform"));
         Ok(self.display_transform_module(&module))
@@ -253,6 +326,22 @@ impl Pipelines {
             ],
         })
     }
+}
+
+/// Passes whose shader keeps the driver busy for a good part of a second.
+pub const SLOW: [&str; 3] = ["taa_fs", "taa_velocity_fs", "composite_fs"];
+
+/// [`fullscreen`] when it is first drawn with, or compiled before that.
+pub fn deferred_fullscreen(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    module: &w::ShaderModule,
+    entry: &'static str,
+    format: w::TextureFormat,
+) -> LazyRender {
+    let (layout, module) = (layout.clone(), module.clone());
+    let build = move |device: &w::Device| fullscreen(device, &layout, &module, entry, format);
+    LazyPipeline::with_speed(device, build, SLOW.contains(&entry))
 }
 
 pub fn fullscreen(
@@ -517,7 +606,7 @@ impl Targets {
         let mut source = inputs.color;
         if let (Some(custom), Some(view)) = (&p.custom, &self.custom) {
             steps.push(Step::Draw {
-                pipeline: custom.clone(),
+                pipeline: w::RenderPipeline::clone(custom),
                 group: p.bind(inputs, source, source, old_meter),
                 view: Some(view.clone()),
                 #[cfg(all(feature = "taa", feature = "motion-vectors"))]
@@ -537,7 +626,7 @@ impl Targets {
                 .as_ref()
                 .map_or(pipeline, |_| &p.temporal_velocity);
             steps.push(Step::Draw {
-                pipeline: pipeline.clone(),
+                pipeline: w::RenderPipeline::clone(pipeline),
                 group: p.bind(inputs, source, &history[index ^ 1], old_meter),
                 view: Some(history[index].clone()),
                 #[cfg(feature = "motion-vectors")]
@@ -615,7 +704,7 @@ impl Targets {
             UserHook::None
         };
         steps.push(Step::Draw {
-            pipeline: composite.clone(),
+            pipeline: w::RenderPipeline::clone(composite),
             group: p.bind(inputs, source, bloom, meter),
             view: None,
             #[cfg(all(feature = "taa", feature = "motion-vectors"))]

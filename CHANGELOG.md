@@ -21,8 +21,12 @@ same bytes as before, except with `--profile astc`.
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a
   device with the 16 sampled textures WebGPU guarantees this refuses
-  `texture-buckets-4`, and `ssr` with `hdr-transparency`, `local-shadows` and
-  `spot-cookies` together. `texture-buckets` with `ibl` now fits.
+  `texture-buckets-4`. `texture-buckets` with `ibl` now fits, and so does everything
+  else together without `texture-buckets`.
+- Transparent surfaces of `LightingPipeline` have a group 0 without the ambient occlusion
+  and contact shadows of what is behind them, which they never read. Draw with
+  `LitRenderer::blend_pipeline` after binding `prepare_blend()` in place of `lit_bg`.
+  `passes::blend_contract` replaces `blend_ssr_contract` and exists without `ssr` too.
 - The shadow maps of the sun are one array: layers `0..4` are drawn every frame, layers
   `4..8` hold the static cache. `ShadowTargets` has `texture` and `array_view` in place
   of the `active_*` and `static_*` pairs, `LitBindInputs` has no `static_shadow_array`.

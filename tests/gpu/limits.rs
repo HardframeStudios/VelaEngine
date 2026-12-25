@@ -132,15 +132,43 @@ fn baked_light_fits_the_guaranteed_limits() -> Result<()> {
     ensure!(resolve.sampled_textures <= least.max_sampled_textures_per_shader_stage);
     #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
     {
-        // Several sizes of material maps go over what is guaranteed without baked light too.
-        let live = passes::blend_ssr_contract().resources();
+        let live = passes::blend_contract().resources();
         let blend = baked::blend_baked_contract().resources();
         println!("transparent {live:?}, with baked light {blend:?}");
         ensure!(blend.storage_buffers <= most && blend.samplers <= live.samplers + 1);
-        ensure!(blend.sampled_textures < live.sampled_textures);
-        #[cfg(not(feature = "texture-buckets"))]
-        ensure!(blend.sampled_textures <= least.max_sampled_textures_per_shader_stage);
+        ensure!(blend.sampled_textures == live.sampled_textures + 1);
     }
+    Ok(())
+}
+
+/// Several sizes of material maps (`texture-buckets*`) are for devices that offer more. All
+/// other features together fit what WebGPU guarantees, whatever a pass is drawn for.
+#[test]
+fn everything_but_buckets_fits_the_guaranteed_limits() -> Result<()> {
+    let least = w::Limits::default();
+    // Counted here, not left to a build without the feature: tests run with all of them.
+    let of_buckets = |name: &str| {
+        ["_extra", "_b2", "_b3"]
+            .iter()
+            .any(|end| name.ends_with(end))
+    };
+    let mut left_out = 0;
+    for pass in all_pass_contracts() {
+        let (name, whole) = (pass.name.clone(), pass.bindings.len());
+        let pass = pass.pass(name.clone(), |_| true, |b| !of_buckets(&b.name));
+        left_out += whole - pass.bindings.len();
+        let need = pass.resources();
+        println!("{name}: {need:?}");
+        ensure!(
+            need.sampled_textures <= least.max_sampled_textures_per_shader_stage
+                && need.samplers <= least.max_samplers_per_shader_stage
+                && need.storage_buffers <= least.max_storage_buffers_per_shader_stage
+                && need.storage_textures <= least.max_storage_textures_per_shader_stage
+                && need.uniform_buffers <= least.max_uniform_buffers_per_shader_stage,
+            "{name} asks for more than WebGPU guarantees: {need:?}"
+        );
+    }
+    ensure!((left_out > 0) == cfg!(feature = "texture-buckets"));
     Ok(())
 }
 

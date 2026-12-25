@@ -23,11 +23,10 @@ const FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 const SOLID: u32 = 0;
 const FENCE: u32 = 1;
 const GLASS: u32 = 2;
-/// Pixels, and levels of 255, that a prepass without `discard` may change on Metal.
-const METAL: [usize; 2] = [0; 2];
 
-/// Opaque, masked and transparent, all with one map whose every other square is a hole.
-fn materials(device: &w::Device, queue: &w::Queue) -> Result<MaterialTable> {
+/// Opaque, masked and transparent, all with one map whose every other square is a hole. Up to
+/// the last one in `kinds`: a table that is opaque all through has a way of its own.
+fn materials(device: &w::Device, queue: &w::Queue, kinds: &[u32]) -> Result<MaterialTable> {
     let layout = TextureLayout {
         size: w::Extent3d {
             width: 8,
@@ -58,14 +57,13 @@ fn materials(device: &w::Device, queue: &w::Queue) -> Result<MaterialTable> {
         opacity,
         ..Default::default()
     };
-    Ok(MaterialTable::new(
-        map,
-        [
-            entry(AlphaMode::Opaque, 1.),
-            entry(AlphaMode::Mask(0.5), 1.),
-            entry(AlphaMode::Blend, 0.5),
-        ],
-    ))
+    let last = kinds.iter().max().context("no kinds")?;
+    let entries = [
+        entry(AlphaMode::Opaque, 1.),
+        entry(AlphaMode::Mask(0.5), 1.),
+        entry(AlphaMode::Blend, 0.5),
+    ];
+    Ok(MaterialTable::new(map, &entries[..=*last as usize]))
 }
 
 /// Panels one behind the other in four columns: whole, by clusters, a cluster tree and one
@@ -123,14 +121,14 @@ fn scene(kinds: &[u32]) -> Result<(Scene, Object)> {
     Ok((scene, camera))
 }
 
-/// The scene of `kinds` with solid surfaces drawn apart and together. Whatever draws the shadows
-/// and, but for Metal, the prepass, the picture stays to the bit.
+/// The scene of `kinds` with solid surfaces drawn apart and together: the same to the bit. That
+/// holds on Metal too, where a prepass without `discard` makes other face normals along the edges
+/// of triangles, because the triangles of a panel all face one way.
 fn check(kinds: &[u32], expected: Coverage) -> Result<()> {
     let Some(lease) = support::lease() else {
         return Ok(());
     };
     let (device, queue, _pipelines) = lease.open()?;
-    let metal = device.adapter_info().backend == w::Backend::Metal;
     for fade in [0., 0.4] {
         let mut exact = Vec::with_capacity(2);
         for (prepass, shadows) in [(false, false), (false, true), (true, true)] {
@@ -141,7 +139,7 @@ fn check(kinds: &[u32], expected: Coverage) -> Result<()> {
             pipe.settings.split_cutouts = prepass;
             pipe.settings.split_shadow_cutouts = shadows;
             pipe.list.lod_fade = fade;
-            pipe.set_materials(materials(&device, &queue)?)?;
+            pipe.set_materials(materials(&device, &queue, kinds)?)?;
             let (mut scene, camera) = scene(kinds)?;
             let target = support::target(&device, FORMAT, SIZE);
             let view = target.create_view(&Default::default());
@@ -189,9 +187,8 @@ fn check(kinds: &[u32], expected: Coverage) -> Result<()> {
             for (i, (a, b)) in pictures.iter().zip(&exact).enumerate() {
                 let off = differ(a, b);
                 println!("prepass {prepass}, fade {fade}, {i}: {off:?}");
-                let bound = if metal && prepass { METAL } else { [0; 2] };
                 ensure!(
-                    off[0] <= bound[0] && off[1] <= bound[1],
+                    off == [0; 2],
                     "prepass {prepass}, fade {fade}, {i}: {off:?} pixels and levels differ"
                 );
             }

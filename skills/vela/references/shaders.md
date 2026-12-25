@@ -4,7 +4,7 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 
 ## Invariants & Naga GLSL 450 Dialect
 
-- **Author custom GPU shaders in GLSL `#version 450` (or TSL) via `ShaderContract`, never raw WGSL.** `LightingPipeline` has no per-mesh custom shader (use [embedding.md](embedding.md) `render_captured_with_effects` or `gpu::Renderer::with_glsl`).
+- **Author custom GPU shaders in GLSL `#version 450` (or TSL) via `ShaderContract`, never raw WGSL.** `LightingPipeline` takes one function for opaque surfaces ([lighting.md](lighting.md), `surface-shader`), no per-mesh shader (use [embedding.md](embedding.md) `render_captured_with_effects` or `gpu::Renderer::with_glsl`).
 - **Naga strictness:** cast `uint i = uint(gl_VertexIndex);` + `1u`/`2u` before bitwise ops (mixed `int`/`uint` fails Validation); use `gl_VertexIndex`/`gl_InstanceIndex` (not `ID`); lowercase `inversesqrt`, `clamp(x, 0.0, 1.0)` (no `saturate`); avoid identifiers `near`, `far`, `packed`.
 - **Depth binding rule:** `.depth_texture_2d` rewrites to `Depth` (pair with `.comparison_sampler` + `texture(sampler2DShadow(t,s), vec3(uv,ref))`, rewritten to `textureSampleCompareLevel` with LOD `0`). For raw `texelFetch(depth_tex, px, 0).r` use **`.texture_2d(..., false)`**; for uint buffers use `utexture2D` + **`.utexture_2d(...)`**.
 - **Unit-test runtime shaders:** `compile_glsl_str` is unchecked by `cargo check`; add a `#[test]` calling `compile_glsl_str` for every runtime shader.

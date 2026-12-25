@@ -81,3 +81,32 @@ let hdr = scope.render_hdr(&queue, &mut scene, scope_cam, [512, 512])?; // HdrTa
 // Zero-latency bone-mounted PiP (no scene mutation / no shadow-cache epoch bump): scope.capture_extent_at(&scene, scope_cam, world_mat4, [512, 512])?;
 // Also: render_hdr_with, capture_extent, render_captured_hdr[_with_effects], prepare_hdr_target, hdr_target().
 ```
+
+## Surface Shader (`surface-shader`)
+
+One GLSL function of the application changes an opaque surface before the BRDF. Try maps first: whatever does not depend on the eye (wear, dirt, grain, stains) is a base, ORM or normal map and costs nothing here. This is for what a map cannot hold, e.g. pile that is light along its lean and dark against it. Demo: `cargo run --release --example surface_shader`.
+
+```rust
+use vela::lighting::{gpu_surface::SurfaceInputs, surface_shader::SurfaceShader};
+let shader = SurfaceShader::compile(include_str!("rug.glsl"))?; // feature `glsl`; 25..40 ms
+pipe.renderer.set_surface_shader(Some((&shader, SurfaceInputs { params, maps, sampler })));
+mesh.surface_detail = SurfaceDetail::App(0); // 0..=255, reaches the function as `id`
+queue.write_buffer(&params, 0, bytes);       // new values any time; new inputs = set again
+```
+```glsl
+layout(std140, set = 2, binding = 20) uniform Params { vec4 dirt; } app; // >= 16 bytes
+layout(set = 2, binding = 21) uniform texture2DArray app_maps;           // D2Array view, filterable
+layout(set = 2, binding = 22) uniform sampler app_sampler;
+Surface app_surface(Surface s, uint id) { // s.p world, s.object_p, s.n, s.base (rgb, metalness), s.glow (emission, roughness), s.ao
+    float m = textureLod(sampler2DArray(app_maps, app_sampler), vec3(s.p.xz, 0.0), 0.0).r;
+    s.base.rgb = mix(s.base.rgb, app.dirt.rgb, m);
+    return s;
+}
+```
+
+- **Where it runs:** the visibility resolve, whole and virtual meshes alike, with baked light and in SSR hits. Not in: transparent surfaces, frames without `STAGE_HDR`, shadows, GTAO, depth. No UVs, no derivatives (`textureLod` only).
+- **Dielectrics only:** `App(id)` sits in the metalness slot, so `Material::metalness` must be 0; the function may set `s.base.w`. Without a shader `App` draws as `Standard`.
+- **One function per renderer:** branch on `id`. `None` returns the untouched pipelines.
+- **Cost:** 2 resolve pipelines (4 with `baked-light`), compiled when first used: `pipe.frame_pipelines(&scene).compile().await` before the frame. +1 texture, +1 sampler, +1 uniform buffer in the resolve: 16 of WebGPU's 16 textures with `baked-light` and every other feature, 7 of 8 storage buffers.
+- **Over 16 textures without it too:** `texture-buckets*` (up to 29) and `ssr` + `hdr-transparency` with everything else (17). `gpu::required_resources()` tells; a device that offers less refuses with `max_sampled_textures_per_shader_stage`.
+- **Without a compiler in the program:** call `SurfaceShader::compile` in `build.rs` with the same `vela-lighting` features and store its public WGSL fields.

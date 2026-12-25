@@ -692,14 +692,29 @@ pub struct Level {
 /// Optional dielectric surface response for the lighting pipeline. A metallic
 /// material keeps its regular PBR response. Other renderers use the base material.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
 pub enum SurfaceDetail {
     #[default]
-    Standard = 0,
-    Foliage = 1,
-    Bark = 2,
-    WeatheredStone = 3,
-    Soil = 4,
+    Standard,
+    Foliage,
+    Bark,
+    WeatheredStone,
+    Soil,
+    /// Shaded by the application, which is given the number: see
+    /// `LitRenderer::set_surface_shader`. Without such a shader it looks like `Standard`.
+    App(u8),
+}
+impl SurfaceDetail {
+    /// What the shaders read, negated, in place of the metalness.
+    pub fn code(self) -> f32 {
+        match self {
+            Self::Standard => 0.,
+            Self::Foliage => 1.,
+            Self::Bark => 2.,
+            Self::WeatheredStone => 3.,
+            Self::Soil => 4.,
+            Self::App(id) => 16. + f32::from(id),
+        }
+    }
 }
 /// `bounds` and `radius` cover every level and `levels` is sorted by ascending
 /// error. Use [`Mesh::new`] and [`Mesh::with_lod`] to keep that true.

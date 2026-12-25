@@ -11,6 +11,7 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- `SurfaceDetail` has a variant with a field, so `as u8` is now `code()`.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
@@ -22,7 +23,8 @@ same bytes as before, except with `--profile astc`.
   a slant. The reflection of a metal is its colour and fades with it as before. The alpha of
   the base map still removes the surface, reflection and all, so cut
   outs and cards look as before, and so does opacity 1. To fade an object out until it is
-  gone, hide it at the end or fade the map: at opacity 0 its reflection remains.
+  gone, hide it at the end or fade the map: at opacity 0 its reflection remains. Of the
+  examples only the ring of `shaders --mode pbr` changes, by 5 of 255 at most.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
@@ -88,6 +90,11 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `surface-shader`: a GLSL function of the application changes the colour, roughness, normal
+  or emission of a surface in `LightingPipeline` before it is lit, by its place in the world or
+  the object, by a mask and by the direction of the eye. `SurfaceDetail::App(id)` picks the
+  meshes. Without such a function nothing is compiled, bound or drawn otherwise. Example
+  `surface_shader`.
 - `baked-light`: light maps and light by vertex in `LightingPipeline`, up to four
   weighted layers that change without a new buffer, texture or scene. Example
   `baked_light`.

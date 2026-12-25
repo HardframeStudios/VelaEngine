@@ -27,6 +27,7 @@ pub mod shaders;
 pub mod shadow_projection;
 pub mod shadow_settle;
 pub mod ssr;
+pub mod surface_shader;
 pub mod volumetrics;
 
 /// Device setup and read-back.

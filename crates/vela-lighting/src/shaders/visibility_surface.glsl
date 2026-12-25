@@ -1,3 +1,6 @@
+#ifdef VELA_APP_SURFACE
+VELA_APP_SURFACE_SOURCE
+#endif
 // `pixel` is the centre of `px`. The raster position passed as is keeps the
 // compiler from converting it to integers and back.
 Surface visible_surface(ivec2 px, vec2 pixel, uvec4 vis) {
@@ -31,9 +34,25 @@ Surface visible_surface(ivec2 px, vec2 pixel, uvec4 vis) {
     inst.glow *= vec4(be.y, unpackHalf2x16(packed.w), orm.g);
     ao = orm.r;
 #endif
-    return Surface(object_p,world_p,n,ng,true,inst.base,inst.glow,pixel,ao,false
+#ifdef VELA_APP_SURFACE
+    // The codes of `SurfaceDetail::App` begin at -16. The function sees an ordinary surface: the
+    // sign of the roughness is a flag for the prepass.
+    float app = -16.0 - inst.base.w;
+    if (app >= 0.0) {
+        inst.base.w = 0.0;
+        inst.glow.w = abs(inst.glow.w);
+    }
+    Surface s =
+#else
+    return
+#endif
+    Surface(object_p,world_p,n,ng,true,inst.base,inst.glow,pixel,ao,false
 #ifdef VELA_BAKED
         , baked_light(px, row, max(dot(frame.view_z_row, vec4(world_p, 1.0)), 0.001))
 #endif
     );
+#ifdef VELA_APP_SURFACE
+    if (app >= 0.0) { s = app_surface(s, uint(app)); }
+    return s;
+#endif
 }

@@ -54,13 +54,12 @@ pub fn baked_maps() -> BindingSpec {
 }
 
 /// The transparent pass of `forward_lit.glsl`, with and without reflections of the screen.
-/// It leaves out the two textures of group 0 with the occlusion of the opaque surface behind,
-/// so it samples one texture less than the pass without baked light.
+/// Group 0 is that of `passes::blend_contract`, without the occlusion of the opaque surface.
 #[cfg(feature = "hdr-transparency")]
 pub fn blend_baked_contract() -> ShaderContract {
     let contract = forward_lit_contract().pass(
         "blend_baked",
-        |entry| entry == "vertex",
+        |entry| matches!(entry, "vertex" | "blend_fs"),
         |b| match b.group {
             0 => !matches!(b.name.as_ref(), "gtao_tex" | "contact_tex"),
             1 => true,
@@ -74,7 +73,6 @@ pub fn blend_baked_contract() -> ShaderContract {
         },
     );
     contract
-        .fragment_entry("blend_fs")
         .storage_ro(
             BAKED_GROUP,
             0,

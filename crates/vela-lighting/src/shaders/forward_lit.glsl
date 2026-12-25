@@ -167,7 +167,7 @@ void main() {
 // all of them without a cache), then a layer per cascade of the static cache.
 layout(set = 0, binding = 1) uniform texture2DArray shadow_array;
 layout(set = 0, binding = 2) uniform samplerShadow shadow_sampler;
-#if !(defined(VELA_BAKED) && defined(ENTRY_blend_fs))
+#ifndef ENTRY_blend_fs
 #define SCREEN_OCCLUSION // Of the opaque surface: a transparent one leaves its two textures unbound.
 layout(set = 0, binding = 3) uniform texture2D gtao_tex;
 layout(set = 0, binding = 4) uniform texture2D contact_tex;

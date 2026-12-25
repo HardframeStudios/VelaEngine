@@ -1,7 +1,7 @@
 //! Single-pass reverse-Z effects. Upload once before submitting a draw; no
 //! readback or per-particle draw calls. Both paths accept linear HDR targets.
-#[cfg(any(feature = "gpu-water", feature = "particle-sprites"))]
 use crate::shader::gpu_bridge::{LazyPipeline, LazyRender};
+#[cfg(any(feature = "gpu-water", feature = "particle-sprites"))]
 use crate::view::RenderList;
 use wgpu as w;
 

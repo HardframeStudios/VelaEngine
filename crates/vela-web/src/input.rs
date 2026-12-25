@@ -456,8 +456,9 @@ impl Input {
             let (queue, page) = (Rc::clone(&queue), document.clone());
             listeners.push(Listener::new(&document, name, move |_: PageEvent| {
                 let locked = page.pointer_lock_element().as_ref() == Some(queue.canvas.as_ref());
-                queue.mouse.set(None);
+                // A refusal changes nothing: a drag that has begun goes on.
                 if queue.locked.replace(locked) != locked {
+                    queue.mouse.set(None);
                     queue.push(Event::Cursor(None));
                     queue.push(Event::Locked(locked));
                 }

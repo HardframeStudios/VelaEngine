@@ -176,28 +176,37 @@ const life = async (open, memory) => {
   await mouse('mouseMoved', 160, 100);
   await frames(3);
   same(visitor().yaw, start.yaw, 'yaw after passing by');
-  const turn = async (what, from) => {
+  const turn = async (what, from, held = { button: 'left', buttons: 1 }) => {
     const before = visitor().yaw;
-    await mouse('mouseMoved', from + 60, 140, { buttons: 1 });
+    await mouse('mouseMoved', from + 60, 140, held);
     await until(what, () => visitor().yaw < before - 0.1);
   };
   const click = () => mouse('mousePressed', 200, 130, { button: 'left', buttons: 1, clickCount: 1 });
   const release = () => mouse('mouseReleased', 200, 130, { button: 'left', clickCount: 1 });
+  // Browsers may refuse the lock. The held button looks around then.
+  canvas.requestPointerLock = () => {
+    document.dispatchEvent(new Event('pointerlockerror'));
+    return Promise.reject(new Error('refused by the check'));
+  };
+  await click();
+  await turn('a turn with the button held', 200);
+  await release();
+  need(document.activeElement === canvas, 'the click did not focus the canvas');
+  need(!page.locked() && quiet.length === 1, `after a refusal: ${page.locked()}, ${quiet}`);
+  delete canvas.requestPointerLock;
   await chrome('Page.bringToFront');
   await chrome('Emulation.setFocusEmulationEnabled', { enabled: true });
   await click();
-  await until('an answer to the lock', () => page.locked() || quiet.length > 0);
-  need(document.activeElement === canvas, 'the click did not focus the canvas');
+  await until('an answer to the lock', () => page.locked() || quiet.length > 1);
+  await release();
   if (page.locked()) {
-    await release();
-    await turn('a turn of the locked mouse', 200);
+    await turn('a turn of the locked mouse', 200, {});
     document.exitPointerLock();
     await until('the mouse to be free', () => !page.locked());
+    said.push('the mouse was locked and let go');
   } else {
-    // Headless Chrome on macOS has no active window and refuses. Then the button does it.
-    said.push(`the mouse was not locked (${quiet[0]})`);
-    await turn('a turn with the button held', 200);
-    await release();
+    // Headless Chrome on macOS has no active window.
+    said.push(`the mouse was NOT locked, unchecked here (${quiet[1]})`);
   }
   await chrome('Emulation.setFocusEmulationEnabled', { enabled: false });
   const turned = visitor().yaw;

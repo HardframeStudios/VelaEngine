@@ -324,7 +324,7 @@ impl LightingPipeline {
             #[cfg(feature = "baked-light")]
             let baked = self.renderer.baked.get().and_then(|b| b.blend());
             #[cfg(not(feature = "baked-light"))]
-            let baked: Option<(&crate::shader::LazyRender, &w::BindGroup)> = None;
+            let baked: Option<(&crate::shader::gpu_bridge::LazyRender, &w::BindGroup)> = None;
             pass.set_bind_group(0, &lit, &[]);
             // Setting a pipeline builds it: never the one that this frame does not draw with.
             if let Some((pipeline, light)) = baked {

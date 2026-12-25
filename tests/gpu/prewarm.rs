@@ -339,9 +339,11 @@ fn frame_with_mirrored_maps_is_ready() -> Result<()> {
     use vela::texture::{PbrMaterial, Wrap};
     let tile = PbrMaterial::default().with_wrap(Wrap::Mirror, Wrap::Mirror);
     check("mirrored", |pipe, queue| dress(pipe, queue, tile))?;
+    #[cfg(feature = "baked-light")]
     check_scene("mirrored, baked", true, |pipe, queue| {
         dress(pipe, queue, tile)
-    })
+    })?;
+    Ok(())
 }
 
 /// A post chain that builds nothing itself.

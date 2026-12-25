@@ -36,8 +36,7 @@ impl<'a> BasisTexture<'a> {
             depth_or_array_layers: header.layer_count.max(1),
         };
         let mip_count = header.level_count.max(1);
-        let transcoder =
-            guarded(|| Transcoder::new(bytes)).map_err(|e| anyhow!("Basis texture: {e:?}"))?;
+        let transcoder = guarded(|| Transcoder::new(bytes)).context("Basis texture")?;
         ensure!(!transcoder.is_video(), "Basis video is not a texture");
         let hdr = matches!(
             transcoder.source_format(),
@@ -80,7 +79,7 @@ impl<'a> BasisTexture<'a> {
                 self.transcoder
                     .transcode_image(mip, layer, 0, target, flags)
             })
-            .map_err(|e| anyhow!("Basis level {mip}, layer {layer}: {e:?}"))
+            .with_context(|| format!("Basis level {mip}, layer {layer}"))
         });
         let mut levels = Vec::with_capacity(self.mip_count as usize);
         let mut images = images.into_iter();
@@ -114,9 +113,17 @@ impl<'a> BasisTexture<'a> {
 
 /// Run the decoder. It checks its input, but a panic in it over a broken file would still
 /// end the bake, so that becomes an error too. The decoder keeps no state of a failed call.
-pub fn guarded<T>(decode: impl FnOnce() -> Result<T, basisu::Error>) -> Result<T, basisu::Error> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode))
-        .unwrap_or(Err(basisu::Error::InvalidData))
+///
+/// `basisu` 0.1.1 counts on wrapping sums in UASTC HDR 6x6, so a build with overflow checks
+/// refuses valid light maps. A workspace that bakes in the `dev` profile needs
+/// `[profile.dev.package.basisu] overflow-checks = false`, as this one has.
+pub fn guarded<T>(decode: impl FnOnce() -> Result<T, basisu::Error>) -> Result<T> {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)) {
+        Ok(result) => result.map_err(|e| anyhow!("{e:?}")),
+        Err(_) => Err(anyhow!(
+            "the decoder panicked: the file is broken, or basisu is built with overflow checks"
+        )),
+    }
 }
 
 /// The codec that yields `format` directly, if there is one.

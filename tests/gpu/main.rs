@@ -24,6 +24,7 @@ pub mod packed_vertices;
 pub mod particles;
 pub mod post;
 pub mod prewarm;
+pub mod prewarm_scene;
 pub mod renderer;
 pub mod shader_backends;
 pub mod shaders;

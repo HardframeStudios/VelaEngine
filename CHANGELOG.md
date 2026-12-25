@@ -11,6 +11,7 @@ same bytes as before.
 
 ### Changed
 
+- `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a
@@ -75,6 +76,9 @@ same bytes as before.
 
 ### Added
 
+- `baked-light`: light maps and light by vertex in `LightingPipeline`, up to four
+  weighted layers that change without a new buffer, texture or scene. Example
+  `baked_light`.
 - `vela-bake` reads glTF files with `EXT_meshopt_compression` (new feature `meshopt`, on
   by default, no dependency) and `KHR_mesh_quantization`, also when the buffer for other
   loaders is a placeholder. `BakeOptions::max_decompressed_size` limits the decoded size.

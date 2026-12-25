@@ -40,6 +40,8 @@ impl WarningKind {
     }
 }
 
+/// What the source holds and the bake lacks. Import code that skips something pushes one,
+/// never prints.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Warning {
     pub kind: WarningKind,

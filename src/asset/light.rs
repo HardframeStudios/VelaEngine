@@ -194,7 +194,8 @@ impl From<&Geometry> for LitGeometry {
 }
 
 /// Start of the light section. Then come the layers, each with its name and the name of its
-/// map, the groups, the surfaces, the streams and the planes, layer by layer.
+/// map, the groups, the surfaces, the streams and the planes, layer by layer. `ranges::Index`
+/// reads the same records: change both.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Pod, Zeroable)]
 pub struct LightHeader {

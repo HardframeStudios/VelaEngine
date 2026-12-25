@@ -63,18 +63,6 @@ let binding = w::BufferBinding { buffer: &ring, offset: 0, size: w::BufferSize::
 pass.set_bind_group(0, &group, &[u32::try_from(index * stride)?]); // 1 offset per dynamic binding
 ```
 
-## Linear-HDR Optional Passes (`gpu-crawlers`, `hdr-water`) & `crawler-view`
-
-`vela-lighting` compiles `crawlers_hdr.glsl` (`gpu-crawlers`) and `water_hdr.glsl` (`hdr-water`) at build time, sharing `lit_group0.glsl` (Group 0 `LitFrame` + clustered/area lights + local shadows + IBL) so both composite directly into `LightingPipeline`'s linear-HDR target inside `render_captured_with_effects` without runtime GLSL compilation.
-
-### Crawlers View (`crawler-view`)
-
-`src/shaders/crawlers.glsl` compiles at build time through `crawlers_contract()` to `crawlers.wgsl` (`crawlers::render::Renderer` includes that artifact; no runtime GLSL compile). The contract declares uniform `frame` (`13 + 2 * (MAX_BLOCKS + 1)` `vec4`s = 1264 bytes for `MAX_BLOCKS = 32`), storage `spine` (48-byte `Bead`: center+tint, tangent+solved local length, right+frequency), shadow `texture2D`/`samplerShadow` on group 1, and entries `skin_vs`, `skin_depth`, `skin_fs`, `room_vs`, `room_depth`, `room_fs`.
-
-- `frame.boxes` starts with two floor slots, then two `vec4`s per obstacle (`center.xyz`, `half extents`). Keep `MAX_BLOCKS = 32` and `boxes[66]` aligned; `prepare` uploads `0..=MAX_BLOCKS` blocks and `draw` ranges instances to the active count.
-- The shader indexes `POINTS = 14` beads per instance (`int(gl_InstanceIndex) * 14`). Keep `POINTS`, `SIDES = 8`, and `INDICES` synchronized with the mesh.
-- Per-bead `tangent.w` carries the solved local length; the vertex shader uses it (with the uniform link length) for mild volume-preserving thickness instead of time-based pulsing. `right` frames are transported across frames on the CPU and made robust to antiparallel or zero-length tangents in both CPU projection and GLSL fallbacks.
-
 ## Reflection, `switch` Lookup, `parallax.glsl`, `ggx_interval` & Material Previews
 
 - **GLSL `switch` with `return`:** terminating cases (`case 0u: return 1u; ... default: return 0u;`) are normalized automatically for WGSL across all Naga backends. Validation and WGSL writer errors report the contract name, entry points, and source path when compiled from file.

@@ -15,8 +15,7 @@ same bytes as before, except with `--profile astc`.
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.
 - `LightingSettings::split_cutouts`, off by default, does the same for the prepass. On an Apple
-  GPU a few pixels then differ from the exact picture and may flicker, see
-  `skills/vela/references/render.md`.
+  GPU a few pixels then differ from the exact picture and may flicker.
 - In a browser the first frame waits for the shaders of cutouts alone, where there are any, and
   the others come while it runs (`LightingPipeline::splits_cutouts`, `splits_shadow_cutouts`).
   Pipelines come in pairs: `prepass_pipeline.solid` and `.cutout`, `shadow_virtual` and

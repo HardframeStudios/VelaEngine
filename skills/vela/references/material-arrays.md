@@ -2,19 +2,9 @@
 
 POM marches along `−uv_step` for increasing depth. Clamp the refined hit to the bracketing steps; for positive height residual move farther along the ray.
 
-**One set of mip rules (`vela::texture::mips`)** serves the size cap, the baked mips and the mips built while loading; only the filter kernel differs. `MapKind::{Color { srgb, alpha }, Normal { stored_z }, Orm { energy }}` decides the space texels are averaged in:
-- Colour: linear light. `AlphaMode::Blend` / `Mask(cutoff)` weight it by alpha, `c = Σcᵢaᵢ / Σaᵢ`; footprints without a visible texel take the plain mean. `Opaque` never reads alpha, which may hold anything.
-- Cut-outs: alpha is scaled per level so the share of texels passing the cutoff holds, up or down (`coverage_scale`). Texels of equal alpha pass together, so a level may keep more, up to all of them. The cutoff is in units of the map: `cutoff / opacity`.
-- Normals: averaged as vectors, normalised per level. Two-channel formats rebuild Z from XY first and never read B.
-- ORM: independent linear channels; the height in alpha weights nothing. `energy` averages roughness as r⁴.
+**Mips follow the `AlphaMode` of the material.** `Blend` and `Mask` weight colour by alpha; `Mask(cutoff)` also keeps the share of texels that pass (cutoff in units of the map: `cutoff / opacity`); `Opaque` never reads alpha, which may hold anything. A layer shared by materials with different cutoffs, or `MASK` + `BLEND`, falls back to `Blend`. Two-channel normal maps never read B.
 
-A layer shared by materials: `OPAQUE` has no say, one cutoff is kept, different cutoffs or `MASK` + `BLEND` fall back to `Blend` (weighted, not rescaled).
-
-Runtime mips include odd edges: for 2n+1 → n, output i weights input 2i..=2i+2 by (n−i, n, i+1). `OwnedExtraLayer::from_rgba8` takes the material for opaque; blended and cut-out layers need `from_rgba8_with_alpha(.., AlphaMode)`.
-
-Toksvig: an ORM texel takes the normal variance of the level that covers the same area, `lod = mip + ½·log₂(normal texels / ORM texels)`, including what `max_texture_size` removed from the normal map, and adds `α² += toksvig_strength · 2/κ`. Variance is shared by reference; a shared ORM with conflicting normals gets no variance correction.
-
-Where the proportions of the two maps differ, the axis with the larger ratio sets that level: `lod = mip + log₂ max(nw / w, nh / h)`. No bumps are lost; some from beside the texel may count.
+`OwnedExtraLayer::from_rgba8` takes the material for opaque; blended and cut-out layers need `from_rgba8_with_alpha(.., AlphaMode)`. Toksvig: an ORM shared by materials with different normal maps gets no variance correction.
 
 Features: `textures`, `pbr`, `advanced-lighting`, `texture-buckets` (2 buckets/slot, `BUCKET = 1 << 29`), `texture-buckets-4` (4 buckets/slot, `BUCKET_FLAGS`), `parallax` (POM via `orm.a` + `PbrMaterial::parallax_scale` + `pack_ormh`), `texture-encode-bc` (SIMD BC1/BC4/BC5/BC7 + `OwnedExtraLayer::from_rgba8`).
 

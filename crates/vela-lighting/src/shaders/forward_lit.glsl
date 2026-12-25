@@ -264,6 +264,9 @@ float sun_transmission(vec3 p) {
 float fog_sun(vec3 p, float depth) {
     float beam = sun_transmission(p);
     if ((frame.flags.x & STAGE_CSM) == 0u || beam == 0.0) { return beam; }
+#ifndef VELA_CSM
+    return beam;
+#else
     uint count = min(frame.flags.y, 4u);
     uint c = 0u;
     for (; c < count; c += 1u) {
@@ -274,6 +277,7 @@ float fog_sun(vec3 p, float depth) {
         ? (15u | ((frame.flags.w >> 4u) & 240u)) : 240u;
     return beam * volume_shadow(c, volume_uvz(frame.cascade_vp[c], p),
                                 volume_uvz(frame.movable_vp[c], p), layers);
+#endif
 }
 
 // Composite disjoint intervals in linear HDR, returning (in-scatter, transmission).
@@ -306,6 +310,7 @@ vec4 evaluate_volumetric_stack(
         // Shafts replace direct lighting after the froxel grid. When height fog
         // is on both passes use its density, not a second homogeneous medium.
         float end_gr = start;
+#ifdef VELA_VOLUMES
         if ((vmask & STAGE_GOD_RAYS) != 0u && fog_u.god_ray_params.x > 0.0 && fog_u.sun_phase_b.w > start) {
             end_gr = min(ray_dist, fog_u.sun_phase_b.w);
             float tau = height_on ? height_tau(obs_y, ray_dir.y, start, end_gr)
@@ -314,6 +319,7 @@ vec4 evaluate_volumetric_stack(
             acc_inscatter = gr.rgb;
             acc_trans = gr.a;
         }
+#endif
         if (height_on) {
             // An empty interval has no depth: most shaft pixels end inside
             // the shaft range and skip the eight exponentials of this integral.
@@ -354,6 +360,7 @@ vec4 evaluate_volumetric_stack(
         }
     }
 
+#ifdef VELA_VOLUMES
     // Only voxelized volumes lose their near interval. The ray may cross a
     // local volume on both sides of the handoff, even on a sky pixel.
     if ((vmask & STAGE_LOCAL_FOG) != 0u && fog_u.lfv_dims.w > 0u) {
@@ -383,6 +390,7 @@ vec4 evaluate_volumetric_stack(
         acc_inscatter = fx.rgb + acc_inscatter * fx.a;
         acc_trans *= fx.a;
     }
+#endif
     return vec4(acc_inscatter, clamp(acc_trans, 0.0, 1.0));
 }
 
@@ -668,7 +676,9 @@ Lighting shade(Surface i, vec4 reflection) {
     vec3 direct_spec = vec3(0.0);
     if (has_sun || sun_debug) {
         if (dot(n, l_sun) > 0.0 || i.base.w == FOLIAGE || frame.flags.z == DEBUG_CASCADES || frame.flags.z == DEBUG_CACHE_STATUS) {
+#ifdef VELA_CSM
             csm = evaluate_csm(i.p, n, ng, i.base.w == FOLIAGE, view_depth, cam_dist);
+#endif
         }
         sun_vis = csm.x;
 #ifdef SCREEN_OCCLUSION
@@ -680,7 +690,9 @@ Lighting shade(Surface i, vec4 reflection) {
         }
 #endif
         if (has_sun) {
+#ifdef VELA_FOG
             sun_vis *= sun_transmission(i.p);
+#endif
             // Orthogonal Stage 3 direct split: sun + clustered local lights.
             BrdfSplit sun_brdf = eval_pbr_split(energy, f0, rough, n, v, l_sun);
             if (i.base.w == FOLIAGE) {
@@ -698,9 +710,12 @@ Lighting shade(Surface i, vec4 reflection) {
         }
     }
 
-    uint cell_light_count = eval_clustered_local_lights(
+    uint cell_light_count = 0u;
+#ifdef VELA_CLUSTERED_LIGHTS
+    cell_light_count = eval_clustered_local_lights(
         i.pixel, view_depth, energy, f0, rough, i.p, n, v, direct_diff, direct_spec
     );
+#endif
 
     // Orthogonal Stage 4 indirect split: Bent Normal hemisphere + multi-bounce GTAO.
     float gtao_vis = 1.0;
@@ -784,6 +799,7 @@ vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
     float view_depth = max(dot(frame.view_z_row, vec4(p, 1.0)), 0.001);
     uint tile_lfv_count = 0u;
     vec4 vol_result = vec4(0.0, 0.0, 0.0, 1.0);
+#ifdef VELA_FOG
     if (fog_u.vol_flags.x != 0u) {
         vec3 ray_dir = sky ? p : -v;
         float start = frame.environment.z;
@@ -803,7 +819,9 @@ vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
             hdr = mix(hdr, sky_radiance(ray_dir), sky ? 1.0 : smoothstep(start, end, dist));
         }
         hdr = hdr * vol_result.a + vol_result.rgb;
-    } else if (frame.environment.x > 0.0) {
+    } else
+#endif
+    if (frame.environment.x > 0.0) {
         float optical_depth = cam_dist * frame.environment.x;
         hdr = mix(frame.sky.rgb, hdr, exp(-optical_depth * optical_depth));
     }

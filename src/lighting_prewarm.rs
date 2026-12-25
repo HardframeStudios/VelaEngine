@@ -123,6 +123,8 @@ impl LightingPipeline {
                 }
             }
         }
+        #[cfg(feature = "advanced-lighting")]
+        let see_through = self.materials.has_cutouts || blend;
         // The prepass draws nothing of what blends, but does not take it out of a tree. Before
         // the table is there, the flags of a program that knows what will be in it count.
         #[cfg(feature = "advanced-lighting")]
@@ -132,10 +134,10 @@ impl LightingPipeline {
                 crate::texture::AlphaMode::Mask(_) => true,
                 _ => cluster_trees,
             }),
-            None => self.materials.has_cutouts || blend,
+            None => see_through,
         };
         #[cfg(not(feature = "advanced-lighting"))]
-        let masked = false;
+        let (masked, see_through) = (false, false);
         FrameNeeds {
             settings,
             sun: scene.iter::<DirectionalLight>().next().is_some(),
@@ -147,6 +149,7 @@ impl LightingPipeline {
             cluster_trees,
             whole,
             cutouts: fading || masked || !settings.split_cutouts,
+            masked_casters: whole && see_through,
             // Debug views bypass both.
             intermediate: (post || glass) && self.settings.debug_view == super::DebugView::Lit,
             blend,

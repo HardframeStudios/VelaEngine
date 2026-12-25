@@ -69,6 +69,9 @@ pub struct FrameNeeds {
     pub whole: bool,
     /// The scene has masked materials, or geometry that fades between levels of detail.
     pub cutouts: bool,
+    /// Meshes drawn whole cast shadows, and some material is not opaque: what blends is left
+    /// out of a shadow by the shader that can discard.
+    pub masked_casters: bool,
 }
 
 impl Default for FrameNeeds {
@@ -85,6 +88,7 @@ impl Default for FrameNeeds {
             cluster_trees: true,
             whole: true,
             cutouts: true,
+            masked_casters: true,
         }
     }
 }
@@ -178,7 +182,7 @@ impl LitRenderer {
             if virtual_draws {
                 set.add(&self.culler.shadow_virtual);
             }
-            if needs.cutouts {
+            if needs.cutouts || needs.masked_casters {
                 set.add(&self.shadow_masked);
             }
             if needs.cutouts && virtual_draws {

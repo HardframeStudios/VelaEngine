@@ -132,8 +132,7 @@ fn translucent_layers_composite_in_linear_hdr_before_post() -> Result<()> {
         let expected = if opaque {
             [0, 0x3c00, 0]
         } else {
-            // Half of the blue light behind, less the 3.6 % that the red panel reflects.
-            [0x4000, 0, 0x37b7]
+            [0x4000, 0, 0x3800]
         };
         for (v, e) in rgb.iter().zip(expected) {
             assert!(v.abs_diff(e) < 5, "{rgb:x?}");

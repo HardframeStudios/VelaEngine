@@ -158,7 +158,7 @@ pub fn inputs(device: &w::Device, queue: &w::Queue) -> Result<SurfaceInputs> {
 pub fn glass(device: &w::Device, queue: &w::Queue, opacity: f32) -> Result<MaterialTable> {
     let white = Texture::upload(device, queue, rgba(1), &[&[255; 4]])?;
     let glass = PbrMaterial {
-        alpha: AlphaMode::Blend,
+        alpha: AlphaMode::Glass,
         opacity,
         ..Default::default()
     };

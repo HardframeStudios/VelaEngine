@@ -16,15 +16,6 @@ same bytes as before, except with `--profile astc`.
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
-- Transparent surfaces of `LightingPipeline` keep their whole reflection. Blending used to
-  multiply it by `PbrMaterial::opacity`: glass of opacity 0.12 showed an eighth of the light
-  it mirrors. Opacity now stands for diffuse light and emission alone, and what a surface
-  reflects no longer shines through it: clear glass passes 96 % seen straight on and less at
-  a slant. The reflection of a metal is its colour and fades with it as before. The alpha of
-  the base map still removes the surface, reflection and all, so cut
-  outs and cards look as before, and so does opacity 1. To fade an object out until it is
-  gone, hide it at the end or fade the map: at opacity 0 its reflection remains. Of the
-  examples only the ring of `shaders --mode pbr` changes, by 5 of 255 at most.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
@@ -95,6 +86,12 @@ same bytes as before, except with `--profile astc`.
   the object, by a mask and by the direction of the eye. `SurfaceDetail::App(id)` picks the
   meshes. Without such a function nothing is compiled, bound or drawn otherwise. Example
   `surface_shader`.
+- `AlphaMode::Glass`: transparent like `Blend`, but in `LightingPipeline` opacity no longer
+  dims what a dielectric reflects. A window of opacity 0.12 with `Blend` shows an eighth of
+  the light it mirrors, with `Glass` all of it. `Blend` fades the whole surface, as glTF
+  describes it, and importers go on choosing it: set `PbrMaterial::alpha`, or 3 in
+  `asset::Surface::alpha` before a bake. The version of `.vela` stays, but an older engine
+  refuses a file that holds glass.
 - `baked-light`: light maps and light by vertex in `LightingPipeline`, up to four
   weighted layers that change without a new buffer, texture or scene. Example
   `baked_light`.

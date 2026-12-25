@@ -123,7 +123,7 @@ float coverage_alpha(SurfaceMaps mat, float alpha) {
     uint mode = mat.layers.x >> 30u;
     float opacity = alpha * mat.factors.z;
     if (mode == 1u && opacity < mat_cutoff(mat)) { discard; }
-    return mode == 2u ? opacity : 1.0;
+    return mode >= 2u ? opacity : 1.0;
 }
 #endif
 

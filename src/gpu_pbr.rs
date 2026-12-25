@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     shader::{bind_group_layout_from_contract, create_checked_shader_module, scene_pbr_contract},
-    texture::{AlphaMode, MaterialTable, PbrMaterial, Texture, TextureError},
+    texture::{MaterialTable, PbrMaterial, Texture, TextureError},
     view::{InstanceTable, RenderList},
 };
 use glam::Vec3;
@@ -147,11 +147,7 @@ impl Renderer {
         let main = scene_pipeline(device, &shader, Some(format), true, Some(&layout), false);
         let shadow = scene_pipeline(device, &shader, None, true, Some(&depth_layout), false);
         let group = PbrBindings::bind(device, &main, &table, &materials, &ids);
-        let blend_count = table
-            .entries
-            .iter()
-            .filter(|m| m.alpha == AlphaMode::Blend)
-            .count();
+        let blend_count = table.entries.iter().filter(|m| m.alpha.blends()).count();
         let mut renderer = Self::from_pipelines(device, format, shadow_size, main, shadow, scene);
         renderer.pbr = Some(Box::new(PbrBindings {
             table,
@@ -274,8 +270,8 @@ impl PbrBindings {
         let Some(slot) = self.table.entries.get_mut(id as usize) else {
             return false;
         };
-        self.blend_count -= usize::from(slot.alpha == AlphaMode::Blend);
-        self.blend_count += usize::from(entry.alpha == AlphaMode::Blend);
+        self.blend_count -= usize::from(slot.alpha.blends());
+        self.blend_count += usize::from(entry.alpha.blends());
         *slot = entry;
         queue.write_buffer(
             &self.materials,
@@ -331,7 +327,7 @@ impl PbrBindings {
                 .key
                 .material_id
                 .and_then(|i| self.table.entries.get(i as usize));
-            if !entry.is_some_and(|m| m.alpha == AlphaMode::Blend) {
+            if !entry.is_some_and(|m| m.alpha.blends()) {
                 return false;
             }
             let center = Vec3::new(table.cx[row], table.cy[row], table.cz[row]);

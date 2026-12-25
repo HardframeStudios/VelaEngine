@@ -178,6 +178,7 @@ impl MaterialTable {
             AlphaMode::Opaque => (0, 0.),
             AlphaMode::Mask(cutoff) => (1, cutoff.clamp(0., 1.)),
             AlphaMode::Blend => (2, 0.),
+            AlphaMode::Glass => (3, 0.),
         };
         let (normal, xy) = layer(1, entry.normal_map);
         [

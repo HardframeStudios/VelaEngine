@@ -62,7 +62,7 @@ void main() {
     SurfaceMaps mat = materials[v_map];
     vec2 dx = dFdx(v_uv);
     vec2 dy = dFdy(v_uv);
-    if ((mat.layers.x >> 30u) == 2u) { discard; }
+    if ((mat.layers.x >> 30u) >= 2u) { discard; }
     if ((mat.layers.x >> 30u) == 1u) {
         float opacity = coverage_alpha(mat, base_sample(mat.layers.x, dx, dy).a);
     }

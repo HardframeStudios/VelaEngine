@@ -1,8 +1,9 @@
 #ifdef VELA_MATERIALS
 #include "material_maps.glsl"
 
-// The entries that can draw transparent surfaces. Opacity takes the place of diffuse light
-// only: glass shows its whole reflection however clear it is.
+// The entries that can draw transparent surfaces. The opacity of glass takes the place of
+// diffuse light only: it shows its whole reflection however clear it is. For every other
+// surface opacity is a part of the coverage.
 #if defined(VELA_BLEND) && (defined(ENTRY_fragment) || defined(ENTRY_blend_fs))
 #define BLENDED
 #endif
@@ -21,8 +22,8 @@ struct Factors {
     vec3 emission;
     bool blend;
 #ifdef BLENDED
-    float cover;   // alpha of the map: how much of the pixel the surface covers
-    float opacity; // of the material, where it does
+    float cover;   // how much of the pixel the surface covers
+    float opacity; // of the body of glass, where it does; 1 for the rest
 #endif
 };
 
@@ -40,7 +41,7 @@ Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
     vec3 py = dFdy(world);
     SurfaceMaps mat = materials[v_map];
 #ifdef ENTRY_prepass_fs
-    if ((mat.layers.x >> 30u) == 2u) { discard; }
+    if ((mat.layers.x >> 30u) >= 2u) { discard; }
 #endif
 #ifdef VELA_PARALLAX
     vec2 uv = parallax_uv(mat, v_uv, normal, view_dir, px, py, dx, dy);
@@ -49,8 +50,8 @@ Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
 #endif
     vec4 color = base_sample_uv(mat.layers.x, uv, dx, dy);
 #ifdef BLENDED
-    bool blend = (mat.layers.x >> 30u) == 2u;
-    float cover = blend ? color.a : 1.0;
+    bool glass = (mat.layers.x >> 30u) == 3u;
+    float cover = color.a;
 #endif
     color.a = coverage_alpha(mat, color.a);
     normal = mapped_normal_uv(mat, uv, normal, px, py, dx, dy);
@@ -63,9 +64,9 @@ Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
     if (mat.layers.w != 0u) {
         emission = emissive_sample_uv(mat.layers.w, uv, dx, dy);
     }
-    return Factors(color, orm, emission, (mat.layers.x >> 30u) == 2u
+    return Factors(color, orm, emission, (mat.layers.x >> 30u) >= 2u
 #ifdef BLENDED
-        , cover, blend ? mat.factors.z : 1.0
+        , glass ? cover : color.a, glass ? mat.factors.z : 1.0
 #endif
     );
 }

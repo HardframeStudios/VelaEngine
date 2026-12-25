@@ -325,6 +325,7 @@ impl<N, I> AssetData<N, I> {
                     alpha: match s.alpha {
                         1 => AlphaMode::Mask(s.cutoff),
                         2 => AlphaMode::Blend,
+                        3 => AlphaMode::Glass,
                         _ => AlphaMode::Opaque,
                     },
                     parallax_scale: 0.,

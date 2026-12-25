@@ -170,6 +170,27 @@ fn obj_groups() -> Result<()> {
     Ok(())
 }
 
+/// Glass took the free value of the word, so the format stays as it is.
+#[test]
+fn every_alpha_mode_survives_the_file() -> Result<()> {
+    let mut bake = Bake {
+        materials: [0, 1, 2, 3]
+            .map(|alpha| vela::asset::Surface {
+                alpha,
+                ..Default::default()
+            })
+            .into(),
+        ..Bake::default()
+    };
+    let bytes = bake.encode()?;
+    let read = Asset::read(&bytes)?;
+    let modes: Vec<u32> = read.materials.iter().map(|m| m.alpha).collect();
+    assert_eq!(modes, [0, 1, 2, 3]);
+    bake.materials[3].alpha = 4;
+    assert!(bake.encode().is_err());
+    Ok(())
+}
+
 #[cfg(feature = "png")]
 #[test]
 fn array_layers_interleave_by_mip_and_borrow_the_file() -> Result<()> {

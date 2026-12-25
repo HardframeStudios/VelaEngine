@@ -47,7 +47,10 @@ same bytes as before, except with `--profile astc`.
   chain, glass and clouds that the scene and settings ask for. It leaves out what the
   scene has not: a sun, lamps, clusters, cluster trees, and with `BakedLight` the
   pipelines of live light. `gpu::FrameNeeds` has fields for them, and
-  `GpuClusterCuller::add_cull_pipelines` takes it. Wait for
+  `GpuClusterCuller::add_cull_pipelines` takes it. Without `csm`, `clustered-lights`,
+  `height-fog` or `volumetric-fog` the lit shaders leave their code out: 68 KB of WGSL
+  instead of 154 KB for the resolve of baked light. `LitGroup0Flags` has a field for
+  each, and `defines()` returns 20 pairs. Wait for
   `Hud::pipelines()`, `DebugDraw::pipelines()` and `particles::gpu::Pipeline::pipelines()` yourself.
   `gpu::Renderer` still builds its own in `new`.
 - `optics::gpu::Renderer` keeps its pipelines in `pipelines`, and so does `CloudRenderer`.

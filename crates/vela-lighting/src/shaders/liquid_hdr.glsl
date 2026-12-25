@@ -117,6 +117,7 @@ void main() {
         rough,
         world_p,
         n,
+        n,
         v,
         direct_diff,
         direct_spec

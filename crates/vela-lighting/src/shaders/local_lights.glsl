@@ -40,6 +40,21 @@ vec2 spot_cookie_uv(GpuLocalLight light, vec3 pos) {
     float inv_tan = oc * inversesqrt(max(1.0 - oc * oc, 1e-6));
     return vec2(dot(d, right), -dot(d, up)) * (inv_tan / z) * 0.5 + vec2(0.5);
 }
+
+// How far the plane of the surface moves under one pixel, right and down. From the ray of the
+// pixel, not from its neighbours: they show another surface at an edge, and WGSL refuses
+// their difference behind a branch that depends on the pixel.
+mat2x3 surface_footprint(vec3 v, vec3 ng, float view_depth) {
+    bool parallel = frame.parallel.w > 0.0;
+    float fx = abs(frame.parallel.w);
+    vec2 scale = vec2(fx, frame.z_params.w > 0.0 ? frame.z_params.w : fx);
+    vec2 ndc = 2.0 * frame.viewport.zw * scale * (parallel ? 1.0 : view_depth);
+    vec3 dx = frame.inv_clip_rel[0].xyz * ndc.x;
+    vec3 dy = frame.inv_clip_rel[1].xyz * ndc.y;
+    float facing = dot(ng, v);
+    vec3 along = v / (facing < 0.0 ? min(facing, -1e-3) : max(facing, 1e-3));
+    return mat2x3(dx - along * dot(ng, dx), dy - along * dot(ng, dy));
+}
 #endif
 
 uint eval_clustered_local_lights(
@@ -50,6 +65,7 @@ uint eval_clustered_local_lights(
     float rough,
     vec3 p,
     vec3 n,
+    vec3 ng,
     vec3 v,
     inout vec3 direct_diff,
     inout vec3 direct_spec
@@ -65,11 +81,6 @@ uint eval_clustered_local_lights(
     uvec2 header = cell_headers[cell_idx];
     uint cell_light_count = header.x;
     uint start = header.y;
-#ifdef VELA_SPOT_COOKIES
-    // Evaluate position derivatives once in uniform control flow for non-uniform cookie sampling.
-    vec3 cookie_dpdx = dFdx(p);
-    vec3 cookie_dpdy = dFdy(p);
-#endif
 
     for (uint k = 0u; k < cell_light_count; k = k + 1u) {
         uint light_id = k;
@@ -138,8 +149,9 @@ uint eval_clustered_local_lights(
                 if (cuv.x < 0.0 || cuv.x > 1.0 || cuv.y < 0.0 || cuv.y > 1.0) {
                     continue;
                 }
-                vec2 cdx = clamp(spot_cookie_uv(light, p + cookie_dpdx) - cuv, vec2(-0.25), vec2(0.25));
-                vec2 cdy = clamp(spot_cookie_uv(light, p + cookie_dpdy) - cuv, vec2(-0.25), vec2(0.25));
+                mat2x3 footprint = surface_footprint(v, ng, view_depth);
+                vec2 cdx = clamp(spot_cookie_uv(light, p + footprint[0]) - cuv, vec2(-0.25), vec2(0.25));
+                vec2 cdy = clamp(spot_cookie_uv(light, p + footprint[1]) - cuv, vec2(-0.25), vec2(0.25));
                 cookie = textureGrad(
                     sampler2DArray(spot_cookie_array, linear_sampler),
                     vec3(cuv, float(cookie_p1 - 1u)),

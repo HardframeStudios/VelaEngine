@@ -5,6 +5,7 @@ pub mod baked_light;
 pub mod baked_virtual;
 #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
 pub mod capture;
+pub mod cookies;
 pub mod dag_residency;
 pub mod environments;
 pub mod fog_gpu_intervals;

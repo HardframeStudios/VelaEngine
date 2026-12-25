@@ -27,7 +27,7 @@ serde_json = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
-vela = { package = "vela-engine", path = "../..", default-features = false, features = ["advanced-lighting", "baked-light", "crawlers", "csm", "devtools-capture", "hdr", "hdr-transparency", "ibl", "local-shadows", "post", "shadow-cache", "ssr", "texture-rgba16f", "texture-rgba8", "time", "transmission"] }
+vela = { package = "vela-engine", path = "../..", default-features = false, features = ["advanced-lighting", "baked-light", "crawlers", "csm", "devtools-capture", "hdr", "hdr-transparency", "ibl", "local-shadows", "post", "shadow-cache", "spot-cookies", "ssr", "texture-rgba16f", "texture-rgba8", "time", "transmission"] }
 vela-time = { path = "../../crates/vela-time" }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

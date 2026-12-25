@@ -11,6 +11,7 @@ use crate::{
 };
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
+use vela_shader::{LazyPipeline, LazyRender};
 use wgpu as w;
 
 pub const DECALS_HDR_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/decals_hdr.wgsl"));
@@ -157,7 +158,7 @@ pub struct DecalsCameraSlot {
 /// Reusable linear-HDR deferred projected OBB decal pass for `LightingPipeline` `effects` hooks.
 pub struct HdrDecalsPass {
     pub bgl: w::BindGroupLayout,
-    pub pipeline: w::RenderPipeline,
+    pub pipeline: LazyRender,
     pub uniform: w::Buffer,
     pub instances: w::Buffer,
     pub capacity: usize,
@@ -248,43 +249,46 @@ impl HdrDecalsPass {
                 DECALS_HDR_SHADER,
             )
         };
-        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("vela-lighting decals_hdr pipeline"),
-            layout: Some(&layout),
-            vertex: w::VertexState {
-                module: &module,
-                entry_point: Some("decals_hdr_vs"),
-                buffers: &[],
-                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            },
-            fragment: Some(w::FragmentState {
-                module: &module,
-                entry_point: Some("decals_hdr_fs"),
-                targets: &[Some(w::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: Some(w::BlendState::ALPHA_BLENDING),
-                    // Preserve `hdr_view` alpha intact for `mip-blur`!
-                    write_mask: w::ColorWrites::COLOR,
-                })],
-                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            }),
-            primitive: w::PrimitiveState {
-                topology: w::PrimitiveTopology::TriangleList,
-                // Render back faces with reverse-Z `LessEqual` so camera-inside-OBB never clips.
-                cull_mode: Some(w::Face::Front),
-                ..Default::default()
-            },
-            depth_stencil: Some(w::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(w::CompareFunction::LessEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: w::MultisampleState::default(),
-            multiview_mask: None,
-            cache: vela_shader::pipeline_cache!(device),
-        });
+        let pipeline = LazyPipeline::slow(device, move |device| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("vela-lighting decals_hdr pipeline"),
+                layout: Some(&layout),
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("decals_hdr_vs"),
+                    buffers: &[],
+                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
+                },
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some("decals_hdr_fs"),
+                    targets: &[Some(w::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: Some(w::BlendState::ALPHA_BLENDING),
+                        // Preserve `hdr_view` alpha intact for `mip-blur`!
+                        write_mask: w::ColorWrites::COLOR,
+                    })],
+                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
+                }),
+                primitive: w::PrimitiveState {
+                    topology: w::PrimitiveTopology::TriangleList,
+                    // Render back faces with reverse-Z `LessEqual` so camera-inside-OBB never clips.
+                    cull_mode: Some(w::Face::Front),
+                    ..Default::default()
+                },
+                depth_stencil: Some(w::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(w::CompareFunction::LessEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: w::MultisampleState::default(),
+                multiview_mask: None,
+                cache: vela_shader::pipeline_cache!(device),
+            })
+        })
+        .ahead();
         let uniform = device.create_buffer(&w::BufferDescriptor {
             label: Some("vela-lighting decals_hdr uniform"),
             size: size_of::<DecalsHdrUniform>() as u64,

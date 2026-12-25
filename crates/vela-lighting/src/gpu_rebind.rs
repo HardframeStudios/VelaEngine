@@ -258,7 +258,11 @@ impl LitRenderer {
                     if let Some(mips) = &mut self.vis_resolve.mips {
                         mips.rebind(&self.device, &self.screen);
                     } else {
-                        self.vis_resolve.mips = Some(MipPass::new(&self.device, &self.screen));
+                        self.vis_resolve.mips = Some(MipPass::new(
+                            &self.device,
+                            &self.screen,
+                            self.vis_resolve.mip_pipelines.clone(),
+                        ));
                     }
                     dirty = true;
                 }

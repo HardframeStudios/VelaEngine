@@ -110,6 +110,8 @@ pub struct VisResolveState {
     #[cfg(feature = "mip-blur")]
     pub mips: Option<crate::gpu_mip_blur::MipPass>,
     #[cfg(feature = "mip-blur")]
+    pub mip_pipelines: crate::gpu_mip_blur::MipPipelines,
+    #[cfg(feature = "mip-blur")]
     pub defer_mips: bool,
     /// When `true`, mip generation is strictly manual (`HdrBlurMips::Manual`).
     #[cfg(feature = "mip-blur")]
@@ -170,6 +172,8 @@ impl VisResolveState {
             filtered_pipeline,
             #[cfg(feature = "mip-blur")]
             mips: None,
+            #[cfg(feature = "mip-blur")]
+            mip_pipelines: crate::gpu_mip_blur::MipPipelines::new(device),
             #[cfg(feature = "mip-blur")]
             defer_mips: false,
             #[cfg(feature = "mip-blur")]

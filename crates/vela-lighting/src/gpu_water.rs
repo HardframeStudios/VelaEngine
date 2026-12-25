@@ -12,6 +12,7 @@ use crate::{
     gpu_targets::{DEPTH_FORMAT, HDR_FORMAT, ScreenTargets},
 };
 use bytemuck::{Pod, Zeroable};
+use vela_shader::{LazyPipeline, LazyRender};
 use wgpu as w;
 
 pub const WATER_HDR_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/water_hdr.wgsl"));
@@ -210,7 +211,7 @@ pub struct WaterCameraSlot {
 /// Reusable linear-HDR indoor/outdoor water pass for `LightingPipeline` `effects` hooks.
 pub struct HdrWaterPass {
     pub bgl: w::BindGroupLayout,
-    pub pipeline: w::RenderPipeline,
+    pub pipeline: LazyRender,
     pub uniform: w::Buffer,
     pub sampler: w::Sampler,
     pub ripples_tex: w::Texture,
@@ -287,41 +288,44 @@ impl HdrWaterPass {
                 WATER_HDR_SHADER,
             )
         };
-        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("vela-lighting water_hdr pipeline"),
-            layout: Some(&layout),
-            vertex: w::VertexState {
-                module: &module,
-                entry_point: Some("water_hdr_vs"),
-                buffers: &[],
-                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            },
-            fragment: Some(w::FragmentState {
-                module: &module,
-                entry_point: Some("water_hdr_fs"),
-                targets: &[Some(w::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: None,
-                    write_mask: w::ColorWrites::COLOR,
-                })],
-                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            }),
-            primitive: w::PrimitiveState {
-                topology: w::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: Some(w::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(w::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: w::MultisampleState::default(),
-            multiview_mask: None,
-            cache: vela_shader::pipeline_cache!(device),
-        });
+        let pipeline = LazyPipeline::slow(device, move |device| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("vela-lighting water_hdr pipeline"),
+                layout: Some(&layout),
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("water_hdr_vs"),
+                    buffers: &[],
+                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
+                },
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some("water_hdr_fs"),
+                    targets: &[Some(w::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: None,
+                        write_mask: w::ColorWrites::COLOR,
+                    })],
+                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
+                }),
+                primitive: w::PrimitiveState {
+                    topology: w::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(w::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(w::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: w::MultisampleState::default(),
+                multiview_mask: None,
+                cache: vela_shader::pipeline_cache!(device),
+            })
+        })
+        .ahead();
         let uniform = device.create_buffer(&w::BufferDescriptor {
             label: Some("vela-lighting water_hdr uniform"),
             size: size_of::<WaterHdrUniform>() as u64,

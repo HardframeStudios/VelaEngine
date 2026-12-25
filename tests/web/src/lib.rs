@@ -24,6 +24,7 @@ use wasm_bindgen::prelude::*;
 
 #[cfg(feature = "costs")]
 pub mod costs;
+pub mod cutouts;
 pub mod effects;
 pub mod environments;
 pub mod mirrored;
@@ -369,6 +370,14 @@ pub async fn draw() -> Checked<String> {
         ));
     }
 
+    let apart = cutouts::check(&device, &queue, &target).await?;
+    if stalls() != 0 {
+        return Err(format!(
+            "a cutout stopped the frame to build {} pipelines",
+            stalls()
+        ));
+    }
+
     let errors = errors.lock().unwrap_or_else(PoisonError::into_inner);
     if !errors.is_empty() {
         return Err(format!("WebGPU errors: {}", errors.join("; ")));
@@ -381,7 +390,7 @@ pub async fn draw() -> Checked<String> {
     let software = adapter.get_info().device_type == w::DeviceType::Cpu;
     let renderer = if software { "software" } else { "GPU" };
     Ok(format!(
-        "{drawn}, {environments}, puddle with SSR {mirrors:?}, without {plain:?}, mirrored map {copy:?} on {renderer}"
+        "{drawn}, {environments}, puddle with SSR {mirrors:?}, without {plain:?}, mirrored map {copy:?}, solid apart from cutouts after {apart} frames on {renderer}"
     ))
 }
 

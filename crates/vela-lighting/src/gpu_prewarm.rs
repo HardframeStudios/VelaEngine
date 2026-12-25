@@ -8,7 +8,7 @@ use crate::{
     gpu::LitRenderer,
     gpu_cull::{GpuClusterCuller, make_compute},
 };
-use vela_shader::{LazyCompute, LazyPipeline, PipelineSet};
+use vela_shader::{LazyCompute, LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
 
 /// Room for every pipeline of [`LitRenderer`].
@@ -99,6 +99,13 @@ impl FrameNeeds {
         self.sun || self.settings.debug_view != crate::DebugView::Lit
     }
 
+    /// Whether the first frame draws solid surfaces with shaders of their own. A browser has
+    /// it wait for as few pipelines as can be: where there are cutouts, their shader draws
+    /// everything until [`LitRenderer::solid_ready`].
+    pub fn solid_now(&self) -> bool {
+        !self.cutouts || self.settings.split_cutouts && !cfg!(target_arch = "wasm32")
+    }
+
     /// [`Self::sunlit`] for the lamps.
     pub fn lamplit(&self) -> bool {
         self.lamps || self.settings.debug_view != crate::DebugView::Lit
@@ -178,8 +185,10 @@ impl LitRenderer {
         if on(crate::STAGE_CSM) && needs.sunlit()
             || on(crate::STAGE_CLUSTERED_LIGHTS) && needs.lamplit()
         {
-            set.add(&self.shadow_pipeline);
-            if virtual_draws {
+            if needs.solid_now() {
+                set.add(&self.shadow_pipeline);
+            }
+            if needs.solid_now() && virtual_draws {
                 set.add(&self.culler.shadow_virtual);
             }
             if needs.cutouts || needs.masked_casters {
@@ -223,7 +232,7 @@ impl LitRenderer {
             (needs.whole || !self.supports_gpu_cull, prepass),
             (virtual_draws, prepass_virtual),
         ] {
-            if used {
+            if used && needs.solid_now() {
                 set.add(&pipelines.solid);
             }
             if used && needs.cutouts {
@@ -352,6 +361,31 @@ impl LitRenderer {
                 && resolve(false).is_built()
                 && self.prepass_pipeline.is_built_as(&baked.prepass_pipeline)
                 && (self.culler.prepass_virtual).is_built_as(&baked.prepass_virtual)
+    }
+
+    /// Whether solid surfaces can be drawn apart from cutouts. Where the pipelines for cutouts
+    /// came first, those for solid surfaces are asked for here and compiled beside the frames;
+    /// without a browser they are built at once.
+    pub fn solid_ready(&self) -> bool {
+        let ready = |solid: &LazyRender, cutout: &LazyRender| !cutout.is_built() || solid.ready();
+        let mut all = true;
+        #[cfg(feature = "csm")]
+        {
+            all &= ready(&self.shadow_pipeline, &self.shadow_masked);
+            let culler = &self.culler;
+            all &= ready(&culler.shadow_virtual, &culler.shadow_virtual_masked);
+        }
+        #[cfg(feature = "hdr")]
+        for pair in [&self.prepass_pipeline, &self.culler.prepass_virtual] {
+            all &= ready(&pair.solid, &pair.cutout);
+        }
+        #[cfg(feature = "baked-light")]
+        if let Some(baked) = self.baked.get() {
+            for pair in [&baked.prepass_pipeline, &baked.prepass_virtual] {
+                all &= ready(&pair.solid, &pair.cutout);
+            }
+        }
+        all
     }
 
     /// Every pipeline of the engine's own passes, whatever the settings become.

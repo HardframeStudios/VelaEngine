@@ -90,6 +90,9 @@ pub struct LightingPipeline {
     pub movable_layer_valid: [bool; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub shadow_coverages: coverage::ShadowCoverages,
+    /// Whether the last frame drew solid surfaces with shaders of their own: `settings` ask for
+    /// it, and their pipelines are there.
+    pub splits_cutouts: bool,
     #[cfg(feature = "csm")]
     pub movable_layers: [MovableLayer; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
@@ -216,6 +219,7 @@ impl LightingPipeline {
             movable_layers: Default::default(),
             #[cfg(feature = "csm")]
             shadow_coverages: Default::default(),
+            splits_cutouts: false,
             #[cfg(feature = "csm")]
             movable_layer_nonempty: [false; csm::MAX_CASCADES],
             #[cfg(feature = "csm")]
@@ -461,6 +465,9 @@ impl LightingPipeline {
         let settings = self
             .materials
             .prepare(&self.renderer, queue, &mut gpu, view, settings)?;
+        let mut settings = settings;
+        settings.split_cutouts = settings.split_cutouts && self.renderer.solid_ready();
+        self.splits_cutouts = settings.split_cutouts;
         let proj = view.projection_matrix();
         let eff_lod_px = if view.lod_pixels > 0.0 {
             view.lod_pixels

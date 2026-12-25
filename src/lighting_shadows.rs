@@ -537,7 +537,7 @@ impl LightingPipeline {
         let by_material = self.materials.has_cutouts;
         #[cfg(not(feature = "advanced-lighting"))]
         let by_material = false;
-        by_material || !self.settings.split_cutouts
+        by_material || !self.splits_cutouts
     }
 
     /// [`resolve_shadow_draws`] of every cascade that is drawn: static, movable and combined

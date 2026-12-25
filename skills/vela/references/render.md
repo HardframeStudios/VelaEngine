@@ -62,7 +62,7 @@ wasm_bindgen_futures::spawn_local(pipe.pipelines().compile_each()); // the rest,
   |---|---|---|---|---|
   | `garden`, 1280x720 | 0.4-1.0 % | up to 0.27 % | 69 | 0.05-0.13 % |
   | `terrain`, 1280x720 | 1.9-4.7 % | up to 0.19 % | 137 | 0.35-0.91 % |
-  | furnished floor, 1440x900, TAA | 0.07-0.35 % | up to 0.002 % | 17 | 0.005-0.04 % without TAA |
+  | furnished floor, 1440x900, TAA | 0.07-0.35 % | up to 0.002 % | 26 | 0.005-0.04 % without TAA |
 
   The exact picture does not change from frame to frame, but for TAA. On lavapipe and an NVIDIA GPU both ways gave the same picture to the bit. No test looks at uneven surfaces drawn this way on Metal: `tests/gpu/coverage.rs` has flat panels, whose picture is exact there too. In tests that compare pictures of other scenes leave it off on Metal.
 - **In a browser** a scene with cutouts starts with their shaders alone: `frame_pipelines` leaves the solid ones out, the first frame has them compiled beside the frames, and `pipe.splits_cutouts` and `pipe.splits_shadow_cutouts` turn true once they are there.

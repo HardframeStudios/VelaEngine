@@ -131,6 +131,24 @@ pub struct VisResolveState {
 }
 
 impl VisResolveState {
+    /// Whether this frame goes through the HDR intermediate, as far as its settings say.
+    pub fn needs_intermediate(&self) -> bool {
+        #[cfg(feature = "mip-blur")]
+        let blurred = self.mips.is_some();
+        #[cfg(not(feature = "mip-blur"))]
+        let blurred = false;
+        self.linear_output || self.edge_aa || blurred
+    }
+
+    /// The resolve into the HDR intermediate, or straight into the target.
+    pub fn resolve_into(&self, intermediate: bool) -> &LazyRender {
+        if intermediate {
+            &self.filtered_pipeline
+        } else {
+            &self.pipeline
+        }
+    }
+
     pub fn new(
         device: &w::Device,
         lit_bgl: &w::BindGroupLayout,

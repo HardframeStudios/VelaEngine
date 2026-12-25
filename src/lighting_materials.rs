@@ -315,14 +315,22 @@ impl LightingPipeline {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&self.renderer.blend_pipeline);
-            pass.set_bind_group(0, &self.renderer.lit_bg, &[]);
             #[cfg(feature = "baked-light")]
-            if let Some((pipeline, lit, light)) = self.renderer.baked.get().and_then(|b| b.blend())
-            {
+            let baked = self.renderer.baked.get().and_then(|b| b.blend());
+            #[cfg(not(feature = "baked-light"))]
+            let baked: Option<(
+                &crate::shader::LazyRender,
+                &w::BindGroup,
+                &w::BindGroup,
+            )> = None;
+            // Setting a pipeline builds it: never the one that this frame does not draw with.
+            if let Some((pipeline, lit, light)) = baked {
                 pass.set_pipeline(pipeline);
                 pass.set_bind_group(0, lit, &[]);
                 pass.set_bind_group(3, light, &[]);
+            } else {
+                pass.set_pipeline(&self.renderer.blend_pipeline);
+                pass.set_bind_group(0, &self.renderer.lit_bg, &[]);
             }
             pass.set_bind_group(1, group, &[]);
             #[cfg(feature = "ssr")]

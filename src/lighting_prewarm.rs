@@ -1,6 +1,11 @@
 //! Compile pipelines before the frame that draws with them.
 use super::{LightingPipeline, gpu::FrameNeeds};
-use crate::{gpu::lock_scene, scene::Scene, shader::gpu_bridge::PipelineSet};
+use crate::{
+    gpu::lock_scene,
+    lights::{DirectionalLight, PointLight, RectAreaLight, SpotLight},
+    scene::Scene,
+    shader::gpu_bridge::PipelineSet,
+};
 #[cfg(any(feature = "transmission", feature = "clouds"))]
 use std::sync::OnceLock;
 #[cfg(any(feature = "transmission", feature = "clouds"))]
@@ -78,8 +83,39 @@ impl LightingPipeline {
             feature = "mip-blur"
         )))]
         let settings = self.settings;
+        #[cfg(feature = "post")]
+        let settings = {
+            let mut settings = settings;
+            // The chain tone maps, not the lighting.
+            settings.hdr.linear_output |= post && settings.debug_view == super::DebugView::Lit;
+            settings
+        };
+        #[cfg(feature = "clustered-lights")]
+        let local = scene.iter::<super::cluster::LocalLight>().next().is_some();
+        #[cfg(not(feature = "clustered-lights"))]
+        let local = false;
+        let (mut clusters, mut cluster_trees) = (false, false);
+        #[cfg(feature = "virtual-geometry")]
+        {
+            let meshes = scene.iter::<crate::geometry::Mesh>().map(|(_, mesh)| mesh);
+            let instanced = scene
+                .iter::<crate::three::InstancedMesh>()
+                .map(|(_, many)| &many.mesh);
+            for mesh in meshes.chain(instanced).filter(|mesh| mesh.use_clusters) {
+                let tree = mesh.geometry.dag().is_some();
+                cluster_trees |= tree;
+                clusters |= !tree && mesh.geometry.has_clusters();
+            }
+        }
         FrameNeeds {
             settings,
+            sun: scene.iter::<DirectionalLight>().next().is_some(),
+            lamps: local
+                || scene.iter::<PointLight>().next().is_some()
+                || scene.iter::<SpotLight>().next().is_some()
+                || scene.iter::<RectAreaLight>().next().is_some(),
+            clusters,
+            cluster_trees,
             // Debug views bypass both.
             intermediate: (post || glass) && self.settings.debug_view == super::DebugView::Lit,
             blend,
@@ -89,18 +125,13 @@ impl LightingPipeline {
     }
 
     /// The pipelines a frame of `scene` can draw with under the current settings: lighting,
-    /// the post chain, glass and clouds. A HUD, debug lines and passes that the application
+    /// the post chain, glass and clouds. Lights and clusters count by what the scene has now.
+    /// A HUD, debug lines and passes that the application
     /// owns have their own. In a browser, wait for them before the first frame:
     /// `lighting.frame_pipelines(&scene).compile().await`.
     pub fn frame_pipelines(&self, scene: &Scene) -> PipelineSet {
         let needs = self.frame_needs(scene);
         let mut set = self.renderer.frame_pipelines(&needs);
-        set.add(
-            &lock_scene(&self.scene_gpu)
-                .instances
-                .scatter_pipeline
-                .pipeline,
-        );
         #[cfg(all(
             feature = "hdr",
             any(feature = "post", feature = "transmission", feature = "clouds")

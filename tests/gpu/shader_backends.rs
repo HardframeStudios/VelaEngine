@@ -52,8 +52,16 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
     ("VELA_BAKED", false, None),
     ("VELA_APP_SURFACE", false, None),
     ("VELA_MIP_BLUR", cfg!(feature = "mip-blur"), None),
-    ("VELA_AERIAL", cfg!(feature = "aerial-perspective"), None),
-    ("VELA_SUNSET_CLOUDS", cfg!(feature = "sunset-clouds"), None),
+    (
+        "VELA_AERIAL",
+        cfg!(feature = "aerial-perspective"),
+        Some("VELA_FOG"),
+    ),
+    (
+        "VELA_SUNSET_CLOUDS",
+        cfg!(feature = "sunset-clouds"),
+        Some("VELA_FOG"),
+    ),
     ("VELA_SSR", cfg!(feature = "ssr"), None),
     (
         "VELA_LATE_HDR",
@@ -92,9 +100,33 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
         cfg!(feature = "hdr-transparency"),
         Some("VELA_MATERIALS"),
     ),
-    ("VELA_AREA_LIGHTS", cfg!(feature = "area-lights"), None),
-    ("VELA_LOCAL_SHADOWS", cfg!(feature = "local-shadows"), None),
-    ("VELA_SPOT_COOKIES", cfg!(feature = "spot-cookies"), None),
+    (
+        "VELA_AREA_LIGHTS",
+        cfg!(feature = "area-lights"),
+        Some("VELA_CLUSTERED_LIGHTS"),
+    ),
+    (
+        "VELA_LOCAL_SHADOWS",
+        cfg!(feature = "local-shadows"),
+        Some("VELA_CLUSTERED_LIGHTS"),
+    ),
+    (
+        "VELA_SPOT_COOKIES",
+        cfg!(feature = "spot-cookies"),
+        Some("VELA_CLUSTERED_LIGHTS"),
+    ),
+    ("VELA_CSM", cfg!(feature = "csm"), None),
+    (
+        "VELA_CLUSTERED_LIGHTS",
+        cfg!(feature = "clustered-lights"),
+        None,
+    ),
+    ("VELA_FOG", cfg!(feature = "height-fog"), None),
+    (
+        "VELA_VOLUMES",
+        cfg!(feature = "volumetric-fog"),
+        Some("VELA_FOG"),
+    ),
 ];
 
 /// Switches of `crates/vela-post/build.rs`.

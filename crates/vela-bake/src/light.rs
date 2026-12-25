@@ -3,6 +3,7 @@
 use crate::{
     Bake, BakeOptions, Warning, WarningKind,
     gltf::{expand, geometry_with_options, primitive_with_options, quantized},
+    mesh::Written,
     weld::{Weld, gather},
 };
 use anyhow::{Context, Result, ensure};
@@ -338,20 +339,46 @@ pub fn shape(
     (nodes, geometries.collect())
 }
 
-/// Append the light of `bake`. `orders` holds the source of every stored vertex of each
-/// geometry, as [`crate::mesh::write_with_dag`] returned it.
-pub fn write(bake: &Bake, orders: &[Vec<usize>], out: &mut Vec<u8>) -> Result<()> {
+/// Every plane of light of a one-based geometry, stream by stream.
+pub fn planes_of(bake: &Bake, geometry: u32) -> Vec<&[u32]> {
+    let streams = bake.light.streams.iter();
+    let own = streams.filter(|stream| stream.geometry == geometry);
+    own.flat_map(|stream| stream.planes.iter().flatten().map(|plane| &**plane))
+        .collect()
+}
+
+/// Append the light of `bake`. `written` holds what [`crate::mesh::write_with_dag`] returned
+/// for every geometry, with the planes in the order of [`planes_of`].
+pub fn write(bake: &Bake, written: &[Written], out: &mut Vec<u8>) -> Result<()> {
     let (nodes, given) = shape(bake, bake.geometries.iter().map(LitGeometry::from));
     bake.light.check(&nodes, &given)?;
     let mut stored = bake.light.clone();
+    let mut next = vec![0; written.len()];
     for stream in &mut stored.streams {
-        let order = &orders[stream.geometry as usize - 1];
+        let geometry = stream.geometry as usize - 1;
+        let Written {
+            order,
+            cluster_light,
+            ..
+        } = &written[geometry];
+        let vertices = given[geometry].vertices as usize;
         for plane in stream.planes.iter_mut().flatten() {
-            *plane = order.iter().map(|&i| plane[i]).collect();
+            // A hierarchy the geometry came with has its light behind that of the vertices.
+            let clusters = match cluster_light.get(next[geometry]) {
+                Some(built) => built,
+                None => &plane[vertices..],
+            };
+            next[geometry] += 1;
+            let mut all = Vec::with_capacity(order.len() + clusters.len());
+            all.extend(order.iter().map(|&i| plane[i]));
+            all.extend_from_slice(clusters);
+            *plane = all.into();
         }
     }
-    let kept = (given.iter().zip(orders)).map(|(g, order)| LitGeometry {
-        vertices: order.len() as u32,
+    let kept = given.iter().zip(written);
+    let kept = kept.map(|(g, written)| LitGeometry {
+        vertices: written.order.len() as u32,
+        cluster_vertices: written.cluster_vertices as u32,
         ..*g
     });
     let (nodes, kept) = shape(bake, kept);

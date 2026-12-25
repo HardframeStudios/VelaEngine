@@ -105,6 +105,10 @@ pub struct BakeOptions {
     /// map keep it.
     #[cfg(feature = "baked-light")]
     pub light_uv: Option<u32>,
+    /// [`vela::dag::DagBuildConfig::light_metres_per_unit`] of the hierarchies, `None` for its
+    /// default.
+    #[cfg(feature = "baked-light")]
+    pub light_metres_per_unit: Option<f32>,
     /// Largest total size in bytes of the compressed buffer views of a glTF, decoded.
     /// Checked before any memory is allocated for them.
     pub max_decompressed_size: usize,
@@ -142,6 +146,8 @@ impl Default for BakeOptions {
             light: None,
             #[cfg(feature = "baked-light")]
             light_uv: None,
+            #[cfg(feature = "baked-light")]
+            light_metres_per_unit: None,
             // Around the largest amount of vertex data one file can hold.
             max_decompressed_size: 2 << 30,
         }
@@ -196,6 +202,9 @@ pub struct Bake {
     /// Streams in the vertex order of [`Self::geometries`].
     #[cfg(feature = "baked-light")]
     pub light: vela::asset::light::AssetLight,
+    /// [`BakeOptions::light_metres_per_unit`].
+    #[cfg(feature = "baked-light")]
+    pub light_metres_per_unit: Option<f32>,
     /// Data of the source that is missing here or is not drawn. Not written to the file.
     pub warnings: Vec<Warning>,
 }
@@ -237,6 +246,10 @@ impl Bake {
         let finish = |mut bake: Self| -> Result<Self> {
             bake.build_dag = opts.build_dag;
             bake.dag_quality = opts.dag_quality;
+            #[cfg(feature = "baked-light")]
+            {
+                bake.light_metres_per_unit = opts.light_metres_per_unit;
+            }
             Ok(bake)
         };
         match extension.as_str() {
@@ -445,6 +458,22 @@ impl Bake {
         Ok(out)
     }
 
+    /// How [`Self::write`] builds hierarchies.
+    pub fn dag_config(&self) -> vela::dag::DagBuildConfig {
+        let config = if self.dag_quality {
+            vela::dag::DagBuildConfig::default()
+        } else {
+            vela::dag::DagBuildConfig::fast(128)
+        };
+        #[cfg(feature = "baked-light")]
+        let config = vela::dag::DagBuildConfig {
+            light_metres_per_unit: (self.light_metres_per_unit)
+                .unwrap_or(config.light_metres_per_unit),
+            ..config
+        };
+        config
+    }
+
     /// Reuse the destination allocation and return a validated view for inspection.
     pub fn write<'a>(&self, out: &'a mut Vec<u8>) -> Result<Asset<'a>> {
         ensure!(
@@ -485,12 +514,22 @@ impl Bake {
         out.reserve(size_of::<Header>() + size_of_val(self.materials.as_slice()));
         out.extend_from_slice(bytemuck::bytes_of(&header));
         out.extend_from_slice(bytemuck::cast_slice(&self.materials));
-        let mut orders = Vec::with_capacity(if lit { self.geometries.len() } else { 0 });
-        for g in &self.geometries {
-            let order = mesh::write_with_dag(out, g, self.build_dag, self.dag_quality)?;
-            if lit {
-                orders.push(order);
-            }
+        let mut written = Vec::with_capacity(self.geometries.len());
+        let config = self.dag_config();
+        for (_i, g) in (1u32..).zip(&self.geometries) {
+            #[cfg(feature = "baked-light")]
+            let light = light::planes_of(self, _i);
+            #[cfg(not(feature = "baked-light"))]
+            let light = Vec::new();
+            let input = mesh::DagInput {
+                config,
+                light: &light,
+            };
+            written.push(mesh::write_with_dag(
+                out,
+                g,
+                self.build_dag.then_some(input),
+            )?);
         }
         for (node, name) in &self.nodes {
             let n = Node {
@@ -512,7 +551,7 @@ impl Bake {
         }
         #[cfg(feature = "baked-light")]
         if lit {
-            light::write(self, &orders, out).context("baked light")?;
+            light::write(self, &written, out).context("baked light")?;
         }
         for texture in self.textures.iter().flatten() {
             out.reserve(

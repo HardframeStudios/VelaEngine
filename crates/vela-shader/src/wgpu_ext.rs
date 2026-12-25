@@ -18,6 +18,14 @@ pub const FAST_PIPELINE_OPTIONS: w::PipelineCompilationOptions<'static> =
         zero_initialize_workgroup_memory: false,
     };
 
+/// [`FAST_PIPELINE_OPTIONS`] for shaders with `material_maps.glsl` whose table has maps that
+/// mirror or hold their edge. Without it they repeat.
+pub const WRAP_PIPELINE_OPTIONS: w::PipelineCompilationOptions<'static> =
+    w::PipelineCompilationOptions {
+        constants: &[("100", 1.)],
+        zero_initialize_workgroup_memory: false,
+    };
+
 /// Convert [`StageMask`] to `wgpu::ShaderStages`.
 #[inline]
 pub const fn wgpu_stages(mask: StageMask) -> w::ShaderStages {

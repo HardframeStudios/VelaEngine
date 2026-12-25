@@ -8,7 +8,7 @@
 use crate::support;
 use anyhow::{Context, Result, ensure};
 use vela::{
-    gpu::wgpu as w,
+    gpu::{self, wgpu as w},
     lighting::{LightingPipeline, STAGE_CSM, STAGE_HDR},
     prelude::*,
     simd::f16_to_f32,
@@ -148,7 +148,15 @@ fn a_mirrored_tile_matches_its_definition() -> Result<()> {
     let mut pipe = LightingPipeline::new(&device, &queue, format, SIZE[0], SIZE[1], 4);
     pipe.settings.stages = STAGE_HDR;
     pipe.settings.hdr.linear_output = true;
-    pipe.set_materials(table)?;
+    // The pipelines are there for maps that repeat; the table asks for the other ones.
+    let mut repeating = table.clone();
+    repeating.entries = [PbrMaterial {
+        wrap: [Wrap::Repeat; 2],
+        ..table.entries[0]
+    }]
+    .into();
+    pipe.set_materials(repeating.clone())?;
+    ensure!(!pipe.renderer.map_wraps.get());
     let mut scene = Scene::new();
     scene.background = Vec3::ZERO;
     let camera = scene
@@ -158,9 +166,13 @@ fn a_mirrored_tile_matches_its_definition() -> Result<()> {
         .id();
     let quad = scene
         .add("wall")
-        .with(Mesh::new(wall(4., 3.)?, Material::glow(Vec3::ONE)))
+        .with(Mesh::new(wall(4., 3.)?, Material::glow(Vec3::ONE)).with_material_id(0))
         .id();
     let target = support::target(&device, format, SIZE).create_view(&Default::default());
+    pipe.render(&queue, &mut scene, camera, &target)?;
+    let plain = hdr(&device, &queue, &pipe)?;
+    pipe.set_materials(table)?;
+    ensure!(pipe.renderer.map_wraps.get());
     for (id, &wrap) in modes.iter().enumerate() {
         scene.get_mut::<Mesh>(quad).context("wall")?.material_id = Some(id as u32);
         pipe.render(&queue, &mut scene, camera, &target)?;
@@ -178,6 +190,70 @@ fn a_mirrored_tile_matches_its_definition() -> Result<()> {
         println!("{wrap:?}: at most {worst:.4} off");
         // Samplers place a texel on a grid of 1/256; a step between texels is up to 0.4 here.
         ensure!(worst < 0.008, "{wrap:?}: {worst}");
+    }
+    scene.get_mut::<Mesh>(quad).context("wall")?.material_id = Some(0);
+    pipe.set_materials(repeating)?;
+    pipe.render(&queue, &mut scene, camera, &target)?;
+    ensure!(hdr(&device, &queue, &pipe)? == plain, "no way back");
+    Ok(())
+}
+
+/// The forward renderer, against the sampler that mirrors in hardware.
+#[test]
+fn the_forward_renderer_mirrors_too() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8Unorm;
+    let maps = map(&device, &queue, SIDE, texels(SIDE, 1))?;
+    let mut scene = Scene::new();
+    scene
+        .add("wall")
+        .with(Mesh::new(wall(4., 3.)?, 0xffffff).with_material_id(0));
+    scene
+        .add("sky")
+        .with(HemisphereLight::new(Vec3::ONE, Vec3::ONE, 1.));
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 4.)
+        .with(Camera::orthographic(3., 0.1, 10.))
+        .id();
+    let mirror = w::AddressMode::MirrorRepeat;
+    for alpha in [AlphaMode::Opaque, AlphaMode::Mask(0.5), AlphaMode::Blend] {
+        let entry = PbrMaterial {
+            base_map: Some(0),
+            alpha,
+            ..Default::default()
+        };
+        let mut shot = |mode: Wrap, address| -> Result<Vec<u8>> {
+            let mut table = MaterialTable::new(maps.clone(), [entry.with_wrap(mode, mode)]);
+            let sampler = SamplerConfig {
+                address_mode_u: address,
+                address_mode_v: address,
+                ..Default::default()
+            };
+            table.set_sampler(&device, sampler);
+            let mut renderer = gpu::Renderer::with_materials(&device, format, 64, table)?;
+            let pbr = renderer.pbr.as_mut().context("materials")?;
+            let kept = pbr.set_material(&queue, 0, entry.with_wrap(Wrap::Mirror, mode));
+            ensure!(kept == (mode == Wrap::Mirror), "{mode:?} took a mirror");
+            let target = support::target(&device, format, SIZE);
+            renderer.render(
+                &queue,
+                &mut scene,
+                camera,
+                &target.create_view(&Default::default()),
+            )?;
+            support::read_pixels(&device, &queue, &target)
+        };
+        let turned = shot(Wrap::Mirror, w::AddressMode::Repeat)?;
+        let hardware = shot(Wrap::Repeat, mirror)?;
+        let repeated = shot(Wrap::Repeat, w::AddressMode::Repeat)?;
+        let off = |other: &[u8]| turned.iter().zip(other).map(|(a, b)| a.abs_diff(*b)).max();
+        println!("{alpha:?}: {:?}", off(&hardware));
+        ensure!(off(&hardware) <= Some(3), "{alpha:?}: {:?}", off(&hardware));
+        ensure!(off(&repeated) > Some(40), "{alpha:?}: nothing to see");
     }
     Ok(())
 }

@@ -41,9 +41,9 @@ pub mod gpu_bridge {
         AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineKind, PipelineSet, stalls,
     };
     pub use vela_shader::wgpu_ext::{
-        FAST_PIPELINE_OPTIONS, create_checked_shader_module, create_trusted_shader_module,
-        wgpu_attr_format, wgpu_binding_entry, wgpu_stages, wgpu_step_mode, wgpu_storage_format,
-        wgpu_view_dim,
+        FAST_PIPELINE_OPTIONS, WRAP_PIPELINE_OPTIONS, create_checked_shader_module,
+        create_trusted_shader_module, wgpu_attr_format, wgpu_binding_entry, wgpu_stages,
+        wgpu_step_mode, wgpu_storage_format, wgpu_view_dim,
     };
 
     /// Build a `wgpu::BindGroupLayout` for `group` directly from `contract`.
@@ -68,7 +68,8 @@ pub mod gpu_bridge {
 
 #[cfg(feature = "gpu")]
 pub use gpu_bridge::{
-    FAST_PIPELINE_OPTIONS, bind_group_layout_from_contract, create_checked_shader_module,
-    create_shader_module, create_trusted_shader_module, wgpu_attr_format, wgpu_binding_entry,
-    wgpu_stages, wgpu_step_mode, wgpu_storage_format, wgpu_view_dim,
+    FAST_PIPELINE_OPTIONS, WRAP_PIPELINE_OPTIONS, bind_group_layout_from_contract,
+    create_checked_shader_module, create_shader_module, create_trusted_shader_module,
+    wgpu_attr_format, wgpu_binding_entry, wgpu_stages, wgpu_step_mode, wgpu_storage_format,
+    wgpu_view_dim,
 };

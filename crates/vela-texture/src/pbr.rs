@@ -53,6 +53,11 @@ impl PbrMaterial {
         self
     }
 
+    /// Whether it does anything but repeat.
+    pub fn wraps(&self) -> bool {
+        self.wrap != [Wrap::Repeat; 2]
+    }
+
     pub fn with_wrap(mut self, u: Wrap, v: Wrap) -> Self {
         self.wrap = [u, v];
         self
@@ -88,6 +93,12 @@ impl MaterialTable {
             buckets_extra: [const { None }; 8],
             entries: entries.into(),
         }
+    }
+
+    /// Whether a material mirrors its maps or holds their edge. Pipelines have the code for
+    /// it only then.
+    pub fn wraps(&self) -> bool {
+        self.entries.iter().any(PbrMaterial::wraps)
     }
 
     /// Configure the shared material sampler (e.g. anisotropy clamp or wrap mode).

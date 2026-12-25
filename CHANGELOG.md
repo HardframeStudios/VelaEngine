@@ -16,6 +16,9 @@ same bytes as before, except with `--profile astc`.
   baked before read as they did. An older engine refuses a file with a mirrored or clamped
   material. In `material_maps.glsl` the `*_sample` functions take the mode after the layer,
   and `layers.z` and `layers.w` carry it: read them with `mat_orm` and `mat_emissive`.
+- `scene_pipeline`, `create_prepass_pipeline`, `shadow_depth_pipeline` and the other functions
+  that make a pipeline with `material_maps.glsl` take the options of its fragment stage. Pass
+  `WRAP_PIPELINE_OPTIONS` if the table mirrors or clamps, else `FAST_PIPELINE_OPTIONS`.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding

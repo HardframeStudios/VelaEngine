@@ -253,6 +253,7 @@ impl LightingPipeline {
         {
             self.materials.has_blend = table.entries.iter().any(|m| m.alpha.blends());
         }
+        self.renderer.set_map_wraps(table.wraps());
         self.materials.table = Some(table);
         self.materials.stamp = None;
         self.materials.bound = None;

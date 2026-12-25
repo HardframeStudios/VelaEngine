@@ -43,6 +43,10 @@ float mat_parallax(SurfaceMaps mat) {
 }
 #endif
 
+// Set in the pipelines of a table with a map that does not repeat. The others are compiled
+// without the code below. Constants of your own shader need another id.
+layout(constant_id = 100) const bool MAPS_WRAP = false;
+
 // How a map goes on beyond its edges: two bits for U, two for V. 0 repeats, bit 0 mirrors every
 // other copy, bit 1 holds the last texel. The sampler repeats; the shader turns the coordinate.
 uint mat_wrap(SurfaceMaps mat) {
@@ -101,7 +105,7 @@ vec2 base_size(uint layer) {
 vec4 base_sample_uv(uint word, uint wrap, vec2 sample_uv, vec2 dx, vec2 dy) {
     uint layer = word & 0x3fffffffu;
     if (layer == 0u) { return vec4(1.0); }
-    if (wrap != 0u) { wrap_uv(wrap, base_size(layer), sample_uv, dx, dy); }
+    if (MAPS_WRAP && wrap != 0u) { wrap_uv(wrap, base_size(layer), sample_uv, dx, dy); }
 #ifdef VELA_BUCKETS
     // A virtual layer is a square tile on slice zero. Clamp mip footprint to
     // keep filter taps strictly inside the tile while preserving hardware mips.
@@ -215,7 +219,7 @@ vec2 orm_size(uint layer) {
 }
 
 vec4 orm_sample_rgba(uint layer, uint wrap, vec2 sample_uv, vec2 dx, vec2 dy) {
-    if (wrap != 0u) { wrap_uv(wrap, orm_size(layer), sample_uv, dx, dy); }
+    if (MAPS_WRAP && wrap != 0u) { wrap_uv(wrap, orm_size(layer), sample_uv, dx, dy); }
 #ifdef VELA_BUCKETS_4
     uint bcode = (layer >> 28u) & 3u;
     float idx = float((layer & 0x0fffffffu) - 1u);
@@ -252,7 +256,7 @@ vec2 emissive_size(uint layer) {
 }
 
 vec3 emissive_sample_uv(uint layer, uint wrap, vec2 sample_uv, vec2 dx, vec2 dy) {
-    if (wrap != 0u) { wrap_uv(wrap, emissive_size(layer), sample_uv, dx, dy); }
+    if (MAPS_WRAP && wrap != 0u) { wrap_uv(wrap, emissive_size(layer), sample_uv, dx, dy); }
 #ifdef VELA_BUCKETS_4
     uint bcode = (layer >> 28u) & 3u;
     float idx = float((layer & 0x0fffffffu) - 1u);
@@ -285,7 +289,7 @@ vec2 normal_size(uint layer) {
 }
 
 vec3 normal_sample_uv(uint layer, uint wrap, vec2 sample_uv, vec2 dx, vec2 dy) {
-    if (wrap != 0u) { wrap_uv(wrap, normal_size(layer), sample_uv, dx, dy); }
+    if (MAPS_WRAP && wrap != 0u) { wrap_uv(wrap, normal_size(layer), sample_uv, dx, dy); }
 #ifdef VELA_BUCKETS_4
     uint bcode = (layer >> 28u) & 3u;
     float idx = float((layer & 0x0fffffffu) - 1u);

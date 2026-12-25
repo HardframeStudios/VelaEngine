@@ -476,6 +476,8 @@ pub struct LitPipelineSpec<'a> {
     pub depth_write: bool,
     pub depth_compare: w::CompareFunction,
     pub blend: Option<w::BlendState>,
+    /// Of the fragment stage, see [`crate::gpu_map_wraps::MapWraps::options`].
+    pub options: w::PipelineCompilationOptions<'static>,
 }
 
 pub fn create_lit_pipeline_spec(
@@ -504,7 +506,7 @@ pub fn create_lit_pipeline_spec(
         fragment: Some(w::FragmentState {
             module: spec.shader,
             entry_point: Some(spec.fragment_entry),
-            compilation_options: FAST_PIPELINE_OPTIONS,
+            compilation_options: spec.options,
             targets: &[Some(w::ColorTargetState {
                 format: spec.format,
                 blend: spec.blend,
@@ -535,6 +537,7 @@ pub fn create_lit_pipeline(
             depth_write,
             depth_compare,
             blend,
+            options: FAST_PIPELINE_OPTIONS,
         },
     )
 }
@@ -545,15 +548,24 @@ pub fn create_shadow_pipeline(
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
 ) -> w::RenderPipeline {
-    shadow_depth_pipeline(device, layout, shader, cfg!(feature = "materials"))
+    shadow_depth_pipeline(
+        device,
+        layout,
+        shader,
+        cfg!(feature = "materials"),
+        FAST_PIPELINE_OPTIONS,
+    )
 }
 
 #[cfg(feature = "csm")]
-pub fn shadow_coverage(shader: &w::ShaderModule) -> w::FragmentState<'_> {
+pub fn shadow_coverage<'a>(
+    shader: &'a w::ShaderModule,
+    options: w::PipelineCompilationOptions<'static>,
+) -> w::FragmentState<'a> {
     w::FragmentState {
         module: shader,
         entry_point: Some("coverage_fs"),
-        compilation_options: FAST_PIPELINE_OPTIONS,
+        compilation_options: options,
         targets: &[],
     }
 }
@@ -564,6 +576,7 @@ pub fn shadow_depth_pipeline(
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
     masked: bool,
+    options: w::PipelineCompilationOptions<'static>,
 ) -> w::RenderPipeline {
     let buffers = mesh_vertex_buffers();
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -584,7 +597,7 @@ pub fn shadow_depth_pipeline(
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        fragment: masked.then(|| shadow_coverage(shader)),
+        fragment: masked.then(|| shadow_coverage(shader, options)),
         multiview_mask: None,
         cache: vela_shader::pipeline_cache!(device),
     })
@@ -595,6 +608,7 @@ pub fn create_prepass_pipeline(
     device: &w::Device,
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
+    options: w::PipelineCompilationOptions<'static>,
 ) -> w::RenderPipeline {
     let buffers = mesh_vertex_buffers();
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -618,7 +632,7 @@ pub fn create_prepass_pipeline(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some("prepass_fs"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
+            compilation_options: options,
             targets: &[
                 Some(VIS_FORMAT.into()),
                 #[cfg(feature = "materials")]

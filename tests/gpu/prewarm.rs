@@ -270,24 +270,45 @@ fn post_processed_frame_is_ready() -> Result<()> {
     })
 }
 
+/// A table of one material.
+#[cfg(all(feature = "hdr-transparency", feature = "texture-rgba8"))]
+fn dress(
+    pipe: &mut LightingPipeline,
+    queue: &w::Queue,
+    material: vela::texture::PbrMaterial,
+) -> Result<()> {
+    use vela::texture::{MaterialTable, Texture, TextureLayout};
+    let layout = TextureLayout {
+        size: w::Extent3d::default(),
+        format: w::TextureFormat::Rgba8UnormSrgb,
+        mip_count: 1,
+    };
+    let white = Texture::upload(&pipe.renderer.device, queue, layout, &[&[255; 4]])?;
+    pipe.set_materials(MaterialTable::new(white, [material]))?;
+    Ok(())
+}
+
 #[cfg(all(feature = "hdr-transparency", feature = "texture-rgba8"))]
 #[test]
 fn blended_frame_is_ready() -> Result<()> {
-    use vela::texture::{AlphaMode, MaterialTable, PbrMaterial, Texture, TextureLayout};
-    check("blending", |pipe, queue| {
-        let layout = TextureLayout {
-            size: w::Extent3d::default(),
-            format: w::TextureFormat::Rgba8UnormSrgb,
-            mip_count: 1,
-        };
-        let white = Texture::upload(&pipe.renderer.device, queue, layout, &[&[255; 4]])?;
-        let glass = PbrMaterial {
-            alpha: AlphaMode::Blend,
-            opacity: 0.5,
-            ..Default::default()
-        };
-        pipe.set_materials(MaterialTable::new(white, [glass]))?;
-        Ok(())
+    use vela::texture::{AlphaMode, PbrMaterial};
+    let glass = PbrMaterial {
+        alpha: AlphaMode::Blend,
+        opacity: 0.5,
+        ..Default::default()
+    };
+    check("blending", |pipe, queue| dress(pipe, queue, glass))
+}
+
+/// Maps that mirror have pipelines of their own, also those of baked light.
+#[cfg(all(feature = "hdr-transparency", feature = "texture-rgba8"))]
+#[test]
+fn frame_with_mirrored_maps_is_ready() -> Result<()> {
+    use vela::texture::{PbrMaterial, Wrap};
+    let tile = PbrMaterial::default().with_wrap(Wrap::Mirror, Wrap::Mirror);
+    check("mirrored", |pipe, queue| dress(pipe, queue, tile))?;
+    check_scene("mirrored, baked", true, |pipe, queue| {
+        dress(pipe, queue, tile)
     })
 }
 

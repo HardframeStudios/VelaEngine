@@ -1,0 +1,57 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Vela shaders</title>
+<script type="module">
+const COUNT = 0; // The runner writes the number of files here.
+const AT_ONCE = 16;
+const ADAPTER_TRIES = 20;
+const ADAPTER_RETRY_MS = 100;
+const report = (ok, text) =>
+  fetch('/verdict', { method: 'POST', body: `${ok ? 'ok' : 'FAILED'}: ${text}` });
+try {
+  // Headless Chrome answers null while its GPU process still starts.
+  let adapter = null;
+  for (let tries = 0; !adapter && tries < ADAPTER_TRIES; tries += 1) {
+    adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
+    if (!adapter) await new Promise((resolve) => setTimeout(resolve, ADAPTER_RETRY_MS));
+  }
+  if (!adapter) throw new Error('no WebGPU adapter');
+  const device = await adapter.requestDevice({ requiredFeatures: [...adapter.features] });
+  // What Chrome says, without names of variables, and the shaders it says it of.
+  const wrong = new Map();
+  let refused = 0;
+  const check = async (index) => {
+    const answer = await fetch(`/${String(index).padStart(4, '0')}.wgsl`);
+    if (!answer.ok) throw new Error(`file ${index}: ${answer.status}`);
+    const code = await answer.text();
+    const name = code.slice(3, code.indexOf('\n'));
+    device.pushErrorScope('validation');
+    const module = device.createShaderModule({ code });
+    const scope = device.popErrorScope();
+    const { messages } = await module.getCompilationInfo();
+    const errors = messages.filter((message) => message.type === 'error');
+    if (await scope || errors.length) refused += 1;
+    for (const { message, lineNum } of errors) {
+      const line = code.split('\n')[lineNum - 1]?.trim() ?? '';
+      const [first] = message.split('\n');
+      const seen = wrong.get(first) ?? { shaders: [], line };
+      seen.shaders.push(name);
+      wrong.set(first, seen);
+    }
+  };
+  let next = 1;
+  await Promise.all(Array.from({ length: AT_ONCE }, async () => {
+    while (next <= COUNT) await check(next++);
+  }));
+  const lines = [...wrong].map(([message, { shaders, line }]) => {
+    const kinds = new Set(shaders.map((name) => name.split(' ')[0]));
+    // The one with the fewest switches says best what is wrong.
+    const shortest = shaders.reduce((a, b) => (b.length < a.length ? b : a));
+    return `${message}\n  at: ${line}\n  in ${shaders.length} of ${[...kinds].join(', ')}\n  such as: ${shortest}`;
+  });
+  if (refused) report(false, `Chrome refuses ${refused} of ${COUNT} shaders\n${lines.join('\n')}`);
+  else report(true, `Chrome takes all ${COUNT} shaders`);
+} catch (error) {
+  report(false, String(error));
+}
+</script>

@@ -17,6 +17,7 @@ pub use crate::volumetric_layouts::*;
 use crate::cluster::GpuLocalLight;
 use crate::{
     LightingSettings, OcclusionStats, PassTimings,
+    gpu_map_wraps::MapWraps,
     gpu_targets::{FallbackResources, ScreenTargets, ShadowTargets},
     gpu_timers::StageTimers,
 };
@@ -91,6 +92,8 @@ pub struct LitRenderer {
     /// Layout of group 1 of every mesh pipeline: the caller's instance storage buffer.
     pub instances_bgl: w::BindGroupLayout,
     pub lit_bg: w::BindGroup,
+    /// Set by [`Self::set_map_wraps`].
+    pub map_wraps: MapWraps,
     pub lit_ldr_pipeline: LazyRender,
     #[cfg(feature = "hdr")]
     pub lit_hdr_pipeline: LazyRender,
@@ -267,17 +270,23 @@ impl LitRenderer {
             bind_group_layouts: &[Some(&lit_bgl), Some(&instances_bgl)],
             immediate_size: 0,
         });
+        let map_wraps = MapWraps::default();
         let lit = |format, depth_write, depth_compare| {
             let (layout, module) = (lit_layout.clone(), lit_mod.clone());
+            let wraps = map_wraps.clone();
             LazyPipeline::slow(device, move |device| {
-                create_lit_pipeline(
+                create_lit_pipeline_spec(
                     device,
-                    &layout,
-                    &module,
-                    format,
-                    depth_write,
-                    depth_compare,
-                    None,
+                    LitPipelineSpec {
+                        layout: &layout,
+                        shader: &module,
+                        fragment_entry: "fragment",
+                        format,
+                        depth_write,
+                        depth_compare,
+                        blend: None,
+                        options: wraps.options(),
+                    },
                 )
             })
         };
@@ -296,7 +305,7 @@ impl LitRenderer {
                 bind_group_layouts: &[Some(&blend_lit_bgl), Some(&instances_bgl), screen],
                 immediate_size: 0,
             });
-            let module = lit_mod.clone();
+            let (module, wraps) = (lit_mod.clone(), map_wraps.clone());
             LazyPipeline::slow(device, move |device| {
                 create_lit_pipeline_spec(
                     device,
@@ -308,6 +317,7 @@ impl LitRenderer {
                         depth_write: false,
                         depth_compare: w::CompareFunction::Greater,
                         blend: Some(crate::gpu_layouts::TRANSPARENT_BLEND),
+                        options: wraps.options(),
                     },
                 )
             })
@@ -360,8 +370,9 @@ impl LitRenderer {
             };
             let shadow = |masked| {
                 let (layout, module) = (pl.clone(), sm.clone());
+                let wraps = map_wraps.clone();
                 LazyPipeline::new(device, move |device| {
-                    shadow_depth_pipeline(device, &layout, &module, masked)
+                    shadow_depth_pipeline(device, &layout, &module, masked, wraps.options())
                 })
             };
             let (pipe, masked) = (shadow(cfg!(feature = "materials")), shadow(true));
@@ -396,7 +407,7 @@ impl LitRenderer {
                 immediate_size: 0,
             });
             let pipe =
-                crate::gpu_coverage::PrepassPipelines::new(device, &pl, &sm, Default::default());
+                crate::gpu_coverage::PrepassPipelines::new(device, &pl, &sm, &map_wraps, Default::default());
             let bg = device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("vela-lighting prepass bg"),
                 layout: &bgl,
@@ -415,6 +426,7 @@ impl LitRenderer {
                 lit_bgl: &lit_bgl,
                 lit_mod: &lit_mod,
                 instances_bgl: &instances_bgl,
+                map_wraps: &map_wraps,
                 #[cfg(feature = "hdr")]
                 prepass_bgl: &prepass_bgl,
                 #[cfg(feature = "hdr")]
@@ -742,6 +754,7 @@ impl LitRenderer {
             #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
             blend_ssr_key: (0, 0),
             lit_bg,
+            map_wraps,
             lit_ldr_pipeline,
             #[cfg(feature = "hdr")]
             lit_hdr_pipeline,

@@ -67,12 +67,14 @@ impl PrepassPipelines {
         device: &w::Device,
         layout: &w::PipelineLayout,
         shader: &w::ShaderModule,
+        wraps: &crate::gpu_map_wraps::MapWraps,
         kind: PrepassKind,
     ) -> Self {
         let pipeline = |cutout| {
-            let (layout, shader) = (layout.clone(), shader.clone());
+            let (layout, shader, wraps) = (layout.clone(), shader.clone(), wraps.clone());
             LazyPipeline::new(device, move |device| {
-                create_prepass_pipeline(device, &layout, &shader, PrepassKind { cutout, ..kind })
+                let kind = PrepassKind { cutout, ..kind };
+                create_prepass_pipeline(device, &layout, &shader, kind, wraps.options())
             })
         };
         Self {
@@ -103,6 +105,7 @@ pub fn create_prepass_pipeline(
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
     kind: PrepassKind,
+    options: w::PipelineCompilationOptions<'static>,
 ) -> w::RenderPipeline {
     let buffers = mesh_vertex_buffers();
     let targets = [
@@ -147,7 +150,7 @@ pub fn create_prepass_pipeline(
             } else {
                 "prepass_solid_fs"
             }),
-            compilation_options: FAST_PIPELINE_OPTIONS,
+            compilation_options: options,
             targets: if kind.baked {
                 &targets
             } else {

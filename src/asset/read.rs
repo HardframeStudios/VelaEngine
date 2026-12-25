@@ -532,6 +532,7 @@ impl<'a> Asset<'a> {
                         .is_none_or(|image| layer > image.header.layers)
             }) || s.alpha > 3
                 || s.double_sided > 1
+                || s.wrap.iter().any(|&code| code > 2)
                 || !s
                     .base
                     .into_iter()

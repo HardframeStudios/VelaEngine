@@ -100,6 +100,8 @@ pub mod gpu_cull;
 
 #[cfg(feature = "gpu")]
 pub mod gpu_layouts;
+#[cfg(feature = "gpu")]
+pub mod gpu_map_wraps;
 
 #[cfg(feature = "gpu")]
 pub mod gpu_passes;

@@ -155,7 +155,8 @@ void main() {
 #else
     vec2 pbr_uv = v_uv;
 #endif
-    vec4 color = base_sample_uv(mat.layers.x, pbr_uv, dx, dy);
+    uint wrap = mat_wrap(mat);
+    vec4 color = base_sample_uv(mat.layers.x, wrap, pbr_uv, dx, dy);
     float opacity = coverage_alpha(mat, color.a);
     base_color *= color.rgb;
 #else
@@ -174,14 +175,16 @@ void main() {
     bool flip = (dot(ng, ng) > 1e-20) ? (dot(front, ng) < 0.0) : (dot(front, v) < 0.0);
 #ifdef VELA_PBR
     front = mapped_normal_uv(mat, pbr_uv, front, px, py, dx, dy);
-    if (mat.layers.z != 0u) {
-        vec3 orm = orm_sample_uv(mat.layers.z, pbr_uv, dx, dy);
+    uint orm_layer = mat_orm(mat);
+    uint emissive_layer = mat_emissive(mat);
+    if (orm_layer != 0u) {
+        vec3 orm = orm_sample_uv(orm_layer, wrap, pbr_uv, dx, dy);
         ao = mix(1.0, orm.r, mat.factors.y);
         rough = clamp(rough * orm.g, 0.08, 1.0);
         metal = clamp(metal * orm.b, 0.0, 1.0);
     }
-    if (mat.layers.w != 0u) {
-        emission *= emissive_sample_uv(mat.layers.w, pbr_uv, dx, dy);
+    if (emissive_layer != 0u) {
+        emission *= emissive_sample_uv(emissive_layer, wrap, pbr_uv, dx, dy);
     }
 #endif
     vec3 n = flip ? -front : front;

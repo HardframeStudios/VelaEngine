@@ -258,6 +258,7 @@ impl LightingPipeline {
         }
         self.materials.has_cutouts =
             (table.entries.iter()).any(|m| m.alpha != crate::texture::AlphaMode::Opaque);
+        self.renderer.set_map_wraps(table.wraps());
         self.materials.table = Some(table);
         self.materials.stamp = None;
         self.materials.bound = None;

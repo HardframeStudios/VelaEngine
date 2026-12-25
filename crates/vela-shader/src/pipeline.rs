@@ -25,12 +25,14 @@ pub fn stalls() -> u64 {
     STALLS.get()
 }
 
-/// Creates exactly one pipeline on the device it is given, the same one every time.
+/// Creates exactly one pipeline on the device it is given. After what it reads has changed,
+/// ask for a new one with [`LazyPipeline::again`].
 #[cfg(not(target_arch = "wasm32"))]
-pub type Build<T> = Box<dyn Fn(&w::Device) -> T + Send + Sync>;
-/// Creates exactly one pipeline on the device it is given, the same one every time.
+pub type Build<T> = Shared<dyn Fn(&w::Device) -> T + Send + Sync>;
+/// Creates exactly one pipeline on the device it is given. After what it reads has changed,
+/// ask for a new one with [`LazyPipeline::again`].
 #[cfg(target_arch = "wasm32")]
-pub type Build<T> = Box<dyn Fn(&w::Device) -> T>;
+pub type Build<T> = Shared<dyn Fn(&w::Device) -> T>;
 
 /// The two kinds of pipeline, and the WebGPU method that creates each.
 pub trait PipelineKind: Clone + w::WasmNotSendSync + 'static {
@@ -116,9 +118,20 @@ impl<T: PipelineKind> LazyPipeline<T> {
         };
         Self(Shared::new(Recipe {
             device: device.clone(),
-            build: Box::new(build),
+            build: Shared::new(build),
             built: OnceLock::new(),
             slow,
+        }))
+    }
+
+    /// The same recipe, not built.
+    pub fn again(&self) -> Self {
+        let recipe = &*self.0;
+        Self(Shared::new(Recipe {
+            device: recipe.device.clone(),
+            build: Shared::clone(&recipe.build),
+            built: OnceLock::new(),
+            slow: recipe.slow,
         }))
     }
 

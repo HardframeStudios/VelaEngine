@@ -208,6 +208,7 @@ pub struct VirtualPipelineLayouts<'a> {
     pub lit_bgl: &'a w::BindGroupLayout,
     pub lit_mod: &'a w::ShaderModule,
     pub instances_bgl: &'a w::BindGroupLayout,
+    pub map_wraps: &'a crate::gpu_map_wraps::MapWraps,
     #[cfg(feature = "hdr")]
     pub prepass_bgl: &'a w::BindGroupLayout,
     #[cfg(feature = "hdr")]
@@ -935,6 +936,7 @@ pub fn create_lit_pipeline_virtual(
     format: w::TextureFormat,
     depth_write: bool,
     depth_compare: w::CompareFunction,
+    options: w::PipelineCompilationOptions<'static>,
 ) -> w::RenderPipeline {
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("vela-lighting forward_lit virtual"),
@@ -951,7 +953,7 @@ pub fn create_lit_pipeline_virtual(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some("fragment"),
-            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
+            compilation_options: options,
             targets: &[Some(format.into())],
         }),
         multiview_mask: None,
@@ -964,6 +966,7 @@ pub fn create_shadow_pipeline_virtual(
     device: &w::Device,
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
+    options: w::PipelineCompilationOptions<'static>,
 ) -> w::RenderPipeline {
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("vela-lighting shadow virtual"),
@@ -977,7 +980,7 @@ pub fn create_shadow_pipeline_virtual(
         primitive: Default::default(),
         depth_stencil: Some(virtual_depth_state(true, w::CompareFunction::Greater)),
         multisample: Default::default(),
-        fragment: Some(crate::gpu_layouts::shadow_coverage(shader)),
+        fragment: Some(crate::gpu_layouts::shadow_coverage(shader, options)),
         multiview_mask: None,
         cache: vela_shader::pipeline_cache!(device),
     })

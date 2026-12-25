@@ -267,7 +267,10 @@ pub struct Surface {
     /// 0 opaque, 1 mask, 2 blend, 3 glass: the modes of `AlphaMode` in their order.
     pub alpha: u32,
     pub cutoff: f32,
-    pub double_sided: u32,
+    pub double_sided: u16,
+    /// Along U and V: 0 repeat, 1 mirror, 2 clamp, the codes of `Wrap`. Older files hold
+    /// zeros here, and older readers refuse a file with anything else.
+    pub wrap: [u8; 2],
 }
 impl Default for Surface {
     fn default() -> Self {

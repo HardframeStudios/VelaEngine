@@ -146,7 +146,7 @@ impl BakedState {
                 baked: true,
                 cutout: false,
             };
-            PrepassPipelines::new(device, &layout, &prepass_mod, kind)
+            PrepassPipelines::new(device, &layout, &prepass_mod, &renderer.map_wraps, kind)
         };
         let resolve_layout = layout(
             "vela-lighting vis resolve baked pl",

@@ -26,6 +26,7 @@ use wasm_bindgen::prelude::*;
 pub mod costs;
 pub mod effects;
 pub mod environments;
+pub mod mirrored;
 pub mod transparent;
 
 pub const SIZE: u32 = 64;
@@ -360,6 +361,14 @@ pub async fn draw() -> Checked<String> {
         ));
     }
 
+    let copy = mirrored::check(&device, &queue, &target).await?;
+    if stalls() != 0 {
+        return Err(format!(
+            "a mirrored map stopped the frame to build {} pipelines",
+            stalls()
+        ));
+    }
+
     let errors = errors.lock().unwrap_or_else(PoisonError::into_inner);
     if !errors.is_empty() {
         return Err(format!("WebGPU errors: {}", errors.join("; ")));
@@ -372,7 +381,7 @@ pub async fn draw() -> Checked<String> {
     let software = adapter.get_info().device_type == w::DeviceType::Cpu;
     let renderer = if software { "software" } else { "GPU" };
     Ok(format!(
-        "{drawn}, {environments}, puddle with SSR {mirrors:?}, without {plain:?} on {renderer}"
+        "{drawn}, {environments}, puddle with SSR {mirrors:?}, without {plain:?}, mirrored map {copy:?} on {renderer}"
     ))
 }
 

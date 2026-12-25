@@ -204,6 +204,7 @@ impl GpuClusterCuller {
         });
         let lit = |format, depth_write, depth_compare| {
             let (layout, module) = (lit_v_pl.clone(), pl.lit_mod.clone());
+            let wraps = pl.map_wraps.clone();
             LazyPipeline::slow(device, move |device| {
                 create_lit_pipeline_virtual(
                     device,
@@ -212,6 +213,7 @@ impl GpuClusterCuller {
                     format,
                     depth_write,
                     depth_compare,
+                    wraps.options(),
                 )
             })
         };
@@ -233,7 +235,7 @@ impl GpuClusterCuller {
                 clusters: true,
                 ..Default::default()
             };
-            PrepassPipelines::new(device, &pre_pl, pl.prepass_mod, kind)
+            PrepassPipelines::new(device, &pre_pl, pl.prepass_mod, pl.map_wraps, kind)
         };
         #[cfg(feature = "csm")]
         let shadow_virtual = {
@@ -246,9 +248,9 @@ impl GpuClusterCuller {
                 ],
                 immediate_size: 0,
             });
-            let module = pl.shadow_mod.clone();
+            let (module, wraps) = (pl.shadow_mod.clone(), pl.map_wraps.clone());
             LazyPipeline::new(device, move |device| {
-                create_shadow_pipeline_virtual(device, &shd_pl, &module)
+                create_shadow_pipeline_virtual(device, &shd_pl, &module, wraps.options())
             })
         };
 

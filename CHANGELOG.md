@@ -7,10 +7,14 @@
 Bake assets again to get these changes, except to mips built while loading. Files
 baked before still load and look as they did. Without a size limit, colour maps
 without transparency, normal maps and ORM maps without a normal map bake to the
-same bytes as before.
+same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- ASTC blocks without alpha have eight weight steps and full endpoint precision in place
+  of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
+  for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
+  time (80 ms a map on one core).
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a
@@ -78,6 +82,14 @@ same bytes as before.
 - `vela-bake` reads glTF files with `EXT_meshopt_compression` (new feature `meshopt`, on
   by default, no dependency) and `KHR_mesh_quantization`, also when the buffer for other
   loaders is a placeholder. `BakeOptions::max_decompressed_size` limits the decoded size.
+- `vela-bake` turns KTX2 files into the formats of one profile, as files of their own
+  (`vela-bake wall.ktx2 wall.astc.ktx2 --profile astc --role color`) and for material
+  slots: RGBA8 (feature `ktx2`, on by default), ETC1S, UASTC and UASTC HDR 4x4 and 6x6
+  (feature `basis`). Light maps are also made from `.hdr`.
+- `TextureProfile` and `TextureRole` name the format of every kind of map for every kind
+  of device; `TextureProfile::choose` picks the file before the download.
+- Feature `profile-plain`: `.vela` files with RGBA8 for devices without block compression.
+- `vela_texture::write_ktx2` (feature `ktx2-write`).
 - `vela_time::Instant` (`vela::time::Instant`): `std::time::Instant`, or
   `Performance.now()` in a browser.
 - `vela_devtools::Hub::submit` queues a command without waiting for its reply.

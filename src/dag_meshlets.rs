@@ -26,6 +26,9 @@ pub struct MeshletRaw {
     pub aabb_min: Vec3,
     pub aabb_max: Vec3,
     pub generating_group: u32,
+    /// Points of the source on its faces, in the order of the faces.
+    #[cfg(feature = "asset-light")]
+    pub samples: Vec<super::LightSample>,
 }
 
 /// Reusable per-worker scratch buffers for [`build_meshlets_slice_with_scratch`] (zero per-call heap churn).
@@ -371,6 +374,8 @@ pub fn build_meshlets_slice_with_scratch(
             aabb_min: min_p,
             aabb_max: max_p,
             generating_group: INVALID_GROUP,
+            #[cfg(feature = "asset-light")]
+            samples: Vec::new(),
         });
     }
     out
@@ -538,6 +543,8 @@ pub fn spatial_meshlets(
             aabb_min: lo,
             aabb_max: hi,
             generating_group: INVALID_GROUP,
+            #[cfg(feature = "asset-light")]
+            samples: Vec::new(),
         });
     }
     scratch.spatial_faces = faces;

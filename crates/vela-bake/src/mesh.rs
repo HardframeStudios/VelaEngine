@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 use bytemuck::Pod;
 use vela::{
     asset::{COLOR, DAG, DagClusterRecord, DagGroupRecord, DagHeader, MeshHeader, TANGENT, UV},
-    dag::{ClusterDag, DagBuildConfig, build_lod0_meshlets},
+    dag::{ClusterDag, DagBuildConfig, DagCluster, build_lod0_meshlets},
     geometry::{Bounds, Geometry},
     glam::Vec3,
 };
@@ -10,18 +10,37 @@ use vela::{
 /// Keep all vertex streams in the same first-use order. Unreferenced vertices
 /// disappear, but seams remain distinct and picking retains original face IDs.
 pub fn write(out: &mut Vec<u8>, g: &Geometry) -> Result<()> {
-    write_with_dag(out, g, false, false)?;
+    write_with_dag(out, g, None)?;
     Ok(())
 }
 
-/// Write a meshlet-packed geometry, optionally embedding an offline-built
-/// Stage 3/4 [`ClusterDag`] (VELA V5). Returns the source of every stored vertex.
+/// What [`write_with_dag`] put into the file.
+#[derive(Clone, Debug, Default)]
+pub struct Written {
+    /// The source of every stored vertex.
+    pub order: Vec<usize>,
+    /// Vertices of the clusters of the hierarchy.
+    pub cluster_vertices: usize,
+    /// Of every given plane of light the values at those vertices, if the hierarchy was
+    /// built here.
+    pub cluster_light: Vec<Vec<u32>>,
+}
+
+/// Hierarchy that [`write_with_dag`] builds for a geometry without one.
+#[derive(Clone, Copy, Debug)]
+pub struct DagInput<'a> {
+    pub config: DagBuildConfig,
+    /// Every plane of light by vertex of the geometry.
+    pub light: &'a [&'a [u32]],
+}
+
+/// Write a meshlet-packed geometry with its hierarchy, or with one that is built as `build`
+/// says (VELA V5).
 pub fn write_with_dag(
     out: &mut Vec<u8>,
     g: &Geometry,
-    build_dag: bool,
-    dag_quality: bool,
-) -> Result<Vec<usize>> {
+    build: Option<DagInput<'_>>,
+) -> Result<Written> {
     let (_, _, mut clusters) = build_lod0_meshlets(
         g.vertices(),
         g.indices(),
@@ -38,19 +57,18 @@ pub fn write_with_dag(
             next
         });
     }
-    let built_dag: Option<Geometry> = if g.dag().is_none() && build_dag {
-        let cfg = if dag_quality {
-            DagBuildConfig::default()
-        } else {
-            DagBuildConfig::fast(128)
-        };
-        Some(g.virtualized_with(cfg)?)
-    } else {
-        None
-    };
-    let dag: Option<&ClusterDag> = g
-        .dag()
-        .or_else(|| built_dag.as_ref().and_then(Geometry::dag));
+    let build = build.filter(|_| g.dag().is_none());
+    #[cfg(feature = "baked-light")]
+    let built = build
+        .map(|input| g.virtualized_lit(input.config, input.light))
+        .transpose()?;
+    #[cfg(not(feature = "baked-light"))]
+    let built = build
+        .map(|input| g.virtualized_with(input.config))
+        .transpose()?
+        .map(|geometry| (geometry, Vec::new()));
+    let (built, cluster_light) = built.unzip();
+    let dag = built.as_ref().unwrap_or(g).dag();
     let attrs = (u32::from(g.uvs().is_some()) * UV)
         | (u32::from(g.colors().is_some()) * COLOR)
         | (u32::from(g.tangents().is_some()) * TANGENT)
@@ -99,7 +117,16 @@ pub fn write_with_dag(
     if let Some(dag) = dag {
         write_dag(out, dag)?;
     }
-    Ok(order)
+    Ok(Written {
+        cluster_vertices: dag.map_or(0, vertices_of),
+        order,
+        cluster_light: cluster_light.unwrap_or_default(),
+    })
+}
+
+fn vertices_of(dag: &ClusterDag) -> usize {
+    let count = |c: &DagCluster| usize::from(c.vert_count);
+    dag.clusters.iter().map(count).sum()
 }
 
 /// Box of the vertices that reach the file. A geometry may hold vertices no

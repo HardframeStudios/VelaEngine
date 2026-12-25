@@ -152,8 +152,10 @@ pub struct LightSurface {
 pub struct LightStream {
     /// One-based.
     pub geometry: u32,
-    /// For each layer of the asset RGB9E5 of every vertex, see [`unpack_rgb9e5`]. `None` is
-    /// a layer without light here.
+    /// For each layer of the asset RGB9E5 of every vertex, see [`unpack_rgb9e5`], then of
+    /// every vertex of the clusters if the geometry has a hierarchy, from coarse to fine:
+    /// the light of cluster `c` starts [`crate::dag::ClusterDag::light_start`] values after
+    /// the last vertex. `None` is a layer without light here.
     pub planes: Vec<Option<Arc<[u32]>>>,
 }
 
@@ -170,12 +172,22 @@ pub struct AssetLight {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LitGeometry {
     pub vertices: u32,
+    /// [`crate::dag::ClusterDag::light_vertices`] when the geometry has a hierarchy.
+    pub cluster_vertices: u32,
     pub light_uvs: bool,
+}
+impl LitGeometry {
+    /// Values in every plane of its streams.
+    pub fn plane(&self) -> Result<u32, AssetError> {
+        let all = self.vertices.checked_add(self.cluster_vertices);
+        all.ok_or(AssetError::Size)
+    }
 }
 impl From<&Geometry> for LitGeometry {
     fn from(g: &Geometry) -> Self {
         Self {
             vertices: g.vertices().len() as u32,
+            cluster_vertices: g.dag().map_or(0, |dag| dag.light_vertices() as u32),
             light_uvs: g.light_uvs().is_some(),
         }
     }
@@ -251,11 +263,11 @@ impl AssetLight {
             group.replaced(&self.layers)?;
         }
         for stream in &self.streams {
-            let vertices = item(geometries, stream.geometry)?.vertices as usize;
+            let length = item(geometries, stream.geometry)?.plane()? as usize;
             let planes = &stream.planes;
             fail(
                 planes.len() != self.layers.len()
-                    || planes.iter().flatten().any(|p| p.len() != vertices),
+                    || planes.iter().flatten().any(|p| p.len() != length),
             )?;
         }
         let mut last = 0;
@@ -428,8 +440,8 @@ impl AssetLight {
         for layer in 0..count {
             for (stream, record) in streams.iter_mut().zip(records.chunks_exact(words)) {
                 if record[1 + layer / 32] >> (layer % 32) & 1 != 0 {
-                    let vertices = item(geometries, stream.geometry)?.vertices;
-                    stream.planes[layer] = Some(r.shared(vertices)?);
+                    let length = item(geometries, stream.geometry)?.plane()?;
+                    stream.planes[layer] = Some(r.shared(length)?);
                 }
             }
         }

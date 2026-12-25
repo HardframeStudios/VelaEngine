@@ -9,6 +9,8 @@ use vela::{
 
 const LAYERS: usize = 34;
 const CORNERS: [u32; 2] = [4, 3];
+/// The first geometry also has a hierarchy of one cluster.
+const CLUSTER_CORNERS: [u32; 2] = [4, 0];
 
 fn mesh(out: &mut Vec<u8>, corners: u32, attributes: u32) {
     let triangles = corners - 2;
@@ -52,6 +54,61 @@ fn mesh(out: &mut Vec<u8>, corners: u32, attributes: u32) {
     out.extend((0..corners).flat_map(u32::to_le_bytes));
     out.extend((0..triangles).flat_map(|t| ((t + 1) << 9 | (t + 2) << 18).to_le_bytes()));
     out.extend((0..triangles).flat_map(u32::to_le_bytes));
+    if attributes & DAG != 0 {
+        hierarchy(out, &header);
+    }
+}
+
+fn hierarchy(out: &mut Vec<u8>, mesh: &MeshHeader) {
+    let (corners, tris) = (mesh.vertices, mesh.triangles);
+    // Full vertices and a word each for the light map.
+    let words = corners * 7;
+    out.extend(bytes_of(&DagHeader {
+        origin: [0.; 3],
+        exp: -10,
+        max_child_error: 0.,
+        max_lod: 0,
+        leaf_clusters: 1,
+        leaf_triangles: tris,
+        clusters: 1,
+        groups: 1,
+        vert_words: words,
+        local_tris: tris,
+    }));
+    out.extend(bytes_of(&DagClusterRecord {
+        center: mesh.center,
+        radius: 1.,
+        half: mesh.half,
+        sphere_center: mesh.center,
+        sphere_radius: 1.,
+        cone: 0x7F00_0000,
+        storage_group: 0,
+        generating_group: u32::MAX,
+        lod_level: 0,
+        tri_count: tris as u16,
+        vert_count: corners as u16,
+        quantized: 0,
+        vert_word_offset: 0,
+        vert_word_count: words,
+        tri_offset: 0,
+    }));
+    out.extend(bytes_of(&DagGroupRecord {
+        sphere_center: mesh.center,
+        sphere_radius: 1.,
+        error: 1e30,
+        lod_level: 0,
+        cluster_count: 1,
+        first_cluster: 0,
+        vert_word_offset: 0,
+        vert_word_count: words,
+        tri_offset: 0,
+        tri_count: tris,
+        parents: [u32::MAX; 16],
+        parent_count: 0,
+    }));
+    out.extend(cast_slice(&vec![0.5f32; corners as usize * 6]));
+    out.extend((0..corners).flat_map(|v| (v << 16 | 7).to_le_bytes()));
+    out.extend((0..tris).flat_map(|t| ((t + 1) << 9 | (t + 2) << 18).to_le_bytes()));
 }
 
 fn light() -> AssetLight {
@@ -59,7 +116,12 @@ fn light() -> AssetLight {
         let value = |v| geometry * 1000 + layer as u32 * 10 + v;
         // The holes differ, and one layer has no light at all.
         let dark = layer == 7 || (layer + geometry as usize).is_multiple_of(3);
-        (!dark).then(|| (0..CORNERS[geometry as usize - 1]).map(value).collect())
+        let own = geometry as usize - 1;
+        (!dark).then(|| {
+            (0..CORNERS[own] + CLUSTER_CORNERS[own])
+                .map(value)
+                .collect()
+        })
     };
     let stream = |geometry| LightStream {
         geometry,
@@ -119,7 +181,7 @@ fn file(light: &AssetLight) -> Result<(Vec<u8>, [usize; 2])> {
     };
     put(&mut out, &header);
     put(&mut out, &Surface::default());
-    mesh(&mut out, CORNERS[0], UV | COLOR | TANGENT | LIGHT_UV);
+    mesh(&mut out, CORNERS[0], UV | COLOR | TANGENT | LIGHT_UV | DAG);
     mesh(&mut out, CORNERS[1], 0);
     for g in geometry {
         let node = Node {
@@ -146,6 +208,7 @@ fn file(light: &AssetLight) -> Result<(Vec<u8>, [usize; 2])> {
     let start = out.len();
     let lit = |v: usize| LitGeometry {
         vertices: CORNERS[v],
+        cluster_vertices: CLUSTER_CORNERS[v],
         light_uvs: v == 0,
     };
     light.write(&mut out, &geometry, &[lit(0), lit(1)])?;
@@ -169,6 +232,11 @@ fn the_light_section_survives_and_nothing_after_it_moves() -> Result<()> {
     ensure!(asset.light == light);
     let uvs = asset.geometries[0].light_uvs().context("light UV")?;
     assert_eq!(uvs, [[0, 65535], [1, 65535], [2, 65535], [3, 65535]]);
+    let dag = asset.geometries[0].dag().context("hierarchy")?;
+    let uvs = dag
+        .cluster_light_uvs(0)
+        .context("light UV of the cluster")?;
+    assert_eq!(uvs, [7, 1 << 16 | 7, 2 << 16 | 7, 3 << 16 | 7]);
     ensure!(asset.geometries[1].light_uvs().is_none() && asset.components.len() == 1);
     let image = asset.images[0].as_ref().context("image")?;
     assert_eq!(image.levels[2], (32..48u8).collect::<Vec<_>>());
@@ -196,6 +264,23 @@ fn cut_or_changed_light_never_panics() -> Result<()> {
     old.drain(start..end);
     old[4] = DAG_VERSION as u8;
     assert_eq!(Asset::read(&old).err(), Some(AssetError::Geometry));
+    // Light for the vertices alone, as before clusters had their own.
+    let mut short = light();
+    for stream in &mut short.streams {
+        let own = CORNERS[stream.geometry as usize - 1] as usize;
+        for plane in stream.planes.iter_mut().flatten() {
+            *plane = plane[..own].into();
+        }
+    }
+    let flat = CORNERS.map(|vertices| LitGeometry {
+        vertices,
+        light_uvs: true,
+        ..LitGeometry::default()
+    });
+    let mut section = Vec::new();
+    short.write(&mut section, &[2, 1, 0, 1], &flat)?;
+    let old = [&bytes[..start], &section, &bytes[end..]].concat();
+    assert!(Asset::read(&old).is_err());
     // More streams than there are, up to an overflowing size.
     for streams in [4u32, 1 << 30, u32::MAX] {
         let mut bad = bytes.clone();

@@ -107,7 +107,7 @@ ui-editor = ["ui-kit", "vela-ui/editor"]
 gameplay = ["character", "input", "events", "prefab", "navigation", "ui"]
 obj = ["dep:tobj"]
 asset-scene = ["asset"]
-asset-light = ["asset"]
+asset-light = ["asset", "dag-uv"]
 # Light maps and light by vertex in `LightingPipeline`; choose the texture format of the maps apart.
 baked-light = ["asset-light", "advanced-lighting", "vela-lighting/baked-light"]
 virtual-geometry = []

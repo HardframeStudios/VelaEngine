@@ -7,6 +7,30 @@ use crate::{
 use AssetError::{Geometry as BadMesh, Size, Truncated};
 use std::sync::Arc;
 
+/// Attribute bits this build reads.
+pub const KNOWN_ATTRIBUTES: u32 = UV
+    | COLOR
+    | TANGENT
+    | DAG
+    | if cfg!(feature = "asset-light") {
+        LIGHT_UV
+    } else {
+        0
+    };
+
+/// Image slots a file of `version` may use, or an error when this build cannot read it.
+pub fn image_slots(version: u32) -> Result<usize, AssetError> {
+    match version {
+        VERSION => Ok(5),
+        PROFILE_VERSION | DAG_VERSION => Ok(IMAGE_SLOTS),
+        #[cfg(feature = "asset-scene")]
+        components::SCENE_VERSION => Ok(IMAGE_SLOTS),
+        BUCKET_VERSION if cfg!(feature = "texture-buckets") => Ok(IMAGE_SLOTS),
+        LIGHT_VERSION if cfg!(feature = "asset-light") => Ok(IMAGE_SLOTS),
+        _ => Err(AssetError::UnsupportedVersion(version)),
+    }
+}
+
 pub struct Reader<'a>(pub &'a [u8]);
 impl<'a> Reader<'a> {
     pub fn take(&mut self, n: usize) -> Result<&'a [u8], AssetError> {
@@ -51,7 +75,7 @@ impl<'a> Reader<'a> {
         if n == 0
             || h.triangles == 0
             || h.triangles > u32::MAX / 3
-            || h.attributes & !(UV | COLOR | TANGENT | DAG) != 0
+            || h.attributes & !KNOWN_ATTRIBUTES != 0
             || !valid_box(h.center, h.half)
             || h.clusters > h.triangles
             || h.local_vertices >= crate::dag::FULL_VERT_FLAG
@@ -68,6 +92,12 @@ impl<'a> Reader<'a> {
             uvs: self.attribute(n, h.attributes & UV != 0)?,
             colors: self.attribute(n, h.attributes & COLOR != 0)?,
             tangents: self.attribute(n, h.attributes & TANGENT != 0)?,
+            #[cfg(feature = "asset-light")]
+            light_uvs: if h.attributes & LIGHT_UV == 0 {
+                None
+            } else {
+                Some(self.shared(n)?)
+            },
         };
         let descriptors = self.array::<GpuClusterDesc>(h.clusters)?;
         let verts = self.array::<u32>(h.local_vertices)?;
@@ -361,14 +391,7 @@ impl<'a> Asset<'a> {
         if h.magic != MAGIC || cfg!(target_endian = "big") {
             return Err(AssetError::Header);
         }
-        let slots = match h.version {
-            VERSION => 5,
-            PROFILE_VERSION | DAG_VERSION => IMAGE_SLOTS,
-            #[cfg(feature = "asset-scene")]
-            components::SCENE_VERSION => IMAGE_SLOTS,
-            BUCKET_VERSION if cfg!(feature = "texture-buckets") => IMAGE_SLOTS,
-            version => return Err(AssetError::UnsupportedVersion(version)),
-        };
+        let slots = image_slots(h.version)?;
         if h.textures as usize > slots {
             return Err(AssetError::Header);
         }
@@ -379,6 +402,10 @@ impl<'a> Asset<'a> {
         let mut geometries = Vec::with_capacity(h.geometries as usize);
         for _ in 0..h.geometries {
             geometries.push(r.geometry()?);
+        }
+        #[cfg(feature = "asset-light")]
+        if h.version < LIGHT_VERSION && geometries.iter().any(|g| g.light_uvs().is_some()) {
+            return Err(BadMesh);
         }
         if h.nodes as usize > r.0.len() / size_of::<Node>() {
             return Err(Truncated);
@@ -401,14 +428,14 @@ impl<'a> Asset<'a> {
             nodes.push((n, name));
         }
         #[cfg(not(feature = "asset-scene"))]
-        if h.version == DAG_VERSION {
+        if h.version >= DAG_VERSION {
             let count: u32 = r.pod()?;
             if count != 0 {
                 return Err(AssetError::UnsupportedVersion(h.version));
             }
         }
         #[cfg(feature = "asset-scene")]
-        let components = if h.version == components::SCENE_VERSION || h.version == DAG_VERSION {
+        let components = if h.version >= components::SCENE_VERSION {
             let count: u32 = r.pod()?;
             if count > h.nodes {
                 return Err(AssetError::Node);
@@ -425,6 +452,17 @@ impl<'a> Asset<'a> {
             records
         } else {
             Vec::default()
+        };
+        #[cfg(feature = "asset-light")]
+        let light = if h.version == LIGHT_VERSION {
+            let mut lit = Vec::with_capacity(geometries.len());
+            lit.extend(geometries.iter().map(light::LitGeometry::from));
+            let light = light::AssetLight::read(&mut r, &lit)?;
+            let placed: Vec<_> = nodes.iter().map(|(n, _)| n.geometry).collect();
+            light.check(&placed, &lit)?;
+            light
+        } else {
+            light::AssetLight::default()
         };
         let mut images = [const { None }; IMAGE_SLOTS];
         let mut diffuse = None;
@@ -517,6 +555,8 @@ impl<'a> Asset<'a> {
             #[cfg(feature = "asset-scene")]
             components,
             images,
+            #[cfg(feature = "asset-light")]
+            light,
             diffuse,
         })
     }

@@ -304,6 +304,8 @@ pub fn static_scene_with_options(
     // Geometries by position and index accessor, then by the whole key.
     let mut known: HashMap<_, Vec<(GeometryKey, u32)>> =
         HashMap::with_capacity(doc.meshes().map(|m| m.primitives().len()).sum());
+    #[cfg(feature = "baked-light")]
+    let mut lit = crate::light::Attach::new(doc.meshes().len());
     let mut colored = (0usize, String::new());
     for mesh in doc.meshes() {
         if !used_mesh[mesh.index()] {
@@ -345,9 +347,12 @@ pub fn static_scene_with_options(
             let geometry = if let Some((_, id)) = twins.iter().find(|(k, _)| *k == key) {
                 *id
             } else {
-                let g = primitive_with_options(&p, buffers, opts).with_context(place)?;
-                bake.geometries.push(g);
-                let id = u32::try_from(bake.geometries.len())?;
+                let id = u32::try_from(bake.geometries.len())? + 1;
+                #[cfg(feature = "baked-light")]
+                let g = lit.geometry(&p, id, buffers, opts);
+                #[cfg(not(feature = "baked-light"))]
+                let g = primitive_with_options(&p, buffers, opts);
+                bake.geometries.push(g.with_context(place)?);
                 twins.push((key, id));
                 id
             };
@@ -357,6 +362,8 @@ pub fn static_scene_with_options(
                 "mapped primitive lacks the selected TEXCOORD attribute"
             );
             parts.push((geometry, material));
+            #[cfg(feature = "baked-light")]
+            lit.parts[mesh.index()].push(p.index());
         }
         meshes.push(parts);
     }
@@ -418,6 +425,8 @@ pub fn static_scene_with_options(
         if parts.len() > 1 {
             append_parts(&mut bake, parts, id);
         }
+        #[cfg(feature = "baked-light")]
+        lit.place(&n, id, opts);
         #[cfg(feature = "scene")]
         let world = {
             let local =
@@ -453,6 +462,8 @@ pub fn static_scene_with_options(
             import_vela_scene_json(&mut bake, root_val)?;
         }
     }
+    #[cfg(feature = "baked-light")]
+    lit.finish(opts, &mut bake)?;
     ensure!(!bake.nodes.is_empty(), "empty glTF scene");
     bake.report_levels();
     if opts.strict {
@@ -547,6 +558,8 @@ pub struct GeometryKey {
     pub uv: MaterialUv,
     pub morph_targets: usize,
     pub strip_tangents: bool,
+    /// Accessor of the UV set for light maps.
+    pub light_uv: Option<usize>,
 }
 
 impl GeometryKey {
@@ -565,6 +578,13 @@ impl GeometryKey {
             uv,
             morph_targets: p.morph_targets().len(),
             strip_tangents: opts.strip_tangents,
+            #[cfg(feature = "baked-light")]
+            light_uv: opts
+                .light_uv
+                .and_then(|set| p.get(&Semantic::TexCoords(set)))
+                .map(|a| a.index()),
+            #[cfg(not(feature = "baked-light"))]
+            light_uv: None,
         })
     }
 }
@@ -657,15 +677,15 @@ pub fn geometry_with_options(
         colors: reader
             .read_colors(0)
             .map(|v| v.into_rgba_f32().skip(skip).take(count).collect()),
-        tangents: if opts.strip_tangents {
-            None
-        } else {
-            p.get(&Semantic::Tangents)
-                .map(|a| quantized::directions::<4>(&a, buffers, skip, count))
-                .transpose()?
-                .map(|v| Arc::from(&*v))
-        },
+        ..VertexAttributes::default()
     };
+    if !opts.strip_tangents {
+        attrs.tangents = p
+            .get(&Semantic::Tangents)
+            .map(|a| quantized::directions::<4>(&a, buffers, skip, count))
+            .transpose()?
+            .map(|v| Arc::from(&*v));
+    }
     // Element of every split corner, relative to `first`.
     let mut corners = None;
     let mut vertices: Vec<_> = if let Some(normals) = p.get(&Semantic::Normals) {

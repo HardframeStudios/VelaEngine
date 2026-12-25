@@ -292,6 +292,10 @@ name = "baked"
 required-features = ["devtools", "asset", "textured-geometry", "hdr-transparency", "ibl", "texture-bc5", "texture-bc6h", "texture-bc7"]
 
 [[example]]
+name = "baked_light"
+required-features = ["lighting", "baked-light", "texture-rgba16f", "hud", "devtools", "preview"]
+
+[[example]]
 name = "atom"
 required-features = ["devtools", "clouds", "software", "input", "ui", "preview"]
 

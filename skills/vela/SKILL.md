@@ -18,7 +18,7 @@ Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`), linear RG
 
 ## References (1-Hop)
 
-- **Core:** [features](references/features.md) · [app](references/app.md) · [scene](references/scene.md) · [core](references/core.md) · [desktop](references/desktop.md)
+- **Core:** [features](references/features.md) · [app](references/app.md) · [scene](references/scene.md) · [core](references/core.md) · [desktop](references/desktop.md) · [web](references/web.md)
 - **Geometry & Assets:** [geometry](references/geometry.md) · [procedural](references/procedural.md) · [assets](references/assets.md) · [streaming](references/streaming.md)
 - **Rendering:** [render](references/render.md) · [lighting](references/lighting.md) · [materials](references/materials.md) · [material-arrays](references/material-arrays.md) · [environment](references/environment.md) · [atmosphere](references/atmosphere.md) · [optics](references/optics.md) · [post](references/post.md) · [shaders](references/shaders.md) · [embedding](references/embedding.md)
 - **Animation & Sim:** [animation](references/animation.md) · [physics](references/physics.md) · [fluids-water](references/fluids-water.md) · [particles](references/particles.md)

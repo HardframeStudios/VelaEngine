@@ -3,6 +3,8 @@ pub mod afterlight;
 pub mod atom;
 #[cfg(feature = "audio-scene")]
 pub mod audio_scene;
+#[cfg(all(feature = "asset-light", feature = "asset-scene"))]
+pub mod baked_light;
 pub mod clusters;
 pub mod collision;
 pub mod contracts;

@@ -2577,6 +2577,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "vela-compare"
+version = "0.0.0"
+
+[[package]]
 name = "vela-devtools"
 version = "0.1.6"
 dependencies = [
@@ -2732,12 +2736,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "vela-web"
+version = "0.1.0"
+dependencies = [
+ "js-sys",
+ "vela-engine",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
+name = "vela-web-example"
+version = "0.0.0"
+dependencies = [
+ "vela-engine",
+ "vela-web",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+]
+
+[[package]]
 name = "vela-web-tests"
 version = "0.0.0"
 dependencies = [
  "js-sys",
  "vela-engine",
  "vela-time",
+ "vela-web",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wasm-bindgen-test",

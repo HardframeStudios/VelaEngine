@@ -5,7 +5,7 @@
 use anyhow::{Context, Result, ensure};
 use basisu::TargetFormat;
 use texture_compressor::{Format, decode_bc6h};
-use vela::asset::{Asset, Profile, Slot};
+use vela::asset::{Asset, Profile, Slot, light::unpack_rgb9e5};
 use vela_bake::{
     Bake, BakeOptions,
     basis::{BasisTexture, from_half},
@@ -13,7 +13,7 @@ use vela_bake::{
         Ktx2Options, LevelCompression, NativeTexture, TextureProfile, TextureRole, convert,
         open_slot,
     },
-    light_map::{LightLevels, LightOptions, pack_rgb9e5, unpack_rgb9e5},
+    light_map::{LightLevels, LightOptions},
 };
 use vela_texture::{Ktx2, TextureFormat};
 
@@ -329,7 +329,7 @@ fn light_above_one_reaches_every_profile() -> Result<()> {
         for (texture, limit) in textures {
             assert_eq!(texture.layout.mip_count, 6);
             assert_eq!(
-                texture.light_range.is_some(),
+                texture.encoding().is_square_root(),
                 profile == TextureProfile::Astc
             );
             let found = read_light(&texture, 0)?;
@@ -353,27 +353,6 @@ fn light_above_one_reaches_every_profile() -> Result<()> {
         }
     }
     Ok(())
-}
-
-#[test]
-fn rgb9e5_rounds_to_the_nearest() {
-    for c in [
-        [0.; 3],
-        [1., 0.5, 0.25],
-        [511.6, 0.1, 3.],
-        [65408., 1., 0.],
-        [1e-7; 3],
-    ] {
-        let found = unpack_rgb9e5(pack_rgb9e5(c));
-        let step = c[0].max(c[1]).max(c[2]).max(2f32.powi(-15)) / 255.;
-        for (a, b) in c.into_iter().zip(found) {
-            assert!((a - b).abs() <= step / 2. + f32::EPSILON, "{c:?} {found:?}");
-        }
-    }
-    assert_eq!(
-        unpack_rgb9e5(pack_rgb9e5([f32::NAN, -1., 1e9])),
-        [0., 0., 65408.]
-    );
 }
 
 #[test]

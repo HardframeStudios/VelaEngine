@@ -90,11 +90,17 @@ same bytes as before, except with `--profile astc`.
   of device; `TextureProfile::choose` picks the file before the download.
 - Feature `profile-plain`: `.vela` files with RGBA8 for devices without block compression.
 - `vela_texture::write_ktx2` (feature `ktx2-write`).
+- Crate `vela-web`: runs an application on a canvas with WebGPU. It opens the device,
+  compiles what the first frame needs without blocking the page, follows the size of the
+  canvas, loads files by URL and hands every failure to the application.
+  `examples/web` uses it, `cargo run -p vela-web-tests -- serve` shows it.
+- `CachedAsset::{upload_materials, upload_environment}` and `SharedImage::image`: an asset
+  that owns its bytes uploads its textures at once, like a borrowed `Asset`.
 - `vela_time::Instant` (`vela::time::Instant`): `std::time::Instant`, or
   `Performance.now()` in a browser.
 - `vela_devtools::Hub::submit` queues a command without waiting for its reply.
-- `cargo run -p vela-web-tests` checks a browser build: a lint, tests in Node and one
-  frame in headless Chrome.
+- `cargo run -p vela-web-tests` checks a browser build: a lint, tests in Node, one
+  frame and the web host in headless Chrome.
 - `Bake::warnings` lists what an import left out. `vela-bake` prints it,
   `--report` stores it under `warnings`, and `--strict` turns it into an error.
 - `OwnedExtraLayer::from_rgba8_with_alpha` for blended and cut-out layers.

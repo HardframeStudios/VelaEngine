@@ -25,13 +25,14 @@ texture-buckets = ["vela/texture-buckets"]
 texture-buckets-4 = ["texture-buckets", "vela/texture-buckets-4"]
 async-asset = ["vela/async-asset"]
 obj = ["vela/obj"]
+baked-light = ["gltf", "vela/asset-light"]
 scene = ["gltf", "vela/asset-scene", "gltf/KHR_lights_punctual", "dep:serde_json"]
 gltf = ["dep:gltf", "dep:base64", "dep:urlencoding", "png", "image/jpeg"]
 # Compressed buffer views, decoded in Rust without a dependency.
 meshopt = ["gltf"]
 # Textures and light maps as files of their own, in the formats of each profile.
 ktx2 = [
-    "png", "vela-texture/zstd", "vela-texture/ktx2-write",
+    "png", "vela/asset-light", "vela-texture/zstd", "vela-texture/ktx2-write",
     "vela-texture/rgba8", "vela-texture/rgb9e5", "vela-texture/bc1", "vela-texture/bc5",
     "vela-texture/bc6h", "vela-texture/bc7", "vela-texture/astc", "vela-texture/etc2",
 ]

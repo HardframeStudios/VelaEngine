@@ -3,11 +3,12 @@
 use crate::{BakeEffort, ktx2::NativeTexture};
 use anyhow::{Context, Result, bail, ensure};
 use texture_compressor::{Format, HdrImageView, Settings, encode_hdr_into};
-use vela::workers::{cpu_count, parallel_map};
+use vela::{
+    asset::light::pack_rgb9e5,
+    workers::{cpu_count, parallel_map},
+};
 use vela_texture::{Extent3d, TextureLayout, TextureProfile, TextureRole};
 
-/// Largest value a channel of RGB9E5 holds.
-pub const RGB9E5_MAX: f32 = 65408.;
 /// Rows of blocks one worker encodes at a time.
 pub const STRIP_BLOCKS: usize = 16;
 
@@ -170,25 +171,4 @@ pub fn encode_layer(
         out.extend_from_slice(&strip.context("light map")?);
     }
     Ok(())
-}
-
-/// Nine bits per channel and a shared exponent, rounded to the nearest. What is not
-/// above zero becomes zero.
-pub fn pack_rgb9e5(light: [f32; 3]) -> u32 {
-    let c = light.map(|x| if x > 0. { x.min(RGB9E5_MAX) } else { 0. });
-    let top = c[0].max(c[1]).max(c[2]);
-    // Exponent of a value in f32 form, with the bias of 15 and one bit before the point.
-    let exponent = |x: f32| ((x.to_bits() >> 23) as i32 - 127).max(-16) + 16;
-    let scale = |e: i32| 2f32.powi(24 - e);
-    let mut e = exponent(top);
-    if (top * scale(e)).round() >= 512. {
-        e += 1;
-    }
-    let [r, g, b] = c.map(|x| (x * scale(e)).round() as u32);
-    r | g << 9 | b << 18 | (e as u32) << 27
-}
-
-pub fn unpack_rgb9e5(word: u32) -> [f32; 3] {
-    let scale = 2f32.powi((word >> 27) as i32 - 24);
-    [0, 9, 18].map(|shift| (word >> shift & 511) as f32 * scale)
 }

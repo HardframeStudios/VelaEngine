@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use image::RgbaImage;
 use texture_compressor::{Format, Settings};
 use vela::{
-    asset::{ImageCodec, ImageHeader, Profile, Slot},
+    asset::{ImageCodec, ImageHeader, Profile, Slot, light::LightEncoding},
     workers::{cpu_count, parallel_map},
 };
 use vela_texture::{
@@ -70,6 +70,14 @@ pub struct NativeTexture {
 }
 
 impl NativeTexture {
+    /// For the [`vela::asset::light::LightMap`] that names the file.
+    pub fn encoding(&self) -> LightEncoding {
+        self.light_range
+            .map_or(LightEncoding::Linear, |range| LightEncoding::SquareRoot {
+                range,
+            })
+    }
+
     pub fn levels(&self) -> Result<Vec<&[u8]>> {
         let mut rest = self.bytes.as_slice();
         (0..self.layout.mip_count)

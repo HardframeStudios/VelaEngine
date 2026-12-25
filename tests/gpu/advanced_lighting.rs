@@ -336,6 +336,8 @@ fn extra_bc7_layers_append_into_two_bucket_asset_preserving_mips() -> Result<()>
         nodes: Vec::new(),
         #[cfg(feature = "asset-scene")]
         components: Vec::new(),
+        #[cfg(feature = "asset-light")]
+        light: Default::default(),
         images,
         diffuse: None,
     };
@@ -587,6 +589,8 @@ fn owned_extra_parallax_spot_cookies_and_screen_views() -> Result<()> {
         nodes: Vec::new(),
         #[cfg(feature = "asset-scene")]
         components: Vec::new(),
+        #[cfg(feature = "asset-light")]
+        light: Default::default(),
         images: [const { None }; vela::asset::IMAGE_SLOTS],
         diffuse: None,
     };

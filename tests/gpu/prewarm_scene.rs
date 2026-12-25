@@ -31,6 +31,10 @@ struct Has {
     post: bool,
     clusters: bool,
     trees: bool,
+    /// The blocks are drawn by clusters too: nothing is drawn whole.
+    no_whole: bool,
+    /// Clusters are in a level of detail and not in the mesh itself.
+    level: bool,
     sun: bool,
     lamp: bool,
 }
@@ -76,7 +80,10 @@ impl Shot {
             .at(0., 0., 8.)
             .with(Camera::perspective(50., 0.1, 100.))
             .id();
-        let block = Geometry::box_geometry(1.2, 1.2, 1.2)?;
+        let mut block = Geometry::box_geometry(1.2, 1.2, 1.2)?;
+        if has.no_whole {
+            block = block.clustered(4)?;
+        }
         for (i, x) in [-2., 0., 2.].into_iter().enumerate() {
             let mesh = Mesh::new(block.clone(), Vec3::new(0.8, 0.4, 0.2));
             let material = u32::from(i != 0);
@@ -99,6 +106,11 @@ impl Shot {
         if has.trees {
             let hills = Mesh::new(hills.virtualized(64)?, Vec3::ONE);
             scene.add("tree").at(0., -1.5, 0.).with(hills);
+        }
+        if has.level {
+            let ball = Mesh::new(Geometry::box_geometry(1., 1., 1.)?, Vec3::ONE);
+            let ball = ball.with_lod(hills.clustered(32)?, 1e-4)?;
+            scene.add("level").at(0., 1.5, -4.).with(ball);
         }
         if has.sun {
             let sun = DirectionalLight::new(Vec3::ONE, 3.);
@@ -208,6 +220,20 @@ fn every_kind_of_scene_is_ready() -> Result<()> {
             Has {
                 clusters: true,
                 sun: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "only clusters",
+            Has {
+                no_whole: true,
+                ..Default::default()
+            },
+        ),
+        (
+            "a level",
+            Has {
+                level: true,
                 ..Default::default()
             },
         ),

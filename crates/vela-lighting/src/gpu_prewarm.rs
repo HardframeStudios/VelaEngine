@@ -65,6 +65,8 @@ pub struct FrameNeeds {
     pub clusters: bool,
     /// The scene has cluster trees, the levels of virtual geometry.
     pub cluster_trees: bool,
+    /// The scene has geometry that is drawn whole, not by clusters.
+    pub whole: bool,
 }
 
 impl Default for FrameNeeds {
@@ -79,6 +81,7 @@ impl Default for FrameNeeds {
             lamps: true,
             clusters: true,
             cluster_trees: true,
+            whole: true,
         }
     }
 }
@@ -135,12 +138,14 @@ impl GpuClusterCuller {
                 .add(&dag.cut_groups_late)
                 .add(&dag.prepare_late);
         }
-        set.add(&self.reset_inst_pipeline)
-            .add(&self.cull_inst_early_pipeline)
-            .add(&self.prepare_inst_late_pipeline)
-            .add(&self.cull_inst_late_pipeline);
-        #[cfg(feature = "gpu-driven")]
-        set.add(&self.compact_inst_pipeline);
+        if needs.whole {
+            set.add(&self.reset_inst_pipeline)
+                .add(&self.cull_inst_early_pipeline)
+                .add(&self.prepare_inst_late_pipeline)
+                .add(&self.cull_inst_late_pipeline);
+            #[cfg(feature = "gpu-driven")]
+            set.add(&self.compact_inst_pipeline);
+        }
     }
 }
 

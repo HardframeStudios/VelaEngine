@@ -40,7 +40,10 @@ same bytes as before, except with `--profile astc`.
 - The same goes for the post chain, glass, water, liquid, decals, crawlers, clouds,
   particles, HUD, debug lines, skinning and sparse instance updates. In a browser their
   constructors build no pipeline; `LightingPipeline::frame_pipelines` includes the post
-  chain, glass and clouds that the scene and settings ask for. Wait for
+  chain, glass and clouds that the scene and settings ask for. It leaves out what the
+  scene has not: a sun, lamps, clusters, cluster trees, and with `BakedLight` the
+  pipelines of live light. `gpu::FrameNeeds` has fields for them, and
+  `GpuClusterCuller::add_cull_pipelines` takes it. Wait for
   `Hud::pipelines()`, `DebugDraw::pipelines()` and `particles::gpu::Pipeline::pipelines()` yourself.
   `gpu::Renderer` still builds its own in `new`.
 - `optics::gpu::Renderer` keeps its pipelines in `pipelines`, and so does `CloudRenderer`.

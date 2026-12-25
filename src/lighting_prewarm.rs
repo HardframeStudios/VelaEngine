@@ -94,17 +94,25 @@ impl LightingPipeline {
         let local = scene.iter::<super::cluster::LocalLight>().next().is_some();
         #[cfg(not(feature = "clustered-lights"))]
         let local = false;
-        let (mut clusters, mut cluster_trees) = (false, false);
+        #[cfg(not(feature = "virtual-geometry"))]
+        let (clusters, cluster_trees, whole) = (false, false, true);
+        #[cfg(feature = "virtual-geometry")]
+        let (mut clusters, mut cluster_trees, mut whole) = (false, false, false);
         #[cfg(feature = "virtual-geometry")]
         {
             let meshes = scene.iter::<crate::geometry::Mesh>().map(|(_, mesh)| mesh);
             let instanced = scene
                 .iter::<crate::three::InstancedMesh>()
                 .map(|(_, many)| &many.mesh);
-            for mesh in meshes.chain(instanced).filter(|mesh| mesh.use_clusters) {
-                let tree = mesh.geometry.dag().is_some();
-                cluster_trees |= tree;
-                clusters |= !tree && mesh.geometry.has_clusters();
+            for mesh in meshes.chain(instanced) {
+                let levels = mesh.lods().map(|(_, geometry)| geometry);
+                for geometry in std::iter::once(&mesh.geometry).chain(levels) {
+                    let clustered = mesh.use_clusters && geometry.clusters().is_some();
+                    let tree = clustered && geometry.dag().is_some();
+                    cluster_trees |= tree;
+                    clusters |= clustered && !tree;
+                    whole |= !clustered;
+                }
             }
         }
         FrameNeeds {
@@ -116,6 +124,7 @@ impl LightingPipeline {
                 || scene.iter::<RectAreaLight>().next().is_some(),
             clusters,
             cluster_trees,
+            whole,
             // Debug views bypass both.
             intermediate: (post || glass) && self.settings.debug_view == super::DebugView::Lit,
             blend,
@@ -125,9 +134,9 @@ impl LightingPipeline {
     }
 
     /// The pipelines a frame of `scene` can draw with under the current settings: lighting,
-    /// the post chain, glass and clouds. Lights and clusters count by what the scene has now.
-    /// A HUD, debug lines and passes that the application
-    /// owns have their own. In a browser, wait for them before the first frame:
+    /// the post chain, glass and clouds. Lights and geometry count by what the scene has now.
+    /// A HUD, debug lines and passes that the application owns have their own. In a browser,
+    /// wait for them before the first frame:
     /// `lighting.frame_pipelines(&scene).compile().await`.
     pub fn frame_pipelines(&self, scene: &Scene) -> PipelineSet {
         let needs = self.frame_needs(scene);

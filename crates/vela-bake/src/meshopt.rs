@@ -1,6 +1,7 @@
-//! Decoder of the streams of `EXT_meshopt_compression`, in safe Rust.
+//! Decoder of the streams of `KHR_meshopt_compression` and `EXT_meshopt_compression`, in safe Rust.
 //!
-//! The formats: <https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Vendor/EXT_meshopt_compression/README.md>.
+//! The formats: <https://github.com/KhronosGroup/glTF/blob/main/extensions/2.0/Khronos/KHR_meshopt_compression/README.md>.
+//! Every version of a stream is read: the glTF ones, and what meshoptimizer writes to files of other kinds.
 //! A broken stream gives an error. Nothing here allocates: the caller brings the
 //! target, and [`Layout::smallest`] tells beforehand whether a stream can fill it.
 use anyhow::{Context, Result, bail, ensure};
@@ -18,8 +19,16 @@ pub const TRIANGLE_TAIL: usize = 16;
 /// Zeros that end an index sequence.
 pub const SEQUENCE_TAIL: usize = 4;
 pub const VERTEX_HEADER: u8 = 0xa0;
+/// Version 1 of the vertex stream, what current encoders write by default. Not in the older extension.
+pub const VERTEX_HEADER_1: u8 = 0xa1;
+/// Smallest tail of version 1: the element before the first one, then a [`Channel`] for every four bytes.
+pub const VERTEX_TAIL_1: usize = 24;
 pub const TRIANGLE_HEADER: u8 = 0xe1;
+/// Version 0 of the triangle stream has two more recent vertices in place of the steps by one.
+pub const TRIANGLE_HEADER_0: u8 = 0xe0;
 pub const SEQUENCE_HEADER: u8 = 0xd1;
+/// Version 0 of the index sequence. Only the number differs.
+pub const SEQUENCE_HEADER_0: u8 = 0xd0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -53,6 +62,8 @@ pub enum Filter {
     Quaternion,
     /// Floats out of a 24-bit mantissa and an 8-bit exponent.
     Exponential,
+    /// Colours with alpha in unsigned normalized bytes or shorts, stored as YCoCg.
+    Color,
 }
 
 impl Filter {
@@ -62,6 +73,7 @@ impl Filter {
             "OCTAHEDRAL" => Self::Octahedral,
             "QUATERNION" => Self::Quaternion,
             "EXPONENTIAL" => Self::Exponential,
+            "COLOR" => Self::Color,
             _ => return None,
         })
     }
@@ -94,7 +106,9 @@ impl Layout {
         ensure!(valid, "invalid meshopt layout: {count} x {stride} bytes");
         let filtered = match filter {
             Filter::None => true,
-            Filter::Octahedral => mode == Mode::Attributes && matches!(stride, 4 | 8),
+            Filter::Octahedral | Filter::Color => {
+                mode == Mode::Attributes && matches!(stride, 4 | 8)
+            }
             Filter::Quaternion => mode == Mode::Attributes && stride == 8,
             Filter::Exponential => mode == Mode::Attributes,
         };
@@ -107,16 +121,17 @@ impl Layout {
         (BLOCK_BYTES / self.stride / GROUP * GROUP).min(BLOCK_ELEMENTS)
     }
 
-    /// Bytes of the shortest stream with this layout, which [`Layout::size`] accepted.
+    /// Bytes of the shortest stream of any version with this layout, which [`Layout::size`] accepted.
     ///
-    /// A shorter one is broken, so no stream can ask for more than 64 times its size.
+    /// A shorter one is broken, so no stream can ask for more than 1024 times its size.
     pub fn smallest(&self) -> usize {
         match self.mode {
             Mode::Attributes => {
-                let block = self.block();
-                let modes = |elements: usize| elements.div_ceil(GROUP).div_ceil(4);
-                let rows = self.count / block * modes(block) + modes(self.count % block);
-                1 + rows * self.stride + self.stride.max(VERTEX_TAIL)
+                // Version 1 can leave out a block but for two bits of every byte of an element.
+                let controls = self.count.div_ceil(self.block()) * (self.stride / 4);
+                let tail = (self.stride + self.stride / 4).max(VERTEX_TAIL_1);
+                // Without elements the tail of version 0 can be the shorter one.
+                1 + (controls + tail).min(controls * 4 + self.stride.max(VERTEX_TAIL))
             }
             Mode::Triangles => 1 + self.count / 3 + TRIANGLE_TAIL,
             Mode::Indices => 1 + self.count + SEQUENCE_TAIL,
@@ -129,6 +144,9 @@ pub fn decode(layout: Layout, source: &[u8], target: &mut [u8]) -> Result<()> {
     ensure!(target.len() == layout.size()?, "invalid meshopt target");
     ensure!(source.len() >= layout.smallest(), "truncated meshopt data");
     match layout.mode {
+        Mode::Attributes if source.first() == Some(&VERTEX_HEADER_1) => {
+            vertices_1(layout, source, target)?
+        }
         Mode::Attributes => vertices(layout, source, target)?,
         Mode::Triangles => triangles(layout.stride, source, target)?,
         Mode::Indices => sequence(layout.stride, source, target)?,
@@ -156,6 +174,20 @@ pub fn decode(layout: Layout, source: &[u8], target: &mut [u8]) -> Result<()> {
         (Filter::Exponential, _) => {
             for v in target.as_chunks_mut::<4>().0 {
                 *v = exponential(i32::from_le_bytes(*v))?.to_le_bytes();
+            }
+        }
+        (Filter::Color, 4) => {
+            for v in target.as_chunks_mut::<4>().0 {
+                let [y, co, cg, a] = *v;
+                let v4 = [y.into(), (co as i8).into(), (cg as i8).into(), a.into()];
+                *v = color(v4, 255.)?.map(|c| c as u8);
+            }
+        }
+        (Filter::Color, _) => {
+            for v in target.as_chunks_mut::<8>().0 {
+                let [y, co, cg, a] = shorts(*v);
+                let v4 = [(y as u16).into(), co.into(), cg.into(), (a as u16).into()];
+                *v = short_bytes(color(v4, 65535.)?.map(|c| c as i16));
             }
         }
     }
@@ -209,6 +241,111 @@ pub fn vertices(layout: Layout, source: &[u8], target: &mut [u8]) -> Result<()> 
     Ok(())
 }
 
+/// How version 1 undoes the differences of four bytes of an element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Channel {
+    Bytes,
+    Shorts,
+    /// Exclusive or with the element before, turned by this many bits.
+    Xor(u32),
+}
+
+impl Channel {
+    pub fn parse(code: u8) -> Result<Self> {
+        Ok(match code & 3 {
+            0 => Self::Bytes,
+            1 => Self::Shorts,
+            2 => Self::Xor(u32::from(code >> 4)),
+            _ => bail!("unsupported meshopt channel {code:#04x}"),
+        })
+    }
+
+    /// The element after `last`.
+    pub fn next(self, last: [u8; 4], delta: [u8; 4]) -> [u8; 4] {
+        match self {
+            Self::Bytes => std::array::from_fn(|i| {
+                last[i].wrapping_add((delta[i] >> 1) ^ (delta[i] & 1).wrapping_neg())
+            }),
+            Self::Shorts => {
+                let [a, b] = [0, 2].map(|i| {
+                    let last = u16::from_le_bytes([last[i], last[i + 1]]);
+                    let delta = u16::from_le_bytes([delta[i], delta[i + 1]]);
+                    last.wrapping_add((delta >> 1) ^ (delta & 1).wrapping_neg())
+                        .to_le_bytes()
+                });
+                [a[0], a[1], b[0], b[1]]
+            }
+            Self::Xor(turn) => {
+                let delta = u32::from_le_bytes(delta).rotate_right(turn);
+                (delta ^ u32::from_le_bytes(last)).to_le_bytes()
+            }
+        }
+    }
+}
+
+/// [`vertices`] of version 1. Every four bytes of an element say how their differences are
+/// taken, and in every block each byte says how it is stored: packed, as it is, or not at all.
+pub fn vertices_1(layout: Layout, source: &[u8], target: &mut [u8]) -> Result<()> {
+    let (stride, words) = (layout.stride, layout.stride / 4);
+    let (_, data) = source.split_first().context("empty meshopt data")?;
+    let end = data.len().checked_sub((stride + words).max(VERTEX_TAIL_1));
+    let (mut data, tail) = data.split_at(end.context("truncated meshopt data")?);
+    let (last, channels) = tail[tail.len() - stride - words..].split_at(stride);
+    let mut state = [[0u8; 4]; 64];
+    let state = &mut state[..words];
+    state.copy_from_slice(last.as_chunks().0);
+    let mut deltas = [[0u8; BLOCK_ELEMENTS]; 4];
+    for rows in target.chunks_mut(layout.block() * stride) {
+        let count = rows.len() / stride;
+        let controls = take(&mut data, words)?;
+        for (word, (last, &control)) in state.iter_mut().zip(controls).enumerate() {
+            for (byte, deltas) in deltas.iter_mut().enumerate() {
+                match control >> (byte * 2) & 3 {
+                    3 => deltas[..count].copy_from_slice(take(&mut data, count)?),
+                    2 => deltas[..count].fill(0),
+                    wide => groups(&mut data, wide, count.div_ceil(GROUP), deltas)?,
+                }
+            }
+            let channel = Channel::parse(channels[word])?;
+            for (i, row) in rows.chunks_exact_mut(stride).enumerate() {
+                *last = channel.next(*last, std::array::from_fn(|byte| deltas[byte][i]));
+                row[word * 4..][..4].copy_from_slice(last);
+            }
+        }
+    }
+    ensure!(data.is_empty(), "meshopt data has a wrong length");
+    Ok(())
+}
+
+/// The groups of one byte in version 1: of 0, 1, 2 or 4 bits, `wide` of 1, 2, 4 or 8.
+pub fn groups(
+    data: &mut &[u8],
+    wide: u8,
+    count: usize,
+    deltas: &mut [u8; BLOCK_ELEMENTS],
+) -> Result<()> {
+    let modes = take(data, count.div_ceil(4))?;
+    for (i, group) in deltas.as_chunks_mut().0[..count].iter_mut().enumerate() {
+        match (modes[i / 4] >> (i % 4 * 2) & 3) + wide {
+            0 => group.fill(0),
+            1 => {
+                // The only ones with the lowest bit first.
+                let bits = take(data, GROUP / 8)?;
+                for (i, value) in group.iter_mut().enumerate() {
+                    *value = bits[i / 8] >> (i % 8) & 1;
+                    if *value == 1 {
+                        *value = take(data, 1)?[0];
+                    }
+                }
+            }
+            2 => packed::<2>(data, group)?,
+            3 => packed::<4>(data, group)?,
+            _ => group.copy_from_slice(take(data, GROUP)?),
+        }
+    }
+    Ok(())
+}
+
 /// Sixteen numbers of `BITS` bits, the highest first. The largest one says that
 /// the number follows as a byte of its own.
 pub fn packed<const BITS: usize>(data: &mut &[u8], group: &mut [u8; GROUP]) -> Result<()> {
@@ -257,16 +394,13 @@ pub struct Recent<T, const N: usize> {
     pub next: usize,
 }
 
-impl<T: Copy + Default, const N: usize> Default for Recent<T, N> {
-    fn default() -> Self {
+impl<T: Copy, const N: usize> Recent<T, N> {
+    pub fn filled(value: T) -> Self {
         Self {
-            values: [T::default(); N],
+            values: [value; N],
             next: 0,
         }
     }
-}
-
-impl<T: Copy, const N: usize> Recent<T, N> {
     pub fn push(&mut self, value: T) {
         self.values[self.next % N] = value;
         self.next += 1;
@@ -280,16 +414,19 @@ impl<T: Copy, const N: usize> Recent<T, N> {
 /// One code byte per triangle: an edge of a recent triangle and a vertex, or three vertices.
 pub fn triangles(stride: usize, source: &[u8], target: &mut [u8]) -> Result<()> {
     let (&header, data) = source.split_first().context("empty meshopt data")?;
-    ensure!(
-        header == TRIANGLE_HEADER,
-        "unsupported meshopt index format {header:#04x}"
-    );
+    // The last code for a recent vertex; 13 and 14 are steps by one since version 1.
+    let oldest = match header {
+        TRIANGLE_HEADER => 12,
+        TRIANGLE_HEADER_0 => 14,
+        _ => bail!("unsupported meshopt index format {header:#04x}"),
+    };
     let count = target.len() / (stride * 3);
     let end = data.len().checked_sub(TRIANGLE_TAIL);
     let (mut data, table) = data.split_at(end.context("truncated meshopt data")?);
     let codes = take(&mut data, count)?;
-    let mut edges = Recent::<[u32; 2], 16>::default();
-    let mut recent = Recent::<u32, 16>::default();
+    // Only a broken stream reads an entry before it is written: no vertex has this number.
+    let mut edges = Recent::<_, 16>::filled([u32::MAX; 2]);
+    let mut recent = Recent::<_, 16>::filled(u32::MAX);
     // The next vertex nobody used yet, and the last one stored as a difference.
     let (mut next, mut last) = (0u32, 0u32);
     let fresh = |next: &mut u32| {
@@ -303,7 +440,7 @@ pub fn triangles(stride: usize, source: &[u8], target: &mut [u8]) -> Result<()> 
             let [a, b] = edges.get(edge);
             let c = match vertex {
                 0 => fresh(&mut next),
-                1..=12 => recent.get(vertex),
+                _ if vertex <= oldest => recent.get(vertex),
                 _ => {
                     last = last.wrapping_add(match vertex {
                         13 => u32::MAX,
@@ -313,7 +450,7 @@ pub fn triangles(stride: usize, source: &[u8], target: &mut [u8]) -> Result<()> 
                     last
                 }
             };
-            if !(1..=12).contains(&vertex) {
+            if !(1..=oldest).contains(&vertex) {
                 recent.push(c);
             }
             edges.push([c, b]);
@@ -372,7 +509,7 @@ pub fn triangles(stride: usize, source: &[u8], target: &mut [u8]) -> Result<()> 
 pub fn sequence(stride: usize, source: &[u8], target: &mut [u8]) -> Result<()> {
     let (&header, data) = source.split_first().context("empty meshopt data")?;
     ensure!(
-        header == SEQUENCE_HEADER,
+        matches!(header, SEQUENCE_HEADER | SEQUENCE_HEADER_0),
         "unsupported meshopt sequence format {header:#04x}"
     );
     let end = data.len().checked_sub(SEQUENCE_TAIL);
@@ -417,6 +554,15 @@ pub fn quaternion([x, y, z, last]: [i16; 4]) -> [i16; 4] {
         out[((last & 3) as usize + i) % 4] = (c * 32767.).round() as i16;
     }
     out
+}
+
+/// RGBA out of YCoCg and an alpha one bit shorter. The highest bit of the alpha tells the scale of all four.
+pub fn color([y, co, cg, a]: [i32; 4], max: f32) -> Result<[i32; 4]> {
+    ensure!(a > 0, "a colour without a scale in meshopt data");
+    let one = (1 << (i32::BITS - a.leading_zeros())) - 1;
+    let a = (a << 1 & one) | (a & 1);
+    let scale = max / one as f32;
+    Ok([y + co - cg, y + cg, y - co - cg, a].map(|c| (c as f32 * scale + 0.5) as i32))
 }
 
 /// `mantissa * 2^exponent` with a finite result.

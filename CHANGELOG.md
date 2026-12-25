@@ -86,6 +86,9 @@ same bytes as before, except with `--profile astc`.
 - `vela-bake` reads glTF files with `EXT_meshopt_compression` (new feature `meshopt`, on
   by default, no dependency) and `KHR_mesh_quantization`, also when the buffer for other
   loaders is a placeholder. `BakeOptions::max_decompressed_size` limits the decoded size.
+- `vela_bake::meshopt` decodes version 1 of the vertex codec, what meshoptimizer writes by
+  default, version 0 of the index codecs and the filter `COLOR`. glTF files may use
+  `KHR_meshopt_compression`.
 - `vela-bake` turns KTX2 files into the formats of one profile, as files of their own
   (`vela-bake wall.ktx2 wall.astc.ktx2 --profile astc --role color`) and for material
   slots: RGBA8 (feature `ktx2`, on by default), ETC1S, UASTC and UASTC HDR 4x4 and 6x6

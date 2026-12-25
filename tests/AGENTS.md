@@ -13,7 +13,7 @@
 
 ## Commands
 
-- **Tests:** `cargo test --workspace --all-features --tests -j 6` (`--tests` skips linking examples).
+- **Tests:** `cargo test --workspace --all-features --tests --no-fail-fast -j 6` (`--tests` skips linking examples; `--no-fail-fast` runs the remaining suites after one fails).
 - **Doctests:** `cargo test --doc -p vela-audio -p vela-ui` (only crates with runnable doctests).
 - **Lint (before finishing, <1 min):** `cargo run -p vela-lint` (`fmt`, `default`, `all`, `reduced`). Add any reduced feature set that broke to `REDUCED` in `tests/lint/src/main.rs`.
 - **Feature-isolation lint (only after moving code between features, ~10–15 min):** `cargo run -p vela-lint -- each` (checks every `vela-lighting` feature w/ `gpu` and every `vela-engine` feature solo; bare `--no-default-features` is not checked by `vela-lint`).

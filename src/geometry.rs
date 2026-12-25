@@ -118,6 +118,9 @@ pub struct VertexAttributes {
     pub uvs: Option<Arc<[[f32; 2]]>>,
     pub colors: Option<Arc<[[f32; 4]]>>,
     pub tangents: Option<Arc<[[f32; 4]]>>,
+    /// Second UV set for light maps, `0..1` as unorm16.
+    #[cfg(feature = "asset-light")]
+    pub light_uvs: Option<Arc<[[u16; 2]]>>,
 }
 
 /// Shared payload of a [`Geometry`]. Build it through [`Geometry::new`]: the
@@ -187,6 +190,10 @@ impl Geometry {
         {
             return Err(GeometryError::InvalidVertex);
         }
+        #[cfg(feature = "asset-light")]
+        if attributes.light_uvs.as_ref().is_some_and(|v| v.len() != n) {
+            return Err(GeometryError::InvalidVertex);
+        }
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = -min;
         for v in &vertices {
@@ -208,6 +215,19 @@ impl Geometry {
             clusters: None,
         })))
     }
+    /// The same mesh with other attributes. Their lengths and values are not checked.
+    pub fn replace_attributes(&self, attributes: VertexAttributes) -> Self {
+        Self(Arc::new(Data {
+            #[cfg(feature = "gpu-skinning")]
+            pose_bounds: None,
+            vertices: Arc::clone(&self.0.vertices),
+            indices: Arc::clone(&self.0.indices),
+            bounds: self.0.bounds,
+            attributes,
+            #[cfg(feature = "virtual-geometry")]
+            clusters: self.0.clusters.clone(),
+        }))
+    }
     pub fn with_uvs(&self, uvs: Vec<[f32; 2]>) -> Result<Self, GeometryError> {
         if self.deformable() {
             return Err(GeometryError::Deformable);
@@ -219,16 +239,7 @@ impl Geometry {
         }
         let mut attrs = self.0.attributes.clone();
         attrs.uvs = Some(Arc::from(uvs));
-        Ok(Self(Arc::new(Data {
-            #[cfg(feature = "gpu-skinning")]
-            pose_bounds: None,
-            vertices: Arc::clone(&self.0.vertices),
-            indices: Arc::clone(&self.0.indices),
-            bounds: self.0.bounds,
-            attributes: attrs,
-            #[cfg(feature = "virtual-geometry")]
-            clusters: self.0.clusters.clone(),
-        })))
+        Ok(self.replace_attributes(attrs))
     }
     pub fn with_colors(&self, colors: Vec<[f32; 4]>) -> Result<Self, GeometryError> {
         if self.deformable() {
@@ -241,16 +252,7 @@ impl Geometry {
         }
         let mut attrs = self.0.attributes.clone();
         attrs.colors = Some(Arc::from(colors));
-        Ok(Self(Arc::new(Data {
-            #[cfg(feature = "gpu-skinning")]
-            pose_bounds: None,
-            vertices: Arc::clone(&self.0.vertices),
-            indices: Arc::clone(&self.0.indices),
-            bounds: self.0.bounds,
-            attributes: attrs,
-            #[cfg(feature = "virtual-geometry")]
-            clusters: self.0.clusters.clone(),
-        })))
+        Ok(self.replace_attributes(attrs))
     }
     pub fn with_tangents(&self, tangents: Vec<[f32; 4]>) -> Result<Self, GeometryError> {
         if self.deformable() {
@@ -263,16 +265,24 @@ impl Geometry {
         }
         let mut attrs = self.0.attributes.clone();
         attrs.tangents = Some(Arc::from(tangents));
-        Ok(Self(Arc::new(Data {
-            #[cfg(feature = "gpu-skinning")]
-            pose_bounds: None,
-            vertices: Arc::clone(&self.0.vertices),
-            indices: Arc::clone(&self.0.indices),
-            bounds: self.0.bounds,
-            attributes: attrs,
-            #[cfg(feature = "virtual-geometry")]
-            clusters: self.0.clusters.clone(),
-        })))
+        Ok(self.replace_attributes(attrs))
+    }
+    /// Second UV set for light maps, `0..1` as unorm16.
+    #[cfg(feature = "asset-light")]
+    pub fn with_light_uvs(&self, uvs: Vec<[u16; 2]>) -> Result<Self, GeometryError> {
+        if self.deformable() {
+            return Err(GeometryError::Deformable);
+        }
+        if uvs.len() != self.0.vertices.len() {
+            return Err(GeometryError::InvalidVertex);
+        }
+        let mut attrs = self.0.attributes.clone();
+        attrs.light_uvs = Some(Arc::from(uvs));
+        Ok(self.replace_attributes(attrs))
+    }
+    #[cfg(feature = "asset-light")]
+    pub fn light_uvs(&self) -> Option<&[[u16; 2]]> {
+        self.0.attributes.light_uvs.as_deref()
     }
     pub fn uvs(&self) -> Option<&[[f32; 2]]> {
         self.0.attributes.uvs.as_deref()

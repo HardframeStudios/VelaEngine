@@ -14,6 +14,8 @@ pub mod cache;
 pub mod components;
 #[cfg(feature = "range-streaming")]
 pub mod instances;
+#[cfg(feature = "asset-light")]
+pub mod light;
 #[cfg(feature = "async-asset")]
 pub mod loader;
 pub mod lod;
@@ -43,6 +45,9 @@ pub const PROFILE_VERSION: u32 = 3;
 /// V5 allows optional per-mesh serialized Stage 3/4 [`crate::dag::ClusterDag`] payloads
 /// (bit 3 of [`MeshHeader::attributes`]) alongside V4 scene components.
 pub const DAG_VERSION: u32 = 5;
+/// V6 is V5 with baked light between the scene components and the images, see `light`.
+/// Only files that hold baked light have this version.
+pub const LIGHT_VERSION: u32 = 6;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Profile {
@@ -135,6 +140,8 @@ pub const COLOR: u32 = 2;
 pub const TANGENT: u32 = 4;
 /// Serialized Stage 3/4 [`crate::dag::ClusterDag`] immediately follows the flat meshlet streams.
 pub const DAG: u32 = 8;
+/// Second UV set for light maps, unorm16x2 after the tangents. V6 only.
+pub const LIGHT_UV: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetError {
@@ -146,6 +153,8 @@ pub enum AssetError {
     Material,
     Node,
     Texture,
+    /// Baked light that refers to nothing, has the wrong length or a value out of range.
+    Light,
 }
 impl std::fmt::Display for AssetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -391,6 +400,8 @@ pub struct AssetData<N, I> {
     #[cfg(feature = "asset-scene")]
     pub components: Vec<components::Component>,
     pub images: [Option<I>; IMAGE_SLOTS],
+    #[cfg(feature = "asset-light")]
+    pub light: light::AssetLight,
     /// Preconvolved SH, present with the environment only.
     pub diffuse: Option<[[f32; 4]; 9]>,
 }

@@ -57,6 +57,9 @@ pub struct Recipe<T> {
     pub built: OnceLock<T>,
     /// Its shader costs the driver about a second: give it a thread of its own.
     pub slow: bool,
+    /// The browser compiles it already: see [`LazyPipeline::ready`].
+    #[cfg(target_arch = "wasm32")]
+    pub asked: Cell<bool>,
 }
 
 /// A handle to a pipeline that may not exist yet. It dereferences to the pipeline and
@@ -121,6 +124,8 @@ impl<T: PipelineKind> LazyPipeline<T> {
             build: Shared::new(build),
             built: OnceLock::new(),
             slow,
+            #[cfg(target_arch = "wasm32")]
+            asked: Cell::new(false),
         }))
     }
 
@@ -132,6 +137,8 @@ impl<T: PipelineKind> LazyPipeline<T> {
             build: Shared::clone(&recipe.build),
             built: OnceLock::new(),
             slow: recipe.slow,
+            #[cfg(target_arch = "wasm32")]
+            asked: Cell::new(false),
         }))
     }
 
@@ -160,6 +167,7 @@ impl<T: PipelineKind> LazyPipeline<T> {
     pub fn compile(&self) -> impl Future<Output = ()> + 'static + use<T> {
         let lazy = self.clone();
         let asked = (!lazy.is_built()).then(|| crate::pipeline_web::ask(&lazy));
+        lazy.0.asked.set(true);
         async move {
             if let Some(asked) = asked {
                 crate::pipeline_web::take(&lazy, asked).await;
@@ -172,6 +180,23 @@ impl<T: PipelineKind> LazyPipeline<T> {
     pub fn compile(&self) -> impl Future<Output = ()> + 'static + use<T> {
         self.build();
         std::future::ready(())
+    }
+
+    /// Whether it can be drawn with, for a frame that can do without it. The first call has the
+    /// browser compile it beside the frames.
+    #[cfg(target_arch = "wasm32")]
+    pub fn ready(&self) -> bool {
+        if !self.is_built() && !self.0.asked.get() {
+            wasm_bindgen_futures::spawn_local(self.compile());
+        }
+        self.is_built()
+    }
+
+    /// Without a browser this builds, and is always so.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn ready(&self) -> bool {
+        self.build();
+        true
     }
 }
 

@@ -11,9 +11,14 @@ pub mod dag;
 pub mod prepare;
 pub use dag::*;
 
+use crate::{
+    OcclusionStats, gpu_coverage::Coverage, gpu_prewarm::lazy_compute, gpu_pyramid::DepthPyramid,
+};
 #[cfg(feature = "hdr")]
-use crate::gpu_targets::HDR_FORMAT;
-use crate::{OcclusionStats, gpu_prewarm::lazy_compute, gpu_pyramid::DepthPyramid};
+use crate::{
+    gpu_coverage::{PrepassKind, PrepassPipelines},
+    gpu_targets::HDR_FORMAT,
+};
 use std::sync::mpsc::{self, Receiver, SyncSender};
 use vela_shader::{LazyCompute, LazyPipeline, LazyRender};
 use wgpu as w;
@@ -46,9 +51,11 @@ pub struct GpuClusterCuller {
     #[cfg(feature = "hdr")]
     pub lit_hdr_virtual: LazyRender,
     #[cfg(feature = "hdr")]
-    pub prepass_virtual: LazyRender,
+    pub prepass_virtual: PrepassPipelines,
     #[cfg(feature = "csm")]
     pub shadow_virtual: LazyRender,
+    #[cfg(feature = "csm")]
+    pub shadow_virtual_masked: LazyRender,
     pub fallback_pyramid: w::TextureView,
     pub main_clusters: ClusterSlotBuffers,
     #[cfg(feature = "csm")]
@@ -226,13 +233,14 @@ impl GpuClusterCuller {
                 ],
                 immediate_size: 0,
             });
-            let (module, wraps) = (pl.prepass_mod.clone(), pl.map_wraps.clone());
-            LazyPipeline::new(device, move |device| {
-                create_prepass_pipeline_virtual(device, &pre_pl, &module, wraps.options())
-            })
+            let kind = PrepassKind {
+                clusters: true,
+                ..Default::default()
+            };
+            PrepassPipelines::new(device, &pre_pl, pl.prepass_mod, pl.map_wraps, kind)
         };
         #[cfg(feature = "csm")]
-        let shadow_virtual = {
+        let (shadow_virtual, shadow_virtual_masked) = {
             let shd_pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("vela-lighting shadow virtual pl"),
                 bind_group_layouts: &[
@@ -242,10 +250,15 @@ impl GpuClusterCuller {
                 ],
                 immediate_size: 0,
             });
-            let (module, wraps) = (pl.shadow_mod.clone(), pl.map_wraps.clone());
-            LazyPipeline::new(device, move |device| {
-                create_shadow_pipeline_virtual(device, &shd_pl, &module, wraps.options())
-            })
+            let shadow = |masked| {
+                let (layout, module) = (shd_pl.clone(), pl.shadow_mod.clone());
+                let wraps = pl.map_wraps.clone();
+                LazyPipeline::new(device, move |device| {
+                    let options = wraps.options();
+                    create_shadow_pipeline_virtual(device, &layout, &module, masked, options)
+                })
+            };
+            (shadow(false), shadow(true))
         };
 
         let fallback_tex = device.create_texture(&w::TextureDescriptor {
@@ -372,6 +385,8 @@ impl GpuClusterCuller {
             prepass_virtual,
             #[cfg(feature = "csm")]
             shadow_virtual,
+            #[cfg(feature = "csm")]
+            shadow_virtual_masked,
             fallback_pyramid,
             main_clusters: ClusterSlotBuffers::new(device, true, &prepare),
             #[cfg(feature = "csm")]
@@ -444,6 +459,7 @@ impl GpuClusterCuller {
             pyramid: flat.pyramid,
             record_stats: flat.record_stats,
         };
+        slot.coverage = flat.coverage;
         Self::prepare_cluster_slot(slot, device, queue, flat);
         prepare_dag_slot(slot, device, queue, dag);
     }
@@ -463,6 +479,7 @@ impl GpuClusterCuller {
             cam,
             pyramid,
             record_stats,
+            coverage: _,
         } = cfg;
         slot.active_clusters = jobs.total_clusters;
         slot.active_flat_tris = jobs.total_tris;
@@ -538,7 +555,7 @@ impl GpuClusterCuller {
         let early_compact = CompactParams {
             clip: cam.clip.to_cols_array_2d(),
             viewport: vp,
-            limits: [slot.indices_cap, 0, 0, 0],
+            limits: [slot.indices_cap, 0, slot.split(), 0],
         };
         queue.write_buffer(
             &slot.compact_params_early,
@@ -574,7 +591,7 @@ impl GpuClusterCuller {
             let late_compact = CompactParams {
                 clip: cam.clip.to_cols_array_2d(),
                 viewport: vp,
-                limits: [slot.indices_cap, 1, 0, 0],
+                limits: [slot.indices_cap, 1, slot.split(), 0],
             };
             queue.write_buffer(
                 &slot.compact_params_late,
@@ -788,6 +805,7 @@ impl GpuClusterCuller {
             self.whole_insts.cached_key = key;
         }
         self.whole_insts.active_batches = whole.batches.len() as u32;
+        self.whole_insts.solid_batches = whole.solid_batches;
         self.whole_insts.active_instances = whole.total_instances;
     }
 
@@ -908,15 +926,50 @@ impl GpuClusterCuller {
         }
     }
 
-    /// Issue one `draw_indexed_indirect` call for a compacted virtual-cluster slot.
+    /// Draw the clusters of a shadow pass, each with the pipeline for its [`Coverage`].
+    #[cfg(feature = "csm")]
+    pub fn draw_shadow_slot(&self, pass: &mut w::RenderPass<'_>, slot: &ClusterSlotBuffers) {
+        for (cutout, pipeline) in [
+            (false, &self.shadow_virtual),
+            (true, &self.shadow_virtual_masked),
+        ] {
+            if slot.coverage.has(cutout) {
+                pass.set_pipeline(pipeline);
+                Self::draw_virtual_part(pass, slot, false, cutout);
+            }
+        }
+    }
+
+    /// Draw a compacted virtual-cluster slot whole, whatever its [`Coverage`].
     pub fn draw_virtual_slot(pass: &mut w::RenderPass<'_>, slot: &ClusterSlotBuffers, late: bool) {
+        for cutout in [false, true] {
+            if slot.coverage.has(cutout) {
+                Self::draw_virtual_part(pass, slot, late, cutout);
+            }
+        }
+    }
+
+    /// Issue one `draw_indexed_indirect` call for the clusters of a slot that cover all of
+    /// their pixels or for those that may discard. Call it for what [`Coverage::has`].
+    pub fn draw_virtual_part(
+        pass: &mut w::RenderPass<'_>,
+        slot: &ClusterSlotBuffers,
+        late: bool,
+        cutout: bool,
+    ) {
         if !slot.has_any() {
             return;
         }
-        let (vbg, idx_buf, ctrl_off) = if late {
-            (&slot.virtual_bg_late, &slot.indices_late, 80u64)
+        let (vbg, idx_buf) = if late {
+            (&slot.virtual_bg_late, &slot.indices_late)
         } else {
-            (&slot.virtual_bg_early, &slot.indices_early, 32u64)
+            (&slot.virtual_bg_early, &slot.indices_early)
+        };
+        let ctrl_off = match (slot.coverage == Coverage::Split && cutout, late) {
+            (false, false) => 8 * 4,
+            (false, true) => 20 * 4,
+            (true, false) => 48 * 4,
+            (true, true) => 56 * 4,
         };
         let Some(vbg) = vbg else {
             return;

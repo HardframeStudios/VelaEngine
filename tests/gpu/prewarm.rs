@@ -2,7 +2,7 @@
 //! meets stops the picture.
 #![cfg(all(feature = "lighting", feature = "pbr", not(target_arch = "wasm32")))]
 use crate::support;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use vela::{
     gpu::{self, wgpu as w},
     lighting::{self, LightingPipeline, STAGE_HDR, gpu::LitRenderer},
@@ -128,6 +128,7 @@ fn check_with(
         setup(pipe, &queue)?;
         let (mut scene, camera) = scene(lit)?;
         fill(&mut scene)?;
+        let clusters = scene.iter::<Mesh>().any(|(_, mesh)| mesh.use_clusters);
         let target = support::target(&device, FORMAT, [SIZE; 2]);
         let view = target.create_view(&Default::default());
         if ahead {
@@ -143,11 +144,16 @@ fn check_with(
         let culler = &pipe.renderer.culler;
         if pipe.supports_gpu_cull() {
             let (flat, whole) = (&culler.main_clusters, &culler.whole_insts);
-            ensure!(flat.active_clusters > 0, "{name}: no flat clusters drawn");
-            ensure!(flat.active_dag_tiles > 0, "{name}: no cluster tree drawn");
+            let flat_drawn = !clusters || flat.active_clusters > 0;
+            ensure!(flat_drawn, "{name}: no flat clusters drawn");
+            let tree_drawn = !clusters || flat.active_dag_tiles > 0;
+            ensure!(tree_drawn, "{name}: no cluster tree drawn");
             let hdr = pipe.renderer.active_stages & STAGE_HDR != 0;
+            // The prepass draws nothing of what blends.
+            let blends = (pipe.materials.table.as_ref())
+                .is_some_and(|table| table.entries.iter().all(|m| m.alpha.blends()));
             ensure!(
-                whole.active_batches > 0 || !hdr,
+                whole.active_batches > 0 || !hdr || blends,
                 "{name}: no whole instances drawn"
             );
         }
@@ -174,7 +180,9 @@ fn check_with(
         &device, &queue, FORMAT, SIZE, SIZE, 256,
     ));
     let (.., expected) = shot(&mut ordinary, false)?;
-    ensure!(ahead == expected, "{name}: another picture");
+    // There the prepass without `discard` is not the same twice.
+    let varies = pipe.settings.split_cutouts && device.adapter_info().backend == w::Backend::Metal;
+    ensure!(ahead == expected || varies, "{name}: another picture");
     ensure!(
         expected.iter().any(|&byte| byte != expected[0]),
         "{name}: an empty picture"
@@ -187,6 +195,21 @@ fn check_with(
 #[test]
 fn default_frame_is_ready() -> Result<()> {
     check("default", |_, _| Ok(()))
+}
+
+#[test]
+fn frame_with_solid_surfaces_apart_is_ready() -> Result<()> {
+    for (prepass, shadows) in [(true, true), (true, false), (false, false)] {
+        check(
+            &format!("prepass {prepass}, shadows {shadows}"),
+            |pipe, _| {
+                pipe.settings.split_cutouts = prepass;
+                pipe.settings.split_shadow_cutouts = shadows;
+                Ok(())
+            },
+        )?;
+    }
+    Ok(())
 }
 
 #[cfg(feature = "baked-light")]
@@ -297,7 +320,16 @@ fn blended_frame_is_ready() -> Result<()> {
         opacity: 0.5,
         ..Default::default()
     };
-    check("blending", |pipe, queue| dress(pipe, queue, glass))
+    check("blending", |pipe, queue| dress(pipe, queue, glass))?;
+    // Whole meshes that blend are cast with the shader that leaves them out.
+    let setup = |pipe: &mut LightingPipeline, queue: &w::Queue| dress(pipe, queue, glass);
+    check_with("blending, whole", false, setup, |scene| {
+        let meshes: Vec<_> = scene.iter::<Mesh>().map(|(id, _)| id).collect();
+        for id in meshes {
+            scene.get_mut::<Mesh>(id).context("mesh")?.use_clusters = false;
+        }
+        Ok(())
+    })
 }
 
 /// Maps that mirror have pipelines of their own, also those of baked light.

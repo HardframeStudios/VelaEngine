@@ -363,10 +363,10 @@ pub fn shadow_depth_contract() -> ShaderContract {
         .storage_ro(2, 2, "v_vis_clusters", StageMask::VERTEX, Some(16))
         .vertex_stream(0, 24, VertexStep::Vertex, &MESH_VERTEX_ATTRS)
         .vertex_stream(1, 4, VertexStep::Instance, &MESH_ROW_ATTRS)
-        .vertex_entry("depth")
-        .vertex_entry("depth_masked")
+        .vertex_entry_invariant("depth")
+        .vertex_entry_invariant("depth_masked")
         .fragment_entry("coverage_fs")
-        .vertex_entry("depth_virtual");
+        .vertex_entry_invariant("depth_virtual");
     surface_contract(contract, true)
 }
 
@@ -382,7 +382,8 @@ pub fn prepass_contract() -> ShaderContract {
         .vertex_stream(1, 4, VertexStep::Instance, &MESH_ROW_ATTRS)
         .vertex_entry_invariant("prepass_vs")
         .vertex_entry_invariant("prepass_vs_virtual")
-        .fragment_entry("prepass_fs");
+        .fragment_entry("prepass_fs")
+        .fragment_entry("prepass_solid_fs");
     surface_contract(contract, false)
 }
 

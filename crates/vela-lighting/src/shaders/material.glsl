@@ -40,7 +40,7 @@ Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
     vec3 px = dFdx(world);
     vec3 py = dFdy(world);
     SurfaceMaps mat = materials[v_map];
-#ifdef ENTRY_prepass_fs
+#if defined(ENTRY_prepass_fs) && !defined(NO_DISCARD)
     if ((mat.layers.x >> 30u) >= 2u) { discard; }
 #endif
 #ifdef VELA_PARALLAX
@@ -54,7 +54,9 @@ Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
     bool glass = (mat.layers.x >> 30u) == 3u;
     float cover = color.a;
 #endif
+#ifndef NO_DISCARD
     color.a = coverage_alpha(mat, color.a);
+#endif
     normal = mapped_normal_uv(mat, uv, normal, px, py, dx, dy);
     vec3 orm = vec3(1.0);
     vec3 emission = vec3(1.0);

@@ -1,4 +1,10 @@
 #version 450
+#ifdef ENTRY_prepass_solid_fs
+// `prepass_fs` for surfaces that cover every pixel of theirs. Nothing here may discard: a
+// tile-based GPU then shades only the nearest surface of a pixel, whatever the order of the draws.
+#define ENTRY_prepass_fs
+#define NO_DISCARD
+#endif
 // Stage 3 — Fast Reverse-Z Depth + Rg32Uint Visibility Buffer Prepass.
 // Encodes `(instance_row + 1) | (contact_caster << 31)` in `.x` and 32-bit
 // branchless snorm16x2 octahedral world normal in `.y`, eliminating the second
@@ -172,9 +178,11 @@ void main() {
                       packHalf2x16(vec2(m.color.b, m.emission.r)), packHalf2x16(m.emission.gb));
 #endif
     vec3 n = flip_n ? -front : front;
+#ifndef NO_DISCARD
     if (!lod_visible(gl_FragCoord.xy, v_lod)) {
         discard;
     }
+#endif
     uint shading = pack_oct_normal(n);
 #ifdef VELA_MATERIALS
     // Store two signed oct8 face components in the unused ORM alpha and

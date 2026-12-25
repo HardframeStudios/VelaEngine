@@ -2,11 +2,6 @@
 //! cache compositing, prepass, Forward+ light grid, GTAO + bent normals, contact shadows,
 //! zero-overdraw HDR lighting, and ACES tonemap resolve).
 
-#[cfg(feature = "hdr")]
-use crate::gpu_timers::{
-    SLOT_OCCLUSION_EARLY, SLOT_OCCLUSION_LATE, SLOT_PREPASS, SLOT_PREPASS_LATE, SLOT_PYRAMID,
-    SLOT_TONEMAP,
-};
 #[cfg(feature = "clustered-lights")]
 use crate::{STAGE_CLUSTERED_LIGHTS, gpu_timers::SLOT_LIGHT_GRID};
 #[cfg(feature = "contact-shadows")]
@@ -15,19 +10,25 @@ use crate::{STAGE_CONTACT_SHADOWS, gpu_timers::SLOT_CONTACT};
 use crate::{STAGE_CSM, gpu_timers::SLOT_SHADOWS};
 #[cfg(feature = "gtao")]
 use crate::{STAGE_GTAO, gpu_timers::SLOT_GTAO};
+#[cfg(feature = "hdr")]
+use crate::{
+    gpu_coverage::PrepassPipelines,
+    gpu_timers::{
+        SLOT_OCCLUSION_EARLY, SLOT_OCCLUSION_LATE, SLOT_PREPASS, SLOT_PREPASS_LATE, SLOT_PYRAMID,
+        SLOT_TONEMAP,
+    },
+};
 #[path = "gpu_passes_cull.rs"]
 pub mod passes_cull;
 pub use passes_cull::*;
 
-#[cfg(feature = "csm")]
-use crate::gpu_cull::GpuClusterCuller;
 use crate::{
     STAGE_HDR,
     gpu::{LitRenderer, MeshStreamRef, ShadowPassInputs},
     gpu_timers::SLOT_LIGHTING,
 };
 use glam::Vec3;
-#[cfg(any(feature = "csm", feature = "hdr"))]
+#[cfg(feature = "csm")]
 use vela_shader::LazyRender;
 use wgpu as w;
 
@@ -66,8 +67,8 @@ pub fn draw_mesh_stream(pass: &mut w::RenderPass<'_>, stream: &MeshStreamRef<'_>
     }
 }
 
-/// Shadow draw lists are partitioned by coverage, keeping the large
-/// opaque prefix on hardware depth-only rasterization.
+/// Draw what covers all of its pixels with `opaque`, which has no fragment stage, and the rest
+/// with `masked`.
 #[cfg(feature = "csm")]
 pub fn draw_shadow_stream(
     pass: &mut w::RenderPass<'_>,
@@ -76,26 +77,23 @@ pub fn draw_shadow_stream(
     masked: &LazyRender,
 ) {
     let split = stream.draws.partition_point(|d| !d.lod_masked);
-    if split != 0 || stream.indirect.is_some() {
-        pass.set_pipeline(opaque);
-        draw_mesh_stream(
-            pass,
-            &MeshStreamRef {
-                draws: &stream.draws[..split],
-                ..*stream
-            },
-        );
-    }
-    if split < stream.draws.len() {
-        pass.set_pipeline(masked);
-        draw_mesh_stream(
-            pass,
-            &MeshStreamRef {
-                draws: &stream.draws[split..],
-                indirect: None,
-                ..*stream
-            },
-        );
+    let (solid, cutout) = stream.draws.split_at(split);
+    for (pipeline, draws, runs) in [
+        (opaque, solid, stream.solid),
+        (masked, cutout, !stream.solid),
+    ] {
+        let indirect = stream.indirect.filter(|_| runs);
+        if !draws.is_empty() || indirect.is_some() {
+            pass.set_pipeline(pipeline);
+            draw_mesh_stream(
+                pass,
+                &MeshStreamRef {
+                    draws,
+                    indirect,
+                    ..*stream
+                },
+            );
+        }
     }
 }
 
@@ -494,14 +492,9 @@ impl LitRenderer {
                         &self.shadow_masked,
                     );
                     if static_clusters && let Some(buffers) = inputs.static_streams[i].buffers {
-                        pass.set_pipeline(&self.culler.shadow_virtual);
-                        pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
                         pass.set_bind_group(1, buffers.instances, &[]);
-                        GpuClusterCuller::draw_virtual_slot(
-                            &mut pass,
-                            &self.culler.shadow_static_clusters[i],
-                            false,
-                        );
+                        self.culler
+                            .draw_shadow_slot(&mut pass, &self.culler.shadow_static_clusters[i]);
                     }
                 }
 
@@ -531,14 +524,9 @@ impl LitRenderer {
                         &self.shadow_masked,
                     );
                     if movable_clusters && let Some(buffers) = inputs.movable_streams[i].buffers {
-                        pass.set_pipeline(&self.culler.shadow_virtual);
-                        pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
                         pass.set_bind_group(1, buffers.instances, &[]);
-                        GpuClusterCuller::draw_virtual_slot(
-                            &mut pass,
-                            &self.culler.shadow_movable_clusters[i],
-                            false,
-                        );
+                        self.culler
+                            .draw_shadow_slot(&mut pass, &self.culler.shadow_movable_clusters[i]);
                     }
                 }
                 continue;
@@ -572,14 +560,9 @@ impl LitRenderer {
                 &self.shadow_masked,
             );
             if combined_clusters && let Some(buffers) = inputs.combined_streams[i].buffers {
-                pass.set_pipeline(&self.culler.shadow_virtual);
-                pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
                 pass.set_bind_group(1, buffers.instances, &[]);
-                GpuClusterCuller::draw_virtual_slot(
-                    &mut pass,
-                    &self.culler.shadow_combined_clusters[i],
-                    false,
-                );
+                self.culler
+                    .draw_shadow_slot(&mut pass, &self.culler.shadow_combined_clusters[i]);
             }
         }
     }
@@ -635,24 +618,26 @@ impl LitRenderer {
             }),
             ..Default::default()
         });
-        self.begin_prepass(&mut pass);
+        let (whole, _) = self.begin_prepass(&mut pass);
+        pass.set_pipeline(whole.get(!stream.solid));
         draw_mesh_stream(&mut pass, stream);
     }
 
-    /// Set what the prepass draws whole meshes with, and return the pipeline for clusters.
+    /// Bind what the prepass reads, and return its pipelines for whole meshes and for clusters.
     #[cfg(feature = "hdr")]
-    pub fn begin_prepass(&self, pass: &mut w::RenderPass<'_>) -> &LazyRender {
+    pub fn begin_prepass(
+        &self,
+        pass: &mut w::RenderPass<'_>,
+    ) -> (&PrepassPipelines, &PrepassPipelines) {
         pass.set_bind_group(0, &self.prepass_bg, &[]);
         #[cfg(feature = "baked-light")]
         if let Some(baked) = self.baked.get()
             && let Some((group, _)) = baked.prepass()
         {
-            pass.set_pipeline(&baked.prepass_pipeline);
             pass.set_bind_group(3, group, &[]);
-            return &baked.prepass_virtual;
+            return (&baked.prepass_pipeline, &baked.prepass_virtual);
         }
-        pass.set_pipeline(&self.prepass_pipeline);
-        &self.culler.prepass_virtual
+        (&self.prepass_pipeline, &self.culler.prepass_virtual)
     }
 
     #[cfg(feature = "clustered-lights")]

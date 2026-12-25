@@ -348,7 +348,7 @@ pub fn prepare_dag_slot(
     let early_compact = CompactParams {
         clip: cam.clip.to_cols_array_2d(),
         viewport: vp,
-        limits: [slot.indices_cap, 0, 0, 0],
+        limits: [slot.indices_cap, 0, slot.split(), 0],
     };
     queue.write_buffer(
         &slot.compact_params_early,
@@ -390,7 +390,7 @@ pub fn prepare_dag_slot(
         let late_compact = CompactParams {
             clip: cam.clip.to_cols_array_2d(),
             viewport: vp,
-            limits: [slot.indices_cap, 1, 0, 0],
+            limits: [slot.indices_cap, 1, slot.split(), 0],
         };
         queue.write_buffer(
             &slot.compact_params_late,

@@ -49,11 +49,11 @@ layout(std430, set = 0, binding = 1) readonly buffer InstancesBuf {
 layout(std430, set = 0, binding = 2) readonly buffer ClusterMetaBuf {
     GpuClusterMeta cluster_meta[];
 };
-// Each job: (packed_row, cluster_offset | (two_sided << 31), cluster_count, prefix_end).
+// Each job: (packed_row, cluster_offset | (cutout << 30) | (two_sided << 31), cluster_count, prefix_end).
 layout(std430, set = 0, binding = 3) readonly buffer JobsBuf {
     uvec4 jobs[];
 };
-// Visible clusters: (packed row, vertex offset, triangle offset | sidedness, packed counts).
+// Visible clusters: (packed row, vertex offset, triangle offset | (cutout << 29) | sidedness, packed counts).
 layout(std430, set = 0, binding = 4) buffer VisClustersBuf {
     uvec4 vis_clusters[];
 };
@@ -61,7 +61,7 @@ layout(std430, set = 0, binding = 4) buffer VisClustersBuf {
 layout(std430, set = 0, binding = 5) buffer RejectClustersBuf {
     uint reject_clusters[];
 };
-// 28 u32 unified Early+Late control block (112 bytes, backed by 48 u32 buffer):
+// Unified Early+Late control block of 64 u32:
 //   [0..2]   early compact_dispatch (offset 0)
 //   [4..6]   reject cull_late_dispatch (offset 16)
 //   [8..12]  early DrawIndexedIndirectArgs (offset 32)
@@ -70,6 +70,8 @@ layout(std430, set = 0, binding = 5) buffer RejectClustersBuf {
 //   [16..18] late compact_dispatch (offset 64)
 //   [20..24] late DrawIndexedIndirectArgs (offset 80)
 //   [26]     late_vis_count
+//   [48..52] early DrawIndexedIndirectArgs of the clusters with cutouts (offset 192)
+//   [56..60] late DrawIndexedIndirectArgs of the clusters with cutouts (offset 224)
 layout(std430, set = 0, binding = 6) buffer CtrlBuf {
     uint ctrl[];
 };
@@ -265,7 +267,7 @@ vec4 world_sphere_of_cluster(Instance inst, GpuClusterMeta cmeta) {
 layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    for (uint i = 0u; i < 48u; i = i + 1u) {
+    for (uint i = 0u; i < 64u; i = i + 1u) {
         ctrl[i] = 0u;
     }
     ctrl[1] = 1u;
@@ -284,6 +286,8 @@ void main() {
     ctrl[42] = 1u;
     ctrl[45] = 1u;
     ctrl[46] = 1u;
+    ctrl[49] = 1u;
+    ctrl[57] = 1u;
 }
 #endif
 
@@ -301,7 +305,7 @@ void main() {
     bool double_sided = (job.y & 0x80000000u) != 0u;
     uint prev_prefix = job.w - job.z;
     uint local_c = idx - prev_prefix;
-    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x7FFFFFFFu) + local_c];
+    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x3FFFFFFFu) + local_c];
     Instance inst = instances[instance_row(inst_row)];
 
     vec2 hxy = unpackHalf2x16(cmeta.half_xy_f16);
@@ -344,7 +348,7 @@ void main() {
         vis_clusters[vslot] = uvec4(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u),
+            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job.y & 0x40000000u) >> 1u),
             counts
         );
     }
@@ -370,7 +374,7 @@ void main() {
     bool double_sided = (job.y & 0x80000000u) != 0u;
     uint prev_prefix = job.w - job.z;
     uint local_c = idx - prev_prefix;
-    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x7FFFFFFFu) + local_c];
+    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x3FFFFFFFu) + local_c];
     Instance inst = instances[instance_row(inst_row)];
 
     vec4 ws = world_sphere_of_cluster(inst, cmeta);
@@ -384,7 +388,7 @@ void main() {
         vis_clusters[vslot] = uvec4(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u),
+            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job.y & 0x40000000u) >> 1u),
             counts
         );
     }

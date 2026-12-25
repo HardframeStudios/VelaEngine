@@ -8,11 +8,11 @@ use crate::{
     gpu::LitRenderer,
     gpu_cull::{GpuClusterCuller, make_compute},
 };
-use vela_shader::{LazyCompute, LazyPipeline, PipelineSet};
+use vela_shader::{LazyCompute, LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
 
 /// Room for every pipeline of [`LitRenderer`].
-pub const MAX_PIPELINES: usize = 48;
+pub const MAX_PIPELINES: usize = 56;
 
 /// [`make_compute`] at the first use.
 pub fn lazy_compute(
@@ -67,6 +67,11 @@ pub struct FrameNeeds {
     pub cluster_trees: bool,
     /// The scene has geometry that is drawn whole, not by clusters.
     pub whole: bool,
+    /// The scene has masked materials, or geometry that fades between levels of detail.
+    pub cutouts: bool,
+    /// Meshes drawn whole cast shadows, and some material is not opaque: what blends is left
+    /// out of a shadow by the shader that can discard.
+    pub masked_casters: bool,
 }
 
 impl Default for FrameNeeds {
@@ -82,6 +87,8 @@ impl Default for FrameNeeds {
             clusters: true,
             cluster_trees: true,
             whole: true,
+            cutouts: true,
+            masked_casters: true,
         }
     }
 }
@@ -90,6 +97,18 @@ impl FrameNeeds {
     /// Whether the sun, or a view of what it does, asks for its passes.
     pub fn sunlit(&self) -> bool {
         self.sun || self.settings.debug_view != crate::DebugView::Lit
+    }
+
+    /// Whether the first frame draws solid surfaces of the prepass with shaders of their own. A
+    /// browser has it wait for as few pipelines as can be: where there are cutouts, their shader
+    /// draws everything until [`LitRenderer::solid_ready`].
+    pub fn solid_now(&self) -> bool {
+        self.settings.split_cutouts && (!self.cutouts || !cfg!(target_arch = "wasm32"))
+    }
+
+    /// [`Self::solid_now`] for shadows, until [`LitRenderer::solid_shadows_ready`].
+    pub fn solid_shadows_now(&self) -> bool {
+        self.settings.split_shadow_cutouts && (!self.cutouts || !cfg!(target_arch = "wasm32"))
     }
 
     /// [`Self::sunlit`] for the lamps.
@@ -149,6 +168,11 @@ impl GpuClusterCuller {
     }
 }
 
+/// Whether nothing waits for `solid`: it is there, or `cutout` is not in use either.
+pub fn solid_beside(solid: &LazyRender, cutout: &LazyRender) -> bool {
+    !cutout.is_built() || solid.ready()
+}
+
 impl LitRenderer {
     /// What a frame with these settings can draw with, whatever is in view. A stage that
     /// is off adds nothing. Few of these are slow, and those compile side by side.
@@ -171,9 +195,19 @@ impl LitRenderer {
         if on(crate::STAGE_CSM) && needs.sunlit()
             || on(crate::STAGE_CLUSTERED_LIGHTS) && needs.lamplit()
         {
-            set.add(&self.shadow_pipeline).add(&self.shadow_masked);
-            if virtual_draws {
+            let solid = needs.solid_shadows_now();
+            let masked = needs.cutouts || !settings.split_shadow_cutouts;
+            if solid {
+                set.add(&self.shadow_pipeline);
+            }
+            if solid && virtual_draws {
                 set.add(&self.culler.shadow_virtual);
+            }
+            if masked || needs.masked_casters {
+                set.add(&self.shadow_masked);
+            }
+            if masked && virtual_draws {
+                set.add(&self.culler.shadow_virtual_masked);
             }
         }
         #[cfg(feature = "clustered-lights")]
@@ -206,9 +240,16 @@ impl LitRenderer {
         };
         #[cfg(not(feature = "baked-light"))]
         let (prepass, prepass_virtual) = (&self.prepass_pipeline, &self.culler.prepass_virtual);
-        set.add(prepass);
-        if virtual_draws {
-            set.add(prepass_virtual);
+        for (used, pipelines) in [
+            (needs.whole || !self.supports_gpu_cull, prepass),
+            (virtual_draws, prepass_virtual),
+        ] {
+            if used && needs.solid_now() {
+                set.add(&pipelines.solid);
+            }
+            if used && (needs.cutouts || !settings.split_cutouts) {
+                set.add(&pipelines.cutout);
+            }
         }
         if let Some(occlusion) = &self.occlusion {
             set.add(&occlusion.pyramid.pipeline);
@@ -330,8 +371,34 @@ impl LitRenderer {
         !resolve(true).is_built()
             || blend
                 && resolve(false).is_built()
-                && self.prepass_pipeline.is_built()
-                && (self.culler.prepass_virtual.is_built() || !baked.prepass_virtual.is_built())
+                && self.prepass_pipeline.is_built_as(&baked.prepass_pipeline)
+                && (self.culler.prepass_virtual).is_built_as(&baked.prepass_virtual)
+    }
+
+    /// Whether the prepass can draw solid surfaces apart from cutouts. Where the pipelines for
+    /// cutouts came first, those for solid surfaces are asked for here and compiled beside the
+    /// frames; without a browser they are built at once.
+    #[cfg(feature = "hdr")]
+    pub fn solid_ready(&self) -> bool {
+        let mut all = true;
+        for pair in [&self.prepass_pipeline, &self.culler.prepass_virtual] {
+            all &= solid_beside(&pair.solid, &pair.cutout);
+        }
+        #[cfg(feature = "baked-light")]
+        if let Some(baked) = self.baked.get() {
+            for pair in [&baked.prepass_pipeline, &baked.prepass_virtual] {
+                all &= solid_beside(&pair.solid, &pair.cutout);
+            }
+        }
+        all
+    }
+
+    /// [`Self::solid_ready`] for shadows.
+    #[cfg(feature = "csm")]
+    pub fn solid_shadows_ready(&self) -> bool {
+        let culler = &self.culler;
+        let whole = solid_beside(&self.shadow_pipeline, &self.shadow_masked);
+        solid_beside(&culler.shadow_virtual, &culler.shadow_virtual_masked) && whole
     }
 
     /// Every pipeline of the engine's own passes, whatever the settings become.
@@ -371,12 +438,15 @@ impl LitRenderer {
         #[cfg(feature = "csm")]
         set.add(&self.shadow_pipeline)
             .add(&self.shadow_masked)
-            .add(&self.culler.shadow_virtual);
+            .add(&self.culler.shadow_virtual)
+            .add(&self.culler.shadow_virtual_masked);
         #[cfg(feature = "hdr")]
-        set.add(&self.vis_resolve.pipeline)
-            .add(&self.prepass_pipeline)
-            .add(&self.culler.prepass_virtual)
-            .add(&self.resolve_pipeline);
+        {
+            self.prepass_pipeline.add_to(&mut set);
+            self.culler.prepass_virtual.add_to(&mut set);
+            set.add(&self.vis_resolve.pipeline)
+                .add(&self.resolve_pipeline);
+        }
         #[cfg(feature = "hdr-transparency")]
         set.add(&self.blend_pipeline);
         #[cfg(feature = "gtao")]

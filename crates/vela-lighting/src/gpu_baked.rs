@@ -26,8 +26,9 @@ use crate::{
     baked_contracts::{BAKED_GROUP, prepass_baked_contract, vis_resolve_baked_contract},
     contracts::prepass_contract,
     gpu::LitRenderer,
-    gpu_layouts::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module, mesh_vertex_buffers},
-    gpu_targets::{DEPTH_FORMAT, HDR_FORMAT, ScreenTargets, VIS_FORMAT, create_2d},
+    gpu_coverage::{PrepassKind, PrepassPipelines},
+    gpu_layouts::create_trusted_shader_module,
+    gpu_targets::{HDR_FORMAT, ScreenTargets, create_2d},
 };
 use vela_shader::{LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
@@ -66,8 +67,8 @@ pub struct BakedInputs {
 pub struct BakedState {
     pub prepass_bgl: w::BindGroupLayout,
     pub resolve_bgl: w::BindGroupLayout,
-    pub prepass_pipeline: LazyRender,
-    pub prepass_virtual: LazyRender,
+    pub prepass_pipeline: PrepassPipelines,
+    pub prepass_virtual: PrepassPipelines,
     pub resolve_pipeline: LazyRender,
     /// Writes the HDR intermediate, as [`crate::gpu_vis::VisResolveState::filtered_pipeline`].
     pub filtered_pipeline: LazyRender,
@@ -130,7 +131,7 @@ impl BakedState {
                 immediate_size: 0,
             })
         };
-        let prepass = |entry: &'static str, clusters: Option<&w::BindGroupLayout>| {
+        let prepass = |clusters: Option<&w::BindGroupLayout>| {
             let layout = layout(
                 "vela-lighting prepass baked pl",
                 [
@@ -140,10 +141,12 @@ impl BakedState {
                     Some(&prepass_bgl),
                 ],
             );
-            let (module, wraps) = (prepass_mod.clone(), renderer.map_wraps.clone());
-            LazyPipeline::new(device, move |device| {
-                create_baked_prepass_pipeline(device, &layout, &module, entry, wraps.options())
-            })
+            let kind = PrepassKind {
+                clusters: clusters.is_some(),
+                baked: true,
+                cutout: false,
+            };
+            PrepassPipelines::new(device, &layout, &prepass_mod, &renderer.map_wraps, kind)
         };
         let resolve_layout = layout(
             "vela-lighting vis resolve baked pl",
@@ -173,11 +176,8 @@ impl BakedState {
             ..Default::default()
         });
         Self {
-            prepass_pipeline: prepass("prepass_vs", None),
-            prepass_virtual: prepass(
-                "prepass_vs_virtual",
-                Some(&renderer.culler.layouts.virtual_bgl),
-            ),
+            prepass_pipeline: prepass(None),
+            prepass_virtual: prepass(Some(&renderer.culler.layouts.virtual_bgl)),
             resolve_pipeline: resolve(renderer.surface_format),
             filtered_pipeline: resolve(HDR_FORMAT),
             sampler: device.create_sampler(&w::SamplerDescriptor {
@@ -200,10 +200,9 @@ impl BakedState {
     }
 
     pub fn add_pipelines(&self, set: &mut PipelineSet) {
-        set.add(&self.prepass_pipeline)
-            .add(&self.prepass_virtual)
-            .add(&self.resolve_pipeline)
-            .add(&self.filtered_pipeline);
+        self.prepass_pipeline.add_to(set);
+        self.prepass_virtual.add_to(set);
+        set.add(&self.resolve_pipeline).add(&self.filtered_pipeline);
         #[cfg(feature = "hdr-transparency")]
         set.add(&self.blend.pipeline);
     }
@@ -301,50 +300,6 @@ pub fn header(squared: bool, settings: &BakedLightSettings) -> [u32; HEADER] {
         settings.ambient_occlusion.clamp(0., 1.).to_bits(),
         0,
     ]
-}
-
-/// The ordinary prepass with one more target. `entry` draws whole meshes or clusters.
-pub fn create_baked_prepass_pipeline(
-    device: &w::Device,
-    layout: &w::PipelineLayout,
-    shader: &w::ShaderModule,
-    entry: &str,
-    options: w::PipelineCompilationOptions<'static>,
-) -> w::RenderPipeline {
-    let buffers = mesh_vertex_buffers();
-    let whole = entry == "prepass_vs";
-    device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some("vela-lighting prepass baked"),
-        layout: Some(layout),
-        vertex: w::VertexState {
-            module: shader,
-            entry_point: Some(entry),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            buffers: if whole { &buffers } else { &[] },
-        },
-        primitive: Default::default(),
-        depth_stencil: Some(w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(w::CompareFunction::Greater),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(w::FragmentState {
-            module: shader,
-            entry_point: Some("prepass_fs"),
-            compilation_options: options,
-            targets: &[
-                Some(VIS_FORMAT.into()),
-                #[cfg(feature = "materials")]
-                Some(crate::gpu_targets::SURFACE_FORMAT.into()),
-                Some(BAKED_FORMAT.into()),
-            ],
-        }),
-        multiview_mask: None,
-        cache: vela_shader::pipeline_cache!(device),
-    })
 }
 
 impl LitRenderer {

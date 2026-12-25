@@ -11,6 +11,16 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- Shadows draw solid casters without a fragment shader, and only masked materials and what
+  fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
+  pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.
+- `LightingSettings::split_cutouts`, off by default, does the same for the prepass. On an Apple
+  GPU a few pixels then differ from the exact picture and may flicker, see
+  `skills/vela/references/render.md`.
+- In a browser the first frame waits for the shaders of cutouts alone, where there are any, and
+  the others come while it runs (`LightingPipeline::splits_cutouts`, `splits_shadow_cutouts`).
+  Pipelines come in pairs: `prepass_pipeline.solid` and `.cutout`, `shadow_virtual` and
+  `shadow_virtual_masked`.
 - `SurfaceDetail` has a variant with a field, so `as u8` is now `code()`.
 - `asset::Surface::double_sided` is a `u16`: the upper half of its word is now `wrap`. Files
   baked before read as they did. An older engine refuses a file with a mirrored or clamped

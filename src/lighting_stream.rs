@@ -23,12 +23,14 @@ pub fn stream_ref<'a>(
     buffers: Option<gpu::MeshBuffers<'a>>,
     stream: &'a Stream,
     draws: &'a [gpu::IndexedDraw],
+    solid: bool,
 ) -> gpu::MeshStreamRef<'a> {
     gpu::MeshStreamRef {
         buffers,
         rows: stream.buffer.as_ref(),
         draws,
         indirect: stream.multi_draw(),
+        solid,
         candidates: stream
             .candidates()
             .map(|(draws, boxes, count)| gpu::Candidates {
@@ -67,5 +69,18 @@ pub fn resolve_draws(stream: &Stream, pool: &GeometryPool, out: &mut Vec<gpu::In
                     lod_masked: false,
                 }),
         );
+    }
+}
+
+#[cfg(feature = "gpu")]
+impl LightingPipeline {
+    /// Synchronize shadow cache target generation before `SceneLightingExtractor::extract`.
+    pub fn sync_shadow_cache(&self, extractor: &mut SceneLightingExtractor) {
+        #[cfg(all(feature = "csm", feature = "shadow-cache"))]
+        extractor
+            .shadow_cache
+            .sync_target_generation(self.renderer.shadow_targets.generation);
+        #[cfg(not(all(feature = "csm", feature = "shadow-cache")))]
+        let _ = extractor;
     }
 }

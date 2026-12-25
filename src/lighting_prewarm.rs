@@ -98,6 +98,13 @@ impl LightingPipeline {
         let (clusters, cluster_trees, whole) = (false, false, true);
         #[cfg(feature = "virtual-geometry")]
         let (mut clusters, mut cluster_trees, mut whole) = (false, false, false);
+        let fades = self.list.fade_width() > 0.;
+        #[cfg(feature = "mesh-fade")]
+        let fades = fades || self.list.mesh_fade.is_some();
+        #[cfg(not(feature = "virtual-geometry"))]
+        let fading = fades;
+        #[cfg(feature = "virtual-geometry")]
+        let mut fading = false;
         #[cfg(feature = "virtual-geometry")]
         {
             let meshes = scene.iter::<crate::geometry::Mesh>().map(|(_, mesh)| mesh);
@@ -112,9 +119,25 @@ impl LightingPipeline {
                     cluster_trees |= tree;
                     clusters |= clustered && !tree;
                     whole |= !clustered;
+                    fading |= fades && (tree || mesh.lods().next().is_some());
                 }
             }
         }
+        #[cfg(feature = "advanced-lighting")]
+        let see_through = self.materials.has_cutouts || blend;
+        // The prepass draws nothing of what blends, but does not take it out of a tree. Before
+        // the table is there, the flags of a program that knows what will be in it count.
+        #[cfg(feature = "advanced-lighting")]
+        let masked = match &self.materials.table {
+            Some(table) => table.entries.iter().any(|m| match m.alpha {
+                crate::texture::AlphaMode::Opaque => false,
+                crate::texture::AlphaMode::Mask(_) => true,
+                _ => cluster_trees,
+            }),
+            None => see_through,
+        };
+        #[cfg(not(feature = "advanced-lighting"))]
+        let (masked, see_through) = (false, false);
         FrameNeeds {
             settings,
             sun: scene.iter::<DirectionalLight>().next().is_some(),
@@ -125,6 +148,8 @@ impl LightingPipeline {
             clusters,
             cluster_trees,
             whole,
+            cutouts: fading || masked,
+            masked_casters: whole && see_through,
             // Debug views bypass both.
             intermediate: (post || glass) && self.settings.debug_view == super::DebugView::Lit,
             blend,

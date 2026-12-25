@@ -6,8 +6,6 @@ use crate::csm::CascadeSet;
 #[cfg(any(feature = "gtao", feature = "contact-shadows"))]
 use crate::gpu_targets::AO_FORMAT;
 use crate::gpu_targets::DEPTH_FORMAT;
-#[cfg(feature = "hdr")]
-use crate::gpu_targets::VIS_FORMAT;
 use crate::volumetric_layouts::GpuFogVolume;
 use crate::{CameraSliceInput, LightingSettings, SunLight};
 use glam::Vec3;
@@ -42,7 +40,8 @@ pub struct IndexedDraw {
     pub base_vertex: i32,
     /// Range in the row stream of the pass.
     pub instances: Range<u32>,
-    /// Shadow batches with partial coverage follow the opaque draws.
+    /// May discard: between two levels of detail, or of a material that is not opaque. In a
+    /// shadow stream such draws follow the others.
     pub lod_masked: bool,
 }
 
@@ -67,6 +66,8 @@ pub struct MeshStreamRef<'a> {
     /// More draws as tightly packed `DrawIndexedIndirectArgs` and their number:
     /// index ranges of the shared buffers for single instances (clusters).
     pub indirect: Option<(&'a w::Buffer, u32)>,
+    /// None of it discards a pixel. In a shadow stream this is about `indirect` alone.
+    pub solid: bool,
     /// The draws of `indirect` with their world boxes, for [`crate::gpu::Occlusion`].
     pub candidates: Option<crate::gpu_occlusion::Candidates<'a>>,
 }
@@ -77,6 +78,7 @@ impl<'a> MeshStreamRef<'a> {
         rows: None,
         draws: &[],
         indirect: None,
+        solid: false,
         candidates: None,
     };
 
@@ -548,13 +550,7 @@ pub fn create_shadow_pipeline(
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
 ) -> w::RenderPipeline {
-    shadow_depth_pipeline(
-        device,
-        layout,
-        shader,
-        cfg!(feature = "materials"),
-        FAST_PIPELINE_OPTIONS,
-    )
+    shadow_depth_pipeline(device, layout, shader, false, FAST_PIPELINE_OPTIONS)
 }
 
 #[cfg(feature = "csm")]
@@ -598,47 +594,6 @@ pub fn shadow_depth_pipeline(
         }),
         multisample: Default::default(),
         fragment: masked.then(|| shadow_coverage(shader, options)),
-        multiview_mask: None,
-        cache: vela_shader::pipeline_cache!(device),
-    })
-}
-
-#[cfg(feature = "hdr")]
-pub fn create_prepass_pipeline(
-    device: &w::Device,
-    layout: &w::PipelineLayout,
-    shader: &w::ShaderModule,
-    options: w::PipelineCompilationOptions<'static>,
-) -> w::RenderPipeline {
-    let buffers = mesh_vertex_buffers();
-    device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some("vela-lighting prepass"),
-        layout: Some(layout),
-        vertex: w::VertexState {
-            module: shader,
-            entry_point: Some("prepass_vs"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            buffers: &buffers,
-        },
-        primitive: Default::default(),
-        depth_stencil: Some(w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(w::CompareFunction::Greater),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(w::FragmentState {
-            module: shader,
-            entry_point: Some("prepass_fs"),
-            compilation_options: options,
-            targets: &[
-                Some(VIS_FORMAT.into()),
-                #[cfg(feature = "materials")]
-                Some(crate::gpu_targets::SURFACE_FORMAT.into()),
-            ],
-        }),
         multiview_mask: None,
         cache: vela_shader::pipeline_cache!(device),
     })

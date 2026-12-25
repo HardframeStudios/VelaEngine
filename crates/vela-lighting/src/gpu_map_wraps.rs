@@ -49,23 +49,26 @@ impl LitRenderer {
         renew(&mut self.culler.lit_ldr_virtual);
         #[cfg(feature = "csm")]
         {
-            renew(&mut self.shadow_pipeline);
             renew(&mut self.shadow_masked);
-            renew(&mut self.culler.shadow_virtual);
+            renew(&mut self.culler.shadow_virtual_masked);
         }
         #[cfg(feature = "hdr")]
         {
             renew(&mut self.lit_hdr_pipeline);
             renew(&mut self.culler.lit_hdr_virtual);
-            renew(&mut self.prepass_pipeline);
-            renew(&mut self.culler.prepass_virtual);
+            for pair in [&mut self.prepass_pipeline, &mut self.culler.prepass_virtual] {
+                renew(&mut pair.solid);
+                renew(&mut pair.cutout);
+            }
         }
         #[cfg(feature = "hdr-transparency")]
         renew(&mut self.blend_pipeline);
         #[cfg(feature = "baked-light")]
         if let Some(baked) = self.baked.get_mut() {
-            renew(&mut baked.prepass_pipeline);
-            renew(&mut baked.prepass_virtual);
+            for pair in [&mut baked.prepass_pipeline, &mut baked.prepass_virtual] {
+                renew(&mut pair.solid);
+                renew(&mut pair.cutout);
+            }
             #[cfg(feature = "hdr-transparency")]
             renew(&mut baked.blend.pipeline);
         }

@@ -123,15 +123,17 @@ impl LightingPipeline {
                 }
             }
         }
-        // The prepass draws nothing of what blends, but does not take it out of a tree.
+        // The prepass draws nothing of what blends, but does not take it out of a tree. Before
+        // the table is there, the flags of a program that knows what will be in it count.
         #[cfg(feature = "advanced-lighting")]
-        let masked = self.materials.table.as_ref().is_some_and(|table| {
-            (table.entries.iter()).any(|m| match m.alpha {
+        let masked = match &self.materials.table {
+            Some(table) => table.entries.iter().any(|m| match m.alpha {
                 crate::texture::AlphaMode::Opaque => false,
                 crate::texture::AlphaMode::Mask(_) => true,
                 _ => cluster_trees,
-            })
-        });
+            }),
+            None => self.materials.has_cutouts || blend,
+        };
         #[cfg(not(feature = "advanced-lighting"))]
         let masked = false;
         FrameNeeds {

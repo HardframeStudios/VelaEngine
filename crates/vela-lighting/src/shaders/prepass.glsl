@@ -3,7 +3,7 @@
 // `prepass_fs` for surfaces that cover every pixel of theirs. Nothing here may discard: a
 // tile-based GPU then shades only the nearest surface of a pixel, whatever the order of the draws.
 #define ENTRY_prepass_fs
-#define VELA_SOLID
+#define NO_DISCARD
 #endif
 // Stage 3 — Fast Reverse-Z Depth + Rg32Uint Visibility Buffer Prepass.
 // Encodes `(instance_row + 1) | (contact_caster << 31)` in `.x` and 32-bit
@@ -178,7 +178,7 @@ void main() {
                       packHalf2x16(vec2(m.color.b, m.emission.r)), packHalf2x16(m.emission.gb));
 #endif
     vec3 n = flip_n ? -front : front;
-#ifndef VELA_SOLID
+#ifndef NO_DISCARD
     if (!lod_visible(gl_FragCoord.xy, v_lod)) {
         discard;
     }

@@ -16,7 +16,8 @@ pub struct LightingMaterials {
     pub group: Option<w::BindGroup>,
     pub bound: Option<(w::Buffer, w::Buffer)>,
     pub stamp: Option<(u32, u64, u64, usize)>,
-    /// Some material is not opaque.
+    /// Some material is not opaque. A program that compiles its pipelines before it has the
+    /// table sets this first, see [`LightingPipeline::frame_needs`].
     pub has_cutouts: bool,
     #[cfg(feature = "hdr-transparency")]
     pub has_blend: bool,

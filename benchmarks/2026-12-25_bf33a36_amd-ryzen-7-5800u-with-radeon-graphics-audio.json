@@ -1,0 +1,112 @@
+{
+  "audio": [
+    {
+      "count": 1024,
+      "name": "runtime steps",
+      "p50_ns": 59852,
+      "p95_ns": 89138
+    },
+    {
+      "count": 256,
+      "name": "spatial",
+      "p50_ns": 45886,
+      "p95_ns": 66746
+    },
+    {
+      "count": 256,
+      "name": "spatial, 240 muted",
+      "p50_ns": 16572,
+      "p95_ns": 30938
+    },
+    {
+      "count": 256,
+      "name": "spatial, 16 winners",
+      "p50_ns": 18134,
+      "p95_ns": 35597
+    },
+    {
+      "count": 64,
+      "name": "resident",
+      "p50_ns": 5060,
+      "p95_ns": 5160
+    },
+    {
+      "count": 16,
+      "name": "doppler",
+      "p50_ns": 133151,
+      "p95_ns": 222168
+    },
+    {
+      "count": 8,
+      "name": "hrtf",
+      "p50_ns": 91793,
+      "p95_ns": 139733
+    },
+    {
+      "count": 1,
+      "name": "24:1 decimation",
+      "p50_ns": 65674,
+      "p95_ns": 131598
+    },
+    {
+      "count": 1,
+      "name": "5:2 decimation",
+      "p50_ns": 11512,
+      "p95_ns": 11632
+    },
+    {
+      "count": 1,
+      "name": "fractional unity",
+      "p50_ns": 7715,
+      "p95_ns": 7784
+    },
+    {
+      "count": 1,
+      "name": "96 to 44.1 kHz",
+      "p50_ns": 136748,
+      "p95_ns": 159381
+    },
+    {
+      "count": 8,
+      "name": "moving speakers",
+      "p50_ns": 3326,
+      "p95_ns": 3386
+    },
+    {
+      "count": 8,
+      "name": "moving hrtf",
+      "p50_ns": 169489,
+      "p95_ns": 179829
+    },
+    {
+      "count": 1,
+      "name": "stereo room return",
+      "p50_ns": 8967,
+      "p95_ns": 9197
+    },
+    {
+      "count": 41472,
+      "name": "room step",
+      "p50_ns": 10089,
+      "p95_ns": 11031
+    },
+    {
+      "count": 41472,
+      "name": "mixed wall step",
+      "p50_ns": 12413,
+      "p95_ns": 17994
+    },
+    {
+      "count": 1209600,
+      "name": "draw",
+      "p50_ns": 829302,
+      "p95_ns": 1257619
+    }
+  ],
+  "block": 256,
+  "commit": "bf33a3696804167ecc6de690e18cb173572f191d834542b8550c8b6bb1d2595a",
+  "cpu": "AMD Ryzen 7 5800U with Radeon Graphics",
+  "date": "2026-12-25",
+  "rate": 48000,
+  "runs": 301
+}

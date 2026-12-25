@@ -305,7 +305,7 @@ impl<N, I> AssetData<N, I> {
         mut resolve: impl FnMut(usize) -> Result<Option<Texture>, TextureError>,
         fallback: impl FnOnce() -> Result<Texture, TextureError>,
     ) -> Result<crate::texture::MaterialTable, TextureError> {
-        use crate::texture::{AlphaMode, MaterialTable, PbrMaterial};
+        use crate::texture::{AlphaMode, MaterialTable, PbrMaterial, Wrap};
         let base = resolve(0)?;
         let has_base = base.is_some();
         let entries: Vec<_> = self
@@ -329,6 +329,7 @@ impl<N, I> AssetData<N, I> {
                         _ => AlphaMode::Opaque,
                     },
                     parallax_scale: 0.,
+                    wrap: s.wrap.map(|code| Wrap::from_code(code).unwrap_or_default()),
                 }
             })
             .collect();

@@ -12,7 +12,7 @@ void main() {
     uint mode = mat.layers.x >> 30u;
     if (mode >= 2u) { discard; }
     if (mode == 1u) {
-        float alpha = coverage_alpha(mat, base_sample(mat.layers.x, dx, dy).a);
+        float alpha = coverage_alpha(mat, base_sample(mat.layers.x, mat_wrap(mat), dx, dy).a);
     }
 }
 #endif

@@ -3,9 +3,10 @@ use anyhow::{Context, Error, Result, ensure};
 use gltf::{
     Material,
     json::{Value, deserialize, extensions::texture::TextureTransform},
-    texture::Info,
+    texture::{Info, Texture, WrappingMode},
 };
 use vela::glam::Affine2;
+use vela_texture::Wrap;
 
 /// Vela stores one UV stream per primitive: this set, moved by this transform.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -54,6 +55,16 @@ pub fn raw_mapping(set: u32, extension: Option<&Value>) -> Result<MaterialUv> {
     )
 }
 
+/// How the sampler of a texture goes on beyond its edges, along U and V.
+pub fn wraps(texture: &Texture<'_>) -> [Wrap; 2] {
+    let sampler = texture.sampler();
+    [sampler.wrap_s(), sampler.wrap_t()].map(|mode| match mode {
+        WrappingMode::Repeat => Wrap::Repeat,
+        WrappingMode::MirroredRepeat => Wrap::Mirror,
+        WrappingMode::ClampToEdge => Wrap::Clamp,
+    })
+}
+
 /// Texture maps of a glTF material, the most visible first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -87,7 +98,8 @@ impl MapKind {
 ///
 /// The first map in the order of [`MapKind`] decides the mapping, and every map
 /// with another one is dropped. An emissive map under a black emissive factor is
-/// invisible and decides only if there is no other map.
+/// invisible and decides only if there is no other map. The same map decides how all of
+/// them go on beyond their edges; the others stay even when they ask for something else.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct MaterialMaps {
     pub uv: MaterialUv,
@@ -95,22 +107,30 @@ pub struct MaterialMaps {
     pub kept: [Option<usize>; 5],
     /// Image of each map that needs another UV set or transform.
     pub dropped: [Option<usize>; 5],
+    pub wrap: [Wrap; 2],
+    /// Kept maps whose own sampler goes on in another way, by [`MapKind`].
+    pub rewrapped: [bool; 5],
 }
 impl MaterialMaps {
     pub fn new(m: &Material<'_>) -> Result<Self> {
         let pbr = m.pbr_metallic_roughness();
         let extension = "KHR_texture_transform";
         let info = |t: Option<Info<'_>>| {
-            t.map(|t| Ok::<_, Error>((t.texture().source().index(), info_mapping(&t)?)))
-                .transpose()
+            t.map(|t| {
+                let texture = t.texture();
+                Ok::<_, Error>((texture.source().index(), info_mapping(&t)?, wraps(&texture)))
+            })
+            .transpose()
         };
         let normal = m.normal_texture().map(|t| {
             let uv = raw_mapping(t.tex_coord(), t.extension_value(extension))?;
-            Ok::<_, Error>((t.texture().source().index(), uv))
+            let texture = t.texture();
+            Ok::<_, Error>((texture.source().index(), uv, wraps(&texture)))
         });
         let occlusion = m.occlusion_texture().map(|t| {
             let uv = raw_mapping(t.tex_coord(), t.extension_value(extension))?;
-            Ok::<_, Error>((t.texture().source().index(), uv))
+            let texture = t.texture();
+            Ok::<_, Error>((texture.source().index(), uv, wraps(&texture)))
         });
         let maps = [
             info(pbr.base_color_texture())?,
@@ -126,16 +146,18 @@ impl MaterialMaps {
             .filter(visible)
             .chain([MapKind::Emissive])
             .find_map(|kind| maps[kind as usize]);
-        let Some((_, uv)) = first else {
+        let Some((_, uv, wrap)) = first else {
             return Ok(Self::default());
         };
         let images = |fits: bool| {
-            maps.map(|map| map.filter(|m| (m.1 == uv) == fits).map(|(image, _)| image))
+            maps.map(|map| map.filter(|m| (m.1 == uv) == fits).map(|(image, ..)| image))
         };
         Ok(Self {
             uv,
             kept: images(true),
             dropped: images(false),
+            wrap,
+            rewrapped: maps.map(|map| map.is_some_and(|m| m.1 == uv && m.2 != wrap)),
         })
     }
 }

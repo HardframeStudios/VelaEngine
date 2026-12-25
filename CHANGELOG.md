@@ -12,6 +12,10 @@ same bytes as before, except with `--profile astc`.
 ### Changed
 
 - `SurfaceDetail` has a variant with a field, so `as u8` is now `code()`.
+- `asset::Surface::double_sided` is a `u16`: the upper half of its word is now `wrap`. Files
+  baked before read as they did. An older engine refuses a file with a mirrored or clamped
+  material. In `material_maps.glsl` the `*_sample` functions take the mode after the layer,
+  and `layers.z` and `layers.w` carry it: read them with `mat_orm` and `mat_emissive`.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
@@ -95,6 +99,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
+  bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
+  maps that ask for another one than the first. Bake such files again.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.

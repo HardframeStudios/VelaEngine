@@ -20,6 +20,8 @@ pub mod singular_matrix;
 pub mod skipped_data;
 #[cfg(feature = "gltf")]
 pub mod texture_rotation;
+#[cfg(feature = "gltf")]
+pub mod texture_wrap;
 #[cfg(feature = "basis")]
 pub mod textures;
 #[cfg(feature = "gltf")]

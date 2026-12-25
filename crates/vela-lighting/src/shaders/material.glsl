@@ -48,7 +48,8 @@ Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
 #else
     vec2 uv = v_uv;
 #endif
-    vec4 color = base_sample_uv(mat.layers.x, uv, dx, dy);
+    uint wrap = mat_wrap(mat);
+    vec4 color = base_sample_uv(mat.layers.x, wrap, uv, dx, dy);
 #ifdef BLENDED
     bool glass = (mat.layers.x >> 30u) == 3u;
     float cover = color.a;
@@ -57,12 +58,14 @@ Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
     normal = mapped_normal_uv(mat, uv, normal, px, py, dx, dy);
     vec3 orm = vec3(1.0);
     vec3 emission = vec3(1.0);
-    if (mat.layers.z != 0u) {
-        orm = orm_sample_uv(mat.layers.z, uv, dx, dy);
+    uint orm_layer = mat_orm(mat);
+    uint emissive_layer = mat_emissive(mat);
+    if (orm_layer != 0u) {
+        orm = orm_sample_uv(orm_layer, wrap, uv, dx, dy);
         orm.r = mix(1.0, orm.r, mat.factors.y);
     }
-    if (mat.layers.w != 0u) {
-        emission = emissive_sample_uv(mat.layers.w, uv, dx, dy);
+    if (emissive_layer != 0u) {
+        emission = emissive_sample_uv(emissive_layer, wrap, uv, dx, dy);
     }
     return Factors(color, orm, emission, (mat.layers.x >> 30u) >= 2u
 #ifdef BLENDED

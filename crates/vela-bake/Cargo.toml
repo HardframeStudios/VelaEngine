@@ -19,7 +19,7 @@ test = false
 profile-astc = ["png"]
 profile-etc2 = ["png"]
 profile-bc = ["png", "hdr", "vela-texture/encode-bc"]
-default = ["devtools", "obj", "gltf", "meshopt", "hdr", "png", "profile-bc"]
+default = ["devtools", "obj", "gltf", "meshopt", "hdr", "png", "profile-bc", "ktx2"]
 devtools = ["dep:vela-devtools"]
 texture-buckets = ["vela/texture-buckets"]
 texture-buckets-4 = ["texture-buckets", "vela/texture-buckets-4"]
@@ -29,6 +29,14 @@ scene = ["gltf", "vela/asset-scene", "gltf/KHR_lights_punctual", "dep:serde_json
 gltf = ["dep:gltf", "dep:base64", "dep:urlencoding", "png", "image/jpeg"]
 # Compressed buffer views, decoded in Rust without a dependency.
 meshopt = ["gltf"]
+# Textures and light maps as files of their own, in the formats of each profile.
+ktx2 = [
+    "png", "vela-texture/zstd", "vela-texture/ktx2-write",
+    "vela-texture/rgba8", "vela-texture/rgb9e5", "vela-texture/bc1", "vela-texture/bc5",
+    "vela-texture/bc6h", "vela-texture/bc7", "vela-texture/astc", "vela-texture/etc2",
+]
+# Basis Universal sources (ETC1S, UASTC, UASTC HDR), decoded in Rust.
+basis = ["ktx2", "dep:basisu"]
 animation = ["gltf", "vela/animation-asset"]
 audio = ["vela/audio-asset", "vela/audio-qoa", "vela/audio-wav"]
 vorbis = ["audio", "vela/audio-vorbis"]
@@ -49,6 +57,7 @@ gltf = { version = "1.4", optional = true, default-features = false, features = 
 serde_json = { version = "1", optional = true }
 base64 = { version = "0.22", optional = true }
 urlencoding = { version = "2", optional = true }
+basisu = { version = "0.1.1", optional = true, default-features = false, features = ["std", "zstd"] }
 texture-compressor = { version = "0.2.4", optional = true }
 
 [lints]

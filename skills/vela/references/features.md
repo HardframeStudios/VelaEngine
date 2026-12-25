@@ -37,7 +37,7 @@ Gotchas: `devtools`→`diagnostics,desktop,hud,debug-draw` (`desktop`→`gpu`; `
 
 - `runtime, time, glam` (base; `time`, `replay`) → [app](app.md) · `scene, three, view, large_world, prefab` → [scene](scene.md) · `store, workers, simd, diagnostics` → [core](core.md)
 - `geometry, clusters, dag, cloud` (`packed-vertices`) → [geometry](geometry.md) · [procedural](procedural.md)
-- `obj, asset, texture, streaming` (`asset-scene`, `profile-{bc,astc,etc2}`, `texture-buckets`, `texture-buckets-4`, `texture-encode-bc`, `parallax`, `ktx2`, `resource-streaming`, `gpu-driven`, `mip-reuse`) → [assets](assets.md) · [materials](materials.md) · [material-arrays](material-arrays.md) · [streaming](streaming.md)
+- `obj, asset, texture, streaming` (`asset-scene`, `profile-{bc,astc,etc2,plain}`, `texture-buckets`, `texture-buckets-4`, `texture-encode-bc`, `parallax`, `ktx2`, `resource-streaming`, `gpu-driven`, `mip-reuse`) → [assets](assets.md) · [materials](materials.md) · [material-arrays](material-arrays.md) · [streaming](streaming.md)
 - `gpu, software` → [render](render.md) · [embedding](embedding.md) · `shader, vela_shader` (`shader`, `glsl`, `gpu`) → [shaders](shaders.md)
 - `lights, lighting, optics, post` (`csm|hdr`, `height-fog`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `mip-blur`, `hdr-transparency`, `decals`, `gpu-crawlers`, `hdr-water`, `hdr-liquid`, `ibl`, `transmission`, `post`, `taa`, `dynamic-resolution`) → [lighting](lighting.md) · [atmosphere](atmosphere.md) · [environment](environment.md) · [optics](optics.md) · [post](post.md)
 - `animation` (`animation-asset`, `gpu-skinning`) → [animation](animation.md) · `fluid, water` (`ripples`, `hdr-water`) → [fluids-water](fluids-water.md) · `particles, aetherloom` → [particles](particles.md)

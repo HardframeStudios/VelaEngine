@@ -330,3 +330,9 @@ debug = 0
 # Nobody steps through third-party code; its line tables only slow the linker.
 [profile.dev.package."*"]
 debug = false
+
+# It counts on wrapping sums in the 2x2 weight grids of UASTC HDR 6x6, so valid files
+# stop at an overflow check.
+[profile.dev.package.basisu]
+debug = false
+overflow-checks = false

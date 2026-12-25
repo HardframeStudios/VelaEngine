@@ -393,7 +393,7 @@ fn mobile_profiles_keep_rgba_mips_and_validate_tags() -> Result<()> {
                 assert_eq!(block[1], 0);
                 assert_eq!(block[11] & 3, 0);
             }
-            Profile::Bc => anyhow::bail!("wrong profile"),
+            Profile::Bc | Profile::Plain => anyhow::bail!("wrong profile"),
         }
         data[size_of::<Header>() + 1] = 99;
         assert!(Asset::read(&data).is_err());

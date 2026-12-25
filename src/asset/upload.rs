@@ -2,8 +2,21 @@
 use super::*;
 #[cfg(all(feature = "pbr", feature = "texture-encode-bc"))]
 use crate::texture::{AlphaMode, mips::MapKind};
-use crate::texture::{SamplerConfig, Texture, TextureError, TextureFormat as F, TextureLayout};
+use crate::texture::{
+    SamplerConfig, Texture, TextureError, TextureFormat as F, TextureLayout, TextureProfile,
+};
 use wgpu as w;
+
+impl From<TextureProfile> for Profile {
+    fn from(profile: TextureProfile) -> Self {
+        match profile {
+            TextureProfile::Bc => Self::Bc,
+            TextureProfile::Astc => Self::Astc,
+            TextureProfile::Etc2 => Self::Etc2,
+            TextureProfile::Plain => Self::Plain,
+        }
+    }
+}
 
 impl ImageHeader {
     /// A suffix is a real smaller allocation, not a sampler LOD restriction.
@@ -25,6 +38,8 @@ impl ImageHeader {
                 (_, Slot::Environment) => F::Bc6hRgbUfloat,
             },
             _ if slot == Slot::Environment => F::Rgba16Float,
+            Profile::Plain if srgb => F::Rgba8UnormSrgb,
+            Profile::Plain => F::Rgba8Unorm,
             Profile::Etc2 if srgb => F::Etc2Rgba8UnormSrgb,
             Profile::Etc2 => F::Etc2Rgba8Unorm,
             Profile::Astc => F::Astc {

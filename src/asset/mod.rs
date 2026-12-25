@@ -50,6 +50,8 @@ pub enum Profile {
     Bc,
     Astc,
     Etc2,
+    /// RGBA8, for devices without any block compression.
+    Plain,
 }
 
 /// Optional codec override packed in bits `16..23` of [`ImageHeader::slot`].
@@ -337,6 +339,7 @@ impl ImageHeader {
             0 => Some(Profile::Bc),
             1 => Some(Profile::Astc),
             2 => Some(Profile::Etc2),
+            3 => Some(Profile::Plain),
             _ => None,
         }
     }
@@ -351,10 +354,13 @@ impl ImageHeader {
             _ => None,
         }
     }
-    /// Block side and byte size: 8 B/px RGBA16F mobile cubes, 8 B/block BC1/BC4, else 16 B/block.
+    /// Block side and byte size: 8 B/px RGBA16F cubes outside BC, 4 B/px RGBA8 of
+    /// [`Profile::Plain`], 8 B/block BC1/BC4, else 16 B/block.
     pub fn block(self) -> (u32, usize) {
         if self.binding() == Slot::Environment as usize && self.profile() != Some(Profile::Bc) {
             (1, 8)
+        } else if self.profile() == Some(Profile::Plain) {
+            (1, 4)
         } else if matches!(self.codec(), Some(ImageCodec::Bc1 | ImageCodec::Bc4)) {
             (4, 8)
         } else {

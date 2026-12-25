@@ -1,6 +1,12 @@
 //! Feature-gated bridge connecting [`vela_lighting`] Stages 1-6 to Vela's
 //! [`crate::scene::Scene`], [`crate::view::RenderList`], and shared [`crate::gpu::GpuScene`].
 pub use vela_lighting::*;
+#[cfg(feature = "baked-light")]
+#[path = "lighting_baked.rs"]
+pub mod baked;
+#[cfg(feature = "baked-light")]
+#[path = "lighting_baked_gpu.rs"]
+pub mod baked_gpu;
 #[path = "lighting_extract.rs"]
 pub mod extract;
 #[cfg(feature = "gpu")]
@@ -22,8 +28,8 @@ pub mod shadows;
 #[cfg(feature = "gpu")]
 use crate::{
     gpu::{
-        BufferTooLarge, GeometryPool, GpuScene, InstanceBuffer, RenderError, SharedGpuScene,
-        Stream, lock_scene, wgpu as w,
+        GeometryPool, GpuScene, InstanceBuffer, RenderError, SharedGpuScene, Stream, lock_scene,
+        wgpu as w,
     },
     view::{Light, RenderList},
 };
@@ -48,6 +54,8 @@ pub struct LightingPipeline {
     pub renderer: gpu::LitRenderer,
     #[cfg(feature = "advanced-lighting")]
     pub materials: materials::LightingMaterials,
+    #[cfg(feature = "baked-light")]
+    pub baked: baked_gpu::BakedLighting,
     /// Shared GPU geometry pool and persistent instance buffer (shareable with [`crate::gpu::Renderer`]).
     pub scene_gpu: SharedGpuScene,
     /// Group 1 of the mesh pipelines, and the buffer generation it was built for.
@@ -171,6 +179,8 @@ impl LightingPipeline {
         Self {
             #[cfg(feature = "advanced-lighting")]
             materials: materials::LightingMaterials::new(&renderer),
+            #[cfg(feature = "baked-light")]
+            baked: Default::default(),
             instances_group: group,
             bound_instances,
             uploaded_bytes: 0,
@@ -235,21 +245,6 @@ impl LightingPipeline {
             optics: optics::SceneOptics::default(),
             frame_clip: glam::Mat4::IDENTITY,
         }
-    }
-
-    /// Install or update a scene-linear chain. Set `post = None` to return
-    /// to fused lighting. Debug views and non-HDR frames bypass the chain.
-    #[cfg(feature = "post")]
-    pub fn enable_post(&mut self, settings: crate::post::PostSettings) -> &mut Self {
-        let post = self.post.get_or_insert_with(|| {
-            crate::post::PostProcessor::new(
-                &self.renderer.device,
-                self.renderer.surface_format,
-                settings,
-            )
-        });
-        post.settings = settings;
-        self
     }
 
     /// Attach an externally owned [`SharedGpuScene`] so geometry and instances upload once.
@@ -377,7 +372,7 @@ impl LightingPipeline {
         sun: SunLight,
         settings: LightingSettings,
         extent: [u32; 2],
-    ) -> Result<(), BufferTooLarge> {
+    ) -> Result<(), RenderError> {
         extracted.telemetry.timings = self.renderer.poll_timings();
         extracted.telemetry.occlusion = self.renderer.poll_occlusion_stats();
         let device = self.renderer.device.clone();
@@ -563,6 +558,14 @@ impl LightingPipeline {
             local_lights: &extracted.local_lights,
         };
         self.renderer.upload_frame(queue, &inputs);
+        #[cfg(feature = "baked-light")]
+        self.baked.prepare(
+            &mut self.renderer,
+            queue,
+            &gpu.pool,
+            (&extracted.baked, view),
+            &settings,
+        )?;
 
         let hdr_on = cfg!(feature = "hdr") && (self.renderer.active_stages & STAGE_HDR) != 0;
         let occ_active =

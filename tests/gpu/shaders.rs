@@ -317,6 +317,23 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             contract.validate_wgsl(wgsl)?;
             assert_clean_wgsl(&contract.name, wgsl);
         }
+        #[cfg(feature = "baked-light")]
+        {
+            use vela::lighting::{baked_contracts as contracts, gpu_baked as shaders};
+            for (contract, wgsl) in [
+                (
+                    contracts::prepass_baked_contract(),
+                    shaders::PREPASS_BAKED_SHADER,
+                ),
+                (
+                    contracts::vis_resolve_baked_contract(),
+                    shaders::VIS_RESOLVE_BAKED_SHADER,
+                ),
+            ] {
+                contract.validate_wgsl(wgsl)?;
+                assert_clean_wgsl(&contract.name, wgsl);
+            }
+        }
     }
     Ok(())
 }

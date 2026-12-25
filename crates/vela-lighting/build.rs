@@ -3,6 +3,9 @@
 mod lit_flags;
 #[cfg(feature = "gpu")]
 use lit_flags::LitGroup0Flags;
+#[cfg(feature = "baked-light")]
+#[path = "src/baked_contracts.rs"]
+mod baked_contracts;
 #[cfg(feature = "gpu")]
 #[path = "src/contracts.rs"]
 mod contracts;
@@ -39,6 +42,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             compile("prepass", &all)?;
             compile("tonemap", &all)?;
         }
+        #[cfg(feature = "baked-light")]
+        {
+            println!("cargo::rerun-if-changed=src/baked_contracts.rs");
+            let baked = [(true, "VELA_BAKED")];
+            compile_as("prepass", baked_contracts::prepass_baked_contract(), &baked)?;
+            compile_as(
+                "forward_lit",
+                baked_contracts::vis_resolve_baked_contract(),
+                &baked,
+            )?;
+        }
         #[cfg(feature = "gtao")]
         compile("gtao", &all)?;
         #[cfg(feature = "contact-shadows")]
@@ -65,14 +79,26 @@ fn compile(
         .find(|c| c.name == name)
         .cloned()
         .ok_or_else(|| format!("missing ShaderContract for `{name}`"))?;
-    let mut source = vela_shader::preprocess_file(format!("src/shaders/{name}.glsl"))?;
+    compile_as(name, contract, &[])
+}
+
+/// Compile `file` with more defines into the WGSL named by `contract`.
+#[cfg(feature = "gpu")]
+fn compile_as(
+    file: &str,
+    contract: vela_shader::ShaderContract,
+    more: &[(bool, &str)],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let name = contract.name.clone();
+    let mut source = vela_shader::preprocess_file(format!("src/shaders/{file}.glsl"))?;
     let defines = LitGroup0Flags::compiled().defines();
     source.define_enabled(&defines);
+    source.define_enabled(more);
     let compiled = vela_shader::glsl::compile_preprocessed(source, contract)
         .map_err(|error| format!("GLSL ({name}): {error}"))?;
     compiled.emit_rerun_if_changed();
     compiled
-        .write_to_out_dir(name)
+        .write_to_out_dir(&name)
         .map_err(|error| format!("WGSL write ({name}): {error}"))?;
     Ok(())
 }

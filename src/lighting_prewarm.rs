@@ -28,6 +28,8 @@ impl LightingPipeline {
             // Debug views bypass both.
             intermediate: (post || glass) && self.settings.debug_view == super::DebugView::Lit,
             blend,
+            #[cfg(feature = "baked-light")]
+            baked: scene.iter::<super::baked::BakedLight>().next().is_some(),
         }
     }
 

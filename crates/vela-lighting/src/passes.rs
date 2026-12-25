@@ -74,6 +74,12 @@ pub fn all_pass_contracts() -> Vec<ShaderContract> {
             "cluster_cull" | "dag_cull" | "instance_cull" => {
                 passes.extend(cull_contracts(contract));
             }
+            #[cfg(feature = "baked-light")]
+            "prepass" => passes.extend([
+                contract,
+                crate::baked_contracts::prepass_baked_contract(),
+                crate::baked_contracts::vis_resolve_baked_contract(),
+            ]),
             _ => passes.push(contract),
         }
     }

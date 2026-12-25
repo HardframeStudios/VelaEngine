@@ -96,6 +96,14 @@ pub enum RenderError {
     Animation(crate::animation::AnimationError),
     View(ViewError),
     Buffer(BufferTooLarge),
+    #[cfg(feature = "baked-light")]
+    BakedLight(crate::lighting::baked::BakedLightError),
+}
+#[cfg(feature = "baked-light")]
+impl From<crate::lighting::baked::BakedLightError> for RenderError {
+    fn from(error: crate::lighting::baked::BakedLightError) -> Self {
+        Self::BakedLight(error)
+    }
 }
 #[cfg(feature = "gpu-skinning")]
 impl From<crate::animation::AnimationError> for RenderError {
@@ -120,6 +128,8 @@ impl std::fmt::Display for RenderError {
             Self::Animation(error) => error.fmt(f),
             Self::View(error) => error.fmt(f),
             Self::Buffer(error) => error.fmt(f),
+            #[cfg(feature = "baked-light")]
+            Self::BakedLight(error) => error.fmt(f),
         }
     }
 }

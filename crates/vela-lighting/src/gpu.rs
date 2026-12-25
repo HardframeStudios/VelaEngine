@@ -2,6 +2,8 @@
 //! across Stages 1-6 (CSM, static/movable shadow cache, HDR split + prepass,
 //! cosine-domain GTAO + bent normals, early-out contact shadows, and Forward+ clusters).
 
+#[cfg(feature = "baked-light")]
+pub use crate::gpu_baked::{BakedInputs, BakedState};
 pub use crate::gpu_cull::*;
 pub use crate::gpu_layouts::*;
 pub use crate::gpu_occlusion::*;
@@ -175,6 +177,9 @@ pub struct LitRenderer {
     pub temporal_jitter: bool,
     pub volumetric: VolumetricGpuState,
     pub timers: Option<StageTimers>,
+    /// See [`Self::baked_light`].
+    #[cfg(feature = "baked-light")]
+    pub baked: std::sync::OnceLock<crate::gpu_baked::BakedState>,
 }
 
 impl LitRenderer {
@@ -817,6 +822,8 @@ impl LitRenderer {
             temporal_jitter: false,
             volumetric,
             timers,
+            #[cfg(feature = "baked-light")]
+            baked: std::sync::OnceLock::new(),
         }
     }
 

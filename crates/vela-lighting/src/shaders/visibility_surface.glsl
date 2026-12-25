@@ -31,5 +31,9 @@ Surface visible_surface(ivec2 px, vec2 pixel, uvec4 vis) {
     inst.glow *= vec4(be.y, unpackHalf2x16(packed.w), orm.g);
     ao = orm.r;
 #endif
-    return Surface(object_p,world_p,n,ng,true,inst.base,inst.glow,pixel,ao,false);
+    return Surface(object_p,world_p,n,ng,true,inst.base,inst.glow,pixel,ao,false
+#ifdef VELA_BAKED
+        , baked_light(px, row, max(dot(frame.view_z_row, vec4(world_p, 1.0)), 0.001))
+#endif
+    );
 }

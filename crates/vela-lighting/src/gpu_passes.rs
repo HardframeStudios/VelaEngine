@@ -27,7 +27,7 @@ use crate::{
     gpu_timers::SLOT_LIGHTING,
 };
 use glam::Vec3;
-#[cfg(feature = "csm")]
+#[cfg(any(feature = "csm", feature = "hdr"))]
 use vela_shader::LazyRender;
 use wgpu as w;
 
@@ -610,26 +610,17 @@ impl LitRenderer {
                 "vela-lighting prepass"
             }),
             timestamp_writes: ts,
-            color_attachments: &[
-                &self.screen.vis_view,
-                #[cfg(feature = "materials")]
-                &self.screen.surface_view,
-            ]
-            .map(|view| {
-                Some(w::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: w::Operations {
-                        load: if late {
-                            w::LoadOp::Load
-                        } else {
-                            w::LoadOp::Clear(w::Color::TRANSPARENT)
-                        },
-                        store: w::StoreOp::Store,
-                    },
-                })
-            }),
+            color_attachments: &self.screen.prepass_colors(
+                if late {
+                    w::LoadOp::Load
+                } else {
+                    w::LoadOp::Clear(w::Color::TRANSPARENT)
+                },
+                #[cfg(feature = "baked-light")]
+                self.baked.get().and_then(|b| Some(b.prepass()?.1)),
+                #[cfg(not(feature = "baked-light"))]
+                None,
+            ),
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                 view: &self.screen.depth_view,
                 depth_ops: Some(w::Operations {
@@ -644,9 +635,23 @@ impl LitRenderer {
             }),
             ..Default::default()
         });
-        pass.set_pipeline(&self.prepass_pipeline);
-        pass.set_bind_group(0, &self.prepass_bg, &[]);
+        self.begin_prepass(&mut pass);
         draw_mesh_stream(&mut pass, stream);
+    }
+
+    /// Set what the prepass draws whole meshes with, and return the pipeline for clusters.
+    pub fn begin_prepass(&self, pass: &mut w::RenderPass<'_>) -> &LazyRender {
+        pass.set_bind_group(0, &self.prepass_bg, &[]);
+        #[cfg(feature = "baked-light")]
+        if let Some(baked) = self.baked.get()
+            && let Some((group, _)) = baked.prepass()
+        {
+            pass.set_pipeline(&baked.prepass_pipeline);
+            pass.set_bind_group(3, group, &[]);
+            return &baked.prepass_virtual;
+        }
+        pass.set_pipeline(&self.prepass_pipeline);
+        &self.culler.prepass_virtual
     }
 
     #[cfg(feature = "clustered-lights")]

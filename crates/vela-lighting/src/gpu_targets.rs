@@ -162,6 +162,22 @@ pub struct ScreenTargets {
     pub contact_view: w::TextureView,
 }
 
+/// See [`ScreenTargets::prepass_colors`].
+#[cfg(feature = "hdr")]
+pub struct PrepassColors<'a> {
+    pub all: [Option<w::RenderPassColorAttachment<'a>>; 2 + cfg!(feature = "materials") as usize],
+    /// How many of them exist: a pass lists no others.
+    pub count: usize,
+}
+
+#[cfg(feature = "hdr")]
+impl<'a> std::ops::Deref for PrepassColors<'a> {
+    type Target = [Option<w::RenderPassColorAttachment<'a>>];
+    fn deref(&self) -> &Self::Target {
+        &self.all[..self.count]
+    }
+}
+
 impl ScreenTargets {
     #[cfg(feature = "hdr")]
     pub fn hdr_color(device: &w::Device, width: u32, height: u32) -> w::Texture {
@@ -175,6 +191,35 @@ impl ScreenTargets {
                 | w::TextureUsages::TEXTURE_BINDING
                 | w::TextureUsages::COPY_SRC,
         )
+    }
+
+    /// What the prepass writes besides depth, and `more` behind it.
+    #[cfg(feature = "hdr")]
+    pub fn prepass_colors<'a>(
+        &'a self,
+        load: w::LoadOp<w::Color>,
+        more: Option<&'a w::TextureView>,
+    ) -> PrepassColors<'a> {
+        let views = [
+            Some(&self.vis_view),
+            #[cfg(feature = "materials")]
+            Some(&self.surface_view),
+            more,
+        ];
+        PrepassColors {
+            count: views.iter().flatten().count(),
+            all: views.map(|view| {
+                Some(w::RenderPassColorAttachment {
+                    view: view?,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations {
+                        load,
+                        store: w::StoreOp::Store,
+                    },
+                })
+            }),
+        }
     }
 
     /// Returns true if the resolve bind group needs a new view.

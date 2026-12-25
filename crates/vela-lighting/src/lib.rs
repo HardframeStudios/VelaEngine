@@ -9,6 +9,8 @@ pub use glam;
 #[cfg(any(feature = "contracts", feature = "gpu"))]
 pub use vela_shader;
 
+#[cfg(feature = "baked-light")]
+pub mod baked_contracts;
 #[cfg(any(feature = "contracts", feature = "gpu"))]
 pub mod contracts;
 #[cfg(any(feature = "contracts", feature = "gpu"))]
@@ -81,6 +83,9 @@ pub mod software;
 
 #[cfg(feature = "gpu")]
 pub mod gpu;
+
+#[cfg(feature = "baked-light")]
+pub mod gpu_baked;
 
 #[cfg(feature = "gpu")]
 pub mod gpu_cull;
@@ -468,6 +473,28 @@ impl Default for SsrConfig {
     }
 }
 
+/// How baked light meets the live light around it.
+#[cfg(feature = "baked-light")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BakedLightSettings {
+    /// How much a surface with a baked sky dims the reflection of the environment by the
+    /// share of the open sky it receives: from zero, not at all, to one.
+    pub reflection_dimming: f32,
+    /// Share of the ambient occlusion of the screen on baked light, which already holds its
+    /// own: from zero, none, to one. Useful with coarse maps.
+    pub ambient_occlusion: f32,
+}
+
+#[cfg(feature = "baked-light")]
+impl Default for BakedLightSettings {
+    fn default() -> Self {
+        Self {
+            reflection_dimming: 1.,
+            ambient_occlusion: 0.,
+        }
+    }
+}
+
 /// Composable runtime settings for all enabled lighting stages.
 #[derive(Clone, Copy, Debug)]
 pub struct LightingSettings {
@@ -499,6 +526,8 @@ pub struct LightingSettings {
     pub light_grid: cluster::LightGridConfig,
     #[cfg(feature = "local-shadows")]
     pub local_shadows: cluster::LocalShadowConfig,
+    #[cfg(feature = "baked-light")]
+    pub baked: BakedLightSettings,
 }
 
 impl Default for LightingSettings {
@@ -529,6 +558,8 @@ impl Default for LightingSettings {
             light_grid: cluster::LightGridConfig::default(),
             #[cfg(feature = "local-shadows")]
             local_shadows: cluster::LocalShadowConfig::default(),
+            #[cfg(feature = "baked-light")]
+            baked: BakedLightSettings::default(),
         }
     }
 }

@@ -66,9 +66,19 @@ pub fn create_vis_resolve_pipeline(
         bind_group_layouts: &[Some(lit_bgl), Some(instances_bgl), Some(vis_bgl)],
         immediate_size: 0,
     });
+    create_resolve_pipeline(device, &layout, shader, surface_format)
+}
+
+/// [`create_vis_resolve_pipeline`] with a finished layout.
+pub fn create_resolve_pipeline(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    shader: &w::ShaderModule,
+    surface_format: w::TextureFormat,
+) -> w::RenderPipeline {
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("vela-lighting vis resolve"),
-        layout: Some(&layout),
+        layout: Some(layout),
         vertex: w::VertexState {
             module: shader,
             entry_point: Some("vis_resolve_vs"),
@@ -215,6 +225,16 @@ impl LitRenderer {
             }
             _ => (&self.screen.hdr_view, &self.vis_resolve.filtered_pipeline),
         };
+        #[cfg(feature = "baked-light")]
+        let baked = self.baked.get().and_then(|b| Some((b, b.resolve()?)));
+        #[cfg(feature = "baked-light")]
+        let pipeline = match baked {
+            Some((baked, _)) if std::ptr::eq(pipeline, &self.vis_resolve.pipeline) => {
+                &baked.resolve_pipeline
+            }
+            Some((baked, _)) => &baked.filtered_pipeline,
+            None => pipeline,
+        };
         let tc = if self.vis_resolve.linear_output {
             clear.min(Vec3::splat(65504.))
         } else {
@@ -261,6 +281,10 @@ impl LitRenderer {
         pass.set_bind_group(0, &self.lit_bg, &[]);
         pass.set_bind_group(1, inst_bg, &[]);
         pass.set_bind_group(2, &self.vis_resolve.bg, &[]);
+        #[cfg(feature = "baked-light")]
+        if let Some((_, group)) = baked {
+            pass.set_bind_group(3, group, &[]);
+        }
         pass.draw(0..3, 0..1);
         drop(pass);
         #[cfg(feature = "mip-blur")]

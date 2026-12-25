@@ -29,9 +29,11 @@ fn errors(lease: &support::Lease, need: StageResources) -> Result<Vec<String>> {
             .unwrap_or_else(PoisonError::into_inner)
             .push(error.to_string());
     }));
-    LightingPipeline::new(&device, &queue, FORMAT, 64, 64, 64)
-        .pipelines()
-        .build();
+    let pipe = LightingPipeline::new(&device, &queue, FORMAT, 64, 64, 64);
+    // Made with the first lit surface. From then on it is one of `pipelines`.
+    #[cfg(feature = "baked-light")]
+    pipe.renderer.baked_light();
+    pipe.pipelines().build();
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
     Ok(seen.clone())
 }
@@ -70,6 +72,23 @@ fn passes_bind_exactly_what_is_asked_for() -> Result<()> {
         let seen = errors(&lease, one_less(name))?;
         ensure!(!seen.is_empty(), "fewer {name} than {need:?} would do");
     }
+    Ok(())
+}
+
+/// Baked light needs no more than WebGPU guarantees, unless the live light already does.
+#[cfg(feature = "baked-light")]
+#[test]
+fn baked_light_fits_the_guaranteed_limits() -> Result<()> {
+    use vela::lighting::{baked_contracts as baked, passes};
+    let least = w::Limits::default();
+    let resolve = baked::vis_resolve_baked_contract().resources();
+    let live = passes::vis_resolve_contract().resources();
+    let prepass = baked::prepass_baked_contract().resources();
+    println!("resolve {live:?}, with baked light {resolve:?}, prepass {prepass:?}");
+    let most = least.max_storage_buffers_per_shader_stage;
+    ensure!(resolve.storage_buffers <= most && prepass.storage_buffers <= most);
+    ensure!(resolve.sampled_textures == live.sampled_textures + 2);
+    ensure!(resolve.sampled_textures <= least.max_sampled_textures_per_shader_stage);
     Ok(())
 }
 

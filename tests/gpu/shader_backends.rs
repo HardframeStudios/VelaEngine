@@ -48,6 +48,8 @@ pub const ROOT_SWITCHES: &[Switch] = &[
 /// Switches of `crates/vela-lighting/build.rs`.
 #[cfg(any(feature = "csm", feature = "hdr"))]
 pub const LIGHTING_SWITCHES: &[Switch] = &[
+    // Set for whole contracts, see `variant`.
+    ("VELA_BAKED", false, None),
     ("VELA_MIP_BLUR", cfg!(feature = "mip-blur"), None),
     ("VELA_AERIAL", cfg!(feature = "aerial-perspective"), None),
     ("VELA_SUNSET_CLOUDS", cfg!(feature = "sunset-clouds"), None),
@@ -103,7 +105,8 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 15] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 16] = [
+    ("hud_image", cfg!(feature = "hud-images")),
     ("debug_lines", cfg!(feature = "debug-draw")),
     ("mip_blur", cfg!(feature = "mip-blur")),
     ("liquid", cfg!(feature = "gpu-liquid")),
@@ -372,7 +375,15 @@ pub fn shader_sets() -> Vec<ShaderSet> {
         #[cfg(any(feature = "csm", feature = "hdr"))]
         (
             "crates/vela-lighting/src/shaders",
-            vela::lighting::contracts::all_lighting_contracts(),
+            [
+                vela::lighting::contracts::all_lighting_contracts(),
+                #[cfg(feature = "baked-light")]
+                vec![
+                    vela::lighting::baked_contracts::prepass_baked_contract(),
+                    vela::lighting::baked_contracts::vis_resolve_baked_contract(),
+                ],
+            ]
+            .concat(),
             LIGHTING_SWITCHES,
         ),
         #[cfg(feature = "post")]
@@ -382,6 +393,15 @@ pub fn shader_sets() -> Vec<ShaderSet> {
             POST_SWITCHES,
         ),
     ]
+}
+
+/// The file of a contract, and the switch it always sets.
+pub fn variant(contract: &str) -> (&str, &'static str) {
+    match contract {
+        "prepass_baked" => ("prepass", "\n#define VELA_BAKED 1"),
+        "vis_resolve_baked" => ("forward_lit", "\n#define VELA_BAKED 1"),
+        name => (name, ""),
+    }
 }
 
 /// Fail if a directory holds a shader with entry points that no contract names.
@@ -492,7 +512,8 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
         let directory = root.join(directory);
         require_contracts(&directory, &contracts)?;
         for mut contract in contracts {
-            let path = directory.join(format!("{}.glsl", contract.name));
+            let (file, always) = variant(&contract.name);
+            let path = directory.join(format!("{file}.glsl"));
             let source = shader::preprocess_file(&path)?;
             // Block sizes belong to the shipped variant, which the build script checks.
             for binding in &mut contract.bindings {
@@ -543,7 +564,8 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
                     .collect();
                 covered.extend(chosen.iter().map(|(symbol, ..)| *symbol));
                 let mut variant = source.clone();
-                variant.source.insert_str("#version 450".len(), &defines);
+                let at = "#version 450".len();
+                variant.source.insert_str(at, &format!("{always}{defines}"));
                 let name = format!("{}{}", contract.name, defines.replace("\n#define", ""));
                 jobs.push((name, variant, contract.clone()));
             }

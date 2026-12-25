@@ -26,6 +26,7 @@ layout(std430, set = 1, binding = 0) readonly buffer InstancesBuf {
 };
 
 #include "material.glsl"
+#include "baked_light.glsl"
 
 #ifdef ENTRY_prepass_vs
 layout(location = 0) in vec3 in_p;
@@ -59,6 +60,9 @@ void main() {
     v_n = n;
     v_vis_meta = base_meta | contact_bit;
     v_lod = lod_code(in_row, 0u);
+#ifdef VELA_BAKED
+    v_baked = baked_vertex(instance_row(in_row), uint(gl_VertexIndex));
+#endif
 }
 #endif
 
@@ -123,6 +127,13 @@ void main() {
     v_n = n;
     v_vis_meta = base_meta | contact_bit;
     v_lod = lod_code(vis.x, vis.w);
+#ifdef VELA_BAKED
+    // The vertices of a streamed page are not those of the mesh the light was baked for.
+    v_baked = vec3(0.0, 0.0, UNLIT);
+    if ((vis.y & 0xC0000000u) == 0u) {
+        v_baked = baked_vertex(instance_row(vis.x), v_cluster_verts[vis.y + local_v]);
+    }
+#endif
 }
 #endif
 
@@ -135,6 +146,14 @@ layout(location = 3) flat in uint v_lod;
 layout(location = 0) out uvec2 o_vis;
 #ifdef VELA_MATERIALS
 layout(location = 1) out uvec4 o_surface;
+#endif
+#ifdef VELA_BAKED
+layout(location = 8) in vec3 v_baked;
+#ifdef VELA_MATERIALS
+layout(location = 2) out uint o_baked;
+#else
+layout(location = 1) out uint o_baked;
+#endif
 #endif
 
 void main() {
@@ -163,5 +182,8 @@ void main() {
     shading = (shading & 0xfff0fff0u) | ((face >> 24u) & 15u) | ((face >> 12u) & 0xf0000u);
 #endif
     o_vis = uvec2(v_vis_meta, shading);
+#ifdef VELA_BAKED
+    o_baked = baked_word(v_baked);
+#endif
 }
 #endif

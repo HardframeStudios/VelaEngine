@@ -363,6 +363,20 @@ impl MotionHistory {
 use crate::gpu::wgpu as w;
 
 impl super::LightingPipeline {
+    /// Install or update a scene-linear chain. Set `post = None` to return
+    /// to fused lighting. Debug views and non-HDR frames bypass the chain.
+    pub fn enable_post(&mut self, settings: crate::post::PostSettings) -> &mut Self {
+        let post = self.post.get_or_insert_with(|| {
+            crate::post::PostProcessor::new(
+                &self.renderer.device,
+                self.renderer.surface_format,
+                settings,
+            )
+        });
+        post.settings = settings;
+        self
+    }
+
     #[cfg(feature = "temporal-upscaling")]
     pub fn scene_extent(&mut self, display: [u32; 2], active: bool) -> [u32; 2] {
         let Some(post) = self.post.as_mut().filter(|_| active) else {

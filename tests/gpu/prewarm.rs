@@ -14,7 +14,7 @@ const SIZE: u32 = 64;
 const FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 
 /// Clusters reaching out of view, whole instances, movable and static casters, a lamp: every kind of draw.
-fn scene() -> Result<(Scene, Object)> {
+fn scene(lit: bool) -> Result<(Scene, Object)> {
     let mut scene = Scene::new();
     let camera = scene
         .add("camera")
@@ -48,18 +48,75 @@ fn scene() -> Result<(Scene, Object)> {
         .add("lamp")
         .at(1., 1., 2.)
         .with(PointLight::new(Vec3::ONE, 20., 10.));
+    #[cfg(feature = "baked-light")]
+    if lit {
+        bake(&mut scene)?;
+    }
+    ensure!(!lit || cfg!(feature = "baked-light"), "no baked light");
     Ok((scene, camera))
 }
 
-/// Draw with nothing but `frame_pipelines` built, compare with an ordinary renderer.
+/// Give a block and the flat clusters light by vertex.
+#[cfg(feature = "baked-light")]
+fn bake(scene: &mut Scene) -> Result<()> {
+    use std::sync::Arc;
+    use vela::{
+        asset::light::{
+            AssetLight, BakedSurface, LightContent, LightGroup, LightLayer, LightStream,
+            pack_rgb9e5,
+        },
+        lighting::baked::{BakedGroup, BakedLight},
+    };
+    let mut lit = Vec::with_capacity(24);
+    lit.extend(
+        scene
+            .iter::<Mesh>()
+            .filter(|(_, mesh)| mesh.geometry().dag().is_none())
+            .map(|(id, mesh)| (id, mesh.geometry().vertices().len())),
+    );
+    let mut light = AssetLight::default();
+    light.layers.push(LightLayer {
+        contains: LightContent::SKY,
+        ..Default::default()
+    });
+    light.streams.extend(lit.iter().map(|&(_, vertices)| {
+        let plane = vec![pack_rgb9e5([1., 0.5, 0.25]); vertices];
+        LightStream {
+            geometry: 1,
+            planes: vec![Some(plane.into())],
+        }
+    }));
+    let active = LightGroup::new(&[(1, 1.)]).ok_or_else(|| anyhow::anyhow!("group"))?;
+    let light = Arc::new(light);
+    let group = scene.add("light").with(BakedGroup { light, active }).id();
+    for (i, &(id, _)) in lit.iter().enumerate() {
+        let stream = i as u32 + 1;
+        scene.insert(
+            id,
+            BakedLight::new(group, BakedSurface::Vertices { stream }),
+        )?;
+    }
+    Ok(())
+}
+
 fn check(name: &str, setup: impl Fn(&mut LightingPipeline, &w::Queue) -> Result<()>) -> Result<()> {
+    check_scene(name, false, setup)
+}
+
+/// Draw with nothing but `frame_pipelines` built, compare with an ordinary renderer.
+/// `lit` scenes have baked light.
+fn check_scene(
+    name: &str,
+    lit: bool,
+    setup: impl Fn(&mut LightingPipeline, &w::Queue) -> Result<()>,
+) -> Result<()> {
     let Some(lease) = support::lease() else {
         return Ok(());
     };
     let (device, queue, _pipelines) = lease.open()?;
     let shot = |pipe: &mut LightingPipeline, ahead: bool| -> Result<_> {
         setup(pipe, &queue)?;
-        let (mut scene, camera) = scene()?;
+        let (mut scene, camera) = scene(lit)?;
         let target = support::target(&device, FORMAT, [SIZE; 2]);
         let view = target.create_view(&Default::default());
         if ahead {
@@ -117,6 +174,16 @@ fn check(name: &str, setup: impl Fn(&mut LightingPipeline, &w::Queue) -> Result<
 #[test]
 fn default_frame_is_ready() -> Result<()> {
     check("default", |_, _| Ok(()))
+}
+
+#[cfg(feature = "baked-light")]
+#[test]
+fn frame_with_baked_light_is_ready() -> Result<()> {
+    check_scene("baked light", true, |_, _| Ok(()))?;
+    check_scene("baked light, edge AA", true, |pipe, _| {
+        pipe.settings.hdr.edge_aa = true;
+        Ok(())
+    })
 }
 
 #[test]

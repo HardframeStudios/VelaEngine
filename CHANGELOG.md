@@ -15,6 +15,7 @@ same bytes as before, except with `--profile astc`.
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
+- `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a
@@ -79,6 +80,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `baked-light`: light maps and light by vertex in `LightingPipeline`, up to four
+  weighted layers that change without a new buffer, texture or scene. Example
+  `baked_light`.
 - `vela-bake` reads glTF files with `EXT_meshopt_compression` (new feature `meshopt`, on
   by default, no dependency) and `KHR_mesh_quantization`, also when the buffer for other
   loaders is a placeholder. `BakeOptions::max_decompressed_size` limits the decoded size.

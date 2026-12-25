@@ -4,7 +4,7 @@ Changing `CascadeConfig::shadow_layers` forces a page rebuild even with unchange
 
 Local shadow slots reuse culling only for unchanged, non-deforming caster tables. Driving `SceneLightingExtractor` yourself: after encoding call `confirm_shadows_rendered(generation)`; without it cascade pages and local slots are drawn again next frame. `LightingPipeline` does this for you. Resting movable casters are baked into a static page when it rebuilds; one that moves rebuilds only the pages holding it (`page_settled`, `mark_moved`), also after skipped captures or with several `RenderList`s. Reallocating the atlas invalidates depth. With two-phase occlusion and fog, refresh the sampled Hi-Z prefix after late draws; the same-camera coarse tail stays conservative.
 
-Features: `lights` (base); `lighting` (`csm,shadow-cache,hdr,gtao,contact-shadows,clustered-lights,volumetric-fog`, no `gpu`); `area-lights`; `local-shadows`; `spot-cookies`; `parallax`; `ssr`; `height-fog`; `mip-blur`; `hdr-transparency`; `decals`; `gpu-crawlers`; `hdr-water`; `hdr-liquid`.
+Features: `lights` (base); `lighting` (`csm,shadow-cache,hdr,gtao,contact-shadows,clustered-lights,volumetric-fog`, no `gpu`); `area-lights`; `local-shadows`; `spot-cookies`; `parallax`; `ssr`; `height-fog`; `mip-blur`; `hdr-transparency`; `decals`; `gpu-crawlers`; `hdr-water`; `hdr-liquid`; `baked-light` ([below](#baked-light-baked-light)).
 
 ## Invariants & Formulas
 
@@ -44,6 +44,32 @@ let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, loc
 
 - **Diagnose:** `pipe.settings.debug_view = DebugView::{Lit, Cascades, CacheStatus, DirectOnly, IndirectOnly, Gtao, BentNormals, ContactShadows, LightClusters, GeometryClusters, FogTransmittance, VolumetricInscatter, LocalFogTiles}`. Return to `Lit` before tuning [post.md](post.md).
 - **ScreenViews & reverse-Z sampler:** `pipe.screen_views()` exposes `{ depth_view, vis_view, surface_view, hdr_view, hdr_pyramid_view, hdr_mip_count, width, height, generation, hdr_generation }` (key custom bind groups on `generation`/`hdr_generation`). Use `vela::lighting::gpu::reverse_z_shadow_sampler(&device)` (`CompareFunction::GreaterEqual`) for custom reverse-Z shadow sampling.
+
+## Baked Light (`baked-light`)
+
+Light maps and light by vertex on opaque meshes, in place of the live diffuse light. Types and `.vela` V6: [assets.md](assets.md). Maps also need a texture feature (`texture-rgba16f`, `texture-bc6h`, ...). Demo: `cargo run --release --example baked_light`.
+
+```rust
+use vela::{asset::light::LightGroup, lighting::baked::{BakedGroup, BakedLight}};
+let light = Arc::new(std::mem::take(&mut asset.light));
+// A map per layer first. `layout` is one layer; the pipeline copies it into its array.
+pipe.baked.load_map(&device, &queue, (&light, 1), layout, &mip_levels)?;
+let groups = asset.attach_light(&mut scene, &light, &made.resolved, &made.plan)?; // after instantiate_with_lod_options
+let groups = asset.attach_light(&mut scene, &light, &objects, &Default::default())?; // after instantiate
+// By hand: a group object, then one surface per mesh level (finest first), or per instance and level.
+let group = scene.add("hall").with(BakedGroup::new(&light, 1).context("no group 1")?).id();
+scene.insert(wall, BakedLight::new(group, surface))?;
+// Every frame if you like: a few words to the GPU. Other layers: `group.active = LightGroup::new(&[(2, 1.), (3, 0.)])?`.
+scene.get_mut::<BakedGroup>(group).context("group")?.set_weight(1, 0.4);
+```
+
+- **Replaces, never doubles:** an active `SUN` layer takes the diffuse sun away (its glint and shadow stay), `SKY` the hemisphere/IBL diffuse, `LOCAL` only adds. **Layers of weight 0 replace too**: drop a layer from the group to get the live light back. A lamp in a `LOCAL` layer must not also be a live light near lit surfaces.
+- `settings.baked: BakedLightSettings { reflection_dimming: 1., ambient_occlusion: 0. }`: environment reflections of `SKY` surfaces scale by `min(luma(baked) / luma(open sky), 1)`; screen GTAO on baked light is off because the bake holds it (the AO map of the material always counts).
+- `pipe.baked.options: BakedLightOptions { map_places: 5, spare_layers: 1 }`, read when the first map loads / the buffer grows. Cross-fade: load layer B, activate `(A, 1.), (B, 0.)`, move the weights, then drop A. Buffers, array, scene and geometry stay. A new map takes a free place, then the oldest no group used in the last frame, else `LightMapError::Full`. Maps of another size, format, mip count or encoding: `unload_maps()` first.
+- `prepare`/`render` return `RenderError::BakedLight(..)` instead of drawing wrong light: `NeedsHdr` (`STAGE_HDR` + `settings.hdr.enabled` are required), `Map` (weight > 0, map not loaded), `Geometry` (stream of another vertex count, or no light UVs), `Surfaces`, `Layers`, `Group`.
+- Levels of one mesh are all by map or all by vertex; `None` for a level = live light. Drawn live as well: pages of a `virtualized` mesh (`pipe.extractor.baked.paged_levels` counts them; flat `clustered` meshes are lit), `AlphaMode::Blend`, `gpu::Renderer`, `Canvas`.
+- **Cost:** nothing until a lit surface is in view: same pipelines, targets and bind groups. Then one `R32Uint` target and, in the resolve, +2 textures, +1 storage buffer (`limits` in [embedding.md](embedding.md)). `pipe.baked.{visible, rebuilds, group_writes, planes.written_bytes}` tell what happened.
+- `frame_pipelines(&scene)` includes these pipelines once the scene has a `BakedLight`.
 
 ## Offscreen Linear-HDR Camera (PiP Scopes / Monitors)
 

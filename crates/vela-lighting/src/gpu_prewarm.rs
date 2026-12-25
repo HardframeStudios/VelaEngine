@@ -52,6 +52,9 @@ pub struct FrameNeeds {
     pub intermediate: bool,
     /// The scene has materials that blend.
     pub blend: bool,
+    /// The scene has surfaces with baked light.
+    #[cfg(feature = "baked-light")]
+    pub baked: bool,
 }
 
 impl GpuClusterCuller {
@@ -182,6 +185,20 @@ impl LitRenderer {
         if !linear && !filtered {
             set.add(&self.vis_resolve.pipeline);
         }
+        // Frames that see no lit surface keep drawing with the pipelines above.
+        #[cfg(feature = "baked-light")]
+        if needs.baked {
+            let baked = self.baked_light();
+            set.add(&baked.prepass_pipeline);
+            if self.supports_gpu_cull {
+                set.add(&baked.prepass_virtual);
+            }
+            set.add(if linear || filtered {
+                &baked.filtered_pipeline
+            } else {
+                &baked.resolve_pipeline
+            });
+        }
         #[cfg(feature = "hdr-transparency")]
         if needs.blend {
             set.add(&self.blend_pipeline);
@@ -198,6 +215,10 @@ impl LitRenderer {
         let set = {
             let mut set = set;
             set.add(&self.vis_resolve.filtered_pipeline);
+            #[cfg(feature = "baked-light")]
+            if let Some(baked) = self.baked.get() {
+                baked.add_pipelines(&mut set);
+            }
             set
         };
         set

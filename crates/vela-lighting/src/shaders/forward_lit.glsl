@@ -633,6 +633,7 @@ float grain_noise(vec3 p) {
     return mix(m.x, m.y, u.z);
 }
 
+#include "baked_light.glsl"
 struct Surface {
     vec3 object_p;
     vec3 p;
@@ -644,6 +645,9 @@ struct Surface {
     vec2 pixel;
     float ao;
     bool blend;
+#ifdef VELA_BAKED
+    Baked baked;
+#endif
 };
 
 #include "surface_detail.glsl"
@@ -708,6 +712,9 @@ Lighting shade(Surface i, vec4 reflection) {
             if (i.base.w == FOLIAGE) {
                 sun_brdf.diffuse += transmitted_sun(albedo, n, v);
             }
+#ifdef VELA_BAKED
+            if ((i.baked.replaces & BAKED_SUN) != 0u) { sun_brdf.diffuse = vec3(0.0); }
+#endif
             vec3 sunlight = frame.radiance.rgb * sun_vis;
 #ifdef VELA_COLORED_SHADOWS
             sunlight *= lens_shadow(i.p);
@@ -752,6 +759,11 @@ Lighting shade(Surface i, vec4 reflection) {
                               rough * probe.params.w).rgb * probe.params.z;
     }
 #endif
+#ifdef VELA_BAKED
+    env_spec *= baked_reflection(i.baked, hemi);
+    if ((i.baked.replaces & BAKED_SKY) != 0u) { hemi = vec3(0.0); }
+    vec3 baked = baked_diffuse(i.baked, albedo, gtao_vis, i.ao);
+#endif
 #if defined(VELA_SSR) && (defined(ENTRY_vis_resolve_fs) || defined(ENTRY_blend_fs))
     env_spec = mix(env_spec,reflection.rgb,reflection.a);
 #endif
@@ -759,6 +771,9 @@ Lighting shade(Surface i, vec4 reflection) {
     vec3 diff_ao = ao_multibounce(gtao_vis, albedo);
     float spec_ao = specular_ao(nv, gtao_vis, rough);
     vec3 indirect_diff = hemi * energy.diffuse * diff_ao;
+#ifdef VELA_BAKED
+    indirect_diff += baked * energy.diffuse;
+#endif
     vec3 indirect_spec = env_spec * energy.specular * spec_ao;
 
     return Lighting(direct_diff+direct_spec,indirect_diff+indirect_spec,vec2(sun_vis,csm.y),cell_light_count);

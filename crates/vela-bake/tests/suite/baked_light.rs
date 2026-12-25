@@ -410,3 +410,44 @@ fn shared_exponent_colours_round_to_the_nearest() {
     assert_eq!(pack_rgb9e5([f32::NAN, -1., 0.]) & 0x7ff_ffff, 0);
     assert_eq!(unpack_rgb9e5(pack_rgb9e5([1e9; 3])), [RGB9E5_MAX; 3]);
 }
+
+/// `tests/gpu/baked_light.vela` of the engine, drawn there, is what the baker writes today.
+/// One node is lit by vertex, every quad in a colour of its own, the other by map.
+#[test]
+fn the_engine_draws_a_file_of_this_baker() -> Result<()> {
+    let (glb, _) = strip(Look {
+        light_uv: true,
+        ..Look::default()
+    })?;
+    let mut input = by_vertex(2);
+    for layer in &mut input.layers {
+        layer.contains = LightContent::SKY;
+        layer.map = Some(LightMap {
+            file: format!("{}.ktx2", layer.name),
+            size: 4,
+            encoding: LightEncoding::SquareRoot { range: 2. },
+        });
+    }
+    input.groups[0].active[0] = (1, 0.5);
+    input.groups[1].active = [(1, 1.), (2, 1.), (0, 0.), (0, 0.)];
+    let quads = |color: fn(f32) -> [f32; 3]| {
+        let vertex = |v: usize| pack_rgb9e5(color((v / 4) as f32));
+        Some((0..QUADS * 4).map(vertex).collect())
+    };
+    let planes = vec![quads(|q| [q + 1., 6. - q, 0.]), quads(|_| [9.; 3])];
+    let light = SourceSurface::Vertices(planes);
+    let source = SourceLight { group: 1, light };
+    input.surfaces.insert((0, 0), source);
+    by_map(&mut input, 1);
+    let bytes = bake(&glb, &input)?.encode()?;
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../tests/gpu/baked_light.vela"
+    );
+    if std::fs::read(path).ok().as_ref() != Some(&bytes) {
+        let new = concat!(env!("CARGO_TARGET_TMPDIR"), "/baked_light.vela");
+        std::fs::write(new, &bytes)?;
+        anyhow::bail!("the format changed: copy {new} to {path}");
+    }
+    Ok(())
+}

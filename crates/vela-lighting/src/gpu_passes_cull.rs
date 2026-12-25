@@ -257,26 +257,17 @@ impl LitRenderer {
                 "vela-lighting prepass"
             }),
             timestamp_writes: ts,
-            color_attachments: &[
-                &self.screen.vis_view,
-                #[cfg(feature = "materials")]
-                &self.screen.surface_view,
-            ]
-            .map(|view| {
-                Some(w::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: w::Operations {
-                        load: if late {
-                            w::LoadOp::Load
-                        } else {
-                            w::LoadOp::Clear(w::Color::TRANSPARENT)
-                        },
-                        store: w::StoreOp::Store,
-                    },
-                })
-            }),
+            color_attachments: &self.screen.prepass_colors(
+                if late {
+                    w::LoadOp::Load
+                } else {
+                    w::LoadOp::Clear(w::Color::TRANSPARENT)
+                },
+                #[cfg(feature = "baked-light")]
+                self.baked.get().and_then(|b| Some(b.prepass()?.1)),
+                #[cfg(not(feature = "baked-light"))]
+                None,
+            ),
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                 view: &self.screen.depth_view,
                 depth_ops: Some(w::Operations {
@@ -291,8 +282,7 @@ impl LitRenderer {
             }),
             ..Default::default()
         });
-        pass.set_pipeline(&self.prepass_pipeline);
-        pass.set_bind_group(0, &self.prepass_bg, &[]);
+        let clusters = self.begin_prepass(&mut pass);
         if flags.has_whole_occ {
             draw_whole_indirect(&mut pass, stream, &self.culler.whole_insts, late);
         } else if !late {
@@ -304,8 +294,7 @@ impl LitRenderer {
             flags.has_gpu_clusters
         };
         if draw_virtual && let Some(buffers) = stream.buffers {
-            pass.set_pipeline(&self.culler.prepass_virtual);
-            pass.set_bind_group(0, &self.prepass_bg, &[]);
+            pass.set_pipeline(clusters);
             pass.set_bind_group(1, buffers.instances, &[]);
             GpuClusterCuller::draw_virtual_slot(&mut pass, &self.culler.main_clusters, late);
         }

@@ -606,7 +606,7 @@ impl Survey {
                 .metric("GPU culled", occ.skipped)
                 .metric("Compacted early", live[0])
                 .metric("Compacted late", live[1])
-                .metric("Indirect candidates", pipe.whole_batches.len());
+                .metric("Indirect candidates", pipe.whole_batches.batches.len());
             let mut rgb = Vec::with_capacity((WIDTH * HEIGHT * 3) as usize);
             vela::devtools::readback::read_rgb(
                 &manager.device,
@@ -633,7 +633,7 @@ impl Survey {
                 display.layers,
                 display.copies,
                 manager.display_bytes,
-                pipe.whole_batches.len()
+                pipe.whole_batches.batches.len()
             );
         }
         Ok(())

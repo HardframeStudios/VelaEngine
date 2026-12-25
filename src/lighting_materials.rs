@@ -1,15 +1,12 @@
 //! Material arrays for lit meshes. The resolve only needs instance data and the
 //! rasterized factors; it never resamples textures across visibility boundaries.
 use super::{LightingPipeline, LightingSettings, gpu::LitRenderer};
+#[cfg(feature = "hdr-transparency")]
+use crate::gpu::{StreamInput, lock_scene};
 use crate::{
     gpu::{BufferTooLarge, GeometryPool, GpuScene, pbr, wgpu as w},
     texture::{MaterialTable, Texture, TextureError},
     view::RenderList,
-};
-#[cfg(feature = "hdr-transparency")]
-use crate::{
-    gpu::{StreamInput, lock_scene},
-    texture::AlphaMode,
 };
 
 pub struct LightingMaterials {
@@ -19,6 +16,9 @@ pub struct LightingMaterials {
     pub group: Option<w::BindGroup>,
     pub bound: Option<(w::Buffer, w::Buffer)>,
     pub stamp: Option<(u32, u64, u64, usize)>,
+    /// Some material is not opaque. A program that compiles its pipelines before it has the
+    /// table sets this first, see [`LightingPipeline::frame_needs`].
+    pub has_cutouts: bool,
     #[cfg(feature = "hdr-transparency")]
     pub has_blend: bool,
     #[cfg(feature = "hdr-transparency")]
@@ -37,6 +37,7 @@ impl LightingMaterials {
             group: None,
             bound: None,
             stamp: None,
+            has_cutouts: false,
             #[cfg(feature = "hdr-transparency")]
             has_blend: false,
             #[cfg(feature = "hdr-transparency")]
@@ -211,7 +212,7 @@ impl LightingMaterials {
                     .key
                     .material_id
                     .and_then(|i| table.entries.get(i as usize));
-                if entry.is_some_and(|m| m.alpha == AlphaMode::Blend) {
+                if entry.is_some_and(|m| m.alpha.blends()) {
                     let center = glam::Vec3::new(rows.cx[row], rows.cy[row], rows.cz[row]);
                     self.blended.push(pbr::BlendDraw {
                         z: camera.transform_point3(center).z,
@@ -238,14 +239,14 @@ impl LightingMaterials {
 impl LightingPipeline {
     /// Install or replace a validated array table before extraction. Masked
     /// coverage also participates in CSM. Without `hdr-transparency`, Blend
-    /// falls back to a 50% cutout. Reinstall after edits to refresh shadows.
+    /// and Glass fall back to a 50% cutout. Reinstall after edits to refresh shadows.
     pub fn set_materials(&mut self, table: MaterialTable) -> Result<&mut Self, TextureError> {
         #[cfg(not(feature = "hdr-transparency"))]
         let table = {
             use crate::texture::AlphaMode;
             let mut table = table;
             for mat in &mut table.entries {
-                if mat.alpha == AlphaMode::Blend {
+                if mat.alpha.blends() {
                     mat.alpha = AlphaMode::Mask(0.5);
                 }
             }
@@ -254,8 +255,11 @@ impl LightingPipeline {
         self.materials.records = pbr::material_buffer(&self.renderer.device, &table)?;
         #[cfg(feature = "hdr-transparency")]
         {
-            self.materials.has_blend = table.entries.iter().any(|m| m.alpha == AlphaMode::Blend);
+            self.materials.has_blend = table.entries.iter().any(|m| m.alpha.blends());
         }
+        self.materials.has_cutouts =
+            (table.entries.iter()).any(|m| m.alpha != crate::texture::AlphaMode::Opaque);
+        self.renderer.set_map_wraps(table.wraps());
         self.materials.table = Some(table);
         self.materials.stamp = None;
         self.materials.bound = None;
@@ -288,6 +292,7 @@ impl LightingPipeline {
                 && self.settings.ssr.strength > 0.;
             let _ = self.renderer.prepare_blend_ssr(encoder, copy_hdr);
         }
+        let lit = self.renderer.prepare_blend().clone();
         let (Some(group), Some(rows)) = (&self.materials.group, &self.color.buffer) else {
             return;
         };
@@ -316,8 +321,18 @@ impl LightingPipeline {
                 }),
                 ..Default::default()
             });
-            pass.set_pipeline(&self.renderer.blend_pipeline);
-            pass.set_bind_group(0, &self.renderer.lit_bg, &[]);
+            #[cfg(feature = "baked-light")]
+            let baked = self.renderer.baked.get().and_then(|b| b.blend());
+            #[cfg(not(feature = "baked-light"))]
+            let baked: Option<(&crate::shader::LazyRender, &w::BindGroup)> = None;
+            pass.set_bind_group(0, &lit, &[]);
+            // Setting a pipeline builds it: never the one that this frame does not draw with.
+            if let Some((pipeline, light)) = baked {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(3, light, &[]);
+            } else {
+                pass.set_pipeline(&self.renderer.blend_pipeline);
+            }
             pass.set_bind_group(1, group, &[]);
             #[cfg(feature = "ssr")]
             if let Some(ssr_bg) = &self.renderer.blend_ssr_bg {

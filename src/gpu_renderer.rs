@@ -68,8 +68,7 @@ impl Renderer {
     pub fn prewarm(&mut self, clouds: bool) -> &mut Self {
         lock_scene(&self.scene_gpu)
             .instances
-            .scatter
-            .get_or_insert_with(|| super::pool::InstanceScatterState::new(&self.device));
+            .prepare_scatter(&self.device);
         #[cfg(feature = "clouds")]
         if clouds {
             self.cloud
@@ -79,6 +78,7 @@ impl Renderer {
         let _ = clouds;
         #[cfg(feature = "pbr")]
         if let Some(pbr) = &mut self.pbr {
+            let options = pbr.options();
             pbr.blend_pipeline.get_or_insert_with(|| {
                 scene_pipeline(
                     &self.device,
@@ -87,6 +87,7 @@ impl Renderer {
                     true,
                     Some(&pbr.layout),
                     true,
+                    options,
                 )
             });
         }
@@ -452,6 +453,7 @@ impl Renderer {
         if let Some(pbr) = &mut self.pbr
             && !pbr.blended.is_empty()
         {
+            let options = pbr.options();
             pbr.blend_pipeline.get_or_insert_with(|| {
                 scene_pipeline(
                     &self.device,
@@ -460,6 +462,7 @@ impl Renderer {
                     true,
                     Some(&pbr.layout),
                     true,
+                    options,
                 )
             });
         }
@@ -766,7 +769,15 @@ pub fn pipeline_with_uv(
     format: Option<w::TextureFormat>,
     textured: bool,
 ) -> w::RenderPipeline {
-    scene_pipeline(device, shader, format, textured, None, false)
+    scene_pipeline(
+        device,
+        shader,
+        format,
+        textured,
+        None,
+        false,
+        FAST_PIPELINE_OPTIONS,
+    )
 }
 
 /// Explicit layouts let the PBR coverage, opaque and blend passes share the
@@ -778,6 +789,7 @@ pub fn scene_pipeline(
     textured: bool,
     layout: Option<&w::PipelineLayout>,
     blend: bool,
+    options: w::PipelineCompilationOptions<'static>,
 ) -> w::RenderPipeline {
     let targets = [format.map(|format| w::ColorTargetState {
         format,
@@ -826,7 +838,7 @@ pub fn scene_pipeline(
                 } else {
                     "coverage"
                 }),
-                compilation_options: FAST_PIPELINE_OPTIONS,
+                compilation_options: options,
                 targets: if format.is_some() { &targets } else { &[] },
             },
         ),

@@ -102,6 +102,44 @@ fn single_flight_and_invalidation() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// An asset that owns its bytes uploads what a borrowed one does, as often as asked.
+#[cfg(all(feature = "pbr", feature = "texture-bc7"))]
+#[test]
+fn owned_assets_upload_at_once() -> anyhow::Result<()> {
+    use vela::gpu::wgpu as w;
+    let _pool = crate::exclusive_pool();
+    let Some(lease) = crate::support::lease() else {
+        return Ok(());
+    };
+    if !lease
+        .adapter
+        .features()
+        .contains(w::Features::TEXTURE_COMPRESSION_BC)
+    {
+        return Ok(());
+    }
+    let bytes = image_file(0, 5);
+    let owned = ResourceCache::default().decode(bytes.clone())?;
+    for _ in 0..2 {
+        let (device, queue) = pollster::block_on(vela::gpu::request_device(&lease.adapter))?;
+        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        let borrowed = Asset::read(&bytes)?.upload_materials(&device, &queue)?;
+        let table = owned.upload_materials(&device, &queue)?;
+        let seen = |t: &w::Texture| (t.size(), t.format(), t.mip_level_count());
+        assert_eq!(seen(&table.base.texture), seen(&borrowed.base.texture));
+        assert_eq!(table.base.texture.mip_level_count(), 4);
+        assert!(table.normal.is_none());
+        if let Some(error) = pollster::block_on(scope.pop()) {
+            anyhow::bail!("{error}");
+        }
+    }
+    let image = owned.images[0].as_ref().ok_or(AssetError::Texture)?;
+    let data = Asset::read(&bytes)?;
+    let source = data.images[0].as_ref().ok_or(AssetError::Texture)?;
+    assert_eq!(image.image()?.levels, source.levels);
+    Ok(())
+}
+
 #[cfg(all(feature = "texture-streaming", feature = "texture-bc7"))]
 #[test]
 fn streaming_under_block_and_memory_limits() -> anyhow::Result<()> {

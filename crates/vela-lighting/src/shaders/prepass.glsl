@@ -1,4 +1,10 @@
 #version 450
+#ifdef ENTRY_prepass_solid_fs
+// `prepass_fs` for surfaces that cover every pixel of theirs. Nothing here may discard: a
+// tile-based GPU then shades only the nearest surface of a pixel, whatever the order of the draws.
+#define ENTRY_prepass_fs
+#define NO_DISCARD
+#endif
 // Stage 3 — Fast Reverse-Z Depth + Rg32Uint Visibility Buffer Prepass.
 // Encodes `(instance_row + 1) | (contact_caster << 31)` in `.x` and 32-bit
 // branchless snorm16x2 octahedral world normal in `.y`, eliminating the second
@@ -26,6 +32,7 @@ layout(std430, set = 1, binding = 0) readonly buffer InstancesBuf {
 };
 
 #include "material.glsl"
+#include "baked_light.glsl"
 
 #ifdef ENTRY_prepass_vs
 layout(location = 0) in vec3 in_p;
@@ -59,6 +66,9 @@ void main() {
     v_n = n;
     v_vis_meta = base_meta | contact_bit;
     v_lod = lod_code(in_row, 0u);
+#ifdef VELA_BAKED
+    v_baked = baked_vertex(instance_row(in_row), uint(gl_VertexIndex));
+#endif
 }
 #endif
 
@@ -72,6 +82,9 @@ layout(std430, set = 2, binding = 1) readonly buffer ClusterVertsBuf {
 layout(std430, set = 2, binding = 2) readonly buffer VisClustersBuf {
     uvec4 v_vis_clusters[];
 };
+#ifdef VELA_BAKED
+#include "baked_page.glsl"
+#endif
 
 layout(location = 0) out vec3 v_p;
 layout(location = 1) out vec3 v_n;
@@ -123,6 +136,13 @@ void main() {
     v_n = n;
     v_vis_meta = base_meta | contact_bit;
     v_lod = lod_code(vis.x, vis.w);
+#ifdef VELA_BAKED
+    if ((vis.y & 0xC0000000u) == 0u) {
+        v_baked = baked_vertex(instance_row(vis.x), v_cluster_verts[vis.y + local_v]);
+    } else {
+        v_baked = baked_page_vertex(instance_row(vis.x), vis.y & 0x3FFFFFFFu, local_v);
+    }
+#endif
 }
 #endif
 
@@ -135,6 +155,14 @@ layout(location = 3) flat in uint v_lod;
 layout(location = 0) out uvec2 o_vis;
 #ifdef VELA_MATERIALS
 layout(location = 1) out uvec4 o_surface;
+#endif
+#ifdef VELA_BAKED
+layout(location = 8) in vec3 v_baked;
+#ifdef VELA_MATERIALS
+layout(location = 2) out uint o_baked;
+#else
+layout(location = 1) out uint o_baked;
+#endif
 #endif
 
 void main() {
@@ -150,9 +178,11 @@ void main() {
                       packHalf2x16(vec2(m.color.b, m.emission.r)), packHalf2x16(m.emission.gb));
 #endif
     vec3 n = flip_n ? -front : front;
+#ifndef NO_DISCARD
     if (!lod_visible(gl_FragCoord.xy, v_lod)) {
         discard;
     }
+#endif
     uint shading = pack_oct_normal(n);
 #ifdef VELA_MATERIALS
     // Store two signed oct8 face components in the unused ORM alpha and
@@ -163,5 +193,8 @@ void main() {
     shading = (shading & 0xfff0fff0u) | ((face >> 24u) & 15u) | ((face >> 12u) & 0xf0000u);
 #endif
     o_vis = uvec2(v_vis_meta, shading);
+#ifdef VELA_BAKED
+    o_baked = baked_word(v_baked);
+#endif
 }
 #endif

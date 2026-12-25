@@ -82,41 +82,8 @@ layout(std430, set = 1, binding = 0) readonly buffer InstancesBuf {
     Instance instances[];
 };
 #include "material.glsl"
-#ifdef ENTRY_vertex
-layout(location = 0) in vec3 in_p;
-layout(location = 1) in vec3 in_n;
-layout(location = 2) in uint in_row;
-layout(location = 0) out vec3 v_p;
-layout(location = 1) out vec3 v_n;
-layout(location = 2) flat out vec4 v_base;
-layout(location = 3) flat out vec4 v_glow;
-layout(location = 4) out vec3 v_object_p;
-layout(location = 5) flat out uint v_lod;
-
-void main() {
-#ifdef VELA_MATERIALS
-    v_map = map_ids[instance_row(in_row)];
-    v_uv = vec2(0.0);
-    if (v_map != 0u) { v_uv = uvs[gl_VertexIndex]; }
-#endif
-    Instance inst = instances[instance_row(in_row)];
-    vec4 p4 = vec4(in_p, 1.0);
-    vec3 world = vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
-    vec3 x = cross(inst.b.xyz, inst.c.xyz);
-    vec3 y = cross(inst.c.xyz, inst.a.xyz);
-    vec3 z = cross(inst.a.xyz, inst.b.xyz);
-    vec3 n = normalize(vec3(dot(x, in_n), dot(y, in_n), dot(z, in_n))) * sign(dot(x, inst.a.xyz));
-    vec4 base = (frame.flags.z == DEBUG_GEOMETRY_CLUSTERS) ? vec4(1.0, 0.0, 0.0, 0.0) : inst.base;
-    gl_Position = frame.clip * vec4(world, 1.0);
-    v_p = world;
-    v_n = n;
-    v_base = base;
-    v_glow = inst.glow;
-    v_object_p = p4.xyz;
-    v_lod = lod_code(in_row, 0u);
-}
-#endif
-
+#include "baked_light.glsl"
+#include "forward_vertex.glsl"
 #ifdef ENTRY_vertex_virtual
 layout(std430, set = 2, binding = 0) readonly buffer PoolVertsBuf {
     float v_pool_verts[];
@@ -200,19 +167,13 @@ void main() {
 // all of them without a cache), then a layer per cascade of the static cache.
 layout(set = 0, binding = 1) uniform texture2DArray shadow_array;
 layout(set = 0, binding = 2) uniform samplerShadow shadow_sampler;
+#ifndef ENTRY_blend_fs
+#define SCREEN_OCCLUSION // Of the opaque surface: a transparent one leaves its two textures unbound.
 layout(set = 0, binding = 3) uniform texture2D gtao_tex;
 layout(set = 0, binding = 4) uniform texture2D contact_tex;
-layout(set = 0, binding = 5) uniform sampler linear_sampler;
-#ifdef VELA_IBL
-layout(set = 0, binding = 18) uniform textureCube environment_cube;
-layout(std140, set = 0, binding = 19) uniform Environment {
-    vec4 sh[9];
-    vec4 params; // sin(yaw), cos(yaw), intensity, max mip
-} probe;
-vec3 probe_direction(vec3 d) {
-    return vec3(d.x * probe.params.y - d.z * probe.params.x, d.y, dot(d.xz, probe.params.xy));
-}
 #endif
+layout(set = 0, binding = 5) uniform sampler linear_sampler;
+#include "environment.glsl"
 layout(std430, set = 0, binding = 6) readonly buffer LightsBuf {
     GpuLocalLight lights[];
 };
@@ -303,6 +264,9 @@ float sun_transmission(vec3 p) {
 float fog_sun(vec3 p, float depth) {
     float beam = sun_transmission(p);
     if ((frame.flags.x & STAGE_CSM) == 0u || beam == 0.0) { return beam; }
+#ifndef VELA_CSM
+    return beam;
+#else
     uint count = min(frame.flags.y, 4u);
     uint c = 0u;
     for (; c < count; c += 1u) {
@@ -313,6 +277,7 @@ float fog_sun(vec3 p, float depth) {
         ? (15u | ((frame.flags.w >> 4u) & 240u)) : 240u;
     return beam * volume_shadow(c, volume_uvz(frame.cascade_vp[c], p),
                                 volume_uvz(frame.movable_vp[c], p), layers);
+#endif
 }
 
 // Composite disjoint intervals in linear HDR, returning (in-scatter, transmission).
@@ -345,6 +310,7 @@ vec4 evaluate_volumetric_stack(
         // Shafts replace direct lighting after the froxel grid. When height fog
         // is on both passes use its density, not a second homogeneous medium.
         float end_gr = start;
+#ifdef VELA_VOLUMES
         if ((vmask & STAGE_GOD_RAYS) != 0u && fog_u.god_ray_params.x > 0.0 && fog_u.sun_phase_b.w > start) {
             end_gr = min(ray_dist, fog_u.sun_phase_b.w);
             float tau = height_on ? height_tau(obs_y, ray_dir.y, start, end_gr)
@@ -353,6 +319,7 @@ vec4 evaluate_volumetric_stack(
             acc_inscatter = gr.rgb;
             acc_trans = gr.a;
         }
+#endif
         if (height_on) {
             // An empty interval has no depth: most shaft pixels end inside
             // the shaft range and skip the eight exponentials of this integral.
@@ -393,6 +360,7 @@ vec4 evaluate_volumetric_stack(
         }
     }
 
+#ifdef VELA_VOLUMES
     // Only voxelized volumes lose their near interval. The ray may cross a
     // local volume on both sides of the handoff, even on a sky pixel.
     if ((vmask & STAGE_LOCAL_FOG) != 0u && fog_u.lfv_dims.w > 0u) {
@@ -422,6 +390,7 @@ vec4 evaluate_volumetric_stack(
         acc_inscatter = fx.rgb + acc_inscatter * fx.a;
         acc_trans *= fx.a;
     }
+#endif
     return vec4(acc_inscatter, clamp(acc_trans, 0.0, 1.0));
 }
 
@@ -644,7 +613,19 @@ struct Surface {
     vec2 pixel;
     float ao;
     bool blend;
+    uint environment; // see `Mesh::environment`
+#ifdef BLENDED
+    float opacity;
+#endif
+#ifdef VELA_BAKED
+    Baked baked;
+#endif
 };
+
+// The number of the environment is stored over the roughness, which is at most 1 and carries a
+// flag of the prepass in its sign.
+uint instance_environment(float stored) { return uint(abs(stored) * 0.5); }
+float instance_roughness(float stored) { return abs(stored) - 2.0 * float(instance_environment(stored)); }
 
 #include "surface_detail.glsl"
 
@@ -657,6 +638,9 @@ struct Lighting {
     vec3 indirect;
     vec2 csm;
     uint light_count;
+#ifdef BLENDED
+    float alpha; // what the surface keeps from the eye: its opacity and what it reflects
+#endif
 };
 
 Lighting shade(Surface i, vec4 reflection) {
@@ -692,22 +676,31 @@ Lighting shade(Surface i, vec4 reflection) {
     vec3 direct_spec = vec3(0.0);
     if (has_sun || sun_debug) {
         if (dot(n, l_sun) > 0.0 || i.base.w == FOLIAGE || frame.flags.z == DEBUG_CASCADES || frame.flags.z == DEBUG_CACHE_STATUS) {
+#ifdef VELA_CSM
             csm = evaluate_csm(i.p, n, ng, i.base.w == FOLIAGE, view_depth, cam_dist);
+#endif
         }
         sun_vis = csm.x;
+#ifdef SCREEN_OCCLUSION
         if (!i.blend && (frame.flags.x & STAGE_CONTACT_SHADOWS) != 0u) {
             // Full-resolution contact visibility maps one-to-one to framebuffer
             // pixels. Do not filter across neighboring silhouettes.
             float contact = texelFetch(contact_tex, ivec2(i.pixel), 0).r;
             sun_vis = min(sun_vis, contact);
         }
+#endif
         if (has_sun) {
+#ifdef VELA_FOG
             sun_vis *= sun_transmission(i.p);
+#endif
             // Orthogonal Stage 3 direct split: sun + clustered local lights.
             BrdfSplit sun_brdf = eval_pbr_split(energy, f0, rough, n, v, l_sun);
             if (i.base.w == FOLIAGE) {
                 sun_brdf.diffuse += transmitted_sun(albedo, n, v);
             }
+#ifdef VELA_BAKED
+            if ((i.baked.replaces & BAKED_SUN) != 0u) { sun_brdf.diffuse = vec3(0.0); }
+#endif
             vec3 sunlight = frame.radiance.rgb * sun_vis;
 #ifdef VELA_COLORED_SHADOWS
             sunlight *= lens_shadow(i.p);
@@ -717,13 +710,17 @@ Lighting shade(Surface i, vec4 reflection) {
         }
     }
 
-    uint cell_light_count = eval_clustered_local_lights(
-        i.pixel, view_depth, energy, f0, rough, i.p, n, v, direct_diff, direct_spec
+    uint cell_light_count = 0u;
+#ifdef VELA_CLUSTERED_LIGHTS
+    cell_light_count = eval_clustered_local_lights(
+        i.pixel, view_depth, energy, f0, rough, i.p, n, ng, v, direct_diff, direct_spec
     );
+#endif
 
     // Orthogonal Stage 4 indirect split: Bent Normal hemisphere + multi-bounce GTAO.
     float gtao_vis = 1.0;
     vec3 indirect_n = n;
+#ifdef SCREEN_OCCLUSION
     if (!i.blend && (frame.flags.x & STAGE_GTAO) != 0u) {
         vec4 ao_sample = textureLod(sampler2D(gtao_tex, linear_sampler), screen_uv, 0.0);
         gtao_vis = ao_sample.a;
@@ -734,6 +731,7 @@ Lighting shade(Surface i, vec4 reflection) {
             }
         }
     }
+#endif
 
     vec3 hemi = mix(frame.ground.rgb, frame.sky.rgb, indirect_n.y * 0.5 + 0.5);
     // The bent normal guides diffuse access to the sky; the reflecting
@@ -742,15 +740,15 @@ Lighting shade(Surface i, vec4 reflection) {
     float sky_weight = specular_sky_weight(n.y, refl.y, rough);
     vec3 env_spec = mix(frame.ground.rgb, frame.sky.rgb, sky_weight);
 #ifdef VELA_IBL
-    if (probe.params.y != 0.0 || probe.params.x != 0.0) {
-        vec3 d = probe_direction(indirect_n);
-        vec3 diffuse = probe.sh[0].rgb + probe.sh[1].rgb*d.x + probe.sh[2].rgb*d.y + probe.sh[3].rgb*d.z
-            + probe.sh[4].rgb*d.x*d.y + probe.sh[5].rgb*d.y*d.z + probe.sh[6].rgb*d.z*d.x
-            + probe.sh[7].rgb*(d.x*d.x-d.y*d.y) + probe.sh[8].rgb*(3.0*d.z*d.z-1.0);
-        hemi = max(diffuse, vec3(0.0)) * probe.params.z;
-        env_spec = textureLod(samplerCube(environment_cube, linear_sampler), probe_direction(refl),
-                              rough * probe.params.w).rgb * probe.params.z;
+    if (environment_installed(i.environment)) {
+        hemi = environment_diffuse(i.environment, indirect_n);
+        env_spec = environment_specular(i.environment, refl, rough);
     }
+#endif
+#ifdef VELA_BAKED
+    env_spec *= baked_reflection(i.baked, hemi);
+    if ((i.baked.replaces & BAKED_SKY) != 0u) { hemi = vec3(0.0); }
+    vec3 baked = baked_diffuse(i.baked, albedo, gtao_vis, i.ao);
 #endif
 #if defined(VELA_SSR) && (defined(ENTRY_vis_resolve_fs) || defined(ENTRY_blend_fs))
     env_spec = mix(env_spec,reflection.rgb,reflection.a);
@@ -759,9 +757,29 @@ Lighting shade(Surface i, vec4 reflection) {
     vec3 diff_ao = ao_multibounce(gtao_vis, albedo);
     float spec_ao = specular_ao(nv, gtao_vis, rough);
     vec3 indirect_diff = hemi * energy.diffuse * diff_ao;
+#ifdef VELA_BAKED
+    indirect_diff += baked * energy.diffuse;
+#endif
     vec3 indirect_spec = env_spec * energy.specular * spec_ao;
+#ifdef BLENDED
+    // What a dielectric mirrors stays whole. The reflection of a metal is its colour and goes
+    // with the opacity, or a metal could not be faded at all.
+    float kept = 1.0 - metal;
+    float mirrored = kept * dot(energy.specular, vec3(1.0 / 3.0));
+    float alpha = max(mix(mirrored, 1.0, i.opacity), 1e-4);
+    float shine = mix(i.opacity, 1.0, kept) / alpha;
+    // Blending multiplies by alpha again. Fog in between is linear, so it stays right.
+    direct_diff *= i.opacity / alpha;
+    indirect_diff *= i.opacity / alpha;
+    direct_spec *= shine;
+    indirect_spec *= shine;
+#endif
 
-    return Lighting(direct_diff+direct_spec,indirect_diff+indirect_spec,vec2(sun_vis,csm.y),cell_light_count);
+    return Lighting(direct_diff+direct_spec,indirect_diff+indirect_spec,vec2(sun_vis,csm.y),cell_light_count
+#ifdef BLENDED
+        , alpha
+#endif
+    );
 }
 
 // Apply view-dependent fog and debug modes once, never on the secondary ray.
@@ -781,6 +799,7 @@ vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
     float view_depth = max(dot(frame.view_z_row, vec4(p, 1.0)), 0.001);
     uint tile_lfv_count = 0u;
     vec4 vol_result = vec4(0.0, 0.0, 0.0, 1.0);
+#ifdef VELA_FOG
     if (fog_u.vol_flags.x != 0u) {
         vec3 ray_dir = sky ? p : -v;
         float start = frame.environment.z;
@@ -800,7 +819,9 @@ vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
             hdr = mix(hdr, sky_radiance(ray_dir), sky ? 1.0 : smoothstep(start, end, dist));
         }
         hdr = hdr * vol_result.a + vol_result.rgb;
-    } else if (frame.environment.x > 0.0) {
+    } else
+#endif
+    if (frame.environment.x > 0.0) {
         float optical_depth = cam_dist * frame.environment.x;
         hdr = mix(frame.sky.rgb, hdr, exp(-optical_depth * optical_depth));
     }
@@ -845,63 +866,7 @@ vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
 }
 #endif
 
-#if defined(ENTRY_fragment) || defined(ENTRY_blend_fs)
-#if defined(ENTRY_blend_fs) && defined(VELA_SSR)
-layout(set = 2, binding = 10) uniform utexture2D vis_tex;
-layout(set = 2, binding = 11) uniform texture2D vis_depth_tex;
-layout(set = 2, binding = 13) uniform texture2D hdr_snapshot;
-#include "reflections.glsl"
-#endif
-layout(location = 0) in vec3 v_p;
-layout(location = 1) in vec3 v_n;
-layout(location = 2) flat in vec4 v_base;
-layout(location = 3) flat in vec4 v_glow;
-layout(location = 4) in vec3 v_object_p;
-layout(location = 5) flat in uint v_lod;
-
-layout(location = 0) out vec4 o_color;
-
-void main() {
-    vec3 ng = cross(dFdx(v_p), dFdy(v_p));
-    Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false);
-    float alpha = 1.0;
-#ifdef VELA_MATERIALS
-    surface.n = normalize(surface.n);
-    vec3 map_v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));
-    Factors m = read_maps(surface.n, v_p, map_v);
-#ifndef VELA_BLEND
-    if (m.blend) { discard; }
-#else
-    if (m.blend && (frame.flags.x & STAGE_HDR) == 0u && m.color.a < 0.5) { discard; }
-#endif
-    surface.base.rgb *= m.color.rgb;
-    if (surface.base.w >= 0.0) { surface.base.w *= m.orm.b; }
-    surface.glow *= vec4(m.emission, m.orm.g);
-    surface.ao = m.orm.r;
-    surface.blend = m.blend;
-    alpha = m.color.a;
-#endif
-    if (!lod_visible(gl_FragCoord.xy, v_lod)) {
-        discard;
-    }
-    if (frame.flags.z == DEBUG_GEOMETRY_CLUSTERS) {
-        o_color = cluster_debug(uint(v_base.x), normalize(v_n));
-        return;
-    }
-    vec4 reflection = vec4(0.0);
-#if defined(ENTRY_blend_fs) && defined(VELA_SSR)
-    if (frame.ssr.w > 0.0) {
-        surface.n = normalize(surface.n);
-        vec4 hit = trace_reflection(surface);
-        if (hit.w > 0.0) {
-            reflection = vec4(texelFetch(hdr_snapshot, ivec2(hit.xy), 0).rgb, hit.w);
-        }
-    }
-#endif
-    vec4 color = finish_surface(surface.p, surface.glow.rgb, surface.pixel, shade(surface, reflection), false);
-    o_color = vec4(min(color.rgb, vec3(65504.0)), alpha);
-}
-#endif
+#include "forward_fragment.glsl"
 
 #ifdef ENTRY_vis_resolve_fs
 #ifdef VELA_MATERIALS

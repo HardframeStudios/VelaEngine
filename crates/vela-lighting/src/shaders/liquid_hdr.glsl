@@ -117,6 +117,7 @@ void main() {
         rough,
         world_p,
         n,
+        n,
         v,
         direct_diff,
         direct_spec
@@ -142,18 +143,9 @@ void main() {
     vec3 env_irrad = hemi;
     vec3 env_refl = hemi * 0.35;
 #ifdef VELA_IBL
-    if (probe.params.z > 0.0) {
-        vec3 pn = probe_direction(n);
-        vec3 sh = probe.sh[0].rgb
-            + probe.sh[1].rgb * pn.y + probe.sh[2].rgb * pn.z + probe.sh[3].rgb * pn.x
-            + probe.sh[4].rgb * (pn.x * pn.y) + probe.sh[5].rgb * (pn.y * pn.z)
-            + probe.sh[6].rgb * (3.0 * pn.z * pn.z - 1.0)
-            + probe.sh[7].rgb * (pn.x * pn.z)
-            + probe.sh[8].rgb * (pn.x * pn.x - pn.y * pn.y);
-        env_irrad = max(sh, vec3(0.0)) * probe.params.z;
-        vec3 r_dir = reflect(-v, n);
-        float lod = rough * probe.params.w;
-        env_refl = textureLod(samplerCube(environment_cube, linear_sampler), probe_direction(r_dir), lod).rgb * probe.params.z;
+    if (environment_installed(0u)) {
+        env_irrad = environment_diffuse(0u, n);
+        env_refl = environment_specular(0u, reflect(-v, n), rough);
     }
 #endif
 

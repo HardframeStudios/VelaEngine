@@ -2,8 +2,21 @@
 use super::*;
 #[cfg(all(feature = "pbr", feature = "texture-encode-bc"))]
 use crate::texture::{AlphaMode, mips::MapKind};
-use crate::texture::{SamplerConfig, Texture, TextureError, TextureFormat as F, TextureLayout};
+use crate::texture::{
+    SamplerConfig, Texture, TextureError, TextureFormat as F, TextureLayout, TextureProfile,
+};
 use wgpu as w;
+
+impl From<TextureProfile> for Profile {
+    fn from(profile: TextureProfile) -> Self {
+        match profile {
+            TextureProfile::Bc => Self::Bc,
+            TextureProfile::Astc => Self::Astc,
+            TextureProfile::Etc2 => Self::Etc2,
+            TextureProfile::Plain => Self::Plain,
+        }
+    }
+}
 
 impl ImageHeader {
     /// A suffix is a real smaller allocation, not a sampler LOD restriction.
@@ -25,6 +38,8 @@ impl ImageHeader {
                 (_, Slot::Environment) => F::Bc6hRgbUfloat,
             },
             _ if slot == Slot::Environment => F::Rgba16Float,
+            Profile::Plain if srgb => F::Rgba8UnormSrgb,
+            Profile::Plain => F::Rgba8Unorm,
             Profile::Etc2 if srgb => F::Etc2Rgba8UnormSrgb,
             Profile::Etc2 => F::Etc2Rgba8Unorm,
             Profile::Astc => F::Astc {
@@ -290,7 +305,7 @@ impl<N, I> AssetData<N, I> {
         mut resolve: impl FnMut(usize) -> Result<Option<Texture>, TextureError>,
         fallback: impl FnOnce() -> Result<Texture, TextureError>,
     ) -> Result<crate::texture::MaterialTable, TextureError> {
-        use crate::texture::{AlphaMode, MaterialTable, PbrMaterial};
+        use crate::texture::{AlphaMode, MaterialTable, PbrMaterial, Wrap};
         let base = resolve(0)?;
         let has_base = base.is_some();
         let entries: Vec<_> = self
@@ -310,9 +325,11 @@ impl<N, I> AssetData<N, I> {
                     alpha: match s.alpha {
                         1 => AlphaMode::Mask(s.cutoff),
                         2 => AlphaMode::Blend,
+                        3 => AlphaMode::Glass,
                         _ => AlphaMode::Opaque,
                     },
                     parallax_scale: 0.,
+                    wrap: s.wrap.map(|code| Wrap::from_code(code).unwrap_or_default()),
                 }
             })
             .collect();
@@ -508,20 +525,63 @@ impl Asset<'_> {
         renderer: &mut crate::lighting::gpu::LitRenderer,
         queue: &w::Queue,
     ) -> Result<bool, TextureError> {
-        let Some(image) = &self.images[Slot::Environment as usize] else {
-            return Ok(false);
-        };
-        let texture = image.upload(&renderer.device, queue)?;
-        install_environment(
-            renderer,
-            queue,
-            &texture,
-            self.diffuse.as_ref().ok_or(TextureError::InvalidSize)?,
-        );
-        Ok(true)
+        let image = self.images[Slot::Environment as usize].as_ref();
+        upload_environment(renderer, queue, image, self.diffuse.as_ref())
+    }
+
+    /// The environment of the asset, for a scene with several: see
+    /// `LitRenderer::set_environments`. `None`: it has none.
+    #[cfg(feature = "ibl")]
+    pub fn environment(
+        &self,
+    ) -> Result<Option<crate::lighting::gpu_ibl::EnvironmentData<'_>>, TextureError> {
+        self.images[Slot::Environment as usize]
+            .as_ref()
+            .map(|image| environment_data(image, self.diffuse.as_ref()))
+            .transpose()
     }
 }
 
+/// Environment of an asset, to be written into a place of `LitRenderer::environment`. Levels of
+/// `image` are borrowed.
+#[cfg(feature = "ibl")]
+pub fn environment_data<'a>(
+    image: &'a Image<'_>,
+    diffuse: Option<&'a [[f32; 4]; 9]>,
+) -> Result<crate::lighting::gpu_ibl::EnvironmentData<'a>, TextureError> {
+    let layout = image.header.layout(0)?;
+    if layout.size.depth_or_array_layers != 6 || layout.size.width != layout.size.height {
+        return Err(TextureError::InvalidSize);
+    }
+    Ok(crate::lighting::gpu_ibl::EnvironmentData {
+        layout: crate::lighting::gpu_ibl::EnvironmentLayout {
+            size: layout.size.width,
+            format: layout.format,
+            mips: layout.mip_count,
+        },
+        levels: &image.levels,
+        diffuse: diffuse.ok_or(TextureError::InvalidSize)?,
+    })
+}
+
+/// `false` without an image: the asset has no environment.
+#[cfg(feature = "ibl")]
+pub fn upload_environment(
+    renderer: &mut crate::lighting::gpu::LitRenderer,
+    queue: &w::Queue,
+    image: Option<&Image<'_>>,
+    diffuse: Option<&[[f32; 4]; 9]>,
+) -> Result<bool, TextureError> {
+    let Some(image) = image else {
+        return Ok(false);
+    };
+    let texture = image.upload(&renderer.device, queue)?;
+    let diffuse = diffuse.ok_or(TextureError::InvalidSize)?;
+    install_environment(renderer, queue, &texture, diffuse);
+    Ok(true)
+}
+
+/// Draw the whole scene with the cube in `texture`.
 #[cfg(feature = "ibl")]
 pub fn install_environment(
     renderer: &mut crate::lighting::gpu::LitRenderer,
@@ -529,20 +589,10 @@ pub fn install_environment(
     texture: &Texture,
     sh: &[[f32; 4]; 9],
 ) {
-    use crate::lighting::{gpu_ibl::Environment, gpu_layouts::uniform_buffer};
-    let env = Environment {
-        installed: true,
-        cube: texture.texture.create_view(&w::TextureViewDescriptor {
-            dimension: Some(w::TextureViewDimension::Cube),
-            ..Default::default()
-        }),
-        uniform: uniform_buffer(&renderer.device, "vela SH", 160),
-        max_lod: (texture.texture.mip_level_count() - 1) as f32,
-    };
-    queue.write_buffer(&env.uniform, 0, bytemuck::bytes_of(sh));
-    env.set_orientation(queue, 0., 1.);
-    renderer.environment = env;
-    renderer.rebuild_bind_groups();
+    use crate::lighting::gpu_ibl::Environment;
+    let mut environment = Environment::over(&renderer.device, &texture.texture);
+    environment.set_diffuse(queue, 0, sh);
+    renderer.install_environment(environment);
 }
 
 /// Build a combined array texture containing `resident` baked layers (GPU-copied
@@ -808,7 +858,58 @@ pub fn slot_layout_entries_for<I>(
 }
 
 #[cfg(feature = "asset-cache")]
+impl super::cache::SharedImage {
+    /// All levels, borrowed for an upload. Fails while some are still on disk.
+    pub fn image(&self) -> Result<Image<'_>, TextureError> {
+        let mut levels = Vec::with_capacity(self.levels.len());
+        for mip in 0..self.levels.len() {
+            levels.push(self.level(mip).ok_or(TextureError::InvalidSize)?);
+        }
+        Ok(Image {
+            header: self.header,
+            levels,
+        })
+    }
+}
+
+#[cfg(feature = "asset-cache")]
 impl super::cache::CachedAsset {
+    /// Upload every material array at once, like [`Asset::upload_materials`]. The asset owns
+    /// its bytes, so it can do this again on another device. To spread uploads over frames
+    /// within a budget, use [`super::residency::ResidencyManager`].
+    #[cfg(feature = "pbr")]
+    pub fn upload_materials(
+        &self,
+        device: &w::Device,
+        queue: &w::Queue,
+    ) -> Result<crate::texture::MaterialTable, TextureError> {
+        let sampler = SamplerConfig::default().create(device);
+        self.material_table(
+            |index| {
+                let Some(image) = &self.images[index] else {
+                    return Ok(None);
+                };
+                image
+                    .image()?
+                    .upload_with_sampler(device, queue, 0, sampler.clone())
+                    .map(Some)
+            },
+            || scalar_binding_with_sampler(device, sampler.clone()),
+        )
+    }
+
+    /// Install the environment of the asset. `false`: it has none.
+    #[cfg(feature = "ibl")]
+    pub fn upload_environment(
+        &self,
+        renderer: &mut crate::lighting::gpu::LitRenderer,
+        queue: &w::Queue,
+    ) -> Result<bool, TextureError> {
+        let image = self.images[Slot::Environment as usize].as_ref();
+        let image = image.map(|image| image.image()).transpose()?;
+        upload_environment(renderer, queue, image.as_ref(), self.diffuse.as_ref())
+    }
+
     /// Feature-aware zero-allocation iterator yielding `(binding, TextureLayout)` for every
     /// occupied resolution bucket of `slot` on a [`super::cache::CachedAsset`].
     pub fn slot_layout_entries(&self, slot: Slot) -> Result<SlotLayoutEntries, TextureError> {

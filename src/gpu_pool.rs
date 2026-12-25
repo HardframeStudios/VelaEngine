@@ -165,6 +165,8 @@ pub struct GeometryPool {
     pub streamer: VirtualStreamer,
     /// By [`Geometry::key`].
     pub slots: KeyMap<Slot>,
+    /// Incremented whenever the vertices of a geometry get a place, their first or another.
+    pub vertex_moves: u64,
     /// Incremented whenever any pool buffer is replaced or live slots move.
     pub generation: u64,
     /// Reusable scratch staging buffers for cluster uploads.
@@ -284,6 +286,7 @@ impl GeometryPool {
             #[cfg(feature = "virtual-geometry")]
             streamer: VirtualStreamer::new(),
             slots: KeyMap::default(),
+            vertex_moves: 0,
             generation: 0,
             #[cfg(feature = "virtual-geometry")]
             scratch_meta: Vec::new(),
@@ -770,6 +773,7 @@ impl GeometryPool {
 
         // A repack during capacity checks may have moved this DAG. Update the
         // current slot without registering a second copy of its streaming groups.
+        self.vertex_moves += 1;
         let slot = self.slots.entry(g.key()).or_default();
         slot.owner = Arc::downgrade(&g.0);
         slot.base_vertex = base_vertex as u32;
@@ -842,7 +846,7 @@ impl GeometryPool {
                 let upload_count = self.policy.initial_group_count(dag);
                 for grp in dag.groups.iter().take(upload_count) {
                     need[2] += u64::from(grp.cluster_count);
-                    need[3] += u64::from(grp.vert_word_count);
+                    need[3] += u64::from(self.streamer.light.vertex_words(grp));
                     need[4] += u64::from(grp.tri_count);
                 }
             }

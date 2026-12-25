@@ -25,18 +25,23 @@ pub fn vis_resolve_contract() -> ShaderContract {
     )
 }
 
-/// The transparent pass of [`forward_lit_contract`] that reflects the screen.
-#[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
-pub fn blend_ssr_contract() -> ShaderContract {
+/// The transparent pass of [`forward_lit_contract`], with `ssr` reflecting the screen. It
+/// leaves out the two textures of group 0 with the occlusion of the opaque surface behind.
+#[cfg(feature = "hdr-transparency")]
+pub fn blend_contract() -> ShaderContract {
     forward_lit_contract().pass(
-        "blend_ssr",
+        "blend",
         |entry| matches!(entry, "vertex" | "blend_fs"),
-        |b| {
-            b.group < 2
-                || matches!(
-                    b.name.as_ref(),
-                    "vis_tex" | "vis_depth_tex" | "hdr_snapshot"
-                )
+        |b| match b.group {
+            0 => !matches!(b.name.as_ref(), "gtao_tex" | "contact_tex"),
+            1 => true,
+            _ => {
+                cfg!(feature = "ssr")
+                    && matches!(
+                        b.name.as_ref(),
+                        "vis_tex" | "vis_depth_tex" | "hdr_snapshot"
+                    )
+            }
         },
     )
 }
@@ -68,12 +73,24 @@ pub fn all_pass_contracts() -> Vec<ShaderContract> {
             "forward_lit" => passes.extend([
                 lit_pass_contract(),
                 vis_resolve_contract(),
-                #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
-                blend_ssr_contract(),
+                #[cfg(feature = "surface-shader")]
+                crate::surface_shader::surface_resolve_contract(),
+                #[cfg(all(feature = "surface-shader", feature = "baked-light"))]
+                crate::surface_shader::surface_resolve_baked_contract(),
+                #[cfg(feature = "hdr-transparency")]
+                blend_contract(),
             ]),
             "cluster_cull" | "dag_cull" | "instance_cull" => {
                 passes.extend(cull_contracts(contract));
             }
+            #[cfg(feature = "baked-light")]
+            "prepass" => passes.extend([
+                contract,
+                crate::baked_contracts::prepass_baked_contract(),
+                crate::baked_contracts::vis_resolve_baked_contract(),
+                #[cfg(feature = "hdr-transparency")]
+                crate::baked_contracts::blend_baked_contract(),
+            ]),
             _ => passes.push(contract),
         }
     }

@@ -68,7 +68,7 @@ pub struct Renderer {
     tracks: w::RenderPipeline,
     dust: w::RenderPipeline,
     comparison: w::RenderPipeline,
-    negative: w::RenderPipeline,
+    negative: vela::shader::gpu_bridge::LazyRender,
     film: Film,
 }
 

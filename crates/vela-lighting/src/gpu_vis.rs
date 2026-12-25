@@ -66,9 +66,19 @@ pub fn create_vis_resolve_pipeline(
         bind_group_layouts: &[Some(lit_bgl), Some(instances_bgl), Some(vis_bgl)],
         immediate_size: 0,
     });
+    create_resolve_pipeline(device, &layout, shader, surface_format)
+}
+
+/// [`create_vis_resolve_pipeline`] with a finished layout.
+pub fn create_resolve_pipeline(
+    device: &w::Device,
+    layout: &w::PipelineLayout,
+    shader: &w::ShaderModule,
+    surface_format: w::TextureFormat,
+) -> w::RenderPipeline {
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some("vela-lighting vis resolve"),
-        layout: Some(&layout),
+        layout: Some(layout),
         vertex: w::VertexState {
             module: shader,
             entry_point: Some("vis_resolve_vs"),
@@ -100,6 +110,8 @@ pub struct VisResolveState {
     #[cfg(feature = "mip-blur")]
     pub mips: Option<crate::gpu_mip_blur::MipPass>,
     #[cfg(feature = "mip-blur")]
+    pub mip_pipelines: crate::gpu_mip_blur::MipPipelines,
+    #[cfg(feature = "mip-blur")]
     pub defer_mips: bool,
     /// When `true`, mip generation is strictly manual (`HdrBlurMips::Manual`).
     #[cfg(feature = "mip-blur")]
@@ -119,6 +131,24 @@ pub struct VisResolveState {
 }
 
 impl VisResolveState {
+    /// Whether this frame goes through the HDR intermediate, as far as its settings say.
+    pub fn needs_intermediate(&self) -> bool {
+        #[cfg(feature = "mip-blur")]
+        let blurred = self.mips.is_some();
+        #[cfg(not(feature = "mip-blur"))]
+        let blurred = false;
+        self.linear_output || self.edge_aa || blurred
+    }
+
+    /// The resolve into the HDR intermediate, or straight into the target.
+    pub fn resolve_into(&self, intermediate: bool) -> &LazyRender {
+        if intermediate {
+            &self.filtered_pipeline
+        } else {
+            &self.pipeline
+        }
+    }
+
     pub fn new(
         device: &w::Device,
         lit_bgl: &w::BindGroupLayout,
@@ -160,6 +190,8 @@ impl VisResolveState {
             filtered_pipeline,
             #[cfg(feature = "mip-blur")]
             mips: None,
+            #[cfg(feature = "mip-blur")]
+            mip_pipelines: crate::gpu_mip_blur::MipPipelines::new(device),
             #[cfg(feature = "mip-blur")]
             defer_mips: false,
             #[cfg(feature = "mip-blur")]
@@ -215,6 +247,30 @@ impl LitRenderer {
             }
             _ => (&self.screen.hdr_view, &self.vis_resolve.filtered_pipeline),
         };
+        #[cfg(feature = "baked-light")]
+        let baked = self.baked.get().and_then(|b| Some((b, b.resolve()?)));
+        #[cfg(feature = "baked-light")]
+        let pipeline = match baked {
+            Some((baked, _)) if std::ptr::eq(pipeline, &self.vis_resolve.pipeline) => {
+                &baked.resolve_pipeline
+            }
+            Some((baked, _)) => &baked.filtered_pipeline,
+            None => pipeline,
+        };
+        #[cfg(feature = "surface-shader")]
+        if let Some(surface) = &mut self.surface {
+            surface.bind(&self.device, &self.screen);
+        }
+        #[cfg(feature = "surface-shader")]
+        let surface = self.surface.as_ref();
+        #[cfg(feature = "surface-shader")]
+        let pipeline = surface.map_or(pipeline, |surface| {
+            #[cfg(feature = "baked-light")]
+            let baked = baked.is_some();
+            #[cfg(not(feature = "baked-light"))]
+            let baked = false;
+            surface.pipeline(std::ptr::eq(output, &self.screen.hdr_view), baked)
+        });
         let tc = if self.vis_resolve.linear_output {
             clear.min(Vec3::splat(65504.))
         } else {
@@ -260,7 +316,14 @@ impl LitRenderer {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.lit_bg, &[]);
         pass.set_bind_group(1, inst_bg, &[]);
-        pass.set_bind_group(2, &self.vis_resolve.bg, &[]);
+        let screen = &self.vis_resolve.bg;
+        #[cfg(feature = "surface-shader")]
+        let screen = surface.map_or(screen, |s| s.group.as_ref().map_or(screen, |(_, g)| g));
+        pass.set_bind_group(2, screen, &[]);
+        #[cfg(feature = "baked-light")]
+        if let Some((_, group)) = baked {
+            pass.set_bind_group(3, group, &[]);
+        }
         pass.draw(0..3, 0..1);
         drop(pass);
         #[cfg(feature = "mip-blur")]

@@ -12,6 +12,10 @@ use std::sync::{
     mpsc::{self, Receiver, SyncSender},
 };
 
+#[path = "streaming_light.rs"]
+pub mod light;
+pub use light::{PAGE_LIGHT_WORDS, PageLight, group_light_starts, light_page};
+
 /// Controls how [`crate::dag::ClusterDag`] groups are uploaded and evicted in [`GeometryPool`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StreamingPolicy {
@@ -105,6 +109,8 @@ pub struct StreamedAsset {
     /// Address of group zero in the GPU hierarchy, in vec4 words.
     pub group_offset: u32,
     pub groups: Vec<ResidentGroupAlloc>,
+    /// [`group_light_starts`] while [`PageLight::enabled`], else empty.
+    pub light_starts: Vec<u32>,
     /// Last change to a cut that may have been baked into a static shadow layer.
     pub changed_frame: u64,
     pub admitted_frame: Option<u64>,
@@ -112,6 +118,14 @@ pub struct StreamedAsset {
 }
 
 impl StreamedAsset {
+    /// The light of a group in the light of the clusters. Empty without [`Self::light_starts`].
+    pub fn light_range(&self, gid: usize) -> std::ops::Range<usize> {
+        match self.light_starts.get(gid..gid + 2) {
+            Some(&[start, end]) => start as usize..end as usize,
+            _ => 0..0,
+        }
+    }
+
     /// Bound a parallel view after all frame uploads. Only resident pages can
     /// emit a cluster. Its replacement hides it only once that page covers
     /// all pixel ranks, including the independent streaming admission fade.
@@ -225,6 +239,7 @@ pub struct VirtualStreamer {
     pub ancestor_stack: Vec<usize>,
     /// Reused zero words for newly registered DAGs.
     pub clean_scratch: Vec<u32>,
+    pub light: PageLight,
 }
 
 impl VirtualStreamer {
@@ -250,11 +265,13 @@ impl VirtualStreamer {
             ancestor_chain: Vec::with_capacity(32),
             ancestor_stack: Vec::with_capacity(32),
             clean_scratch: Vec::with_capacity(256),
+            light: PageLight::default(),
         }
     }
 
     pub fn clear(&mut self) {
         self.assets.clear();
+        self.light.moves += 1;
         // A repack renumbers residency words. Drain an outstanding map, but
         // never apply its old cluster offsets to the new allocation.
         self.readback_len = 0;
@@ -414,19 +431,19 @@ impl Default for VirtualStreamer {
     }
 }
 
-/// Upload one [`ClusterDag`] group into [`GeometryPool`] (reusing `RangeFreeList` holes)
+/// Upload one [`ClusterDag`] group of the geometry `key` into [`GeometryPool`] (reusing `RangeFreeList` holes)
 /// and flip `group_residency[residency_offset + local_gid] = RESIDENT_GROUP_FLAG | (cluster_offset << 1)`.
 pub fn upload_dag_group(
     pool: &mut GeometryPool,
     device: &w::Device,
     queue: &w::Queue,
-    dag: &ClusterDag,
+    (key, dag): (usize, &ClusterDag),
     residency_offset: u32,
     local_gid: usize,
 ) -> Result<ResidentGroupAlloc, BufferTooLarge> {
     let g = &dag.groups[local_gid];
     let c_cnt = u64::from(g.cluster_count);
-    let v_cnt = u64::from(g.vert_word_count);
+    let v_cnt = u64::from(pool.streamer.light.vertex_words(g));
     let t_cnt = u64::from(g.tri_count);
 
     let c_off = pool.alloc_cluster_range(device, queue, c_cnt)?;
@@ -450,11 +467,14 @@ pub fn upload_dag_group(
     let vw_s = g.vert_word_offset as usize;
     let vw_e = vw_s + g.vert_word_count as usize;
     if vw_s < vw_e {
-        queue.write_buffer(
-            &pool.cluster_verts,
-            v_off * 4,
-            bytemuck::cast_slice(&dag.vert_words[vw_s..vw_e]),
-        );
+        let words = if pool.streamer.light.enabled {
+            let place = residency_offset + local_gid as u32;
+            light_page(&mut pool.scratch_verts, dag, local_gid, place);
+            &pool.scratch_verts
+        } else {
+            &dag.vert_words[vw_s..vw_e]
+        };
+        queue.write_buffer(&pool.cluster_verts, v_off * 4, bytemuck::cast_slice(words));
     }
     let lt_s = g.tri_offset as usize;
     let lt_e = lt_s + g.tri_count as usize;
@@ -471,10 +491,14 @@ pub fn upload_dag_group(
     let cs = g.first_cluster as usize;
     let ce = cs + g.cluster_count as usize;
     pool.scratch_meta.reserve(ce - cs);
+    let mut light_words = 0;
     for dc in &dag.clusters[cs..ce] {
+        if pool.streamer.light.enabled {
+            light_words += PAGE_LIGHT_WORDS;
+        }
         let [hx, hy, hz, _] =
             crate::simd::f32_to_f16_ceil_x4([dc.half[0], dc.half[1], dc.half[2], 0.0]);
-        let rel_v = dc.vert_word_offset - g.vert_word_offset;
+        let rel_v = dc.vert_word_offset - g.vert_word_offset + light_words;
         let rel_t = dc.tri_offset - g.tri_offset;
         let format = if dc.quantized {
             QUANTIZED_VERT_FLAG
@@ -531,10 +555,10 @@ pub fn upload_dag_group(
         cluster_offset: c_off as u32,
         cluster_count: g.cluster_count as u32,
         vert_offset: v_off as u32,
-        vert_count: g.vert_word_count,
+        vert_count: v_cnt as u32,
         tri_offset: t_off as u32,
         tri_count: g.tri_count,
-        payload_bytes: dag.group_payload_bytes(local_gid),
+        payload_bytes: pool.streamer.light.page_bytes(key, dag, local_gid),
         last_used_frame: pool.streamer.frame_counter,
         admission_stamp: 0,
         priority: 0,

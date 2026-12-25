@@ -105,18 +105,9 @@ pub struct CloudRenderer {
     pub templates: HashMap<usize, CloudBuffers>,
     pub pool: Vec<CloudBuffers>,
     pub generation: u64,
-    pub comp_bgl: w::BindGroupLayout,
-    pub rend_bgl: w::BindGroupLayout,
+    pub pipelines: CloudPipelines,
     pub rend_bg: Option<w::BindGroup>,
-    pub reset_pipe: w::ComputePipeline,
-    pub reset_batch_pipe: w::ComputePipeline,
     pub dispatches: Vec<CloudDispatch>,
-    pub classify_pipe: w::ComputePipeline,
-    pub prepare_pipe: w::ComputePipeline,
-    pub expand_pipe: w::ComputePipeline,
-    pub macro_pipe: w::RenderPipeline,
-    pub micro_pipe: w::RenderPipeline,
-    pub orbital_pipe: w::RenderPipeline,
     pub width: u32,
     pub height: u32,
     pub max_tiles: u32,
@@ -146,17 +137,35 @@ impl CloudRenderer {
 
     /// The lighting HDR target also carries visibility when post is enabled.
     pub fn with_output(device: &w::Device, format: w::TextureFormat, linear_output: bool) -> Self {
-        let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
-        let uniform_stride = (size_of::<CloudFrame>() as u32).next_multiple_of(align);
-        let uniform_capacity = 8u32;
+        let pipelines = Self::pipelines(device, format, linear_output);
+        pipelines.all().ahead();
+        Self::with_pipelines(device, linear_output, pipelines)
+    }
 
-        let pipes = crate::gpu::cloud_layouts::cloud_pipelines(
+    /// The passes, described and not built.
+    pub fn pipelines(
+        device: &w::Device,
+        format: w::TextureFormat,
+        linear_output: bool,
+    ) -> CloudPipelines {
+        crate::gpu::cloud_layouts::cloud_pipelines(
             device,
             format,
             CLOUD_COMPUTE_SHADER,
             CLOUD_RENDER_SHADER,
             linear_output,
-        );
+        )
+    }
+
+    /// `linear_output` must be what the pipelines were created for.
+    pub fn with_pipelines(
+        device: &w::Device,
+        linear_output: bool,
+        pipelines: CloudPipelines,
+    ) -> Self {
+        let align = device.limits().min_uniform_buffer_offset_alignment.max(256);
+        let uniform_stride = (size_of::<CloudFrame>() as u32).next_multiple_of(align);
+        let uniform_capacity = 8u32;
 
         let uniform = create_uniform_buffer(device, uniform_stride, uniform_capacity);
         let instance_capacity = 256u32;
@@ -205,18 +214,9 @@ impl CloudRenderer {
             templates: HashMap::new(),
             pool: Vec::with_capacity(4),
             generation: 1,
-            comp_bgl: pipes.comp_bgl,
-            rend_bgl: pipes.rend_bgl,
+            pipelines,
             rend_bg: None,
-            reset_pipe: pipes.reset_pipe,
-            reset_batch_pipe: pipes.reset_batch_pipe,
             dispatches: Vec::with_capacity(uniform_capacity as usize),
-            classify_pipe: pipes.classify_pipe,
-            prepare_pipe: pipes.prepare_pipe,
-            expand_pipe: pipes.expand_pipe,
-            macro_pipe: pipes.macro_pipe,
-            micro_pipe: pipes.micro_pipe,
-            orbital_pipe: pipes.orbital_pipe,
             width: 64,
             height: 64,
             max_tiles,
@@ -346,7 +346,7 @@ impl CloudRenderer {
             let frame_size = NonZeroU64::new(size_of::<CloudFrame>() as u64);
             self.rend_bg = Some(self.device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("vela cloud rend bg"),
-                layout: &self.rend_bgl,
+                layout: &self.pipelines.rend_bgl,
                 entries: &[
                     w::BindGroupEntry {
                         binding: 0,
@@ -437,7 +437,7 @@ impl CloudRenderer {
             let frame_size = NonZeroU64::new(size_of::<CloudFrame>() as u64);
             entry.comp_bg = Some(self.device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("vela cloud comp bg"),
-                layout: &self.comp_bgl,
+                layout: &self.pipelines.comp_bgl,
                 entries: &[
                     w::BindGroupEntry {
                         binding: 0,
@@ -677,14 +677,14 @@ impl CloudRenderer {
                 // Only the tile queue is transient. Visibility, macro/orbital instances and
                 // telemetry accumulate across all chunks and templates in a frame.
                 cp.set_pipeline(if bi == 0 {
-                    &self.reset_pipe
+                    &self.pipelines.reset_pipe
                 } else {
-                    &self.reset_batch_pipe
+                    &self.pipelines.reset_batch_pipe
                 });
                 cp.dispatch_workgroups(1, 1, 1);
-                cp.set_pipeline(&self.classify_pipe);
+                cp.set_pipeline(&self.pipelines.classify_pipe);
                 cp.dispatch_workgroups(inst_count.div_ceil(64), 1, 1);
-                cp.set_pipeline(&self.prepare_pipe);
+                cp.set_pipeline(&self.pipelines.prepare_pipe);
                 cp.dispatch_workgroups(1, 1, 1);
             }
             encoder.copy_buffer_to_buffer(&self.state, 32, &self.work_indirect, 0, 16);
@@ -699,7 +699,7 @@ impl CloudRenderer {
                     timestamp_writes: ts,
                 });
                 cp.set_bind_group(0, bg, &[dyn_off]);
-                cp.set_pipeline(&self.expand_pipe);
+                cp.set_pipeline(&self.pipelines.expand_pipe);
                 cp.dispatch_workgroups_indirect(&self.work_indirect, 0);
             }
         }
@@ -717,11 +717,11 @@ impl CloudRenderer {
             return;
         };
         pass.set_bind_group(0, rend_bg, &[]);
-        pass.set_pipeline(&self.macro_pipe);
+        pass.set_pipeline(&self.pipelines.macro_pipe);
         pass.draw_indirect(&self.state, 0);
-        pass.set_pipeline(&self.micro_pipe);
+        pass.set_pipeline(&self.pipelines.micro_pipe);
         pass.draw_indirect(&self.state, 16);
-        pass.set_pipeline(&self.orbital_pipe);
+        pass.set_pipeline(&self.pipelines.orbital_pipe);
         pass.draw_indirect(&self.state, 80);
     }
 

@@ -3,6 +3,8 @@
 use glam::{Affine3A, Vec3};
 use std::{fmt, sync::Arc};
 
+pub use crate::surface::SurfaceDetail;
+
 #[cfg(feature = "packed-vertices")]
 pub mod packed;
 
@@ -118,6 +120,9 @@ pub struct VertexAttributes {
     pub uvs: Option<Arc<[[f32; 2]]>>,
     pub colors: Option<Arc<[[f32; 4]]>>,
     pub tangents: Option<Arc<[[f32; 4]]>>,
+    /// Second UV set for light maps, `0..1` as unorm16.
+    #[cfg(feature = "asset-light")]
+    pub light_uvs: Option<Arc<[[u16; 2]]>>,
 }
 
 /// Shared payload of a [`Geometry`]. Build it through [`Geometry::new`]: the
@@ -187,6 +192,10 @@ impl Geometry {
         {
             return Err(GeometryError::InvalidVertex);
         }
+        #[cfg(feature = "asset-light")]
+        if attributes.light_uvs.as_ref().is_some_and(|v| v.len() != n) {
+            return Err(GeometryError::InvalidVertex);
+        }
         let mut min = Vec3::splat(f32::INFINITY);
         let mut max = -min;
         for v in &vertices {
@@ -208,6 +217,19 @@ impl Geometry {
             clusters: None,
         })))
     }
+    /// The same mesh with other attributes. Their lengths and values are not checked.
+    pub fn replace_attributes(&self, attributes: VertexAttributes) -> Self {
+        Self(Arc::new(Data {
+            #[cfg(feature = "gpu-skinning")]
+            pose_bounds: None,
+            vertices: Arc::clone(&self.0.vertices),
+            indices: Arc::clone(&self.0.indices),
+            bounds: self.0.bounds,
+            attributes,
+            #[cfg(feature = "virtual-geometry")]
+            clusters: self.0.clusters.clone(),
+        }))
+    }
     pub fn with_uvs(&self, uvs: Vec<[f32; 2]>) -> Result<Self, GeometryError> {
         if self.deformable() {
             return Err(GeometryError::Deformable);
@@ -219,16 +241,7 @@ impl Geometry {
         }
         let mut attrs = self.0.attributes.clone();
         attrs.uvs = Some(Arc::from(uvs));
-        Ok(Self(Arc::new(Data {
-            #[cfg(feature = "gpu-skinning")]
-            pose_bounds: None,
-            vertices: Arc::clone(&self.0.vertices),
-            indices: Arc::clone(&self.0.indices),
-            bounds: self.0.bounds,
-            attributes: attrs,
-            #[cfg(feature = "virtual-geometry")]
-            clusters: self.0.clusters.clone(),
-        })))
+        Ok(self.replace_attributes(attrs))
     }
     pub fn with_colors(&self, colors: Vec<[f32; 4]>) -> Result<Self, GeometryError> {
         if self.deformable() {
@@ -241,16 +254,7 @@ impl Geometry {
         }
         let mut attrs = self.0.attributes.clone();
         attrs.colors = Some(Arc::from(colors));
-        Ok(Self(Arc::new(Data {
-            #[cfg(feature = "gpu-skinning")]
-            pose_bounds: None,
-            vertices: Arc::clone(&self.0.vertices),
-            indices: Arc::clone(&self.0.indices),
-            bounds: self.0.bounds,
-            attributes: attrs,
-            #[cfg(feature = "virtual-geometry")]
-            clusters: self.0.clusters.clone(),
-        })))
+        Ok(self.replace_attributes(attrs))
     }
     pub fn with_tangents(&self, tangents: Vec<[f32; 4]>) -> Result<Self, GeometryError> {
         if self.deformable() {
@@ -263,16 +267,24 @@ impl Geometry {
         }
         let mut attrs = self.0.attributes.clone();
         attrs.tangents = Some(Arc::from(tangents));
-        Ok(Self(Arc::new(Data {
-            #[cfg(feature = "gpu-skinning")]
-            pose_bounds: None,
-            vertices: Arc::clone(&self.0.vertices),
-            indices: Arc::clone(&self.0.indices),
-            bounds: self.0.bounds,
-            attributes: attrs,
-            #[cfg(feature = "virtual-geometry")]
-            clusters: self.0.clusters.clone(),
-        })))
+        Ok(self.replace_attributes(attrs))
+    }
+    /// Second UV set for light maps, `0..1` as unorm16.
+    #[cfg(feature = "asset-light")]
+    pub fn with_light_uvs(&self, uvs: Vec<[u16; 2]>) -> Result<Self, GeometryError> {
+        if self.deformable() {
+            return Err(GeometryError::Deformable);
+        }
+        if uvs.len() != self.0.vertices.len() {
+            return Err(GeometryError::InvalidVertex);
+        }
+        let mut attrs = self.0.attributes.clone();
+        attrs.light_uvs = Some(Arc::from(uvs));
+        Ok(self.replace_attributes(attrs))
+    }
+    #[cfg(feature = "asset-light")]
+    pub fn light_uvs(&self) -> Option<&[[u16; 2]]> {
+        self.0.attributes.light_uvs.as_deref()
     }
     pub fn uvs(&self) -> Option<&[[f32; 2]]> {
         self.0.attributes.uvs.as_deref()
@@ -679,18 +691,6 @@ pub struct Level {
     /// Tight object-space bounding sphere for sphere-based LOD evaluation.
     pub sphere: crate::simd::BoundingSphere,
 }
-/// Optional dielectric surface response for the lighting pipeline. A metallic
-/// material keeps its regular PBR response. Other renderers use the base material.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[repr(u8)]
-pub enum SurfaceDetail {
-    #[default]
-    Standard = 0,
-    Foliage = 1,
-    Bark = 2,
-    WeatheredStone = 3,
-    Soil = 4,
-}
 /// `bounds` and `radius` cover every level and `levels` is sorted by ascending
 /// error. Use [`Mesh::new`] and [`Mesh::with_lod`] to keep that true.
 #[derive(Clone)]
@@ -704,6 +704,10 @@ pub struct Mesh {
     #[cfg(feature = "pbr")]
     pub material_id: Option<u32>,
     pub surface_detail: SurfaceDetail,
+    /// Which environment of `LightingPipeline` lights this mesh and shows in it, below
+    /// [`MAX_ENVIRONMENTS`](crate::surface::MAX_ENVIRONMENTS). One that is not installed
+    /// leaves the light to the hemisphere. Other renderers know no environments.
+    pub environment: u8,
     pub layers: u32,
     pub geometry: Geometry,
     pub bounds: Bounds,
@@ -746,6 +750,7 @@ impl Mesh {
             geometry,
             material: material.into(),
             surface_detail: SurfaceDetail::Standard,
+            environment: 0,
             #[cfg(feature = "textures")]
             base_map: None,
             #[cfg(feature = "pbr")]
@@ -853,6 +858,10 @@ impl Mesh {
     }
     pub fn with_surface_detail(mut self, detail: SurfaceDetail) -> Self {
         self.surface_detail = detail;
+        self
+    }
+    pub fn with_environment(mut self, environment: u8) -> Self {
+        self.environment = environment;
         self
     }
     pub fn with_shadows(mut self, cast: bool) -> Self {

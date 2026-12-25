@@ -1,6 +1,6 @@
 [workspace]
 # The runtime's clock and scheduler live in the dependency-free time core.
-members = ["crates/vela-time", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-ui", "crates/vela-fluid", "crates/vela-water", "tests/web"]
+members = ["crates/vela-time", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-ui", "crates/vela-fluid", "crates/vela-water", "crates/vela-web", "examples/web", "tests/compare", "tests/lint", "tests/web"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -107,6 +107,11 @@ ui-editor = ["ui-kit", "vela-ui/editor"]
 gameplay = ["character", "input", "events", "prefab", "navigation", "ui"]
 obj = ["dep:tobj"]
 asset-scene = ["asset"]
+asset-light = ["asset", "dag-uv"]
+# Light maps and light by vertex in `LightingPipeline`; choose the texture format of the maps apart.
+baked-light = ["asset-light", "advanced-lighting", "vela-lighting/baked-light"]
+# A function of the application that changes a surface of `LightingPipeline` before it is lit.
+surface-shader = ["advanced-lighting", "vela-lighting/surface-shader"]
 virtual-geometry = []
 asset = ["virtual-geometry", "dep:bytemuck", "bytemuck/extern_crate_alloc"]
 asset-cache = ["asset"]
@@ -124,13 +129,15 @@ mip-reuse = ["texture-streaming"]
 profile-bc = ["asset", "texture-bc1", "texture-bc4", "texture-bc5", "texture-bc6h", "texture-bc7"]
 profile-astc = ["asset", "texture-astc", "texture-rgba16f", "texture-rgba8"]
 profile-etc2 = ["asset", "texture-etc2", "texture-rgba16f", "texture-rgba8"]
+# No block compression, for devices that offer none of the above.
+profile-plain = ["asset", "texture-rgb9e5", "texture-rgba16f", "texture-rgba8"]
 diagnostics = []
 devtools-capture = ["devtools", "vela-devtools/capture"]
 devtools-video = ["devtools-capture", "vela-devtools/video"]
 softbuffer = ["software", "desktop", "dep:softbuffer"]
 debug-draw = ["gpu"]
 devtools = ["dep:vela-devtools", "diagnostics", "desktop", "hud", "debug-draw"]
-glsl = ["shader", "vela-shader/glsl", "vela-post?/glsl"]
+glsl = ["shader", "vela-shader/glsl", "vela-post?/glsl", "vela-lighting?/glsl"]
 packed-vertices = ["shader", "vela-shader/packed-vertices"]
 clouds = []
 gpu = ["shader", "dep:wgpu", "dep:bytemuck", "vela-shader/wgpu", "vela-lighting?/gpu"]
@@ -289,6 +296,14 @@ name = "baked"
 required-features = ["devtools", "asset", "textured-geometry", "hdr-transparency", "ibl", "texture-bc5", "texture-bc6h", "texture-bc7"]
 
 [[example]]
+name = "baked_light"
+required-features = ["lighting", "baked-light", "texture-rgba16f", "hud", "devtools", "preview"]
+
+[[example]]
+name = "surface_shader"
+required-features = ["lighting", "surface-shader", "glsl", "ibl", "ssr", "hdr-transparency", "texture-rgba8", "hud", "devtools", "preview"]
+
+[[example]]
 name = "atom"
 required-features = ["devtools", "clouds", "software", "input", "ui", "preview"]
 
@@ -328,3 +343,9 @@ debug = 0
 # Nobody steps through third-party code; its line tables only slow the linker.
 [profile.dev.package."*"]
 debug = false
+
+# It counts on wrapping sums in the 2x2 weight grids of UASTC HDR 6x6, so valid files
+# stop at an overflow check.
+[profile.dev.package.basisu]
+debug = false
+overflow-checks = false

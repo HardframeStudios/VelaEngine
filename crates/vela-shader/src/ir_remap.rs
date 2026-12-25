@@ -541,6 +541,15 @@ pub fn merge_module_declarations(
             .global_expressions
             .append(Expression::Literal(naga::Literal::U32(0)), Span::UNDEFINED);
         for (h, ov) in src.overrides.iter() {
+            // Entries compiled from one source declare the same pipeline constant.
+            let shared = dst
+                .overrides
+                .iter()
+                .find(|(_, seen)| ov.id.is_some() && seen.id == ov.id && seen.name == ov.name);
+            if let Some((shared, _)) = shared {
+                remap.overrides.push(shared);
+                continue;
+            }
             let span = src.overrides.get_span(h);
             let new_h = dst.overrides.append(
                 Override {

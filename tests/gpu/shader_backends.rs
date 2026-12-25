@@ -15,7 +15,10 @@ use std::{collections::HashSet, panic::AssertUnwindSafe, path::Path};
 use vela::{
     gpu::wgpu as w,
     prelude::*,
-    shader::{self, BindingKind, CompiledShader, ShaderError, StageMask, compile_glsl_str},
+    shader::{
+        self, BindingKind, CompiledShader, ShaderError, StageMask, compile_glsl_str,
+        glsl::PreprocessedGlsl,
+    },
     workers,
 };
 
@@ -48,9 +51,20 @@ pub const ROOT_SWITCHES: &[Switch] = &[
 /// Switches of `crates/vela-lighting/build.rs`.
 #[cfg(any(feature = "csm", feature = "hdr"))]
 pub const LIGHTING_SWITCHES: &[Switch] = &[
+    // Set for whole contracts, see `variant`.
+    ("VELA_BAKED", false, None),
+    ("VELA_APP_SURFACE", false, None),
     ("VELA_MIP_BLUR", cfg!(feature = "mip-blur"), None),
-    ("VELA_AERIAL", cfg!(feature = "aerial-perspective"), None),
-    ("VELA_SUNSET_CLOUDS", cfg!(feature = "sunset-clouds"), None),
+    (
+        "VELA_AERIAL",
+        cfg!(feature = "aerial-perspective"),
+        Some("VELA_FOG"),
+    ),
+    (
+        "VELA_SUNSET_CLOUDS",
+        cfg!(feature = "sunset-clouds"),
+        Some("VELA_FOG"),
+    ),
     ("VELA_SSR", cfg!(feature = "ssr"), None),
     (
         "VELA_LATE_HDR",
@@ -89,9 +103,33 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
         cfg!(feature = "hdr-transparency"),
         Some("VELA_MATERIALS"),
     ),
-    ("VELA_AREA_LIGHTS", cfg!(feature = "area-lights"), None),
-    ("VELA_LOCAL_SHADOWS", cfg!(feature = "local-shadows"), None),
-    ("VELA_SPOT_COOKIES", cfg!(feature = "spot-cookies"), None),
+    (
+        "VELA_AREA_LIGHTS",
+        cfg!(feature = "area-lights"),
+        Some("VELA_CLUSTERED_LIGHTS"),
+    ),
+    (
+        "VELA_LOCAL_SHADOWS",
+        cfg!(feature = "local-shadows"),
+        Some("VELA_CLUSTERED_LIGHTS"),
+    ),
+    (
+        "VELA_SPOT_COOKIES",
+        cfg!(feature = "spot-cookies"),
+        Some("VELA_CLUSTERED_LIGHTS"),
+    ),
+    ("VELA_CSM", cfg!(feature = "csm"), None),
+    (
+        "VELA_CLUSTERED_LIGHTS",
+        cfg!(feature = "clustered-lights"),
+        None,
+    ),
+    ("VELA_FOG", cfg!(feature = "height-fog"), None),
+    (
+        "VELA_VOLUMES",
+        cfg!(feature = "volumetric-fog"),
+        Some("VELA_FOG"),
+    ),
 ];
 
 /// Switches of `crates/vela-post/build.rs`.
@@ -103,7 +141,8 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 15] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 16] = [
+    ("hud_image", cfg!(feature = "hud-images")),
     ("debug_lines", cfg!(feature = "debug-draw")),
     ("mip_blur", cfg!(feature = "mip-blur")),
     ("liquid", cfg!(feature = "gpu-liquid")),
@@ -220,6 +259,71 @@ pub fn attempt(
     }
 }
 
+/// Room for the text a backend writes, enough for the longest lighting shaders.
+pub const WRITTEN: usize = 512 * 1024;
+
+/// Translate one entry point of a module without pipeline constants, a line per failure.
+pub fn translate_entry(
+    name: &str,
+    module: &naga::Module,
+    info: &ModuleInfo,
+    entry: &naga::EntryPoint,
+    failures: &mut Vec<String>,
+) {
+    let place = |backend: &str| format!("{name}::{} to {backend}", entry.name);
+    for policy in [BoundsCheckPolicy::Restrict, BoundsCheckPolicy::Unchecked] {
+        attempt(failures, &place(&format!("SPIR-V ({policy:?})")), || {
+            write_spirv(module, info, entry.stage, &entry.name, policy)
+        });
+    }
+    attempt(failures, &place("MSL"), || {
+        let options = back::msl::Options {
+            lang_version: (2, 4),
+            fake_missing_bindings: true,
+            ..Default::default()
+        };
+        let pipeline = back::msl::PipelineOptions {
+            entry_point: Some((entry.stage, entry.name.clone())),
+            ..Default::default()
+        };
+        back::msl::write_string(module, info, &options, &pipeline)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+    attempt(failures, &place("HLSL"), || {
+        let options = back::hlsl::Options {
+            shader_model: back::hlsl::ShaderModel::V6_0,
+            fake_missing_bindings: true,
+            ..Default::default()
+        };
+        let pipeline = back::hlsl::PipelineOptions {
+            entry_point: Some((entry.stage, entry.name.clone())),
+        };
+        let mut out = String::with_capacity(WRITTEN);
+        back::hlsl::Writer::new(&mut out, &options, &pipeline)
+            .write(module, info, None)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+    attempt(failures, &place("GLSL ES 3.10"), || {
+        let options = back::glsl::Options {
+            version: back::glsl::Version::new_gles(310),
+            ..Default::default()
+        };
+        let pipeline = back::glsl::PipelineOptions {
+            shader_stage: entry.stage,
+            entry_point: entry.name.clone(),
+            multiview: None,
+        };
+        let mut out = String::with_capacity(WRITTEN);
+        let policies = BoundsCheckPolicies::default();
+        back::glsl::Writer::new(&mut out, module, info, &options, &pipeline, policies)
+            .and_then(|mut writer| writer.write())
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+}
+
 /// Translate each entry point of `wgsl` as `wgpu` would on Vulkan, Metal, DirectX 12 and GLES.
 /// Returns the number of entry points and one line per failure.
 pub fn translate(name: &str, wgsl: &str) -> (usize, Vec<String>) {
@@ -236,61 +340,32 @@ pub fn translate(name: &str, wgsl: &str) -> (usize, Vec<String>) {
         Err(error) => return (0, vec![format!("{name}: {error}")]),
     };
     let mut failures = Vec::with_capacity(8);
+    // `wgpu` writes the constants of a pipeline into the module before a backend sees it.
+    let switches: &[f64] = if module.overrides.is_empty() {
+        &[0.0]
+    } else {
+        &[0.0, 1.0]
+    };
     for entry in &module.entry_points {
-        let place = |backend: &str| format!("{name}::{} to {backend}", entry.name);
-        for policy in [BoundsCheckPolicy::Restrict, BoundsCheckPolicy::Unchecked] {
-            attempt(
-                &mut failures,
-                &place(&format!("SPIR-V ({policy:?})")),
-                || write_spirv(&module, &info, entry.stage, &entry.name, policy),
-            );
+        for &switch in switches {
+            let name = match switch {
+                0.0 => name.to_owned(),
+                _ => format!("{name} (constants on)"),
+            };
+            let constants = (module.overrides.iter())
+                .filter_map(|(_, constant)| match constant.id {
+                    Some(id) => Some((id.to_string(), switch)),
+                    None => constant.name.clone().map(|name| (name, switch)),
+                })
+                .collect();
+            let stage = Some((entry.stage, entry.name.as_str()));
+            match back::pipeline_constants::process_overrides(&module, &info, stage, &constants) {
+                Ok((module, info)) => {
+                    translate_entry(&name, &module, &info, entry, &mut failures);
+                }
+                Err(error) => failures.push(format!("{name}::{}: {error}", entry.name)),
+            }
         }
-        attempt(&mut failures, &place("MSL"), || {
-            let options = back::msl::Options {
-                lang_version: (2, 4),
-                fake_missing_bindings: true,
-                ..Default::default()
-            };
-            let pipeline = back::msl::PipelineOptions {
-                entry_point: Some((entry.stage, entry.name.clone())),
-                ..Default::default()
-            };
-            back::msl::write_string(&module, &info, &options, &pipeline)
-                .map(drop)
-                .map_err(|error| error.to_string())
-        });
-        attempt(&mut failures, &place("HLSL"), || {
-            let options = back::hlsl::Options {
-                shader_model: back::hlsl::ShaderModel::V6_0,
-                fake_missing_bindings: true,
-                ..Default::default()
-            };
-            let pipeline = back::hlsl::PipelineOptions {
-                entry_point: Some((entry.stage, entry.name.clone())),
-            };
-            let mut out = String::with_capacity(wgsl.len() * 2);
-            back::hlsl::Writer::new(&mut out, &options, &pipeline)
-                .write(&module, &info, None)
-                .map(drop)
-                .map_err(|error| error.to_string())
-        });
-        attempt(&mut failures, &place("GLSL ES 3.10"), || {
-            let options = back::glsl::Options {
-                version: back::glsl::Version::new_gles(310),
-                ..Default::default()
-            };
-            let pipeline = back::glsl::PipelineOptions {
-                shader_stage: entry.stage,
-                entry_point: entry.name.clone(),
-                multiview: None,
-            };
-            let mut out = String::with_capacity(wgsl.len() * 2);
-            let policies = BoundsCheckPolicies::default();
-            back::glsl::Writer::new(&mut out, &module, &info, &options, &pipeline, policies)
-                .and_then(|mut writer| writer.write())
-                .map(drop)
-                .map_err(|error| error.to_string())
-        });
     }
     (module.entry_points.len(), failures)
 }
@@ -372,7 +447,23 @@ pub fn shader_sets() -> Vec<ShaderSet> {
         #[cfg(any(feature = "csm", feature = "hdr"))]
         (
             "crates/vela-lighting/src/shaders",
-            vela::lighting::contracts::all_lighting_contracts(),
+            [
+                vela::lighting::contracts::all_lighting_contracts(),
+                #[cfg(feature = "baked-light")]
+                vec![
+                    vela::lighting::baked_contracts::prepass_baked_contract(),
+                    vela::lighting::baked_contracts::vis_resolve_baked_contract(),
+                    #[cfg(feature = "hdr-transparency")]
+                    vela::lighting::baked_contracts::blend_baked_contract(),
+                ],
+                #[cfg(feature = "surface-shader")]
+                vec![
+                    vela::lighting::surface_shader::surface_resolve_contract(),
+                    #[cfg(feature = "baked-light")]
+                    vela::lighting::surface_shader::surface_resolve_baked_contract(),
+                ],
+            ]
+            .concat(),
             LIGHTING_SWITCHES,
         ),
         #[cfg(feature = "post")]
@@ -382,6 +473,23 @@ pub fn shader_sets() -> Vec<ShaderSet> {
             POST_SWITCHES,
         ),
     ]
+}
+
+/// The resolve with the shortest function of an application.
+pub const APP_SURFACE: &str = "\n#define VELA_APP_SURFACE 1\n#define VELA_APP_SURFACE_SOURCE \
+    Surface app_surface(Surface s, uint id) { return s; }";
+pub const APP_SURFACE_BAKED: &str = "\n#define VELA_BAKED 1\n#define VELA_APP_SURFACE 1\n\
+    #define VELA_APP_SURFACE_SOURCE Surface app_surface(Surface s, uint id) { return s; }";
+
+/// The file of a contract, and the switch it always sets.
+pub fn variant(contract: &str) -> (&str, &'static str) {
+    match contract {
+        "prepass_baked" => ("prepass", "\n#define VELA_BAKED 1"),
+        "vis_resolve_baked" | "blend_baked" => ("forward_lit", "\n#define VELA_BAKED 1"),
+        "surface_resolve" => ("forward_lit", APP_SURFACE),
+        "surface_resolve_baked" => ("forward_lit", APP_SURFACE_BAKED),
+        name => (name, ""),
+    }
 }
 
 /// Fail if a directory holds a shader with entry points that no contract names.
@@ -412,12 +520,12 @@ pub fn require_contracts(directory: &Path, contracts: &[ShaderContract]) -> Test
     Ok(())
 }
 
-/// Keep full exhaustive coverage up to 512 valid masks; for huge switch sets
+/// Keep full exhaustive coverage up to `exhaustive` valid masks; for huge switch sets
 /// (e.g. 15+ switches = 12,800+ variants) select a deterministic pairwise (t=2)
 /// covering array plus all-off, all-on, and leave-one-out masks so every pair of
 /// switches is still tested across all GPU backends in seconds instead of minutes.
-fn select_covering_masks(valid: &[u32], bits: usize) -> Vec<u32> {
-    if valid.len() <= 512 || bits < 2 {
+fn select_covering_masks(valid: &[u32], bits: usize, exhaustive: usize) -> Vec<u32> {
+    if valid.len() <= exhaustive || bits < 2 {
         return valid.to_vec();
     }
     let mut pairs = Vec::with_capacity(bits * (bits - 1) * 2);
@@ -484,15 +592,25 @@ fn select_covering_masks(valid: &[u32], bits: usize) -> Vec<u32> {
     chosen
 }
 
-#[test]
-fn every_entry_point_translates_to_every_backend() -> TestResult {
+/// Combinations of switches that naga translates one by one.
+pub const EXHAUSTIVE: usize = 512;
+/// Chrome takes as long for twenty shaders as naga for hundreds.
+pub const IN_CHROME: usize = 16;
+
+/// A shader with its switches set, before it is compiled.
+pub type Variant = (String, PreprocessedGlsl, ShaderContract);
+
+/// Every contract with the switches of the enabled features on and off: all combinations
+/// where there are at most `exhaustive`, else every pair of switches.
+pub fn variants(exhaustive: usize) -> TestResult<Vec<Variant>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut jobs = Vec::with_capacity(128);
     for (directory, contracts, switches) in shader_sets() {
         let directory = root.join(directory);
         require_contracts(&directory, &contracts)?;
         for mut contract in contracts {
-            let path = directory.join(format!("{}.glsl", contract.name));
+            let (file, always) = variant(&contract.name);
+            let path = directory.join(format!("{file}.glsl"));
             let source = shader::preprocess_file(&path)?;
             // Block sizes belong to the shipped variant, which the build script checks.
             for binding in &mut contract.bindings {
@@ -528,7 +646,7 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
                     valid_masks.push(mask);
                 }
             }
-            let selected = select_covering_masks(&valid_masks, enabled.len());
+            let selected = select_covering_masks(&valid_masks, enabled.len(), exhaustive);
             let mut covered = HashSet::with_capacity(enabled.len());
             for mask in selected {
                 let chosen: Vec<_> = enabled
@@ -543,7 +661,8 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
                     .collect();
                 covered.extend(chosen.iter().map(|(symbol, ..)| *symbol));
                 let mut variant = source.clone();
-                variant.source.insert_str("#version 450".len(), &defines);
+                let at = "#version 450".len();
+                variant.source.insert_str(at, &format!("{always}{defines}"));
                 let name = format!("{}{}", contract.name, defines.replace("\n#define", ""));
                 jobs.push((name, variant, contract.clone()));
             }
@@ -552,15 +671,12 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
             }
         }
     }
-    let mut results = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
-        let (name, source, contract) = &jobs[index];
-        match shader::glsl::compile_preprocessed(source.clone(), contract.clone()) {
-            Ok(compiled) => translate(name, &compiled.wgsl),
-            Err(error) => (0, vec![format!("{name}: {error}")]),
-        }
-    });
-    // Shaders that users and node graphs build at runtime, with every `inout` argument form.
-    let extra = [
+    Ok(jobs)
+}
+
+/// Shaders that users and node graphs build at runtime, with every `inout` argument form.
+pub fn built_at_runtime() -> TestResult<Vec<(&'static str, CompiledShader)>> {
+    Ok(vec![
         ("node_material", NodeMaterial::standard().compile()?),
         ("argument_forms", argument_forms()?),
         #[cfg(feature = "optics")]
@@ -579,7 +695,48 @@ fn every_entry_point_translates_to_every_backend() -> TestResult {
             "user_display_transform",
             vela::post::graph::display_transform_shader(USER_DISPLAY_TRANSFORM)?,
         ),
-    ];
+    ])
+}
+
+/// Writes what `cargo run -p vela-web-tests -- shaders` gives to Chrome, whose rules for WGSL
+/// are stricter than those of naga: a file for each text into the directory `VELA_WGSL`.
+#[test]
+#[ignore = "a step of vela-web-tests"]
+fn write_every_shader() -> TestResult {
+    let directory = std::env::var_os("VELA_WGSL").ok_or("VELA_WGSL names no directory")?;
+    let directory = Path::new(&directory);
+    let jobs = variants(IN_CHROME)?;
+    let compiled = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
+        let (name, source, contract) = &jobs[index];
+        shader::glsl::compile_preprocessed(source.clone(), contract.clone())
+            .map(|compiled| (name.as_str(), compiled.wgsl))
+            .map_err(|error| format!("{name}: {error}"))
+    });
+    let compiled = compiled.into_iter().collect::<Result<Vec<_>, _>>()?;
+    let runtime = built_at_runtime()?;
+    let runtime = runtime.iter().map(|(name, built)| (*name, &built.wgsl));
+    let mut texts = HashSet::with_capacity(compiled.len() + runtime.len());
+    let all = compiled.iter().map(|(name, wgsl)| (*name, wgsl));
+    for (name, wgsl) in all.chain(runtime) {
+        if texts.insert(wgsl) {
+            let file = directory.join(format!("{:04}.wgsl", texts.len()));
+            std::fs::write(file, format!("// {name}\n{wgsl}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn every_entry_point_translates_to_every_backend() -> TestResult {
+    let jobs = variants(EXHAUSTIVE)?;
+    let mut results = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
+        let (name, source, contract) = &jobs[index];
+        match shader::glsl::compile_preprocessed(source.clone(), contract.clone()) {
+            Ok(compiled) => translate(name, &compiled.wgsl),
+            Err(error) => (0, vec![format!("{name}: {error}")]),
+        }
+    });
+    let extra = built_at_runtime()?;
     results.extend(
         extra
             .iter()

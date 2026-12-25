@@ -5,17 +5,27 @@ use vela::{asset::*, geometry::Geometry};
 
 #[cfg(feature = "animation")]
 pub mod animation;
+#[cfg(feature = "basis")]
+pub mod basis;
 #[cfg(feature = "hdr")]
 pub mod environment;
 #[cfg(feature = "gltf")]
 pub mod gltf;
 #[cfg(feature = "scene")]
 pub mod gltf_scene;
+#[cfg(feature = "ktx2")]
+pub mod ktx2;
+#[cfg(feature = "baked-light")]
+pub mod light;
+#[cfg(feature = "ktx2")]
+pub mod light_map;
 #[cfg(feature = "png")]
 pub mod map_filter;
 #[cfg(feature = "png")]
 pub mod maps;
 pub mod mesh;
+#[cfg(feature = "meshopt")]
+pub mod meshopt;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
 pub mod mobile;
 pub mod warning;
@@ -94,6 +104,23 @@ pub struct BakeOptions {
     /// Fail when the source holds data the bake cannot keep, instead of listing it
     /// in [`Bake::warnings`].
     pub strict: bool,
+    /// Turn Y of a standalone normal map around. Vela wants it along +V, glTF along -V;
+    /// maps inside a glTF are always turned.
+    pub flip_normal_y: bool,
+    /// Baked light that comes beside the glTF.
+    #[cfg(feature = "baked-light")]
+    pub light: Option<std::sync::Arc<light::LightInput>>,
+    /// The `TEXCOORD` set that places surfaces in their light map. Only geometries lit by
+    /// map keep it.
+    #[cfg(feature = "baked-light")]
+    pub light_uv: Option<u32>,
+    /// [`vela::dag::DagBuildConfig::light_metres_per_unit`] of the hierarchies, `None` for its
+    /// default.
+    #[cfg(feature = "baked-light")]
+    pub light_metres_per_unit: Option<f32>,
+    /// Largest total size in bytes of the compressed buffer views of a glTF, or of a KTX2
+    /// texture, decoded. Checked before any memory is allocated for them.
+    pub max_decompressed_size: usize,
 }
 
 impl Default for BakeOptions {
@@ -124,6 +151,15 @@ impl Default for BakeOptions {
             // The value three.js uses for such cameras.
             open_far: 2e6,
             strict: false,
+            flip_normal_y: false,
+            #[cfg(feature = "baked-light")]
+            light: None,
+            #[cfg(feature = "baked-light")]
+            light_uv: None,
+            #[cfg(feature = "baked-light")]
+            light_metres_per_unit: None,
+            // Around the largest amount of vertex data one file can hold.
+            max_decompressed_size: 2 << 30,
         }
     }
 }
@@ -173,6 +209,12 @@ pub struct Bake {
     #[cfg(feature = "scene")]
     pub component_names: Vec<(u32, String)>,
     pub textures: [Option<TextureData>; IMAGE_SLOTS],
+    /// Streams in the vertex order of [`Self::geometries`].
+    #[cfg(feature = "baked-light")]
+    pub light: vela::asset::light::AssetLight,
+    /// [`BakeOptions::light_metres_per_unit`].
+    #[cfg(feature = "baked-light")]
+    pub light_metres_per_unit: Option<f32>,
     /// Data of the source that is missing here or is not drawn. Not written to the file.
     pub warnings: Vec<Warning>,
 }
@@ -203,6 +245,7 @@ impl Bake {
                 )),
                 Profile::Astc => cfg!(feature = "profile-astc"),
                 Profile::Etc2 => cfg!(feature = "profile-etc2"),
+                Profile::Plain => cfg!(feature = "png"),
             },
             "baking profile not enabled: {profile:?}"
         );
@@ -214,6 +257,10 @@ impl Bake {
         let finish = |mut bake: Self| -> Result<Self> {
             bake.build_dag = opts.build_dag;
             bake.dag_quality = opts.dag_quality;
+            #[cfg(feature = "baked-light")]
+            {
+                bake.light_metres_per_unit = opts.light_metres_per_unit;
+            }
             Ok(bake)
         };
         match extension.as_str() {
@@ -232,7 +279,7 @@ impl Bake {
                 opts,
             )?),
             #[cfg(feature = "png")]
-            "png" | "jpg" | "jpeg" => {
+            "png" | "jpg" | "jpeg" | "ktx2" => {
                 let mut result = Self {
                     profile,
                     ..Self::default()
@@ -312,7 +359,15 @@ impl Bake {
             slot != Slot::Environment,
             "use environment() for HDR cubemaps"
         );
-        let image = image::open(path)?.into_rgba8();
+        #[cfg(feature = "ktx2")]
+        if (path.extension()).is_some_and(|e| e.eq_ignore_ascii_case("ktx2")) {
+            let texture = ktx2::open_slot(slot, &std::fs::read(path)?, opts)?;
+            return self.set_slot_texture(slot, texture);
+        }
+        let mut image = image::open(path)?.into_rgba8();
+        if slot == Slot::Normal && opts.flip_normal_y {
+            map_filter::flip_green(&mut image);
+        }
         // The map goes to every material, so their alpha modes decide together.
         let alpha = self
             .materials
@@ -325,8 +380,7 @@ impl Bake {
             maps::map_kind(slot, alpha, false),
         )
         .unwrap_or_else(|| image.into());
-        let idx = slot as usize;
-        self.textures[idx] = Some(maps::compress_sources(
+        let texture = maps::compress_sources(
             slot,
             &[layer.source(alpha)],
             &maps::CompressOptions {
@@ -338,7 +392,20 @@ impl Bake {
                 compress_bc1: opts.compress_bc1,
             },
             None,
-        )?);
+        )?;
+        self.set_slot_texture(slot, texture)
+    }
+
+    /// Give every material the first layer of `texture`.
+    #[cfg(feature = "png")]
+    pub fn set_slot_texture(&mut self, slot: Slot, texture: TextureData) -> Result<()> {
+        ensure!(
+            texture.header.binding() == slot as usize
+                && texture.header.profile() == Some(self.profile),
+            "texture of another slot or profile"
+        );
+        let idx = slot as usize;
+        self.textures[idx] = Some(texture);
         for tier in 1..4 {
             if let Some(extra) = self.textures.get_mut(idx + tier * 5) {
                 *extra = None;
@@ -422,6 +489,22 @@ impl Bake {
         Ok(out)
     }
 
+    /// How [`Self::write`] builds hierarchies.
+    pub fn dag_config(&self) -> vela::dag::DagBuildConfig {
+        let config = if self.dag_quality {
+            vela::dag::DagBuildConfig::default()
+        } else {
+            vela::dag::DagBuildConfig::fast(128)
+        };
+        #[cfg(feature = "baked-light")]
+        let config = vela::dag::DagBuildConfig {
+            light_metres_per_unit: (self.light_metres_per_unit)
+                .unwrap_or(config.light_metres_per_unit),
+            ..config
+        };
+        config
+    }
+
     /// Reuse the destination allocation and return a validated view for inspection.
     pub fn write<'a>(&self, out: &'a mut Vec<u8>) -> Result<Asset<'a>> {
         ensure!(
@@ -443,6 +526,13 @@ impl Bake {
         if has_dag {
             version = DAG_VERSION;
         }
+        #[cfg(feature = "baked-light")]
+        let lit = !self.light.is_empty() || self.geometries.iter().any(|g| g.light_uvs().is_some());
+        #[cfg(not(feature = "baked-light"))]
+        let lit = false;
+        if lit {
+            version = LIGHT_VERSION;
+        }
         let header = Header {
             magic: MAGIC,
             version,
@@ -455,8 +545,22 @@ impl Bake {
         out.reserve(size_of::<Header>() + size_of_val(self.materials.as_slice()));
         out.extend_from_slice(bytemuck::bytes_of(&header));
         out.extend_from_slice(bytemuck::cast_slice(&self.materials));
-        for g in &self.geometries {
-            mesh::write_with_dag(out, g, self.build_dag, self.dag_quality)?;
+        let mut written = Vec::with_capacity(self.geometries.len());
+        let config = self.dag_config();
+        for (_i, g) in (1u32..).zip(&self.geometries) {
+            #[cfg(feature = "baked-light")]
+            let light = light::planes_of(self, _i);
+            #[cfg(not(feature = "baked-light"))]
+            let light = Vec::new();
+            let input = mesh::DagInput {
+                config,
+                light: &light,
+            };
+            written.push(mesh::write_with_dag(
+                out,
+                g,
+                self.build_dag.then_some(input),
+            )?);
         }
         for (node, name) in &self.nodes {
             let n = Node {
@@ -468,13 +572,17 @@ impl Bake {
             out.extend_from_slice(name.as_bytes());
         }
         #[cfg(feature = "scene")]
-        if !self.components.is_empty() || has_dag {
+        if !self.components.is_empty() || has_dag || lit {
             out.extend_from_slice(&u32::try_from(self.components.len())?.to_le_bytes());
             out.extend_from_slice(bytemuck::cast_slice(&self.components));
         }
         #[cfg(not(feature = "scene"))]
-        if has_dag {
+        if has_dag || lit {
             out.extend_from_slice(&0u32.to_le_bytes());
+        }
+        #[cfg(feature = "baked-light")]
+        if lit {
+            light::write(self, &written, out).context("baked light")?;
         }
         for texture in self.textures.iter().flatten() {
             out.reserve(

@@ -340,30 +340,84 @@ impl Geometry {
 
     /// Build a Stage 3 virtual geometry [`crate::dag::ClusterDag`] with explicit [`crate::dag::DagBuildConfig`].
     pub fn virtualized_with(&self, cfg: crate::dag::DagBuildConfig) -> Result<Self, GeometryError> {
+        #[cfg(feature = "asset-light")]
+        {
+            self.virtualized_lit(cfg, &[]).map(|(geometry, _)| geometry)
+        }
+        #[cfg(not(feature = "asset-light"))]
+        {
+            self.check_virtualized(&cfg)?;
+            let (indices, clusters, dag) = crate::dag::build_cluster_dag_attributes(
+                self.vertices(),
+                self.indices(),
+                self.bounds(),
+                cfg,
+                #[cfg(feature = "dag-uv")]
+                self.uvs(),
+            );
+            Ok(self.with_dag(indices, clusters, dag))
+        }
+    }
+
+    /// [`Self::virtualized_with`] that also carries baked light by vertex to the clusters.
+    /// `planes` holds every plane of every light of this geometry, one RGB9E5 per vertex.
+    /// Returns for each plane the values of the cluster vertices, in the order of
+    /// [`crate::dag::ClusterDag::light_start`].
+    #[cfg(feature = "asset-light")]
+    pub fn virtualized_lit(
+        &self,
+        cfg: crate::dag::DagBuildConfig,
+        planes: &[&[u32]],
+    ) -> Result<(Self, Vec<Vec<u32>>), GeometryError> {
+        self.check_virtualized(&cfg)?;
+        let scale = cfg.light_metres_per_unit;
+        if !(scale.is_finite() && scale >= 0.) {
+            return Err(GeometryError::InvalidDimension);
+        }
+        if planes.iter().any(|p| p.len() != self.vertices().len()) {
+            return Err(GeometryError::InvalidVertex);
+        }
+        let uvs = self.light_uvs();
+        let light =
+            (uvs.is_some() || !planes.is_empty()).then_some(crate::dag::DagLight { uvs, planes });
+        let (indices, clusters, dag, planes) = crate::dag::build_cluster_dag_lit(
+            self.vertices(),
+            self.indices(),
+            self.bounds(),
+            cfg,
+            self.uvs(),
+            light.as_ref(),
+        );
+        Ok((self.with_dag(indices, clusters, dag), planes))
+    }
+
+    pub fn check_virtualized(&self, cfg: &crate::dag::DagBuildConfig) -> Result<(), GeometryError> {
         if self.deformable() {
             return Err(GeometryError::Deformable);
         }
         if cfg.max_triangles == 0 || cfg.max_vertices < 3 || cfg.group_size < 2 {
             return Err(GeometryError::InvalidDimension);
         }
-        let (reordered, mut clusters, dag) = crate::dag::build_cluster_dag_attributes(
-            self.vertices(),
-            self.indices(),
-            self.bounds(),
-            cfg,
-            #[cfg(feature = "dag-uv")]
-            self.uvs(),
-        );
+        Ok(())
+    }
+
+    /// The same vertices drawn through a hierarchy built from them.
+    pub fn with_dag(
+        &self,
+        indices: Vec<u32>,
+        mut clusters: Clusters,
+        dag: crate::dag::ClusterDag,
+    ) -> Self {
         clusters.dag = Some(Arc::new(dag));
-        Ok(Self(Arc::new(Data {
+        Self(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
             pose_bounds: None,
             vertices: Arc::clone(&self.0.vertices),
-            indices: Arc::from(reordered),
+            indices: Arc::from(indices),
             bounds: self.bounds(),
             attributes: self.0.attributes.clone(),
             clusters: Some(clusters),
-        })))
+        }))
     }
 }
 

@@ -10,6 +10,9 @@ use image::{
 };
 use std::{borrow::Cow, collections::HashMap, path::Path};
 use vela::asset::{Profile, Slot, Surface};
+use vela_texture::Wrap;
+
+pub use crate::map_filter::flip_green;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Sources(pub Option<usize>, pub Option<usize>);
@@ -144,19 +147,44 @@ pub fn drop_maps(
         }
     }
     Ok((!names.is_empty()).then(|| {
-        let index = m.index().unwrap_or_default();
         Warning::new(
             WarningKind::Material,
-            match m.name() {
-                Some(name) => format!("material {index} {name:?}"),
-                None => format!("material {index}"),
-            },
+            place(m),
             format!(
                 "left out for another UV set or transform than its other maps: {}",
                 names.join(", ")
             ),
         )
     }))
+}
+
+/// Where a warning about a material points.
+pub fn place(m: &gltf::Material<'_>) -> String {
+    let index = m.index().unwrap_or_default();
+    match m.name() {
+        Some(name) => format!("material {index} {name:?}"),
+        None => format!("material {index}"),
+    }
+}
+
+/// Name the maps that do not go on beyond their edges the way their own sampler says.
+pub fn rewrapped_maps(m: &gltf::Material<'_>, maps: &MaterialMaps) -> Option<Warning> {
+    let names: Vec<_> = MapKind::ALL
+        .into_iter()
+        .filter(|&kind| maps.rewrapped[kind as usize])
+        .map(MapKind::name)
+        .collect();
+    (!names.is_empty()).then(|| {
+        let [u, v] = maps.wrap;
+        Warning::new(
+            WarningKind::Material,
+            place(m),
+            format!(
+                "wrap like the first map ({u:?}, {v:?}), not like their own samplers: {}",
+                names.join(", ")
+            ),
+        )
+    })
 }
 
 pub fn import_selected_with_options(
@@ -208,7 +236,8 @@ pub fn import_selected_with_options(
             emissive: m
                 .emissive_factor()
                 .map(|c| c * m.emissive_strength().unwrap_or(1.)),
-            double_sided: u32::from(m.double_sided()),
+            double_sided: u16::from(m.double_sided()),
+            wrap: sources.wrap.map(Wrap::code),
             normal_scale: normal.map_or(1., |t| t.scale()),
             occlusion_strength: ao.map_or(1., |t| t.strength()),
             alpha: match m.alpha_mode() {
@@ -228,6 +257,7 @@ pub fn import_selected_with_options(
             Ok(mean)
         })?;
         bake.warnings.extend(warning);
+        bake.warnings.extend(rewrapped_maps(&m, &sources));
         bake.materials.push(surface);
         bake.material_names.push(m.name().map_or_else(
             || format!("material_{}", bake.materials.len()),
@@ -552,38 +582,4 @@ pub fn orm_with_height(
         }
     }
     RgbaImage::from_raw(w, h, out).unwrap_or_else(|| RgbaImage::new(w, h))
-}
-
-/// Flip normal-map Y in place, preserving red, blue and alpha exactly (NEON + SSE2 + scalar).
-pub fn flip_green(bytes: &mut [u8]) {
-    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
-    let bytes = {
-        use std::arch::aarch64::*;
-        let (blocks, tail) = bytes.as_chunks_mut::<16>();
-        // SAFETY: this block is compiled only for targets with NEON enabled.
-        let mask = unsafe { vreinterpretq_u8_u32(vdupq_n_u32(u32::from_ne_bytes([0, 255, 0, 0]))) };
-        for block in blocks {
-            // SAFETY: NEON is enabled; each exclusive block spans exactly one
-            // unaligned 16-byte load and store. No access touches the tail.
-            unsafe { vst1q_u8(block.as_mut_ptr(), veorq_u8(vld1q_u8(block.as_ptr()), mask)) };
-        }
-        tail
-    };
-    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
-    let bytes = {
-        use std::arch::x86_64::*;
-        let (blocks, tail) = bytes.as_chunks_mut::<16>();
-        // SAFETY: SSE2 is enabled; each exclusive block is 16 valid bytes.
-        unsafe {
-            let mask = _mm_set1_epi32(i32::from_ne_bytes([0, 255, 0, 0]));
-            for block in blocks {
-                let v = _mm_loadu_si128(block.as_ptr().cast());
-                _mm_storeu_si128(block.as_mut_ptr().cast(), _mm_xor_si128(v, mask));
-            }
-        }
-        tail
-    };
-    for p in bytes.as_chunks_mut::<4>().0 {
-        p[1] = !p[1];
-    }
 }

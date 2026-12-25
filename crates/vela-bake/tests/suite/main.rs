@@ -2,7 +2,11 @@
 #[cfg(feature = "gltf")]
 pub mod accessors;
 pub mod animation;
+#[cfg(feature = "baked-light")]
+pub mod baked_light;
 pub mod map_filter;
+#[cfg(feature = "meshopt")]
+pub mod meshopt;
 pub mod roundtrip;
 #[cfg(feature = "scene")]
 pub mod scene_cameras;
@@ -16,5 +20,9 @@ pub mod singular_matrix;
 pub mod skipped_data;
 #[cfg(feature = "gltf")]
 pub mod texture_rotation;
+#[cfg(feature = "gltf")]
+pub mod texture_wrap;
+#[cfg(feature = "basis")]
+pub mod textures;
 #[cfg(feature = "gltf")]
 pub mod vertices;

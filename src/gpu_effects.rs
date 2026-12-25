@@ -1,5 +1,6 @@
 //! Single-pass reverse-Z effects. Upload once before submitting a draw; no
 //! readback or per-particle draw calls. Both paths accept linear HDR targets.
+use crate::shader::gpu_bridge::{LazyPipeline, LazyRender};
 #[cfg(any(feature = "gpu-water", feature = "particle-sprites"))]
 use crate::view::RenderList;
 use wgpu as w;
@@ -10,7 +11,7 @@ pub const SPRITES_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/sprites
 pub const WATER_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/water.wgsl"));
 
 pub struct Stream {
-    pub pipeline: w::RenderPipeline,
+    pub pipeline: LazyRender,
     pub group: w::BindGroup,
     pub uniform: w::Buffer,
     pub data: w::Buffer,
@@ -69,6 +70,7 @@ impl Stream {
             write_depth,
         )
     }
+    /// The shader sees `uniform` at binding 0 of group 0 and `data`, read-only, at binding 1.
     pub fn with_module_entry(
         device: &w::Device,
         module: &w::ShaderModule,
@@ -87,33 +89,60 @@ impl Stream {
         {
             return None;
         }
-        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("effect"),
-            layout: None,
-            vertex: w::VertexState {
-                module,
-                entry_point: Some("vertex"),
-                buffers: &[],
-                compilation_options: Default::default(),
+        let entry = |binding, ty| w::BindGroupLayoutEntry {
+            binding,
+            visibility: w::ShaderStages::VERTEX_FRAGMENT,
+            ty: w::BindingType::Buffer {
+                ty,
+                has_dynamic_offset: false,
+                min_binding_size: None,
             },
-            fragment: Some(w::FragmentState {
-                module,
-                entry_point: Some(fragment_entry),
-                targets,
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: Some(w::DepthStencilState {
-                format: super::DEPTH_FORMAT,
-                depth_write_enabled: Some(write_depth),
-                depth_compare: Some(w::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            cache: vela_shader::pipeline_cache!(device),
-            multiview_mask: None,
+            count: None,
+        };
+        let bindings = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+            label: Some("effect"),
+            entries: &[
+                entry(0, w::BufferBindingType::Uniform),
+                entry(1, w::BufferBindingType::Storage { read_only: true }),
+            ],
         });
+        let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("effect"),
+            bind_group_layouts: &[Some(&bindings)],
+            immediate_size: 0,
+        });
+        let (module, targets) = (module.clone(), targets.to_vec());
+        let fragment_entry = fragment_entry.to_owned();
+        let pipeline = LazyPipeline::new(device, move |device| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("effect"),
+                layout: Some(&layout),
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("vertex"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some(&fragment_entry),
+                    targets: &targets,
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(w::DepthStencilState {
+                    format: super::DEPTH_FORMAT,
+                    depth_write_enabled: Some(write_depth),
+                    depth_compare: Some(w::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                cache: vela_shader::pipeline_cache!(device),
+                multiview_mask: None,
+            })
+        })
+        .ahead();
         let make = |size, usage| {
             device.create_buffer(&w::BufferDescriptor {
                 label: None,
@@ -126,7 +155,7 @@ impl Stream {
         let data = make(bytes, w::BufferUsages::STORAGE);
         let group = device.create_bind_group(&w::BindGroupDescriptor {
             label: None,
-            layout: &pipeline.get_bind_group_layout(0),
+            layout: &bindings,
             entries: &[
                 w::BindGroupEntry {
                     binding: 0,

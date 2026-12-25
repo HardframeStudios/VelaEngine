@@ -132,14 +132,14 @@ pub fn lit_group0_contract_with(
         .texture_2d(0, 15, "half_depth_tex", StageMask::FRAGMENT, false);
     if flags.ibl {
         contract = contract
-            .uniform(0, 19, "probe", StageMask::FRAGMENT, Some(160))
+            .uniform(0, 19, "probes", StageMask::FRAGMENT, Some(2560))
             .with_binding(vela_shader::BindingSpec {
                 group: 0,
                 binding: 18,
                 name: "environment_cube".into(),
                 visibility: StageMask::FRAGMENT,
                 kind: vela_shader::BindingKind::Texture {
-                    dim: vela_shader::TextureDim::Cube,
+                    dim: vela_shader::TextureDim::CubeArray,
                     sample: vela_shader::SampleKind::Float { filterable: true },
                     multisampled: false,
                 },
@@ -190,9 +190,9 @@ pub fn forward_lit_contract() -> ShaderContract {
     #[cfg(feature = "materials")]
     let contract = contract.utexture_2d(2, 12, "surface_tex", StageMask::FRAGMENT);
     #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
-    let contract = contract
-        .texture_2d(2, 13, "hdr_snapshot", StageMask::FRAGMENT, false)
-        .fragment_entry("blend_fs");
+    let contract = contract.texture_2d(2, 13, "hdr_snapshot", StageMask::FRAGMENT, false);
+    #[cfg(feature = "hdr-transparency")]
+    let contract = contract.fragment_entry("blend_fs");
     surface_contract(contract, false)
 }
 
@@ -363,10 +363,10 @@ pub fn shadow_depth_contract() -> ShaderContract {
         .storage_ro(2, 2, "v_vis_clusters", StageMask::VERTEX, Some(16))
         .vertex_stream(0, 24, VertexStep::Vertex, &MESH_VERTEX_ATTRS)
         .vertex_stream(1, 4, VertexStep::Instance, &MESH_ROW_ATTRS)
-        .vertex_entry("depth")
-        .vertex_entry("depth_masked")
+        .vertex_entry_invariant("depth")
+        .vertex_entry_invariant("depth_masked")
         .fragment_entry("coverage_fs")
-        .vertex_entry("depth_virtual");
+        .vertex_entry_invariant("depth_virtual");
     surface_contract(contract, true)
 }
 
@@ -382,7 +382,8 @@ pub fn prepass_contract() -> ShaderContract {
         .vertex_stream(1, 4, VertexStep::Instance, &MESH_ROW_ATTRS)
         .vertex_entry_invariant("prepass_vs")
         .vertex_entry_invariant("prepass_vs_virtual")
-        .fragment_entry("prepass_fs");
+        .fragment_entry("prepass_fs")
+        .fragment_entry("prepass_solid_fs");
     surface_contract(contract, false)
 }
 

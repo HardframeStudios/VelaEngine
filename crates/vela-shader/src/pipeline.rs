@@ -25,12 +25,14 @@ pub fn stalls() -> u64 {
     STALLS.get()
 }
 
-/// Creates exactly one pipeline on the device it is given, the same one every time.
+/// Creates exactly one pipeline on the device it is given. After what it reads has changed,
+/// ask for a new one with [`LazyPipeline::again`].
 #[cfg(not(target_arch = "wasm32"))]
-pub type Build<T> = Box<dyn Fn(&w::Device) -> T + Send + Sync>;
-/// Creates exactly one pipeline on the device it is given, the same one every time.
+pub type Build<T> = Shared<dyn Fn(&w::Device) -> T + Send + Sync>;
+/// Creates exactly one pipeline on the device it is given. After what it reads has changed,
+/// ask for a new one with [`LazyPipeline::again`].
 #[cfg(target_arch = "wasm32")]
-pub type Build<T> = Box<dyn Fn(&w::Device) -> T>;
+pub type Build<T> = Shared<dyn Fn(&w::Device) -> T>;
 
 /// The two kinds of pipeline, and the WebGPU method that creates each.
 pub trait PipelineKind: Clone + w::WasmNotSendSync + 'static {
@@ -55,6 +57,9 @@ pub struct Recipe<T> {
     pub built: OnceLock<T>,
     /// Its shader costs the driver about a second: give it a thread of its own.
     pub slow: bool,
+    /// The browser compiles it already: see [`LazyPipeline::ready`].
+    #[cfg(target_arch = "wasm32")]
+    pub asked: Cell<bool>,
 }
 
 /// A handle to a pipeline that may not exist yet. It dereferences to the pipeline and
@@ -116,9 +121,24 @@ impl<T: PipelineKind> LazyPipeline<T> {
         };
         Self(Shared::new(Recipe {
             device: device.clone(),
-            build: Box::new(build),
+            build: Shared::new(build),
             built: OnceLock::new(),
             slow,
+            #[cfg(target_arch = "wasm32")]
+            asked: Cell::new(false),
+        }))
+    }
+
+    /// The same recipe, not built.
+    pub fn again(&self) -> Self {
+        let recipe = &*self.0;
+        Self(Shared::new(Recipe {
+            device: recipe.device.clone(),
+            build: Shared::clone(&recipe.build),
+            built: OnceLock::new(),
+            slow: recipe.slow,
+            #[cfg(target_arch = "wasm32")]
+            asked: Cell::new(false),
         }))
     }
 
@@ -133,12 +153,21 @@ impl<T: PipelineKind> LazyPipeline<T> {
         recipe.built.get_or_init(|| (recipe.build)(&recipe.device))
     }
 
+    /// Build now, except in a browser: there it would stop the picture, and the pipeline
+    /// waits for a [`PipelineSet`] or its first use.
+    pub fn ahead(self) -> Self {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.build();
+        self
+    }
+
     /// Compile in the browser's own threads. The work starts now, not at the first poll,
     /// and the page keeps drawing. A use before the end builds a second time on the spot.
     #[cfg(target_arch = "wasm32")]
     pub fn compile(&self) -> impl Future<Output = ()> + 'static + use<T> {
         let lazy = self.clone();
         let asked = (!lazy.is_built()).then(|| crate::pipeline_web::ask(&lazy));
+        lazy.0.asked.set(true);
         async move {
             if let Some(asked) = asked {
                 crate::pipeline_web::take(&lazy, asked).await;
@@ -151,6 +180,23 @@ impl<T: PipelineKind> LazyPipeline<T> {
     pub fn compile(&self) -> impl Future<Output = ()> + 'static + use<T> {
         self.build();
         std::future::ready(())
+    }
+
+    /// Whether it can be drawn with, for a frame that can do without it. The first call has the
+    /// browser compile it beside the frames.
+    #[cfg(target_arch = "wasm32")]
+    pub fn ready(&self) -> bool {
+        if !self.is_built() && !self.0.asked.get() {
+            wasm_bindgen_futures::spawn_local(self.compile());
+        }
+        self.is_built()
+    }
+
+    /// Without a browser this builds, and is always so.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn ready(&self) -> bool {
+        self.build();
+        true
     }
 }
 
@@ -232,6 +278,18 @@ impl PipelineSet {
             .filter(|item| !item.is_slow())
             .for_each(AnyPipeline::build);
         slow.into_iter().for_each(crate::Background::finish);
+    }
+
+    /// [`Self::build`], except in a browser: see [`LazyPipeline::ahead`].
+    pub fn ahead(&self) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.build();
+    }
+
+    /// Add everything of `other`.
+    pub fn append(&mut self, mut other: Self) -> &mut Self {
+        self.items.append(&mut other.items);
+        self
     }
 
     /// Compile what is missing, all at the same time: the shortest way to a first frame.

@@ -4,8 +4,11 @@ use super::{
     GeometryPool, GpuScene, Renderer, SharedGpuScene, Stream, lock_scene, scene_pipeline, wgpu as w,
 };
 use crate::{
-    shader::{bind_group_layout_from_contract, create_checked_shader_module, scene_pbr_contract},
-    texture::{AlphaMode, MaterialTable, PbrMaterial, Texture, TextureError},
+    shader::{
+        FAST_PIPELINE_OPTIONS, WRAP_PIPELINE_OPTIONS, bind_group_layout_from_contract,
+        create_checked_shader_module, scene_pbr_contract,
+    },
+    texture::{MaterialTable, PbrMaterial, Texture, TextureError},
     view::{InstanceTable, RenderList},
 };
 use glam::Vec3;
@@ -23,6 +26,8 @@ pub struct PbrBindings {
     pub group: w::BindGroup,
     pub stamp: Option<(u32, u64, u64, usize)>,
     pub blend_count: usize,
+    /// Whether the pipelines can mirror maps and hold their edge: see [`Self::set_material`].
+    pub wraps: bool,
     pub blend_pipeline: Option<w::RenderPipeline>,
     pub shader: w::ShaderModule,
     pub layout: w::PipelineLayout,
@@ -144,14 +149,15 @@ impl Renderer {
             .bindings
             .retain(|b| b.group == 0 && matches!(b.binding, 0 | 3));
         let depth_layout = make_layout(&contract);
-        let main = scene_pipeline(device, &shader, Some(format), true, Some(&layout), false);
-        let shadow = scene_pipeline(device, &shader, None, true, Some(&depth_layout), false);
+        let wraps = table.wraps();
+        let opaque = |format, layout| {
+            let options = PbrBindings::map_options(wraps);
+            scene_pipeline(device, &shader, format, true, Some(layout), false, options)
+        };
+        let main = opaque(Some(format), &layout);
+        let shadow = opaque(None, &depth_layout);
         let group = PbrBindings::bind(device, &main, &table, &materials, &ids);
-        let blend_count = table
-            .entries
-            .iter()
-            .filter(|m| m.alpha == AlphaMode::Blend)
-            .count();
+        let blend_count = table.entries.iter().filter(|m| m.alpha.blends()).count();
         let mut renderer = Self::from_pipelines(device, format, shadow_size, main, shadow, scene);
         renderer.pbr = Some(Box::new(PbrBindings {
             table,
@@ -160,6 +166,7 @@ impl Renderer {
             group,
             stamp: None,
             blend_count,
+            wraps,
             shader,
             layout,
             blend_pipeline: None,
@@ -199,6 +206,19 @@ impl Renderer {
 }
 
 impl PbrBindings {
+    /// For the fragment stage of the pipelines of a table, see [`MaterialTable::wraps`].
+    pub fn map_options(wraps: bool) -> w::PipelineCompilationOptions<'static> {
+        if wraps {
+            WRAP_PIPELINE_OPTIONS
+        } else {
+            FAST_PIPELINE_OPTIONS
+        }
+    }
+
+    pub fn options(&self) -> w::PipelineCompilationOptions<'static> {
+        Self::map_options(self.wraps)
+    }
+
     pub fn bind<'a>(
         device: &w::Device,
         main: &w::RenderPipeline,
@@ -269,13 +289,18 @@ impl PbrBindings {
         }
     }
 
-    /// Replace a shared slot before `prepare`. Only the 32-byte record changes.
+    /// Replace a shared slot before `prepare`. Only the 32-byte record changes. Returns false
+    /// without a change if there is no such slot, or if `entry` does not repeat its maps and
+    /// no material of the table the renderer was made with did.
     pub fn set_material(&mut self, queue: &w::Queue, id: u32, entry: PbrMaterial) -> bool {
+        if entry.wraps() && !self.wraps {
+            return false;
+        }
         let Some(slot) = self.table.entries.get_mut(id as usize) else {
             return false;
         };
-        self.blend_count -= usize::from(slot.alpha == AlphaMode::Blend);
-        self.blend_count += usize::from(entry.alpha == AlphaMode::Blend);
+        self.blend_count -= usize::from(slot.alpha.blends());
+        self.blend_count += usize::from(entry.alpha.blends());
         *slot = entry;
         queue.write_buffer(
             &self.materials,
@@ -331,7 +356,7 @@ impl PbrBindings {
                 .key
                 .material_id
                 .and_then(|i| self.table.entries.get(i as usize));
-            if !entry.is_some_and(|m| m.alpha == AlphaMode::Blend) {
+            if !entry.is_some_and(|m| m.alpha.blends()) {
                 return false;
             }
             let center = Vec3::new(table.cx[row], table.cy[row], table.cz[row]);

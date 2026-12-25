@@ -2,3 +2,4 @@
 pub mod mip_rules;
 pub mod mips;
 pub mod orm;
+pub mod roles;

@@ -5,6 +5,8 @@ use wgpu_types::TextureDimension;
 pub use wgpu_types::{Extent3d, TextureFormat};
 
 pub mod formats;
+pub mod roles;
+pub use roles::{TextureProfile, TextureRole};
 
 #[cfg(feature = "encode-bc")]
 pub mod encode;
@@ -28,6 +30,34 @@ pub use gpu::{SamplerCache, SamplerConfig, SamplerKey, Texture};
 pub mod container;
 #[cfg(feature = "ktx2")]
 pub use container::Ktx2;
+#[cfg(feature = "ktx2-write")]
+pub mod ktx2_write;
+#[cfg(feature = "ktx2-write")]
+pub use ktx2_write::{LevelCompression, write_ktx2};
+
+/// How the maps of a material go on where a texture coordinate leaves `0..1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Wrap {
+    #[default]
+    Repeat,
+    /// Every other copy is a mirror image, so the edges meet.
+    Mirror,
+    /// The last texel goes on for ever.
+    Clamp,
+}
+
+impl Wrap {
+    pub const ALL: [Self; 3] = [Self::Repeat, Self::Mirror, Self::Clamp];
+
+    /// The place in [`Self::ALL`], as material records and `.vela` files keep it.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(code)).copied()
+    }
+}
 
 /// How a material reads the alpha of its base map.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -37,7 +67,20 @@ pub enum AlphaMode {
     /// Keep coverage >= cutoff, including in the shadow map.
     Mask(f32),
     /// Straight source alpha, sorted by instance center. No depth or shadow writes.
+    /// Opacity fades the whole surface, reflection and all, as glTF describes it.
     Blend,
+    /// Like [`Self::Blend`], but opacity is that of the body: what a dielectric reflects
+    /// stays whole however clear it is, and hides what is behind. The reflection of a metal
+    /// is its colour and fades. The alpha of the map still removes everything. Only
+    /// `LightingPipeline` tells the two apart.
+    Glass,
+}
+
+impl AlphaMode {
+    /// Drawn after the opaque surfaces, over what is behind.
+    pub fn blends(self) -> bool {
+        matches!(self, Self::Blend | Self::Glass)
+    }
 }
 
 #[derive(Debug)]

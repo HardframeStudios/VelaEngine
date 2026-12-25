@@ -6,17 +6,33 @@ use std::{
     time::Duration,
 };
 use vela::{
+    asset::light::{
+        AssetLight, BakedSurface, LightContent, LightEncoding, LightGroup, LightLayer, LightMap,
+        LightStream, pack_rgb9e5,
+    },
     devtools::Inspector,
     gpu::{self, wgpu as w},
-    lighting::{LightingPipeline, STAGE_HDR},
+    lighting::{
+        LightingPipeline, STAGE_HDR,
+        baked::{BakedGroup, BakedLight},
+    },
     prelude::*,
     shader::gpu_bridge::stalls,
+    texture::TextureLayout,
 };
 use wasm_bindgen::prelude::*;
 
-const SIZE: u32 = 64;
-const FRAMES: u32 = 4;
-const FRAME_GAP_MS: i32 = 5;
+#[cfg(feature = "costs")]
+pub mod costs;
+pub mod cutouts;
+pub mod effects;
+pub mod environments;
+pub mod mirrored;
+pub mod transparent;
+
+pub const SIZE: u32 = 64;
+pub const FRAMES: u32 = 4;
+pub const FRAME_GAP_MS: i32 = 5;
 /// Headless Chrome answers `None` while its GPU process still starts.
 const ADAPTER_TRIES: u32 = 20;
 const ADAPTER_RETRY_MS: i32 = 100;
@@ -25,7 +41,7 @@ const READ_BACK_MS: u32 = 50_000;
 const POLL_MS: i32 = 2;
 /// Brightest and darkest a channel may be to count as off and as lit.
 const DARK: u8 = 8;
-const LIT: u8 = 150;
+pub const LIT: u8 = 150;
 
 /// Counts the pipelines the browser is told to create at once, and returns the counter.
 /// It wraps the methods of the prototype, below what the engine replaces on a device.
@@ -143,6 +159,65 @@ pub async fn read_back(
         .collect())
 }
 
+/// Two white panels in the upper half that the sun does not light: the left one takes green
+/// from a light map, the right one blue by vertex. Returns the panels.
+pub fn bake(
+    scene: &mut Scene,
+    pipe: &mut LightingPipeline,
+    device: &w::Device,
+    queue: &w::Queue,
+) -> Checked<[Object; 2]> {
+    let panel = Geometry::plane_geometry(1., 1.).map_err(text)?;
+    let count = panel.vertices().len();
+    let panel = panel
+        .with_light_uvs(vec![[u16::MAX / 2; 2]; count])
+        .map_err(text)?;
+    let mut light = AssetLight::default();
+    light.layers.push(LightLayer {
+        contains: LightContent(LightContent::SUN.0 | LightContent::SKY.0),
+        map: Some(LightMap {
+            file: "green".into(),
+            size: 1,
+            encoding: LightEncoding::Linear,
+        }),
+        ..Default::default()
+    });
+    light.streams.push(LightStream {
+        geometry: 1,
+        planes: vec![Some(vec![pack_rgb9e5([0., 0., 4.]); count].into())],
+    });
+    let light = Arc::new(light);
+    let layout = TextureLayout {
+        size: w::Extent3d::default(),
+        format: w::TextureFormat::Rgba16Float,
+        mip_count: 1,
+    };
+    let green = [0., 4., 0., 1.].map(|c| vela::simd::f32_to_f16(c).to_le_bytes());
+    pipe.baked
+        .load_map(device, queue, (&light, 1), layout, &[green.as_flattened()])
+        .map_err(text)?;
+    let active = LightGroup::new(&[(1, 1.)]).ok_or("no group")?;
+    let group = scene.add("baked").with(BakedGroup { light, active }).id();
+    let map = BakedSurface::Maps {
+        rect: [0., 0., 1., 1.],
+        texels_per_metre: 1.,
+    };
+    Ok(
+        [(-1., map), (1., BakedSurface::Vertices { stream: 1 })].map(|(x, surface)| {
+            let white = Material {
+                roughness: 1.,
+                ..Default::default()
+            };
+            scene
+                .add("lit by a bake")
+                .at(x, 1.2, 0.)
+                .with(Mesh::new(panel.clone(), white))
+                .with(BakedLight::new(group, surface))
+                .id()
+        }),
+    )
+}
+
 pub async fn draw() -> Checked<String> {
     let built: js_sys::Function = js_sys::Function::new_no_args(COUNT_BUILDS)
         .call0(&JsValue::NULL)
@@ -209,6 +284,7 @@ pub async fn draw() -> Checked<String> {
         .add("sun")
         .at(0., 0., 5.)
         .with(DirectionalLight::new(Vec3::ONE, 6.));
+    let baked = bake(scene, &mut pipe, &device, &queue)?;
     app.add_system(Stage::Update, |_| {});
 
     // Only what the frame needs is compiled, and the frames compile nothing themselves.
@@ -238,7 +314,10 @@ pub async fn draw() -> Checked<String> {
     }
 
     let pixels = read_back(&device, &queue, &target).await?;
-    let drawn = judge(&pixels)?;
+    let drawn = judge(&pixels, true).map_err(|wrong| {
+        let errors = errors.lock().unwrap_or_else(PoisonError::into_inner);
+        format!("{wrong}. WebGPU errors: {}", errors.join("; "))
+    })?;
 
     // The rest compiles behind the frames. Then another path needs no build either.
     pipe.pipelines().compile_each().await;
@@ -250,14 +329,51 @@ pub async fn draw() -> Checked<String> {
     if own.length() != 0 {
         return Err(format!("the device object keeps {own:?}"));
     }
+    let environments = environments::check(&mut pipe, &device, &queue, &target).await?;
+    // Baked light needs the stage that goes now.
+    for panel in baked {
+        app.world.scene.take::<BakedLight>(panel);
+    }
     pipe.settings.set_stage(STAGE_HDR, false);
     pipe.render(&queue, &mut app.world.scene, camera, &view)
         .map_err(text)?;
-    judge(&read_back(&device, &queue, &target).await?)
+    judge(&read_back(&device, &queue, &target).await?, false)
         .map_err(|error| format!("without HDR: {error}"))?;
     if stalls() != 0 {
         return Err(format!(
             "the frames stopped to build {} pipelines",
+            stalls()
+        ));
+    }
+
+    effects::check(&device, &queue, &target).await?;
+    if stalls() != 0 {
+        return Err(format!(
+            "a frame with post, glass and a HUD stopped to build {} pipelines",
+            stalls()
+        ));
+    }
+
+    let [mirrors, plain] = transparent::check(&device, &queue, &target).await?;
+    if stalls() != 0 {
+        return Err(format!(
+            "a transparent surface stopped the frame to build {} pipelines",
+            stalls()
+        ));
+    }
+
+    let copy = mirrored::check(&device, &queue, &target).await?;
+    if stalls() != 0 {
+        return Err(format!(
+            "a mirrored map stopped the frame to build {} pipelines",
+            stalls()
+        ));
+    }
+
+    let apart = cutouts::check(&device, &queue, &target).await?;
+    if stalls() != 0 {
+        return Err(format!(
+            "a cutout stopped the frame to build {} pipelines",
             stalls()
         ));
     }
@@ -273,21 +389,28 @@ pub async fn draw() -> Checked<String> {
 
     let software = adapter.get_info().device_type == w::DeviceType::Cpu;
     let renderer = if software { "software" } else { "GPU" };
-    Ok(format!("{drawn} on {renderer}"))
+    Ok(format!(
+        "{drawn}, {environments}, puddle with SSR {mirrors:?}, without {plain:?}, mirrored map {copy:?}, solid apart from cutouts after {apart} frames on {renderer}"
+    ))
 }
 
-/// Says what is in the picture, or that it is not the scene.
-pub fn judge(pixels: &[u8]) -> Checked<String> {
+/// Says what is in the picture, or that it is not the scene. `baked`: with the light of [`bake`].
+pub fn judge(pixels: &[u8], baked: bool) -> Checked<String> {
     let pixel = |x: u32, y: u32| {
         let at = (y * SIZE + x) as usize * 4;
         [pixels[at], pixels[at + 1], pixels[at + 2]]
     };
     let (glow, lit, empty) = (pixel(16, 40), pixel(48, 40), pixel(32, 2));
-    let drawn = format!("glow {glow:?}, lit {lit:?}, empty {empty:?}");
+    let (map, vertices) = (pixel(16, 13), pixel(48, 13));
+    let drawn = format!(
+        "glow {glow:?}, lit {lit:?}, empty {empty:?}, light map {map:?}, by vertex {vertices:?}"
+    );
+    let only = |[r, g, b]: [u8; 3]| g > LIT && r.max(b) < g / 2;
     let right = glow[0] > LIT
         && glow[1..].iter().all(|c| *c < glow[0] / 2)
         && lit.iter().all(|c| *c > LIT)
-        && empty.iter().all(|c| *c < DARK);
+        && empty.iter().all(|c| *c < DARK)
+        && (!baked || only(map) && only([vertices[0], vertices[2], vertices[1]]));
     if !right {
         return Err(format!("wrong pixels: {drawn}"));
     }

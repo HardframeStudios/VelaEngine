@@ -66,16 +66,7 @@ layout(set = 0, binding = 2) uniform samplerShadow shadow_sampler;
 layout(set = 0, binding = 3) uniform texture2D gtao_tex;
 layout(set = 0, binding = 4) uniform texture2D contact_tex;
 layout(set = 0, binding = 5) uniform sampler linear_sampler;
-#ifdef VELA_IBL
-layout(set = 0, binding = 18) uniform textureCube environment_cube;
-layout(std140, set = 0, binding = 19) uniform Environment {
-    vec4 sh[9];
-    vec4 params; // sin(yaw), cos(yaw), intensity, max mip
-} probe;
-vec3 probe_direction(vec3 d) {
-    return vec3(d.x * probe.params.y - d.z * probe.params.x, d.y, dot(d.xz, probe.params.xy));
-}
-#endif
+#include "environment.glsl"
 layout(std430, set = 0, binding = 6) readonly buffer LightsBuf {
     GpuLocalLight lights[];
 };

@@ -1,4 +1,5 @@
 use super::*;
+use crate::gpu::BufferTooLarge;
 impl LightingPipeline {
     /// Encode QAVR sphere-cloud compute passes when `view` contains [`crate::cloud::SphereCloud`]s.
     /// Zero-cost no-op when `view.has_clouds()` is `false`.
@@ -36,7 +37,9 @@ impl LightingPipeline {
             } else {
                 self.renderer.surface_format
             };
-            crate::gpu::CloudRenderer::with_output(&self.renderer.device, format, linear)
+            let device = &self.renderer.device;
+            let pipelines = self.deferred.clouds(device, format, linear).clone();
+            crate::gpu::CloudRenderer::with_pipelines(device, linear, pipelines)
         });
         cloud.encode(
             queue,

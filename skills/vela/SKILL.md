@@ -10,7 +10,7 @@ Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`), linear RG
 ## Hard Invariants
 
 - `App::step` updates state/transforms only (no window/GPU/render). `#[cfg(feature = "...")]` in your binary checks *your* crate.
-- Built-in GPU shaders read `Vertex { position, normal }` + `uvs` only (`with_colors`/`with_tangents` ignored); no per-mesh custom shader in `LightingPipeline` (use GLSL `#version 450` + `ShaderContract` in `render_captured_with_effects`).
+- Built-in GPU shaders read `Vertex { position, normal }` + `uvs` only (`with_colors`/`with_tangents` ignored); per-mesh shader code in `LightingPipeline` only as one function on opaque surfaces (`surface-shader`, [lighting.md](references/lighting.md)) (otherwise use GLSL `#version 450` + `ShaderContract` in `render_captured_with_effects`).
 - `.vanim` V3/V4 preserves quantized `TEXCOORD_0` UVs (auto-attached by `Geometry::try_from(prim)?`), V4 optional `PrimitiveMaterial` PBR metadata, & auto-prunes `>4` influences; emits `asset.meshes` in glTF DFS node order; attach custom `.with_uvs()` **before** `SkinMesh::new`/`GpuSkin::new` (share `Arc<SkinMesh>` via `GpuSkin::from_mesh` for crowds); max `65_536` bones; all 4 `Influence.joints < bones` even when weight `0`.
 - `prelude::Sphere` = `CloudSphere` (not `physics::Sphere`); `Capsule` is Y-only (use `OrientedCapsule` for arbitrary axes); `separation` returns `depth < 0` when separated; `SpatialWorld.dynamic` is O(N) (sync `PlanePatchCache::sync_dynamic` for SIMD OBB culling; use `query_batch` for multi-limb AABBs); `rebuild()` reorders `colliders`; `Dynamics` has no rotation/body-body (use opt-in `articulated` for Featherstone ABA ragdolls); `Liquid` has no world bounds.
 - `world_matrix`/`is_visible` need `scene.update_world()`; input is `Actions<A>` (no `Input`); `SpotLight` angle = half-angle rad; `Camera::perspective` = vertical deg.
@@ -18,7 +18,7 @@ Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`), linear RG
 
 ## References (1-Hop)
 
-- **Core:** [features](references/features.md) · [app](references/app.md) · [scene](references/scene.md) · [core](references/core.md) · [desktop](references/desktop.md)
+- **Core:** [features](references/features.md) · [app](references/app.md) · [scene](references/scene.md) · [core](references/core.md) · [desktop](references/desktop.md) · [web](references/web.md)
 - **Geometry & Assets:** [geometry](references/geometry.md) · [procedural](references/procedural.md) · [assets](references/assets.md) · [streaming](references/streaming.md)
 - **Rendering:** [render](references/render.md) · [lighting](references/lighting.md) · [materials](references/materials.md) · [material-arrays](references/material-arrays.md) · [environment](references/environment.md) · [atmosphere](references/atmosphere.md) · [optics](references/optics.md) · [post](references/post.md) · [shaders](references/shaders.md) · [embedding](references/embedding.md)
 - **Animation & Sim:** [animation](references/animation.md) · [physics](references/physics.md) · [fluids-water](references/fluids-water.md) · [particles](references/particles.md)

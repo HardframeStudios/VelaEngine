@@ -6,8 +6,6 @@ use crate::csm::CascadeSet;
 #[cfg(any(feature = "gtao", feature = "contact-shadows"))]
 use crate::gpu_targets::AO_FORMAT;
 use crate::gpu_targets::DEPTH_FORMAT;
-#[cfg(feature = "hdr")]
-use crate::gpu_targets::VIS_FORMAT;
 use crate::volumetric_layouts::GpuFogVolume;
 use crate::{CameraSliceInput, LightingSettings, SunLight};
 use glam::Vec3;
@@ -42,7 +40,8 @@ pub struct IndexedDraw {
     pub base_vertex: i32,
     /// Range in the row stream of the pass.
     pub instances: Range<u32>,
-    /// Shadow batches with partial coverage follow the opaque draws.
+    /// May discard: between two levels of detail, or of a material that is not opaque. In a
+    /// shadow stream such draws follow the others.
     pub lod_masked: bool,
 }
 
@@ -67,6 +66,8 @@ pub struct MeshStreamRef<'a> {
     /// More draws as tightly packed `DrawIndexedIndirectArgs` and their number:
     /// index ranges of the shared buffers for single instances (clusters).
     pub indirect: Option<(&'a w::Buffer, u32)>,
+    /// None of it discards a pixel. In a shadow stream this is about `indirect` alone.
+    pub solid: bool,
     /// The draws of `indirect` with their world boxes, for [`crate::gpu::Occlusion`].
     pub candidates: Option<crate::gpu_occlusion::Candidates<'a>>,
 }
@@ -77,6 +78,7 @@ impl<'a> MeshStreamRef<'a> {
         rows: None,
         draws: &[],
         indirect: None,
+        solid: false,
         candidates: None,
     };
 
@@ -247,6 +249,7 @@ pub struct GridUniform {
     pub counts: [u32; 4],
 }
 
+#[derive(Clone, Copy)]
 pub struct LitBindInputs<'a> {
     #[cfg(feature = "ibl")]
     pub environment: &'a crate::gpu_ibl::Environment,
@@ -273,101 +276,109 @@ pub struct LitBindInputs<'a> {
     pub half_depth_view: &'a w::TextureView,
 }
 
+/// Every binding of group 0 of the lit passes.
+pub fn lit_entries<'a>(i: &LitBindInputs<'a>) -> impl Iterator<Item = w::BindGroupEntry<'a>> {
+    [
+        #[cfg(feature = "ibl")]
+        w::BindGroupEntry {
+            binding: 18,
+            resource: w::BindingResource::TextureView(&i.environment.cube),
+        },
+        #[cfg(feature = "ibl")]
+        w::BindGroupEntry {
+            binding: 19,
+            resource: i.environment.uniform.as_entire_binding(),
+        },
+        #[cfg(feature = "local-shadows")]
+        w::BindGroupEntry {
+            binding: 20,
+            resource: w::BindingResource::TextureView(&i.local_shadows.array_view),
+        },
+        #[cfg(feature = "local-shadows")]
+        w::BindGroupEntry {
+            binding: 21,
+            resource: i.local_shadows.uniform.as_entire_binding(),
+        },
+        #[cfg(feature = "spot-cookies")]
+        w::BindGroupEntry {
+            binding: 22,
+            resource: w::BindingResource::TextureView(i.spot_cookies),
+        },
+        w::BindGroupEntry {
+            binding: 0,
+            resource: i.uniform.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 1,
+            resource: w::BindingResource::TextureView(i.shadow_array),
+        },
+        w::BindGroupEntry {
+            binding: 2,
+            resource: w::BindingResource::Sampler(i.shadow_sampler),
+        },
+        w::BindGroupEntry {
+            binding: 3,
+            resource: w::BindingResource::TextureView(i.gtao_view),
+        },
+        w::BindGroupEntry {
+            binding: 4,
+            resource: w::BindingResource::TextureView(i.contact_view),
+        },
+        w::BindGroupEntry {
+            binding: 5,
+            resource: w::BindingResource::Sampler(i.linear_sampler),
+        },
+        w::BindGroupEntry {
+            binding: 6,
+            resource: i.lights.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 7,
+            resource: i.headers.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 8,
+            resource: i.indices.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 16,
+            resource: w::BindingResource::TextureView(i.shadow_array),
+        },
+        w::BindGroupEntry {
+            binding: 10,
+            resource: i.fog_uniform.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 11,
+            resource: i.lfv_instances.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 12,
+            resource: i.lfv_tiles.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 13,
+            resource: w::BindingResource::TextureView(i.froxel_lut),
+        },
+        w::BindGroupEntry {
+            binding: 14,
+            resource: w::BindingResource::TextureView(i.god_rays_view),
+        },
+        w::BindGroupEntry {
+            binding: 15,
+            resource: w::BindingResource::TextureView(i.half_depth_view),
+        },
+    ]
+    .into_iter()
+}
+
 pub fn build_lit_bg(i: LitBindInputs<'_>) -> w::BindGroup {
+    let mut entries = Vec::with_capacity(24);
+    entries.extend(lit_entries(&i));
     i.device.create_bind_group(&w::BindGroupDescriptor {
         label: Some("vela-lighting lit bg"),
         layout: i.layout,
-        entries: &[
-            #[cfg(feature = "ibl")]
-            w::BindGroupEntry {
-                binding: 18,
-                resource: w::BindingResource::TextureView(&i.environment.cube),
-            },
-            #[cfg(feature = "ibl")]
-            w::BindGroupEntry {
-                binding: 19,
-                resource: i.environment.uniform.as_entire_binding(),
-            },
-            #[cfg(feature = "local-shadows")]
-            w::BindGroupEntry {
-                binding: 20,
-                resource: w::BindingResource::TextureView(&i.local_shadows.array_view),
-            },
-            #[cfg(feature = "local-shadows")]
-            w::BindGroupEntry {
-                binding: 21,
-                resource: i.local_shadows.uniform.as_entire_binding(),
-            },
-            #[cfg(feature = "spot-cookies")]
-            w::BindGroupEntry {
-                binding: 22,
-                resource: w::BindingResource::TextureView(i.spot_cookies),
-            },
-            w::BindGroupEntry {
-                binding: 0,
-                resource: i.uniform.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 1,
-                resource: w::BindingResource::TextureView(i.shadow_array),
-            },
-            w::BindGroupEntry {
-                binding: 2,
-                resource: w::BindingResource::Sampler(i.shadow_sampler),
-            },
-            w::BindGroupEntry {
-                binding: 3,
-                resource: w::BindingResource::TextureView(i.gtao_view),
-            },
-            w::BindGroupEntry {
-                binding: 4,
-                resource: w::BindingResource::TextureView(i.contact_view),
-            },
-            w::BindGroupEntry {
-                binding: 5,
-                resource: w::BindingResource::Sampler(i.linear_sampler),
-            },
-            w::BindGroupEntry {
-                binding: 6,
-                resource: i.lights.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 7,
-                resource: i.headers.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 8,
-                resource: i.indices.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 16,
-                resource: w::BindingResource::TextureView(i.shadow_array),
-            },
-            w::BindGroupEntry {
-                binding: 10,
-                resource: i.fog_uniform.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 11,
-                resource: i.lfv_instances.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 12,
-                resource: i.lfv_tiles.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 13,
-                resource: w::BindingResource::TextureView(i.froxel_lut),
-            },
-            w::BindGroupEntry {
-                binding: 14,
-                resource: w::BindingResource::TextureView(i.god_rays_view),
-            },
-            w::BindGroupEntry {
-                binding: 15,
-                resource: w::BindingResource::TextureView(i.half_depth_view),
-            },
-        ],
+        entries: &entries,
     })
 }
 
@@ -436,14 +447,28 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
         Some("vela-lighting lit bgl"),
     )
 }
+/// Group 0 of the transparent passes: [`create_lit_bgl`] without the occlusion of what is behind.
+#[cfg(feature = "hdr-transparency")]
+pub fn create_blend_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
+    crate::passes::blend_contract().create_bind_group_layout(
+        device,
+        0,
+        Some("vela-lighting blend lit bgl"),
+    )
+}
 #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
 pub fn create_blend_ssr_bgl(device: &w::Device) -> w::BindGroupLayout {
-    crate::passes::blend_ssr_contract().create_bind_group_layout(
+    crate::passes::blend_contract().create_bind_group_layout(
         device,
         2,
         Some("vela-lighting blend ssr bgl"),
     )
 }
+
+/// Of every pass that draws transparent surfaces with `forward_lit.glsl`. The shader puts what
+/// the surface reflects into its alpha, so opacity does not dim it.
+#[cfg(feature = "hdr-transparency")]
+pub const TRANSPARENT_BLEND: w::BlendState = w::BlendState::ALPHA_BLENDING;
 
 pub struct LitPipelineSpec<'a> {
     pub layout: &'a w::PipelineLayout,
@@ -453,6 +478,8 @@ pub struct LitPipelineSpec<'a> {
     pub depth_write: bool,
     pub depth_compare: w::CompareFunction,
     pub blend: Option<w::BlendState>,
+    /// Of the fragment stage, see [`crate::gpu_map_wraps::MapWraps::options`].
+    pub options: w::PipelineCompilationOptions<'static>,
 }
 
 pub fn create_lit_pipeline_spec(
@@ -481,7 +508,7 @@ pub fn create_lit_pipeline_spec(
         fragment: Some(w::FragmentState {
             module: spec.shader,
             entry_point: Some(spec.fragment_entry),
-            compilation_options: FAST_PIPELINE_OPTIONS,
+            compilation_options: spec.options,
             targets: &[Some(w::ColorTargetState {
                 format: spec.format,
                 blend: spec.blend,
@@ -512,6 +539,7 @@ pub fn create_lit_pipeline(
             depth_write,
             depth_compare,
             blend,
+            options: FAST_PIPELINE_OPTIONS,
         },
     )
 }
@@ -522,15 +550,18 @@ pub fn create_shadow_pipeline(
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
 ) -> w::RenderPipeline {
-    shadow_depth_pipeline(device, layout, shader, cfg!(feature = "materials"))
+    shadow_depth_pipeline(device, layout, shader, false, FAST_PIPELINE_OPTIONS)
 }
 
 #[cfg(feature = "csm")]
-pub fn shadow_coverage(shader: &w::ShaderModule) -> w::FragmentState<'_> {
+pub fn shadow_coverage<'a>(
+    shader: &'a w::ShaderModule,
+    options: w::PipelineCompilationOptions<'static>,
+) -> w::FragmentState<'a> {
     w::FragmentState {
         module: shader,
         entry_point: Some("coverage_fs"),
-        compilation_options: FAST_PIPELINE_OPTIONS,
+        compilation_options: options,
         targets: &[],
     }
 }
@@ -541,6 +572,7 @@ pub fn shadow_depth_pipeline(
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
     masked: bool,
+    options: w::PipelineCompilationOptions<'static>,
 ) -> w::RenderPipeline {
     let buffers = mesh_vertex_buffers();
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
@@ -561,47 +593,7 @@ pub fn shadow_depth_pipeline(
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        fragment: masked.then(|| shadow_coverage(shader)),
-        multiview_mask: None,
-        cache: vela_shader::pipeline_cache!(device),
-    })
-}
-
-#[cfg(feature = "hdr")]
-pub fn create_prepass_pipeline(
-    device: &w::Device,
-    layout: &w::PipelineLayout,
-    shader: &w::ShaderModule,
-) -> w::RenderPipeline {
-    let buffers = mesh_vertex_buffers();
-    device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some("vela-lighting prepass"),
-        layout: Some(layout),
-        vertex: w::VertexState {
-            module: shader,
-            entry_point: Some("prepass_vs"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            buffers: &buffers,
-        },
-        primitive: Default::default(),
-        depth_stencil: Some(w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(w::CompareFunction::Greater),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: Some(w::FragmentState {
-            module: shader,
-            entry_point: Some("prepass_fs"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            targets: &[
-                Some(VIS_FORMAT.into()),
-                #[cfg(feature = "materials")]
-                Some(crate::gpu_targets::SURFACE_FORMAT.into()),
-            ],
-        }),
+        fragment: masked.then(|| shadow_coverage(shader, options)),
         multiview_mask: None,
         cache: vela_shader::pipeline_cache!(device),
     })

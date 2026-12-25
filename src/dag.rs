@@ -55,6 +55,10 @@ pub struct DagBuildConfig {
     pub surface_error: bool,
     /// Use dyadic positions and oct normals instead of full 24-byte vertices.
     pub quantize_vertices: bool,
+    /// Error in metres for a difference of one in baked linear RGB. More keeps finer
+    /// clusters where the light changes, zero lets the shape alone decide.
+    #[cfg(feature = "asset-light")]
+    pub light_metres_per_unit: f32,
 }
 
 impl DagBuildConfig {
@@ -80,6 +84,8 @@ impl Default for DagBuildConfig {
             fem_normals: true,
             surface_error: true,
             quantize_vertices: true,
+            #[cfg(feature = "asset-light")]
+            light_metres_per_unit: LIGHT_METRES_PER_UNIT,
         }
     }
 }
@@ -202,6 +208,9 @@ pub struct DagCluster {
     pub tri_count: u16,
     pub vert_count: u16,
     pub quantized: bool,
+    /// Whether the page ends with a word per vertex for the light maps, see
+    /// [`ClusterDag::cluster_light_uvs`].
+    pub light_uvs: bool,
     /// Slice in [`ClusterDag::vert_words`].
     pub vert_word_offset: u32,
     pub vert_word_count: u32,
@@ -427,8 +436,9 @@ impl ClusterDag {
         if !c.has_uvs() {
             return None;
         }
-        let end = c.vert_word_offset as usize + c.vert_word_count as usize;
         let n = usize::from(c.vert_count);
+        // The set for the light maps comes last.
+        let end = (c.vert_word_offset + c.attribute_words()) as usize;
         let packed = c.packed_uvs();
         let stride = if packed { 1 } else { 2 };
         let words = self.vert_words.get(end - n * stride..end)?;
@@ -443,6 +453,29 @@ impl ClusterDag {
                 ]
             }
         }))
+    }
+
+    /// Position in its light map of every vertex of a cluster, UNORM16×2.
+    pub fn cluster_light_uvs(&self, cluster: usize) -> Option<&[u32]> {
+        let c = self.clusters.get(cluster).filter(|c| c.light_uvs)?;
+        let end = (c.vert_word_offset + c.vert_word_count) as usize;
+        self.vert_words.get(end - usize::from(c.vert_count)..end)
+    }
+
+    /// Vertices of all clusters, those shared by clusters counted in each. A plane of light
+    /// for the hierarchy has as many values.
+    pub fn light_vertices(&self) -> usize {
+        self.clusters
+            .iter()
+            .map(|c| usize::from(c.vert_count))
+            .sum()
+    }
+
+    /// Where the light of `cluster` starts in a plane. Clusters follow each other in the
+    /// order of the pages, so a group is one range. A prefix sum: keep it for many clusters.
+    pub fn light_start(&self, cluster: usize) -> usize {
+        let before = self.clusters.iter().take(cluster);
+        before.map(|c| usize::from(c.vert_count)).sum()
     }
 
     /// Decode the local vertices of `cluster_idx` for verification or picking.
@@ -547,28 +580,47 @@ pub fn pack_dag_cluster_from_meshlet(
     vert_words: &mut Vec<u32>,
     local_tris: &mut Vec<u32>,
 ) -> DagCluster {
-    pack_meshlet_attributes(
+    let source = PageSource {
         vertices,
         #[cfg(feature = "dag-uv")]
-        None,
+        uvs: None,
+        #[cfg(feature = "asset-light")]
+        light: None,
+    };
+    pack_meshlet_attributes(
+        &source,
         m,
         lattice,
         quantize,
         vert_words,
         local_tris,
+        #[cfg(feature = "asset-light")]
+        &mut Vec::new(),
     )
+}
+
+/// The vertices of a level that go into cluster pages.
+#[derive(Clone, Copy, Debug)]
+pub struct PageSource<'a> {
+    pub vertices: &'a [Vertex],
+    /// With `true` as UNORM16×2, else as floats.
+    #[cfg(feature = "dag-uv")]
+    pub uvs: Option<(&'a [[f32; 2]], bool)>,
+    #[cfg(feature = "asset-light")]
+    pub light: Option<&'a LightValues>,
 }
 
 /// Compact normalized charts only when the *entire asset* uses [0,1].
 /// Adjacent pages must encode a shared UV identically even across LODs.
+/// The light goes to `light`, all planes of a vertex together.
 pub fn pack_meshlet_attributes(
-    vertices: &[Vertex],
-    #[cfg(feature = "dag-uv")] uvs: Option<(&[[f32; 2]], bool)>,
+    source: &PageSource<'_>,
     m: &MeshletRaw,
     lattice: &DyadicLattice,
     quantize: bool,
     vert_words: &mut Vec<u32>,
     local_tris: &mut Vec<u32>,
+    #[cfg(feature = "asset-light")] light: &mut Vec<u32>,
 ) -> DagCluster {
     let vert_word_offset = vert_words.len() as u32;
     let tri_offset = local_tris.len() as u32;
@@ -606,7 +658,7 @@ pub fn pack_meshlet_attributes(
                     {
                         sources[usize::from(next)] = gi;
                     }
-                    let v = vertices[gi as usize];
+                    let v = source.vertices[gi as usize];
                     if quantize {
                         let qpos = lattice.quantize(v.position);
                         vert_words.extend_from_slice(&pack_quantized_vertex(qpos, v.normal));
@@ -623,7 +675,7 @@ pub fn pack_meshlet_attributes(
     }
 
     #[cfg(feature = "dag-uv")]
-    if let Some((uvs, packed)) = uvs {
+    if let Some((uvs, packed)) = source.uvs {
         vert_words.reserve(usize::from(local_count) * if packed { 1 } else { 2 });
         let ordered = sources[..usize::from(local_count)]
             .iter()
@@ -636,6 +688,18 @@ pub fn pack_meshlet_attributes(
         } else {
             vert_words.extend(ordered.flat_map(|uv| uv.map(f32::to_bits)));
         }
+    }
+    #[cfg(not(feature = "asset-light"))]
+    let light_uvs = false;
+    #[cfg(feature = "asset-light")]
+    let light_uvs = source.light.is_some_and(|values| values.uvs);
+    #[cfg(feature = "asset-light")]
+    if let Some(values) = source.light {
+        let ordered = sources[..usize::from(local_count)].iter();
+        if light_uvs {
+            vert_words.extend(ordered.clone().map(|&v| values.packed_uv(v as usize)));
+        }
+        light.extend(ordered.flat_map(|&v| values.packed_light(v as usize)));
     }
     let pad = if quantize { lattice.quantum } else { 0.0 };
     let center = (m.aabb_min + m.aabb_max) * 0.5;
@@ -655,6 +719,7 @@ pub fn pack_meshlet_attributes(
         tri_count: m.tris.len() as u16,
         vert_count: local_count,
         quantized: quantize,
+        light_uvs,
         vert_word_offset,
         vert_word_count: vert_words.len() as u32 - vert_word_offset,
         tri_offset,
@@ -769,6 +834,7 @@ pub fn pack_dag_cluster_data(
         tri_count: tris.len() as u16,
         vert_count: local_count,
         quantized: quantize,
+        light_uvs: false,
         vert_word_offset,
         vert_word_count: vert_words.len() as u32 - vert_word_offset,
         tri_offset,
@@ -796,14 +862,22 @@ pub fn dag_group_refines(
     }
 }
 
+impl DagCluster {
+    /// Words of the page without the UV set of the light maps.
+    pub fn attribute_words(&self) -> u32 {
+        self.vert_word_count - u32::from(self.light_uvs) * u32::from(self.vert_count)
+    }
+}
+
 #[cfg(feature = "dag-uv")]
 impl DagCluster {
     pub fn packed_uvs(&self) -> bool {
-        self.quantized && self.vert_word_count == 4 + 4 * u32::from(self.vert_count)
+        self.quantized && self.attribute_words() == 4 + 4 * u32::from(self.vert_count)
     }
 
     pub fn has_uvs(&self) -> bool {
         let n = u32::from(self.vert_count);
-        self.packed_uvs() || self.vert_word_count == if self.quantized { 4 + 5 * n } else { 8 * n }
+        self.packed_uvs()
+            || self.attribute_words() == if self.quantized { 4 + 5 * n } else { 8 * n }
     }
 }

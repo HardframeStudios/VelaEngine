@@ -14,6 +14,8 @@ pub mod cache;
 pub mod components;
 #[cfg(feature = "range-streaming")]
 pub mod instances;
+#[cfg(feature = "asset-light")]
+pub mod light;
 #[cfg(feature = "async-asset")]
 pub mod loader;
 pub mod lod;
@@ -43,6 +45,9 @@ pub const PROFILE_VERSION: u32 = 3;
 /// V5 allows optional per-mesh serialized Stage 3/4 [`crate::dag::ClusterDag`] payloads
 /// (bit 3 of [`MeshHeader::attributes`]) alongside V4 scene components.
 pub const DAG_VERSION: u32 = 5;
+/// V6 is V5 with baked light between the scene components and the images, see `light`.
+/// Only files that hold baked light have this version.
+pub const LIGHT_VERSION: u32 = 6;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Profile {
@@ -50,6 +55,8 @@ pub enum Profile {
     Bc,
     Astc,
     Etc2,
+    /// RGBA8, for devices without any block compression.
+    Plain,
 }
 
 /// Optional codec override packed in bits `16..23` of [`ImageHeader::slot`].
@@ -135,6 +142,8 @@ pub const COLOR: u32 = 2;
 pub const TANGENT: u32 = 4;
 /// Serialized Stage 3/4 [`crate::dag::ClusterDag`] immediately follows the flat meshlet streams.
 pub const DAG: u32 = 8;
+/// Second UV set for light maps, unorm16x2 after the tangents. V6 only.
+pub const LIGHT_UV: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetError {
@@ -146,6 +155,8 @@ pub enum AssetError {
     Material,
     Node,
     Texture,
+    /// Baked light that refers to nothing, has the wrong length or a value out of range.
+    Light,
 }
 impl std::fmt::Display for AssetError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -253,10 +264,13 @@ pub struct Surface {
     pub occlusion_strength: f32,
     /// Base, normal, ORM, emissive array layers.
     pub maps: [u32; 4],
-    /// 0 opaque, 1 mask, 2 blend.
+    /// 0 opaque, 1 mask, 2 blend, 3 glass: the modes of `AlphaMode` in their order.
     pub alpha: u32,
     pub cutoff: f32,
-    pub double_sided: u32,
+    pub double_sided: u16,
+    /// Along U and V: 0 repeat, 1 mirror, 2 clamp, the codes of `Wrap`. Older files hold
+    /// zeros here, and older readers refuse a file with anything else.
+    pub wrap: [u8; 2],
 }
 impl Default for Surface {
     fn default() -> Self {
@@ -337,6 +351,7 @@ impl ImageHeader {
             0 => Some(Profile::Bc),
             1 => Some(Profile::Astc),
             2 => Some(Profile::Etc2),
+            3 => Some(Profile::Plain),
             _ => None,
         }
     }
@@ -351,10 +366,13 @@ impl ImageHeader {
             _ => None,
         }
     }
-    /// Block side and byte size: 8 B/px RGBA16F mobile cubes, 8 B/block BC1/BC4, else 16 B/block.
+    /// Block side and byte size: 8 B/px RGBA16F cubes outside BC, 4 B/px RGBA8 of
+    /// [`Profile::Plain`], 8 B/block BC1/BC4, else 16 B/block.
     pub fn block(self) -> (u32, usize) {
         if self.binding() == Slot::Environment as usize && self.profile() != Some(Profile::Bc) {
             (1, 8)
+        } else if self.profile() == Some(Profile::Plain) {
+            (1, 4)
         } else if matches!(self.codec(), Some(ImageCodec::Bc1 | ImageCodec::Bc4)) {
             (4, 8)
         } else {
@@ -391,6 +409,8 @@ pub struct AssetData<N, I> {
     #[cfg(feature = "asset-scene")]
     pub components: Vec<components::Component>,
     pub images: [Option<I>; IMAGE_SLOTS],
+    #[cfg(feature = "asset-light")]
+    pub light: light::AssetLight,
     /// Preconvolved SH, present with the environment only.
     pub diffuse: Option<[[f32; 4]; 9]>,
 }

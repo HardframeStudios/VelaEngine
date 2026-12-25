@@ -139,7 +139,12 @@ pub fn capped_extent([w, h]: [u32; 2], max_dim: u32) -> Option<[u32; 2]> {
 /// follow: the capped image is what a mip of the full one would be.
 pub fn cap_layer(img: &RgbaImage, max_dim: u32, kind: MapKind) -> Option<MapLayer> {
     let (w, h) = img.dimensions();
-    let [nw, nh] = capped_extent([w, h], max_dim)?;
+    Some(resize_layer(img, capped_extent([w, h], max_dim)?, kind))
+}
+
+/// `img` at another extent, by the rules of `kind`. The aspect ratio may change: a map
+/// that shares an array with square ones keeps more texels than [`cap_layer`] leaves it.
+pub fn resize_layer(img: &RgbaImage, [nw, nh]: [u32; 2], kind: MapKind) -> MapLayer {
     let kind = kind.simplified(img.as_raw());
     let texels = resample(img, [nw, nh], kind);
     let scale = match kind {
@@ -162,10 +167,10 @@ pub fn cap_layer(img: &RgbaImage, max_dim: u32, kind: MapKind) -> Option<MapLaye
             .collect(),
         _ => Vec::new(),
     };
-    Some(MapLayer {
+    MapLayer {
         image,
         normal_length,
-    })
+    }
 }
 
 /// [`cap_layer`] for a colour map with straight alpha.
@@ -298,5 +303,39 @@ impl NormalVariancePyramid {
             return near;
         }
         near + (self.sample(mip + 1, x, y, w, h) - near) * t
+    }
+}
+
+/// Flip normal-map Y in place, preserving red, blue and alpha exactly (NEON + SSE2 + scalar).
+pub fn flip_green(bytes: &mut [u8]) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    let bytes = {
+        use std::arch::aarch64::*;
+        let (blocks, tail) = bytes.as_chunks_mut::<16>();
+        // SAFETY: this block is compiled only for targets with NEON enabled.
+        let mask = unsafe { vreinterpretq_u8_u32(vdupq_n_u32(u32::from_ne_bytes([0, 255, 0, 0]))) };
+        for block in blocks {
+            // SAFETY: NEON is enabled; each exclusive block spans exactly one
+            // unaligned 16-byte load and store. No access touches the tail.
+            unsafe { vst1q_u8(block.as_mut_ptr(), veorq_u8(vld1q_u8(block.as_ptr()), mask)) };
+        }
+        tail
+    };
+    #[cfg(all(target_arch = "x86_64", target_feature = "sse2"))]
+    let bytes = {
+        use std::arch::x86_64::*;
+        let (blocks, tail) = bytes.as_chunks_mut::<16>();
+        // SAFETY: SSE2 is enabled; each exclusive block is 16 valid bytes.
+        unsafe {
+            let mask = _mm_set1_epi32(i32::from_ne_bytes([0, 255, 0, 0]));
+            for block in blocks {
+                let v = _mm_loadu_si128(block.as_ptr().cast());
+                _mm_storeu_si128(block.as_mut_ptr().cast(), _mm_xor_si128(v, mask));
+            }
+        }
+        tail
+    };
+    for p in bytes.as_chunks_mut::<4>().0 {
+        p[1] = !p[1];
     }
 }

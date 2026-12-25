@@ -7,16 +7,47 @@
 Bake assets again to get these changes, except to mips built while loading. Files
 baked before still load and look as they did. Without a size limit, colour maps
 without transparency, normal maps and ORM maps without a normal map bake to the
-same bytes as before.
+same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- Shadows draw solid casters without a fragment shader, and only masked materials and what
+  fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
+  pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.
+- `LightingSettings::split_cutouts`, off by default, does the same for the prepass. On an Apple
+  GPU a few pixels then differ from the exact picture and may flicker, see
+  `skills/vela/references/render.md`.
+- In a browser the first frame waits for the shaders of cutouts alone, where there are any, and
+  the others come while it runs (`LightingPipeline::splits_cutouts`, `splits_shadow_cutouts`).
+  Pipelines come in pairs: `prepass_pipeline.solid` and `.cutout`, `shadow_virtual` and
+  `shadow_virtual_masked`.
+- `SurfaceDetail` has a variant with a field, so `as u8` is now `code()`.
+- `asset::Surface::double_sided` is a `u16`: the upper half of its word is now `wrap`. Files
+  baked before read as they did. An older engine refuses a file with a mirrored or clamped
+  material. In `material_maps.glsl` the `*_sample` functions take the mode after the layer,
+  and `layers.z` and `layers.w` carry it: read them with `mat_orm` and `mat_emissive`.
+- `scene_pipeline`, `create_prepass_pipeline`, `shadow_depth_pipeline` and the other functions
+  that make a pipeline with `material_maps.glsl` take the options of its fragment stage. Pass
+  `WRAP_PIPELINE_OPTIONS` if the table mirrors or clamps, else `FAST_PIPELINE_OPTIONS`.
+- ASTC blocks without alpha have eight weight steps and full endpoint precision in place
+  of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
+  for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
+  time (80 ms a map on one core).
+- `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a
   device with the 16 sampled textures WebGPU guarantees this refuses
-  `texture-buckets-4`, and `ssr` with `hdr-transparency`, `local-shadows` and
-  `spot-cookies` together. `texture-buckets` with `ibl` now fits.
+  `texture-buckets-4`. `texture-buckets` with `ibl` now fits, and so does everything
+  else together without `texture-buckets`.
+- `spot-cookies` work in a browser: Chrome refused the lighting shader and the frame stayed
+  black. The mip level of a cookie follows from the plane of the surface, so it is right at
+  the edges of objects and at a reduced resolution, where it was too coarse.
+  `eval_clustered_local_lights` in GLSL takes the geometric normal after the shading normal.
+- Transparent surfaces of `LightingPipeline` have a group 0 without the ambient occlusion
+  and contact shadows of what is behind them, which they never read. Draw with
+  `LitRenderer::blend_pipeline` after binding `prepare_blend()` in place of `lit_bg`.
+  `passes::blend_contract` replaces `blend_ssr_contract` and exists without `ssr` too.
 - The shadow maps of the sun are one array: layers `0..4` are drawn every frame, layers
   `4..8` hold the static cache. `ShadowTargets` has `texture` and `array_view` in place
   of the `active_*` and `static_*` pairs, `LitBindInputs` has no `static_shadow_array`.
@@ -31,6 +62,20 @@ same bytes as before.
   `LazyPipeline` handles that dereference to the `wgpu` pipeline, and
   `filtered_pipeline` is no `Option` any more. `VisResolveState::with_pipeline` is
   gone, and `draw_shadow_stream` takes the handles.
+- The same goes for the post chain, glass, water, liquid, decals, crawlers, clouds,
+  particles, HUD, debug lines, skinning and sparse instance updates. In a browser their
+  constructors build no pipeline; `LightingPipeline::frame_pipelines` includes the post
+  chain, glass and clouds that the scene and settings ask for. It leaves out what the
+  scene has not: a sun, lamps, clusters, cluster trees, and with `BakedLight` the
+  pipelines of live light. `gpu::FrameNeeds` has fields for them, and
+  `GpuClusterCuller::add_cull_pipelines` takes it. Without `csm`, `clustered-lights`,
+  `height-fog` or `volumetric-fog` the lit shaders leave their code out: 68 KB of WGSL
+  instead of 154 KB for the resolve of baked light. `LitGroup0Flags` has a field for
+  each, and `defines()` returns 20 pairs. Wait for
+  `Hud::pipelines()`, `DebugDraw::pipelines()` and `particles::gpu::Pipeline::pipelines()` yourself.
+  `gpu::Renderer` still builds its own in `new`.
+- `optics::gpu::Renderer` keeps its pipelines in `pipelines`, and so does `CloudRenderer`.
+  Custom tone mapping and display transforms of the post chain are `LazyRender`.
 - `--max-texture-size` averages colour in linear light. Capped textures are no
   longer darker than the original: a black and white checker becomes 188, not 128.
 - Base maps of `BLEND` materials weight colour by alpha, and so do those of `MASK`
@@ -60,9 +105,19 @@ same bytes as before.
   answer with an error in a browser, which cannot wait for its host, instead of
   panicking. `Hub::await_fresh` and the HTTP server (`vela_devtools::web`) are not
   built there.
+- Bindings 18 and 19 of the lighting group are an array of cubes and an array of 16 records.
+  A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
+  `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
+  `Environment::none(&device)` is the empty one.
 
 ### Fixed
 
+- Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
+  bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
+  maps that ask for another one than the first. Bake such files again.
+- Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
+- Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
+  from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.
@@ -74,11 +129,54 @@ same bytes as before.
 
 ### Added
 
+- `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
+  that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
+- `surface-shader`: a GLSL function of the application changes the colour, roughness, normal
+  or emission of a surface in `LightingPipeline` before it is lit, by its place in the world or
+  the object, by a mask and by the direction of the eye. `SurfaceDetail::App(id)` picks the
+  meshes. Without such a function nothing is compiled, bound or drawn otherwise. Example
+  `surface_shader`.
+- Several environments in one scene: `LitRenderer::set_environments` takes up to 16 of one
+  size and format, and `Mesh::with_environment` picks the one that lights an object and shows
+  in it. They share one texture binding. `Environment::write` replaces one in a running scene,
+  `AssetData::environment` reads it from a `.vela` file.
+- `AlphaMode::Glass`: transparent like `Blend`, but in `LightingPipeline` opacity no longer
+  dims what a dielectric reflects. A window of opacity 0.12 with `Blend` shows an eighth of
+  the light it mirrors, with `Glass` all of it. `Blend` fades the whole surface, as glTF
+  describes it, and importers go on choosing it: set `PbrMaterial::alpha`, or 3 in
+  `asset::Surface::alpha` before a bake. The version of `.vela` stays, but an older engine
+  refuses a file that holds glass.
+- `baked-light`: light maps and light by vertex in `LightingPipeline`, up to four
+  weighted layers that change without a new buffer, texture or scene. Virtual geometry
+  loads the light with its pages, and transparent surfaces take it too. Example
+  `baked_light`.
+- `vela-bake` reads glTF files with `EXT_meshopt_compression` (new feature `meshopt`, on
+  by default, no dependency) and `KHR_mesh_quantization`, also when the buffer for other
+  loaders is a placeholder. `BakeOptions::max_decompressed_size` limits the decoded size.
+- `vela_bake::meshopt` decodes version 1 of the vertex codec, what meshoptimizer writes by
+  default, version 0 of the index codecs and the filter `COLOR`. glTF files may use
+  `KHR_meshopt_compression`.
+- `vela-bake` turns KTX2 files into the formats of one profile, as files of their own
+  (`vela-bake wall.ktx2 wall.astc.ktx2 --profile astc --role color`) and for material
+  slots: RGBA8 (feature `ktx2`, on by default), ETC1S, UASTC and UASTC HDR 4x4 and 6x6
+  (feature `basis`). Light maps are also made from `.hdr`.
+- `TextureProfile` and `TextureRole` name the format of every kind of map for every kind
+  of device; `TextureProfile::choose` picks the file before the download.
+- Feature `profile-plain`: `.vela` files with RGBA8 for devices without block compression.
+- `vela_texture::write_ktx2` (feature `ktx2-write`).
+- Crate `vela-web`: runs an application on a canvas with WebGPU. It opens the device,
+  compiles what the first frame needs without blocking the page, follows the size of the
+  canvas, loads files by URL and hands every failure to the application. Keys, mouse with
+  pointer lock and fingers arrive as events for `Actions`; a lost device is replaced and
+  the scene handed to the new one.
+  `examples/web` uses it, `cargo run -p vela-web-tests -- serve` shows it.
+- `CachedAsset::{upload_materials, upload_environment}` and `SharedImage::image`: an asset
+  that owns its bytes uploads its textures at once, like a borrowed `Asset`.
 - `vela_time::Instant` (`vela::time::Instant`): `std::time::Instant`, or
   `Performance.now()` in a browser.
 - `vela_devtools::Hub::submit` queues a command without waiting for its reply.
-- `cargo run -p vela-web-tests` checks a browser build: a lint, tests in Node and one
-  frame in headless Chrome.
+- `cargo run -p vela-web-tests` checks a browser build: a lint, tests in Node, one
+  frame and the web host in headless Chrome.
 - `Bake::warnings` lists what an import left out. `vela-bake` prints it,
   `--report` stores it under `warnings`, and `--strict` turns it into an error.
 - `OwnedExtraLayer::from_rgba8_with_alpha` for blended and cut-out layers.

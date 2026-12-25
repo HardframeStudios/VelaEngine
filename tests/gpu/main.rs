@@ -1,10 +1,16 @@
 //! Every test of the GPU path. One binary, because each one links the engine, wgpu and naga.
 pub mod advanced_lighting;
 pub mod animation_gpu;
+pub mod baked_light;
+pub mod baked_virtual;
 #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
 pub mod capture;
+pub mod cookies;
+pub mod coverage;
 pub mod dag_residency;
+pub mod environments;
 pub mod fog_gpu_intervals;
+pub mod glass;
 pub mod light_grid;
 pub mod limits;
 #[cfg(all(feature = "gpu-liquid", not(target_arch = "wasm32")))]
@@ -19,12 +25,15 @@ pub mod packed_vertices;
 pub mod particles;
 pub mod post;
 pub mod prewarm;
+pub mod prewarm_scene;
 pub mod renderer;
 pub mod shader_backends;
 pub mod shaders;
 pub mod shadow_projection;
 pub mod shadow_settle;
 pub mod ssr;
+pub mod surface_shader;
+pub mod texture_wrap;
 pub mod volumetrics;
 
 /// Device setup and read-back.

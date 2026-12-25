@@ -140,6 +140,8 @@ pub fn shadow_geometry<'a>(
 /// Single-pass SIMD multi-cascade caster extractor and frustum-culled local light extractor.
 #[derive(Default)]
 pub struct SceneLightingExtractor {
+    #[cfg(feature = "baked-light")]
+    pub baked: super::baked::BakedScene,
     pub static_revision: u64,
     pub last_scene_id: Option<NonZeroU32>,
     pub last_graph_epoch: u64,
@@ -485,6 +487,8 @@ impl SceneLightingExtractor {
         }
         let static_rev = self.refresh_static_revision_with_table(scene, Some(&view.table));
         let _ = (cam, static_rev, width, height, sun, settings);
+        #[cfg(feature = "baked-light")]
+        self.baked.extract(scene, &view.table);
 
         #[cfg(feature = "csm")]
         if view.table.is_current(scene) {

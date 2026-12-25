@@ -53,13 +53,20 @@ impl Source {
         if h.magic != MAGIC || h.textures as usize > IMAGE_SLOTS {
             return Err(io::ErrorKind::InvalidData.into());
         }
+        let invalid = |e: AssetError| io::Error::new(io::ErrorKind::InvalidData, e);
+        read::image_slots(h.version).map_err(invalid)?;
         index.append(u64::from(h.materials) * size_of::<Surface>() as u64)?;
+        #[cfg(feature = "asset-light")]
+        let mut planes = Vec::with_capacity(h.geometries.min(1 << 16) as usize);
         for _ in 0..h.geometries {
             let g: MeshHeader = index.record()?;
             let stride = size_of::<Vertex>()
                 + 8 * usize::from(g.attributes & UV != 0)
                 + 16 * usize::from(g.attributes & COLOR != 0)
-                + 16 * usize::from(g.attributes & TANGENT != 0);
+                + 16 * usize::from(g.attributes & TANGENT != 0)
+                + 4 * usize::from(g.attributes & LIGHT_UV != 0);
+            #[cfg(feature = "asset-light")]
+            planes.push(u64::from(g.vertices));
             index.append(
                 u64::from(g.vertices) * stride as u64
                     + u64::from(g.clusters) * size_of::<GpuClusterDesc>() as u64
@@ -69,7 +76,18 @@ impl Source {
             if g.attributes & DAG != 0 {
                 let dh: DagHeader = index.record()?;
                 let bytes = dh.payload_bytes().ok_or(io::ErrorKind::InvalidData)?;
+                #[cfg(feature = "asset-light")]
+                let start = index.bytes.len();
                 index.append(bytes)?;
+                #[cfg(feature = "asset-light")]
+                if let Some(plane) = planes.last_mut() {
+                    let records =
+                        index.bytes[start..].as_chunks::<{ size_of::<DagClusterRecord>() }>();
+                    *plane += (records.0.iter().take(dh.clusters as usize))
+                        .map(|record| bytemuck::pod_read_unaligned::<DagClusterRecord>(record))
+                        .map(|cluster| u64::from(cluster.vert_count))
+                        .sum::<u64>();
+                }
             }
         }
         for _ in 0..h.nodes {
@@ -77,16 +95,20 @@ impl Source {
             index.append(u64::from(n.name_len))?;
         }
         #[cfg(not(feature = "asset-scene"))]
-        if h.version == DAG_VERSION {
+        if h.version >= DAG_VERSION {
             let count: u32 = index.record()?;
             if count != 0 {
                 return Err(io::ErrorKind::InvalidData.into());
             }
         }
         #[cfg(feature = "asset-scene")]
-        if h.version == components::SCENE_VERSION || h.version == DAG_VERSION {
+        if h.version >= components::SCENE_VERSION {
             let count: u32 = index.record()?;
             index.append(u64::from(count) * size_of::<components::Component>() as u64)?;
+        }
+        #[cfg(feature = "asset-light")]
+        if h.version == LIGHT_VERSION {
+            index.light(&planes)?;
         }
         let mut images = [const { None }; IMAGE_SLOTS];
         let empty = Arc::new(Vec::default());
@@ -119,13 +141,14 @@ impl Source {
         if index.file.stream_position()? != meta.len() {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        let asset = Asset::parse(&index.bytes, true)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let asset = Asset::parse(&index.bytes, true).map_err(invalid)?;
         Ok(CachedAsset {
             images,
             materials: asset.materials,
             geometries: asset.geometries,
             diffuse: asset.diffuse,
+            #[cfg(feature = "asset-light")]
+            light: asset.light,
             #[cfg(feature = "asset-scene")]
             components: asset.components,
             nodes: asset
@@ -182,6 +205,30 @@ impl Index<'_> {
         let start = self.bytes.len();
         self.append(size_of::<T>() as u64)?;
         Ok(bytemuck::pod_read_unaligned(&self.bytes[start..]))
+    }
+    /// The section [`light::AssetLight::read`] reads. `lengths` as [`light::LitGeometry::plane`]
+    /// gives them for every geometry.
+    #[cfg(feature = "asset-light")]
+    pub fn light(&mut self, lengths: &[u64]) -> io::Result<()> {
+        let h: light::LightHeader = self.record()?;
+        for _ in 0..h.layers {
+            let l: light::LayerRecord = self.record()?;
+            self.append(u64::from(l.name_len) + u64::from(l.file_len))?;
+        }
+        self.append(u64::from(h.groups) * size_of::<light::GroupRecord>() as u64)?;
+        self.append(u64::from(h.surfaces) * size_of::<light::SurfaceRecord>() as u64)?;
+        let start = self.bytes.len();
+        let words = light::stream_words(h.layers as usize);
+        self.append(u64::from(h.streams) * words as u64 * 4)?;
+        let mut planes = 0u64;
+        for stream in self.bytes[start..].chunks_exact(words * 4) {
+            let (geometry, stored) = stream.split_at(4);
+            let length = light::item(lengths, bytemuck::pod_read_unaligned(geometry))
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let count: u32 = stored.iter().map(|b| b.count_ones()).sum();
+            planes = planes.saturating_add((u64::from(count) * 4).saturating_mul(*length));
+        }
+        self.append(planes)
     }
 }
 

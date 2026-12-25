@@ -9,10 +9,14 @@ pub use glam;
 #[cfg(any(feature = "contracts", feature = "gpu"))]
 pub use vela_shader;
 
+#[cfg(feature = "baked-light")]
+pub mod baked_contracts;
 #[cfg(any(feature = "contracts", feature = "gpu"))]
 pub mod contracts;
 #[cfg(any(feature = "contracts", feature = "gpu"))]
 pub mod passes;
+#[cfg(feature = "surface-shader")]
+pub mod surface_shader;
 
 #[cfg(feature = "csm")]
 pub mod csm;
@@ -82,11 +86,22 @@ pub mod software;
 #[cfg(feature = "gpu")]
 pub mod gpu;
 
+#[cfg(feature = "baked-light")]
+pub mod gpu_baked;
+#[cfg(all(feature = "baked-light", feature = "hdr-transparency"))]
+pub mod gpu_baked_blend;
+#[cfg(feature = "surface-shader")]
+pub mod gpu_surface;
+
+#[cfg(feature = "gpu")]
+pub mod gpu_coverage;
 #[cfg(feature = "gpu")]
 pub mod gpu_cull;
 
 #[cfg(feature = "gpu")]
 pub mod gpu_layouts;
+#[cfg(feature = "gpu")]
+pub mod gpu_map_wraps;
 
 #[cfg(feature = "gpu")]
 pub mod gpu_passes;
@@ -468,6 +483,28 @@ impl Default for SsrConfig {
     }
 }
 
+/// How baked light meets the live light around it.
+#[cfg(feature = "baked-light")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BakedLightSettings {
+    /// How much a surface with a baked sky dims the reflection of the environment by the
+    /// share of the open sky it receives: from zero, not at all, to one.
+    pub reflection_dimming: f32,
+    /// Share of the ambient occlusion of the screen on baked light, which already holds its
+    /// own: from zero, none, to one. Useful with coarse maps.
+    pub ambient_occlusion: f32,
+}
+
+#[cfg(feature = "baked-light")]
+impl Default for BakedLightSettings {
+    fn default() -> Self {
+        Self {
+            reflection_dimming: 1.,
+            ambient_occlusion: 0.,
+        }
+    }
+}
+
 /// Composable runtime settings for all enabled lighting stages.
 #[derive(Clone, Copy, Debug)]
 pub struct LightingSettings {
@@ -482,6 +519,13 @@ pub struct LightingSettings {
     pub exposure: f32,
     /// Toggle for per-cascade cluster culling in shadow caster passes (used by Stage 2).
     pub clustered_shadows: bool,
+    /// Draw solid surfaces of the prepass with a shader that cannot discard, sooner on a
+    /// tile-based GPU. On an Apple GPU the picture is then almost the same, not the same: face
+    /// normals come out otherwise in some pixels and change from frame to frame. Without it,
+    /// the default, everything is drawn with the shader for cutouts.
+    pub split_cutouts: bool,
+    /// The same for shadows, whose solid casters then have no fragment shader at all.
+    pub split_shadow_cutouts: bool,
     pub fog: volumetric::FogSettings,
     pub god_rays: volumetric::GodRayConfig,
     pub froxel_fog: volumetric::FroxelFogConfig,
@@ -499,6 +543,8 @@ pub struct LightingSettings {
     pub light_grid: cluster::LightGridConfig,
     #[cfg(feature = "local-shadows")]
     pub local_shadows: cluster::LocalShadowConfig,
+    #[cfg(feature = "baked-light")]
+    pub baked: BakedLightSettings,
 }
 
 impl Default for LightingSettings {
@@ -512,6 +558,8 @@ impl Default for LightingSettings {
             debug_view: DebugView::Lit,
             exposure: 1.0,
             clustered_shadows: true,
+            split_cutouts: false,
+            split_shadow_cutouts: true,
             fog: volumetric::FogSettings::default(),
             god_rays: volumetric::GodRayConfig::default(),
             froxel_fog: volumetric::FroxelFogConfig::default(),
@@ -529,6 +577,8 @@ impl Default for LightingSettings {
             light_grid: cluster::LightGridConfig::default(),
             #[cfg(feature = "local-shadows")]
             local_shadows: cluster::LocalShadowConfig::default(),
+            #[cfg(feature = "baked-light")]
+            baked: BakedLightSettings::default(),
         }
     }
 }
@@ -604,7 +654,7 @@ pub fn shader_include_dir() -> &'static std::path::Path {
 }
 
 /// Preprocessor defines matching the enabled `vela-lighting` Cargo features for Group 0 GLSL shaders.
-pub const fn lit_group0_defines() -> [(bool, &'static str); 16] {
+pub const fn lit_group0_defines() -> [(bool, &'static str); 20] {
     LitGroup0Flags::compiled().defines()
 }
 

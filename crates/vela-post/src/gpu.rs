@@ -4,6 +4,7 @@ use crate::{
     graph::{Pipelines, Targets, Topology},
 };
 use glam::{Mat4, Vec2, Vec3};
+use vela_shader::PipelineSet;
 use wgpu as w;
 
 #[derive(Clone, Copy)]
@@ -40,18 +41,30 @@ pub struct PostProcessor {
 
 impl PostProcessor {
     pub fn new(device: &w::Device, format: w::TextureFormat, settings: PostSettings) -> Self {
+        Self::with_pipelines(Pipelines::new(device, format), settings)
+    }
+
+    pub fn with_pipelines(pipelines: Pipelines, settings: PostSettings) -> Self {
         Self {
             settings,
             #[cfg(feature = "dynamic-resolution")]
             resolution: Default::default(),
             post_query: None,
-            pipelines: Pipelines::new(device, format),
+            pipelines,
             targets: None,
             previous: None,
             meter_valid: false,
             frame_index: 0,
             time: 0.,
         }
+    }
+
+    /// The passes a frame of `extent` pixels can draw under the current settings. In a
+    /// browser, compile them before that frame.
+    pub fn frame_pipelines(&self, extent: [u32; 2]) -> PipelineSet {
+        let custom = self.pipelines.custom.is_some();
+        self.pipelines
+            .of(Topology::new(&self.settings, extent, custom))
     }
 
     /// Invalidate both temporal filters at a cut. Preserves GPU allocations and glass motion.

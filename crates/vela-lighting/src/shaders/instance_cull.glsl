@@ -25,7 +25,8 @@ struct Instance {
 struct GpuWholeBatch {
     // (first_index, index_count, base_vertex, first_instance)
     uvec4 draw_base;
-    // (instance_count, prefix_end, material, 0)
+    // (instance_count, prefix_end, material, 0 or, for a batch with cutouts, 1 + the number of
+    // solid batches, which come first)
     uvec4 count_prefix;
     vec4 local_center;
     vec4 local_half;
@@ -57,13 +58,14 @@ layout(std430, set = 0, binding = 5) buffer OutRowsBuf {
 layout(std430, set = 0, binding = 6) buffer RejectInstsBuf {
     uvec2 reject_insts[];
 };
-// Control + stats block (8 u32, 9 with compaction):
+// Control + stats block (8 u32, 11 with compaction):
 //   [0..2] late_dispatch (x, y, z)
 //   [3]    reject_count
 //   [4]    early_drawn
 //   [5]    late_drawn
 //   [6]    candidates
-//   [7..8] compact early and late draw counts
+//   [7..8] compact early and late draw counts of solid batches
+//   [9..10] the same of batches with cutouts
 layout(std430, set = 0, binding = 7) buffer CtrlBuf {
     uint ctrl[];
 };
@@ -160,7 +162,11 @@ void main() {
         ctrl[5] = 0u;
         ctrl[6] = params.state.x;
         ctrl[7] = 0u;
-        if ((params.state.z & 4u) != 0u) { ctrl[8] = 0u; }
+        if ((params.state.z & 4u) != 0u) {
+            ctrl[8] = 0u;
+            ctrl[9] = 0u;
+            ctrl[10] = 0u;
+        }
     }
     if (b < params.state.y) {
         if ((params.state.z & 4u) != 0u) {
@@ -283,34 +289,40 @@ void main() {
 // Stable rank sort within 64-command tiles. One global allocation per tile;
 // source and destination ranges are disjoint, including the partial last tile.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
-shared uvec2 material_live[64];
-shared uint tile_base;
+// (material, live instances, solid or cutout)
+shared uvec3 material_live[64];
+shared uint tile_base[2];
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint b = gl_GlobalInvocationID.x;
     uint count = 0u;
     uint key = 0u;
+    uint region = 0u;
     if (b < params.state.y) {
         count = atomicAdd(out_draws[b].instance_count, 0u);
         key = batches[b].count_prefix.z;
+        region = batches[b].count_prefix.w;
     }
-    material_live[lane] = uvec2(key, count);
+    uint kind = min(region, 1u);
+    material_live[lane] = uvec3(key, count, kind);
     barrier();
     uint rank = 0u;
-    uint live = 0u;
+    uvec2 live = uvec2(0u);
     for (uint i = 0u; i < 64u; ++i) {
-        uvec2 other = material_live[i];
+        uvec3 other = material_live[i];
         if (other.y != 0u) {
-            live++;
-            if (other.x < key || (other.x == key && i < lane)) { rank++; }
+            live += uvec2(1u - other.z, other.z);
+            if (other.z == kind && (other.x < key || (other.x == key && i < lane))) { rank++; }
         }
     }
     if (lane == 0u) {
-        tile_base = atomicAdd(ctrl[7u + (params.state.z & 1u)], live);
+        uint late = params.state.z & 1u;
+        tile_base[0] = atomicAdd(ctrl[7u + late], live.x);
+        tile_base[1] = atomicAdd(ctrl[9u + late], live.y);
     }
     barrier();
     if (count != 0u) {
-        uint dst = params.state.y + tile_base + rank;
+        uint dst = params.state.y + tile_base[kind] + rank + (region - kind);
         uvec4 base = batches[b].draw_base;
         out_draws[dst].index_count = base.y;
         out_draws[dst].instance_count = count;

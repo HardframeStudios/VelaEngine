@@ -21,10 +21,25 @@ pub fn draw_whole_indirect(
     whole: &WholeInstSlotBuffers,
     late: bool,
 ) {
+    for cutout in [false, true] {
+        draw_whole_part(pass, stream, whole, late, cutout);
+    }
+}
+
+/// The batches of [`draw_whole_indirect`] that cover all of their pixels, or those that may
+/// discard.
+pub fn draw_whole_part(
+    pass: &mut w::RenderPass<'_>,
+    stream: &MeshStreamRef<'_>,
+    whole: &WholeInstSlotBuffers,
+    late: bool,
+    cutout: bool,
+) {
     let Some(buffers) = stream.buffers else {
         return;
     };
-    if whole.active_batches == 0 || whole.active_instances == 0 {
+    let batches = whole.part(cutout);
+    if batches.is_empty() || whole.active_instances == 0 {
         return;
     }
     let (draws, rows) = if late {
@@ -36,16 +51,16 @@ pub fn draw_whole_indirect(
     pass.set_vertex_buffer(0, buffers.vertices.slice(..));
     pass.set_vertex_buffer(1, rows.slice(..));
     pass.set_index_buffer(buffers.indices.slice(..), w::IndexFormat::Uint32);
-    let count = whole.active_batches;
+    let count = batches.len() as u32;
     #[cfg(feature = "gpu-driven")]
     {
-        let offset = u64::from(count) * 20;
+        let offset = u64::from(whole.active_batches + batches.start) * 20;
         if whole.counted {
             pass.multi_draw_indexed_indirect_count(
                 draws,
                 offset,
                 &whole.ctrl_buf,
-                28 + 4 * u64::from(late),
+                28 + 4 * u64::from(late) + 8 * u64::from(cutout),
                 count,
             );
         } else {
@@ -54,7 +69,7 @@ pub fn draw_whole_indirect(
         }
     }
     #[cfg(not(feature = "gpu-driven"))]
-    pass.multi_draw_indexed_indirect(draws, 0, count);
+    pass.multi_draw_indexed_indirect(draws, u64::from(batches.start) * 20, count);
 }
 
 /// Flags describing which GPU-driven culling paths run for the current frame.
@@ -257,26 +272,17 @@ impl LitRenderer {
                 "vela-lighting prepass"
             }),
             timestamp_writes: ts,
-            color_attachments: &[
-                &self.screen.vis_view,
-                #[cfg(feature = "materials")]
-                &self.screen.surface_view,
-            ]
-            .map(|view| {
-                Some(w::RenderPassColorAttachment {
-                    view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: w::Operations {
-                        load: if late {
-                            w::LoadOp::Load
-                        } else {
-                            w::LoadOp::Clear(w::Color::TRANSPARENT)
-                        },
-                        store: w::StoreOp::Store,
-                    },
-                })
-            }),
+            color_attachments: &self.screen.prepass_colors(
+                if late {
+                    w::LoadOp::Load
+                } else {
+                    w::LoadOp::Clear(w::Color::TRANSPARENT)
+                },
+                #[cfg(feature = "baked-light")]
+                self.baked.get().and_then(|b| Some(b.prepass()?.1)),
+                #[cfg(not(feature = "baked-light"))]
+                None,
+            ),
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                 view: &self.screen.depth_view,
                 depth_ops: Some(w::Operations {
@@ -291,11 +297,17 @@ impl LitRenderer {
             }),
             ..Default::default()
         });
-        pass.set_pipeline(&self.prepass_pipeline);
-        pass.set_bind_group(0, &self.prepass_bg, &[]);
+        let (whole, clusters) = self.begin_prepass(&mut pass);
         if flags.has_whole_occ {
-            draw_whole_indirect(&mut pass, stream, &self.culler.whole_insts, late);
-        } else if !late {
+            let batches = &self.culler.whole_insts;
+            for cutout in [false, true] {
+                if !batches.part(cutout).is_empty() {
+                    pass.set_pipeline(whole.get(cutout));
+                    draw_whole_part(&mut pass, stream, batches, late, cutout);
+                }
+            }
+        } else if !late && !stream.is_empty() {
+            pass.set_pipeline(whole.get(!stream.solid));
             draw_mesh_stream(&mut pass, stream);
         }
         let draw_virtual = if late {
@@ -304,10 +316,14 @@ impl LitRenderer {
             flags.has_gpu_clusters
         };
         if draw_virtual && let Some(buffers) = stream.buffers {
-            pass.set_pipeline(&self.culler.prepass_virtual);
-            pass.set_bind_group(0, &self.prepass_bg, &[]);
             pass.set_bind_group(1, buffers.instances, &[]);
-            GpuClusterCuller::draw_virtual_slot(&mut pass, &self.culler.main_clusters, late);
+            let slot = &self.culler.main_clusters;
+            for cutout in [false, true] {
+                if slot.coverage.has(cutout) {
+                    pass.set_pipeline(clusters.get(cutout));
+                    GpuClusterCuller::draw_virtual_part(&mut pass, slot, late, cutout);
+                }
+            }
         }
     }
 

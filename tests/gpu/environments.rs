@@ -365,3 +365,120 @@ fn a_decal_is_lit_like_its_wall() -> Result<()> {
     }
     Ok(())
 }
+
+/// Crawlers and liquid are brightest with the light in front of them.
+///
+/// The camera and the object stay, the light moves. Turning all three together hides swapped
+/// axes, which turn as well.
+#[cfg(all(feature = "gpu-crawlers", feature = "hdr-liquid"))]
+#[test]
+fn crawlers_and_liquid_are_lit_from_the_right_side() -> Result<()> {
+    use vela::{
+        fluid::Liquid,
+        glam::Vec3A,
+        gpu::liquid::LiquidPass,
+        lighting::{CrawlerHdrConfig, CrawlerHdrPass, HdrLiquidConfig, HdrLiquidResolve},
+        physics::crawlers::{POINTS, SpinePackParams, pack_chain_spines},
+    };
+    let Some(mut b) = Bench::new()? else {
+        return Ok(());
+    };
+    // A bright disc around one direction of a black sky.
+    let light = |from: Vec3| {
+        let sky: Vec<_> = (0..64 * 32)
+            .map(|i| {
+                let turn = ((i % 64) as f32 + 0.5) / 64. * std::f32::consts::TAU;
+                let (up, y) = (((i / 64) as f32 + 0.5) / 32. * std::f32::consts::PI).sin_cos();
+                let ray = Vec3::new(-turn.sin() * up, y, turn.cos() * up);
+                [if ray.dot(from) > 0.8 { 8. } else { 0. }; 3]
+            })
+            .collect();
+        Probe::bake(&sky, [64, 32], 16, 32).context("probe")
+    };
+    let camera = b
+        .scene
+        .add("camera")
+        .at(0., 0., 2.)
+        .with(Camera::perspective(55., 0.1, 40.))
+        .id();
+
+    let line: Vec<_> = (0..POINTS)
+        .map(|i| Vec3A::new(-0.9 + i as f32 * 0.14, 0., 0.))
+        .collect();
+    let mut spines = vec![[[0.; 4]; 3]; POINTS];
+    let params = SpinePackParams {
+        alpha: 1.,
+        tint: 0.5,
+        frequency: 6.,
+        fallback_axis: Vec3A::Z,
+    };
+    pack_chain_spines(&line, &line, params, &mut None, &mut spines);
+    let mut crawlers = CrawlerHdrPass::new(&b.device, &b.pipe.renderer.lit_bgl, POINTS);
+    let skin = CrawlerHdrConfig {
+        link: 0.14,
+        radius: 0.25,
+        roughness: 0.95,
+        annuli_strength: 0.,
+        ..Default::default()
+    };
+    crawlers.prepare(&b.device, &b.queue, &spines, skin);
+
+    let mut drop = Liquid::new(16, 0.35).context("liquid")?;
+    drop.ball(Vec3::ZERO, 0.25, Vec3::ZERO, 0);
+    drop.refresh_neighbors();
+    let extent = w::Extent3d {
+        width: SIZE[0],
+        height: SIZE[1],
+        depth_or_array_layers: 1,
+    };
+    let mut liquid = LiquidPass::new(&b.device, w::TextureFormat::Rgba16Float, extent, 32)
+        .context("liquid pass")?;
+    let mut resolve = HdrLiquidResolve::new(&b.device, &b.pipe.renderer.lit_bgl);
+    // Only the light inside of it: no mirror on top.
+    let milk = HdrLiquidConfig {
+        scatter: [0.8; 3],
+        roughness: 1.,
+        env_reflect_scale: 0.,
+        ..Default::default()
+    };
+
+    for kind in ["crawler", "liquid"] {
+        let mut seen = [0.; 3];
+        for (from, seen) in [Vec3::Z, Vec3::X, Vec3::Y].into_iter().zip(&mut seen) {
+            let probe = light(from)?;
+            ensure!(b.pipe.renderer.set_environment(&b.queue, Some(&probe)));
+            b.pipe.capture_extent(&mut b.scene, camera, SIZE)?;
+            ensure!(liquid.upload(&b.queue, &b.pipe.list, &drop));
+            let queue = &b.queue;
+            b.pipe.render_captured_hdr_with_effects(
+                queue,
+                &mut b.scene,
+                camera,
+                SIZE,
+                (
+                    |_, _| Ok(()),
+                    |pass, list, encoder| {
+                        if kind == "crawler" {
+                            pass.draw_crawlers_hdr(&crawlers, encoder, 1);
+                        } else {
+                            pass.draw_liquid_hdr(
+                                &mut liquid,
+                                &mut resolve,
+                                queue,
+                                encoder,
+                                list,
+                                milk,
+                            );
+                        }
+                    },
+                ),
+                |_| {},
+            )?;
+            *seen = b.at([SIZE[0] / 2, SIZE[1] / 2])?.x;
+        }
+        let [front, right, above] = seen;
+        ensure!(front > 0.02, "{kind}: dark, {seen:?}");
+        ensure!(front > 2. * right.max(above), "{kind}: {seen:?}");
+    }
+    Ok(())
+}

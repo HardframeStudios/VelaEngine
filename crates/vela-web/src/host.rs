@@ -512,7 +512,7 @@ impl<A: WebApp> Host<A> {
         });
         shared.tick.replace(Some(tick));
         shared.request();
-        spawn_local(compile_behind(rest, Rc::downgrade(&shared)));
+        spawn_local(compile_behind(rest, Rc::downgrade(&shared), 0));
         Ok(Self { shared })
     }
 
@@ -557,10 +557,17 @@ pub fn watch_visibility<A: WebApp>(shared: &Rc<Shared<A>>) -> Result<Listener> {
 }
 
 /// Compile the pipelines of every other setting, one at a time and only while the
-/// application runs. Without them the first change of a setting stops the picture.
-pub async fn compile_behind<A>(rest: PipelineSet, shared: Weak<Shared<A>>) {
+/// application runs on the device they are for, the one after `restores` losses. Without
+/// them the first change of a setting stops the picture.
+pub async fn compile_behind<A: WebApp>(rest: PipelineSet, shared: Weak<Shared<A>>, restores: u32) {
+    let needed = || {
+        let shared = shared.upgrade()?;
+        let state = shared.state.try_borrow().ok()?;
+        let context = &state.as_ref()?.context;
+        (context.stats.restores == restores && context.gpu.lost().is_none()).then_some(())
+    };
     for item in rest.items {
-        if shared.upgrade().is_none_or(|shared| shared.closed.get()) {
+        if needed().is_none() {
             return;
         }
         PipelineSet { items: vec![item] }.compile_each().await;

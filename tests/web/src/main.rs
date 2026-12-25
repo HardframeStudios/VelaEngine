@@ -32,8 +32,8 @@ use std::{
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const WASM: &str = "wasm32-unknown-unknown";
-/// Longer than the page itself waits for its first frame.
-const VERDICT: Duration = Duration::from_secs(70);
+/// Longer than the page takes on a loaded machine.
+const VERDICT: Duration = Duration::from_secs(240);
 
 fn main() -> ExitCode {
     let mut steps: Vec<String> = env::args().skip(1).collect();

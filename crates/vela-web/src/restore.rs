@@ -69,10 +69,11 @@ pub async fn restore<A: WebApp>(shared: Weak<Shared<A>>, mut state: State<A>, wh
     if rest.is_none() {
         state.page.error(&mut state.context, &WebError::Gone(last));
     }
+    let restores = state.context.stats.restores;
     running.state.replace(Some(state));
     if let Some(rest) = rest {
         running.request();
-        spawn_local(compile_behind(rest, shared));
+        spawn_local(compile_behind(rest, shared, restores));
     }
 }
 

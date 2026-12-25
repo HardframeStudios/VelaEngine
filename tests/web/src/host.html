@@ -31,13 +31,19 @@ console.error = (...words) => { loud.push(words.join(' ')); tell(...words); };
 addEventListener('unhandledrejection', (event) => loud.push(`unhandled: ${event.reason}`));
 
 // What the host may not do: compile while the page waits.
-const built = { sync: 0, async: 0 };
+const lost = new WeakSet();
+const built = { sync: 0, async: 0, slow: [] };
 for (const kind of ['Render', 'Compute']) {
   const device = globalThis.GPUDevice?.prototype;
   if (!device) break;
   for (const [name, count] of [[`create${kind}Pipeline`, 'sync'], [`create${kind}PipelineAsync`, 'async']]) {
     const made = device[name];
-    device[name] = function (...all) { built[count] += 1; return made.apply(this, all); };
+    device[name] = function (...all) {
+      built[count] += 1;
+      // Whatever is asked of a lost card is refused at once and costs no time.
+      if (count === 'sync' && !lost.has(this)) built.slow.push(all[0].label);
+      return made.apply(this, all);
+    };
   }
 }
 
@@ -46,6 +52,7 @@ for (const kind of ['Render', 'Compute']) {
 let shown;
 const { configure } = globalThis.GPUCanvasContext?.prototype ?? {};
 if (configure) GPUCanvasContext.prototype.configure = function (wish) {
+  wish.device.lost.then(() => lost.add(wish.device));
   shown = { context: this, device: wish.device, format: wish.format };
   return configure.call(this, { ...wish, usage: (wish.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC });
 };
@@ -254,7 +261,7 @@ const life = async (open, memory) => {
   const lost = visitor();
   await until('steps after the loss', () => Math.hypot(visitor().x - lost.x, visitor().z - lost.z) > 0.2);
   await key('KeyS', false, 's');
-  same([page.stats()[5], built.sync], [0, 0], 'pipelines a frame waited for, with the losses');
+  same([page.stats()[5], built.slow], [0, []], 'pipelines a frame waited for, with the losses');
 
   // A card that is lost again and again: the host gives up and says so.
   let last;

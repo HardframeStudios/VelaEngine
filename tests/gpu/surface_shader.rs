@@ -26,7 +26,7 @@ use vela::{
 };
 
 /// Paint by a mask, laid over the world by surface 0 and over the object by surface 1.
-const PAINT: &str = "
+pub const PAINT: &str = "
 layout(std140, set = 2, binding = 20) uniform AppParams { vec4 paint; } app;
 layout(set = 2, binding = 21) uniform texture2DArray app_maps;
 layout(set = 2, binding = 22) uniform sampler app_sampler;
@@ -45,23 +45,22 @@ const PLAIN: Material = Material {
     metalness: 0.,
     roughness: 0.9,
 };
-const PAINTED: Material = Material {
+pub const PAINTED: Material = Material {
     color: Vec3::new(0.7, 0.1, 0.05),
     emissive: Vec3::ZERO,
     metalness: 0.,
     roughness: 0.25,
 };
 
-fn inputs(b: &Bench) -> Result<SurfaceInputs> {
-    let params = b.device.create_buffer(&w::BufferDescriptor {
+pub fn inputs(device: &w::Device, queue: &w::Queue) -> Result<SurfaceInputs> {
+    let params = device.create_buffer(&w::BufferDescriptor {
         label: Some("paint"),
         size: 16,
         usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
     let paint = PAINTED.color.extend(PAINTED.roughness).to_array();
-    b.queue
-        .write_buffer(&params, 0, paint.map(f32::to_le_bytes).as_flattened());
+    queue.write_buffer(&params, 0, paint.map(f32::to_le_bytes).as_flattened());
     let layout = TextureLayout {
         size: w::Extent3d {
             width: 2,
@@ -71,7 +70,7 @@ fn inputs(b: &Bench) -> Result<SurfaceInputs> {
         format: w::TextureFormat::Rgba8Unorm,
         mip_count: 1,
     };
-    let mask = Texture::upload(&b.device, &b.queue, layout, &[&[0, 0, 0, 0, 255, 0, 0, 0]])?;
+    let mask = Texture::upload(device, queue, layout, &[&[0, 0, 0, 0, 255, 0, 0, 0]])?;
     Ok(SurfaceInputs {
         params,
         maps: mask.view.clone(),
@@ -121,7 +120,7 @@ fn a_function_of_the_application_changes_the_surface() -> Result<()> {
         wear(&mut b, panel, PLAIN, SurfaceDetail::App(0))?;
         let pipelines = b.pipe.pipelines().items.len();
         ensure!(b.shot()? == before, "{name}: another surface without paint");
-        let inputs = inputs(&b)?;
+        let inputs = inputs(&b.device, &b.queue)?;
         b.pipe
             .renderer
             .set_surface_shader(Some((&shader, inputs.clone())));
@@ -210,7 +209,7 @@ fn a_reflection_shows_the_same_surface() -> Result<()> {
     let painted = seen(&mut b)?;
     wear(&mut b, wall, PLAIN, SurfaceDetail::App(0))?;
     let shader = SurfaceShader::compile(PAINT)?;
-    let inputs = inputs(&b)?;
+    let inputs = inputs(&b.device, &b.queue)?;
     b.pipe.renderer.set_surface_shader(Some((&shader, inputs)));
     let shown = seen(&mut b)?;
     // The mirror alone fills the lower third.

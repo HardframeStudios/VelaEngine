@@ -186,6 +186,33 @@ fn frame_with_baked_light_is_ready() -> Result<()> {
     })
 }
 
+#[cfg(all(
+    feature = "surface-shader",
+    feature = "glsl",
+    feature = "baked-light",
+    feature = "clustered-lights",
+    feature = "ssr",
+    feature = "texture-rgba8",
+    feature = "texture-rgba16f"
+))]
+#[test]
+fn frame_with_a_surface_shader_is_ready() -> Result<()> {
+    use crate::surface_shader::{PAINT, inputs};
+    use vela::lighting::surface_shader::SurfaceShader;
+    let shader = SurfaceShader::compile(PAINT)?;
+    let check = |name: &str, lit: bool, edge_aa: bool| {
+        check_scene(name, lit, |pipe, queue| {
+            pipe.settings.hdr.edge_aa = edge_aa;
+            let inputs = inputs(&pipe.renderer.device, queue)?;
+            pipe.renderer.set_surface_shader(Some((&shader, inputs)));
+            Ok(())
+        })
+    };
+    check("surface shader", false, false)?;
+    check("surface shader, edge AA", false, true)?;
+    check("surface shader, baked light", true, false)
+}
+
 #[test]
 fn frame_of_every_stage_is_ready() -> Result<()> {
     check("every stage", |pipe, _| {

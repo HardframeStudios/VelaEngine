@@ -324,10 +324,7 @@ void main() {
         env_refl += ceil_col * (water.wave_meta.w * up_w);
     }
 #ifdef VELA_IBL
-    if (probe.params.z > 0.0) {
-        float lod = rough * probe.params.w;
-        env_refl += textureLod(samplerCube(environment_cube, linear_sampler), probe_direction(r_dir), lod).rgb * probe.params.z;
-    }
+    if (environment_installed(0u)) { env_refl += environment_specular(0u, r_dir, rough); }
 #endif
     vec4 ssr_hit = trace_water_ssr(v_p, n, -v, gl_FragCoord.xy, rough_raw);
     vec3 refl_radiance = mix(env_refl, ssr_hit.rgb, ssr_hit.a);

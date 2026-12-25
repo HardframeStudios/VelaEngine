@@ -3,6 +3,8 @@
 use glam::{Affine3A, Vec3};
 use std::{fmt, sync::Arc};
 
+pub use crate::surface::SurfaceDetail;
+
 #[cfg(feature = "packed-vertices")]
 pub mod packed;
 
@@ -689,33 +691,6 @@ pub struct Level {
     /// Tight object-space bounding sphere for sphere-based LOD evaluation.
     pub sphere: crate::simd::BoundingSphere,
 }
-/// Optional dielectric surface response for the lighting pipeline. A metallic
-/// material keeps its regular PBR response. Other renderers use the base material.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum SurfaceDetail {
-    #[default]
-    Standard,
-    Foliage,
-    Bark,
-    WeatheredStone,
-    Soil,
-    /// Shaded by the application, which is given the number: see
-    /// `LitRenderer::set_surface_shader`. Without such a shader it looks like `Standard`.
-    App(u8),
-}
-impl SurfaceDetail {
-    /// What the shaders read, negated, in place of the metalness.
-    pub fn code(self) -> f32 {
-        match self {
-            Self::Standard => 0.,
-            Self::Foliage => 1.,
-            Self::Bark => 2.,
-            Self::WeatheredStone => 3.,
-            Self::Soil => 4.,
-            Self::App(id) => 16. + f32::from(id),
-        }
-    }
-}
 /// `bounds` and `radius` cover every level and `levels` is sorted by ascending
 /// error. Use [`Mesh::new`] and [`Mesh::with_lod`] to keep that true.
 #[derive(Clone)]
@@ -729,6 +704,10 @@ pub struct Mesh {
     #[cfg(feature = "pbr")]
     pub material_id: Option<u32>,
     pub surface_detail: SurfaceDetail,
+    /// Which environment of `LightingPipeline` lights this mesh and shows in it, below
+    /// [`MAX_ENVIRONMENTS`](crate::surface::MAX_ENVIRONMENTS). One that is not installed
+    /// leaves the light to the hemisphere. Other renderers know no environments.
+    pub environment: u8,
     pub layers: u32,
     pub geometry: Geometry,
     pub bounds: Bounds,
@@ -771,6 +750,7 @@ impl Mesh {
             geometry,
             material: material.into(),
             surface_detail: SurfaceDetail::Standard,
+            environment: 0,
             #[cfg(feature = "textures")]
             base_map: None,
             #[cfg(feature = "pbr")]
@@ -878,6 +858,10 @@ impl Mesh {
     }
     pub fn with_surface_detail(mut self, detail: SurfaceDetail) -> Self {
         self.surface_detail = detail;
+        self
+    }
+    pub fn with_environment(mut self, environment: u8) -> Self {
+        self.environment = environment;
         self
     }
     pub fn with_shadows(mut self, cast: bool) -> Self {

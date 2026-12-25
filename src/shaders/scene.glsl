@@ -137,8 +137,8 @@ void main() {
     base_color *= (v_map == 0u) ? vec3(1.0) : texel;
 #endif
     float metal = max(v_base.w, 0.0);
-    // The sign carries the contact-shadow flag of the instance table.
-    float rough = clamp(abs(v_glow.w), 0.08, 1.0);
+    // The sign and the whole twos belong to the lighting pipeline, see `Instance::roughness`.
+    float rough = clamp(mod(abs(v_glow.w), 2.0), 0.08, 1.0);
     vec3 v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));
     vec3 front = normalize(v_n);
 #ifdef VELA_PBR

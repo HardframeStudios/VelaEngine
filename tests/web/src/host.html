@@ -287,6 +287,8 @@ const life = async (open, memory) => {
   for (let i = 0; i < 12; i++) {
     const next = await open(canvas, '/');
     devices.push(new WeakRef(shown.device));
+    // Megabytes that arrive and are of no use, then a transfer that is cut short.
+    same((await fails(() => fetched(next, 'heavy/statue'))).code, 'asset', 'a heavy file');
     next.fetch('slow/statue');
     await frame();
     next.free();

@@ -19,6 +19,8 @@ pub const MAX_BODY: usize = 64 * 1024 * 1024;
 /// Between the pieces of a file under `/slow/`.
 pub const SLOW_PIECE: Duration = Duration::from_millis(60);
 pub const SLOW_PIECES: usize = 20;
+/// So large that a few of them kept in memory cannot be missed.
+pub const HEAVY: usize = 4 * 1024 * 1024;
 
 pub struct Site {
     pub index: String,
@@ -60,8 +62,9 @@ impl Server {
 }
 
 /// Answer one request. A page posts its verdict to `/`; `/asked` lists the paths requested
-/// so far, and a call posted to `/devtools` goes to Chrome. The same files misbehave under `/slow/` (come in pieces), `/cut/` (end half way)
-/// and `/garbage/` (hold something else).
+/// so far, and a call posted to `/devtools` goes to Chrome. The same files misbehave under
+/// `/slow/` (come in pieces), `/cut/` (end half way),
+/// `/garbage/` (hold something else) and `/heavy/` (the same, but [`HEAVY`]).
 pub fn answer(
     mut stream: TcpStream,
     site: &Site,
@@ -129,7 +132,7 @@ pub fn answer(
     let mut name = path.trim_start_matches('/');
     let mut trouble = "";
     if let Some((first, rest)) = name.split_once('/')
-        && ["slow", "cut", "garbage"].contains(&first)
+        && ["slow", "cut", "garbage", "heavy"].contains(&first)
     {
         (trouble, name) = (first, rest);
     }
@@ -146,6 +149,7 @@ pub fn answer(
     };
     match trouble {
         "garbage" => send(&mut stream, kind, b"<html>Sign in to this network</html>"),
+        "heavy" => send(&mut stream, kind, &vec![b'x'; HEAVY]),
         "cut" => {
             head(&mut stream, kind, body.len())?;
             stream.write_all(&body[..body.len() / 2])

@@ -443,10 +443,12 @@ pub fn primitive(
         let read = |accessor: Option<gltf::Accessor<'_>>| {
             let Some(a) = accessor else { return Ok(None) };
             ensure!(
-                a.count() == n && a.data_type() == D::F32 && a.dimensions() == Dim::Vec3,
+                a.count() == n
+                    && a.dimensions() == Dim::Vec3
+                    && matches!(a.data_type(), D::F32 | D::I8 | D::I16),
                 "invalid morph data"
             );
-            let values = column::<[f32; 3]>(&a, buffers, skip, count)?;
+            let values = crate::gltf::quantized::vectors::<3>(&a, buffers, skip, count)?;
             // The whole range is quicker to scan, but only drawn elements count.
             let finite = |v: &[f32]| v.iter().all(|v| v.is_finite());
             ensure!(

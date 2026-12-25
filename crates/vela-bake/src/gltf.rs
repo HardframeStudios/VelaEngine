@@ -22,8 +22,13 @@ use vela::{
 
 #[path = "gltf_materials.rs"]
 pub mod materials;
+#[cfg(feature = "meshopt")]
+#[path = "gltf_meshopt.rs"]
+pub mod meshopt;
 #[path = "gltf_node.rs"]
 pub mod node;
+#[path = "gltf_quantized.rs"]
+pub mod quantized;
 #[path = "gltf_read.rs"]
 pub mod read;
 #[path = "gltf_uv.rs"]
@@ -72,12 +77,24 @@ pub fn import_profile(
 }
 
 pub fn import_with_options(bytes: &[u8], root: Option<&Path>, opts: &BakeOptions) -> Result<Bake> {
-    let (doc, buffers) = document(bytes, root)?;
+    let (doc, buffers) = document_with_options(bytes, root, opts)?;
     static_scene_with_options(&doc, &buffers, root, opts)
 }
 
 pub type Buffers<'a> = Vec<Cow<'a, [u8]>>;
 pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, Buffers<'a>)> {
+    document_with_options(bytes, root, &BakeOptions::default())
+}
+
+/// Parse and check a document, and load its buffers.
+///
+/// Compressed buffer views come out decoded: the document points to the decoded
+/// data, and extensions with nothing left to read are gone from the required ones.
+pub fn document_with_options<'a>(
+    bytes: &'a [u8],
+    root: Option<&Path>,
+    opts: &BakeOptions,
+) -> Result<(Document, Buffers<'a>)> {
     // Preserve the borrowed BIN chunk. Gltf::from_slice otherwise duplicates
     // the entire binary payload just to attach it to the owned document.
     let (json, mut blob) = if bytes.starts_with(b"glTF") {
@@ -91,7 +108,7 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
     } else {
         (Cow::Borrowed(bytes), None)
     };
-    let model: gltf::json::Root = gltf::json::deserialize::from_slice(&json)?;
+    let mut model: gltf::json::Root = gltf::json::deserialize::from_slice(&json)?;
     // gltf-json's POSITION validator indexes the accessor table itself.
     for primitive in model.meshes.iter().flat_map(|m| &m.primitives) {
         ensure!(
@@ -110,6 +127,13 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
             "excessive accessor count"
         );
     }
+    for ext in &model.extensions_required {
+        ensure!(supported(ext), "unsupported required extension: {ext}");
+    }
+    // The gltf crate rejects the ones it does not read itself.
+    model.extensions_required.retain(|ext| !is_unpacked(ext));
+    #[cfg(feature = "meshopt")]
+    let packed = meshopt::Streams::detach(&mut model, opts.max_decompressed_size)?;
     let doc = Document::from_json(model)?;
     ensure!(doc.as_json().asset.version == "2.0", "expected glTF 2.0");
     for image in &doc.as_json().images {
@@ -121,11 +145,13 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
             "expected image URI or typed buffer view"
         );
     }
-    for ext in doc.extensions_required() {
-        ensure!(supported(ext), "unsupported required extension: {ext}");
-    }
     let mut buffers = Vec::with_capacity(doc.buffers().len());
     for b in doc.buffers() {
+        #[cfg(feature = "meshopt")]
+        if packed.empty[b.index()] {
+            buffers.push(Cow::Borrowed(&[][..]));
+            continue;
+        }
         let data = match b.source() {
             gltf::buffer::Source::Bin => blob.take().context("missing GLB BIN chunk")?,
             gltf::buffer::Source::Uri(uri) => Cow::Owned(resource(uri, root)?),
@@ -133,6 +159,10 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
         ensure!(data.len() >= b.length(), "truncated buffer");
         buffers.push(data);
     }
+    #[cfg(feature = "meshopt")]
+    packed.decode(&mut buffers)?;
+    #[cfg(not(feature = "meshopt"))]
+    let _ = opts;
     for v in doc.views() {
         ensure!(
             v.offset()
@@ -147,11 +177,20 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
     Ok((doc, buffers))
 }
 
+/// Extensions about the storage of data. [`document`] and the attribute readers
+/// undo them, so nothing behind them has to know.
+pub fn is_unpacked(extension: &str) -> bool {
+    extension == "KHR_mesh_quantization"
+        || (cfg!(feature = "meshopt") && extension == "EXT_meshopt_compression")
+}
+
 pub fn supported(extension: &str) -> bool {
-    matches!(
-        extension,
-        "KHR_materials_emissive_strength" | "KHR_texture_transform"
-    ) || (cfg!(feature = "scene") && extension == "KHR_lights_punctual")
+    is_unpacked(extension)
+        || matches!(
+            extension,
+            "KHR_materials_emissive_strength" | "KHR_texture_transform"
+        )
+        || (cfg!(feature = "scene") && extension == "KHR_lights_punctual")
 }
 
 /// Optional extensions the import ignores.
@@ -562,16 +601,10 @@ pub fn geometry_with_options(
         .count();
     let uv = material_uv_transform(&p.material())?;
     for (semantic, a) in p.attributes().filter(|(s, _)| is_read(s, &uv)) {
-        let kind = (a.data_type(), a.dimensions());
-        let valid = match semantic {
-            Semantic::Positions | Semantic::Normals => kind == (D::F32, Dim::Vec3),
-            Semantic::Tangents => kind == (D::F32, Dim::Vec4),
-            Semantic::TexCoords(_) => {
-                matches!(kind, (D::F32 | D::U8 | D::U16, Dim::Vec2))
-            }
-            _ => matches!(kind, (D::F32 | D::U8 | D::U16, Dim::Vec3 | Dim::Vec4)),
-        };
-        ensure!(valid && a.count() == n, "invalid vertex attribute");
+        ensure!(
+            quantized::is_valid(&semantic, &a) && a.count() == n,
+            "invalid vertex attribute"
+        );
         read::check(&a, buffers)?;
     }
     if let Some(a) = p.indices() {
@@ -607,12 +640,8 @@ pub fn geometry_with_options(
             *i -= first;
         }
     }
-    let vectors = |semantic| {
-        p.get(&semantic)
-            .map(|a| column::<[f32; 3]>(&a, buffers, skip, count))
-            .transpose()
-    };
-    let positions = vectors(Semantic::Positions)?.context("invalid positions")?;
+    let positions = p.get(&Semantic::Positions).context("missing POSITION")?;
+    let positions = quantized::vectors::<3>(&positions, buffers, skip, count)?;
     match p.mode() {
         Mode::Triangles => ensure!(indices.len().is_multiple_of(3), "incomplete triangle"),
         Mode::TriangleFan | Mode::TriangleStrip => {
@@ -635,26 +664,16 @@ pub fn geometry_with_options(
     }
     let place = |v: [f32; 2]| uv.transform.transform_point2(v.into()).to_array();
     let identity = uv.transform == vela::glam::Affine2::IDENTITY;
-    let uvs: Option<Arc<[[f32; 2]]>> = match p.get(&Semantic::TexCoords(uv.set)) {
-        Some(a) if a.data_type() == D::F32 => {
-            let v = column::<[f32; 2]>(&a, buffers, skip, count)?;
-            Some(if identity {
-                Arc::from(&*v)
-            } else {
-                v.iter().map(|&v| place(v)).collect()
-            })
-        }
-        _ => reader.read_tex_coords(uv.set).map(|v| {
-            let v = v.into_f32().skip(skip).take(count);
-            if identity {
-                v.collect()
-            } else {
-                v.map(place).collect()
-            }
-        }),
-    };
+    let uvs = p.get(&Semantic::TexCoords(uv.set)).map(|a| {
+        let v = quantized::vectors::<2>(&a, buffers, skip, count)?;
+        Ok::<Arc<[_]>, anyhow::Error>(if identity {
+            Arc::from(&*v)
+        } else {
+            v.iter().map(|&v| place(v)).collect()
+        })
+    });
     let mut attrs = VertexAttributes {
-        uvs,
+        uvs: uvs.transpose()?,
         colors: reader
             .read_colors(0)
             .map(|v| v.into_rgba_f32().skip(skip).take(count).collect()),
@@ -663,13 +682,14 @@ pub fn geometry_with_options(
     if !opts.strip_tangents {
         attrs.tangents = p
             .get(&Semantic::Tangents)
-            .map(|a| column(&a, buffers, skip, count))
+            .map(|a| quantized::directions::<4>(&a, buffers, skip, count))
             .transpose()?
             .map(|v| Arc::from(&*v));
     }
     // Element of every split corner, relative to `first`.
     let mut corners = None;
-    let mut vertices: Vec<_> = if let Some(normals) = vectors(Semantic::Normals)? {
+    let mut vertices: Vec<_> = if let Some(normals) = p.get(&Semantic::Normals) {
+        let normals = quantized::directions::<3>(&normals, buffers, skip, count)?;
         positions
             .iter()
             .zip(&*normals)

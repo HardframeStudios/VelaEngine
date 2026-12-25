@@ -351,6 +351,34 @@ fn light_that_does_not_fit_is_an_error() -> Result<()> {
 }
 
 #[test]
+fn whole_number_light_uvs_keep_every_bit() -> Result<()> {
+    let bake_as = |normalized: &str, kind: u32, values: &[u8]| -> Result<Vec<[u16; 2]>> {
+        let mut d = Doc::default();
+        let p = d.floats(&[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]);
+        let n = d.floats(&[[0., 0., 1.]; 3]);
+        let view = d.view(values, "");
+        let spec = format!(r#""componentType":{kind},"type":"VEC2"{normalized}"#);
+        let uv = d.accessor(view, 3, &spec);
+        let glb = d.glb(&format!(
+            r#""extensionsUsed":["KHR_mesh_quantization"],"extensionsRequired":["KHR_mesh_quantization"],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":{p},"NORMAL":{n},"TEXCOORD_1":{uv}}}}}]}}],"nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}],"scene":0"#
+        ))?;
+        let mut input = by_vertex(1);
+        input.surfaces.clear();
+        by_map(&mut input, 0);
+        let bake = bake(&glb, &input)?;
+        Ok(bake.geometries[0].light_uvs().context("light UV")?.to_vec())
+    };
+    let wanted = [[1, 65535], [30_000, 2], [65534, 777]];
+    let bytes: Vec<_> = (wanted.as_flattened().iter())
+        .flat_map(|x: &u16| x.to_le_bytes())
+        .collect();
+    assert_eq!(bake_as(r#","normalized":true"#, 5123, &bytes)?, wanted);
+    // Whole numbers that are not fractions of a map leave it.
+    assert!(bake_as("", 5123, &bytes).is_err());
+    Ok(())
+}
+
+#[test]
 fn full_sun_and_sky_replace_the_live_light_together() -> Result<(), AssetError> {
     let mut layers: Vec<_> = (0..4).map(layer).collect();
     let day = LightContent::SUN | LightContent::SKY;

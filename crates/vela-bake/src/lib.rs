@@ -18,6 +18,8 @@ pub mod map_filter;
 #[cfg(feature = "png")]
 pub mod maps;
 pub mod mesh;
+#[cfg(feature = "meshopt")]
+pub mod meshopt;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
 pub mod mobile;
 pub mod warning;
@@ -103,6 +105,9 @@ pub struct BakeOptions {
     /// map keep it.
     #[cfg(feature = "baked-light")]
     pub light_uv: Option<u32>,
+    /// Largest total size in bytes of the compressed buffer views of a glTF, decoded.
+    /// Checked before any memory is allocated for them.
+    pub max_decompressed_size: usize,
 }
 
 impl Default for BakeOptions {
@@ -137,6 +142,8 @@ impl Default for BakeOptions {
             light: None,
             #[cfg(feature = "baked-light")]
             light_uv: None,
+            // Around the largest amount of vertex data one file can hold.
+            max_decompressed_size: 2 << 30,
         }
     }
 }

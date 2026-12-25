@@ -247,6 +247,7 @@ pub struct GridUniform {
     pub counts: [u32; 4],
 }
 
+#[derive(Clone, Copy)]
 pub struct LitBindInputs<'a> {
     #[cfg(feature = "ibl")]
     pub environment: &'a crate::gpu_ibl::Environment,
@@ -273,101 +274,109 @@ pub struct LitBindInputs<'a> {
     pub half_depth_view: &'a w::TextureView,
 }
 
+/// Every binding of group 0 of the lit passes.
+pub fn lit_entries<'a>(i: &LitBindInputs<'a>) -> impl Iterator<Item = w::BindGroupEntry<'a>> {
+    [
+        #[cfg(feature = "ibl")]
+        w::BindGroupEntry {
+            binding: 18,
+            resource: w::BindingResource::TextureView(&i.environment.cube),
+        },
+        #[cfg(feature = "ibl")]
+        w::BindGroupEntry {
+            binding: 19,
+            resource: i.environment.uniform.as_entire_binding(),
+        },
+        #[cfg(feature = "local-shadows")]
+        w::BindGroupEntry {
+            binding: 20,
+            resource: w::BindingResource::TextureView(&i.local_shadows.array_view),
+        },
+        #[cfg(feature = "local-shadows")]
+        w::BindGroupEntry {
+            binding: 21,
+            resource: i.local_shadows.uniform.as_entire_binding(),
+        },
+        #[cfg(feature = "spot-cookies")]
+        w::BindGroupEntry {
+            binding: 22,
+            resource: w::BindingResource::TextureView(i.spot_cookies),
+        },
+        w::BindGroupEntry {
+            binding: 0,
+            resource: i.uniform.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 1,
+            resource: w::BindingResource::TextureView(i.shadow_array),
+        },
+        w::BindGroupEntry {
+            binding: 2,
+            resource: w::BindingResource::Sampler(i.shadow_sampler),
+        },
+        w::BindGroupEntry {
+            binding: 3,
+            resource: w::BindingResource::TextureView(i.gtao_view),
+        },
+        w::BindGroupEntry {
+            binding: 4,
+            resource: w::BindingResource::TextureView(i.contact_view),
+        },
+        w::BindGroupEntry {
+            binding: 5,
+            resource: w::BindingResource::Sampler(i.linear_sampler),
+        },
+        w::BindGroupEntry {
+            binding: 6,
+            resource: i.lights.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 7,
+            resource: i.headers.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 8,
+            resource: i.indices.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 16,
+            resource: w::BindingResource::TextureView(i.shadow_array),
+        },
+        w::BindGroupEntry {
+            binding: 10,
+            resource: i.fog_uniform.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 11,
+            resource: i.lfv_instances.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 12,
+            resource: i.lfv_tiles.as_entire_binding(),
+        },
+        w::BindGroupEntry {
+            binding: 13,
+            resource: w::BindingResource::TextureView(i.froxel_lut),
+        },
+        w::BindGroupEntry {
+            binding: 14,
+            resource: w::BindingResource::TextureView(i.god_rays_view),
+        },
+        w::BindGroupEntry {
+            binding: 15,
+            resource: w::BindingResource::TextureView(i.half_depth_view),
+        },
+    ]
+    .into_iter()
+}
+
 pub fn build_lit_bg(i: LitBindInputs<'_>) -> w::BindGroup {
+    let mut entries = Vec::with_capacity(24);
+    entries.extend(lit_entries(&i));
     i.device.create_bind_group(&w::BindGroupDescriptor {
         label: Some("vela-lighting lit bg"),
         layout: i.layout,
-        entries: &[
-            #[cfg(feature = "ibl")]
-            w::BindGroupEntry {
-                binding: 18,
-                resource: w::BindingResource::TextureView(&i.environment.cube),
-            },
-            #[cfg(feature = "ibl")]
-            w::BindGroupEntry {
-                binding: 19,
-                resource: i.environment.uniform.as_entire_binding(),
-            },
-            #[cfg(feature = "local-shadows")]
-            w::BindGroupEntry {
-                binding: 20,
-                resource: w::BindingResource::TextureView(&i.local_shadows.array_view),
-            },
-            #[cfg(feature = "local-shadows")]
-            w::BindGroupEntry {
-                binding: 21,
-                resource: i.local_shadows.uniform.as_entire_binding(),
-            },
-            #[cfg(feature = "spot-cookies")]
-            w::BindGroupEntry {
-                binding: 22,
-                resource: w::BindingResource::TextureView(i.spot_cookies),
-            },
-            w::BindGroupEntry {
-                binding: 0,
-                resource: i.uniform.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 1,
-                resource: w::BindingResource::TextureView(i.shadow_array),
-            },
-            w::BindGroupEntry {
-                binding: 2,
-                resource: w::BindingResource::Sampler(i.shadow_sampler),
-            },
-            w::BindGroupEntry {
-                binding: 3,
-                resource: w::BindingResource::TextureView(i.gtao_view),
-            },
-            w::BindGroupEntry {
-                binding: 4,
-                resource: w::BindingResource::TextureView(i.contact_view),
-            },
-            w::BindGroupEntry {
-                binding: 5,
-                resource: w::BindingResource::Sampler(i.linear_sampler),
-            },
-            w::BindGroupEntry {
-                binding: 6,
-                resource: i.lights.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 7,
-                resource: i.headers.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 8,
-                resource: i.indices.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 16,
-                resource: w::BindingResource::TextureView(i.shadow_array),
-            },
-            w::BindGroupEntry {
-                binding: 10,
-                resource: i.fog_uniform.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 11,
-                resource: i.lfv_instances.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 12,
-                resource: i.lfv_tiles.as_entire_binding(),
-            },
-            w::BindGroupEntry {
-                binding: 13,
-                resource: w::BindingResource::TextureView(i.froxel_lut),
-            },
-            w::BindGroupEntry {
-                binding: 14,
-                resource: w::BindingResource::TextureView(i.god_rays_view),
-            },
-            w::BindGroupEntry {
-                binding: 15,
-                resource: w::BindingResource::TextureView(i.half_depth_view),
-            },
-        ],
+        entries: &entries,
     })
 }
 

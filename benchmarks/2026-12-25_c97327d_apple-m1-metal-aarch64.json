@@ -1,0 +1,42 @@
+{
+  "metadata": {
+    "commit": "c97327d9b716815a60d10d519c488d5ce564a4cf1a77e323c8cd2a50bbe3ce8b",
+    "commit_short": "c97327d",
+    "date": "2026-12-25",
+    "dirty": false,
+    "hardware": {
+      "adapter": "Apple M1",
+      "arch": "aarch64",
+      "backend": "Metal",
+      "cores": 8,
+      "cpu": "Apple M1",
+      "device_type": "IntegratedGpu",
+      "driver": "",
+      "os": "macos",
+      "resolution": [
+        1280,
+        720
+      ],
+      "simd": "NEON x4",
+      "slug": "apple-m1-metal-aarch64"
+    }
+  },
+  "surface_shader": {
+    "compile_ms": 51.050458,
+    "frames": 480,
+    "function": {
+      "gpu_ms": 7.760123999999999,
+      "lighting_ms": 13.147790999999998,
+      "prepass_ms": 0.56475
+    },
+    "plain": {
+      "gpu_ms": 7.344707,
+      "lighting_ms": 12.306957999999998,
+      "prepass_ms": 0.565583
+    },
+    "resolution": [
+      1280,
+      720
+    ]
+  }
+}

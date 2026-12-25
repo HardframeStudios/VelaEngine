@@ -1,16 +1,23 @@
 //! The WebGPU device of a canvas.
 use crate::{Options, Result, WebError, dom};
 use js_sys::Reflect;
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{rc::Rc, sync::Arc};
 use vela::gpu::{device_descriptor, wgpu as w};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::HtmlCanvasElement;
 
-/// Errors a device reported since the last frame.
-///
+/// What a device reported by itself.
+#[derive(Debug, Default)]
+pub struct Signals {
+    /// Errors since the last frame.
+    pub errors: Vec<String>,
+    /// Why the device is gone: the driver was reset, the GPU process died, the card left.
+    pub lost: Option<String>,
+}
+
 /// `wgpu` asks for a handler that could move to another thread. A browser calls it on the
 /// one thread there is, so the lock is never contended.
-pub type Errors = Arc<std::sync::Mutex<Vec<String>>>;
+pub type Reports = Arc<std::sync::Mutex<Signals>>;
 
 pub struct Gpu {
     pub canvas: HtmlCanvasElement,
@@ -23,7 +30,8 @@ pub struct Gpu {
     /// What pipelines draw into. The engine writes linear colour and a canvas has no sRGB
     /// format, so frames go through an sRGB view of its texture.
     pub format: w::TextureFormat,
-    pub errors: Errors,
+    pub reports: Reports,
+    pub closed: bool,
 }
 
 /// Say why there is no WebGPU before `wgpu` meets a browser without it.
@@ -86,13 +94,23 @@ impl Gpu {
             .request_device(&descriptor)
             .await
             .map_err(|error| WebError::NoDevice(error.to_string()))?;
-        let errors = Errors::default();
-        let sink = Arc::clone(&errors);
+        let reports = Reports::default();
+        let sink = Arc::clone(&reports);
         device.on_uncaptured_error(Arc::new(move |error: w::Error| {
-            if let Ok(mut errors) = sink.lock() {
-                errors.push(error.to_string());
+            if let Ok(mut reports) = sink.lock() {
+                reports.errors.push(error.to_string());
             }
         }));
+        let sink = Arc::clone(&reports);
+        device.set_device_lost_callback(move |reason, message| {
+            if let Ok(mut reports) = sink.lock() {
+                reports.lost = Some(if message.is_empty() {
+                    format!("{reason:?}")
+                } else {
+                    message
+                });
+            }
+        });
         let [width, height] = size.map(|side| side.max(1));
         let mut config = surface
             .get_default_config(&adapter, width, height)
@@ -101,6 +119,8 @@ impl Gpu {
         let format = config.format.add_srgb_suffix();
         config.view_formats = vec![format];
         surface.configure(&device, &config);
+        // Cannot fail: a canvas takes any property.
+        let _ = Reflect::set(canvas, &OWNER.into(), &js_device(&device));
         Ok(Self {
             canvas: canvas.clone(),
             instance,
@@ -110,7 +130,8 @@ impl Gpu {
             queue,
             config,
             format,
-            errors,
+            reports,
+            closed: false,
         })
     }
 
@@ -143,10 +164,37 @@ impl Gpu {
 
     /// Take the errors reported since the last call.
     pub fn take_errors(&self) -> Vec<String> {
-        self.errors
+        self.reports
             .lock()
-            .map(|mut errors| std::mem::take(&mut *errors))
+            .map(|mut reports| std::mem::take(&mut reports.errors))
             .unwrap_or_default()
+    }
+
+    /// Why the device is gone, if it is.
+    pub fn lost(&self) -> Option<String> {
+        self.reports.lock().ok()?.lost.clone()
+    }
+
+    /// Give the memory back now. Otherwise it waits for the garbage collector, which sees
+    /// only the few bytes of the JavaScript objects. The canvas is free for another device.
+    pub fn close(&mut self) {
+        if std::mem::replace(&mut self.closed, true) {
+            return;
+        }
+        // Another host may have the canvas by now.
+        let owner = Reflect::get(&self.canvas, &OWNER.into());
+        if owner.is_ok_and(|owner| owner == js_device(&self.device)) {
+            let _ = Reflect::set(&self.canvas, &OWNER.into(), &JsValue::NULL);
+            let context = self.canvas.get_context("webgpu").ok().flatten();
+            if let Some(context) = context
+                && let Ok(unconfigure) = Reflect::get(&context, &"unconfigure".into())
+                && let Some(unconfigure) = unconfigure.dyn_ref::<js_sys::Function>()
+            {
+                // Throws only without a context, and this one has it.
+                let _ = unconfigure.call0(&context);
+            }
+        }
+        self.device.destroy();
     }
 
     /// The compressed textures of this device, to pick the file baked for it. BC comes
@@ -166,28 +214,20 @@ impl Gpu {
 }
 
 impl Drop for Gpu {
-    /// Give the memory back now. Otherwise it waits for the garbage collector, which sees
-    /// only the few bytes of the JavaScript objects.
     fn drop(&mut self) {
-        let context = self.canvas.get_context("webgpu").ok().flatten();
-        if let Some(context) = context
-            && let Ok(unconfigure) = Reflect::get(&context, &"unconfigure".into())
-            && let Some(unconfigure) = unconfigure.dyn_ref::<js_sys::Function>()
-        {
-            // Throws only without a context, and this one has it.
-            let _ = unconfigure.call0(&context);
-        }
-        self.device.destroy();
+        self.close();
     }
 }
+
+/// The property of a canvas that holds the device it shows.
+pub const OWNER: &str = "velaDevice";
 
 /// See [`Options::device`].
 pub type AdjustDevice = Rc<dyn Fn(&w::Adapter, &mut w::DeviceDescriptor<'static>)>;
 
 /// The device object of the page, for code that talks to WebGPU directly.
-pub fn js_device(device: &w::Device) -> Option<JsValue> {
-    device.as_webgpu().map(|device| device.clone().into())
+pub fn js_device(device: &w::Device) -> JsValue {
+    device
+        .as_webgpu()
+        .map_or(JsValue::NULL, |device| device.clone().into())
 }
-
-/// Read later what a callback of the browser stores now.
-pub type Shared<T> = Rc<RefCell<T>>;

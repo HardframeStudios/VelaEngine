@@ -1,5 +1,12 @@
 //! The application on its canvas: start, one frame per animation frame, stop.
-use crate::{Gpu, Result, WebError, dom, gpu::AdjustDevice, size::CanvasSize};
+use crate::{
+    Gpu, Result, WebError,
+    dom::{self, Listener},
+    gpu::AdjustDevice,
+    input::{Event, Input, InputOptions},
+    restore::{Restores, restore},
+    size::CanvasSize,
+};
 use std::{
     cell::{Cell, RefCell},
     rc::{Rc, Weak},
@@ -32,6 +39,12 @@ pub struct Options {
     pub adapter_retry: Duration,
     /// Change the device request: leave features out, raise limits.
     pub device: Option<AdjustDevice>,
+    pub input: InputOptions,
+    /// How often to open another device when one is lost: attempts for one loss, and
+    /// losses that follow each other within `restore_window`.
+    pub restore_tries: u32,
+    pub restore_retry: Duration,
+    pub restore_window: Duration,
     /// Vertical field of view in degrees, near and far distance of the camera that the
     /// host puts into the scene.
     pub camera: [f32; 3],
@@ -53,6 +66,10 @@ impl Default for Options {
             adapter_tries: 20,
             adapter_retry: Duration::from_millis(100),
             device: None,
+            input: InputOptions::default(),
+            restore_tries: 3,
+            restore_retry: Duration::from_millis(500),
+            restore_window: Duration::from_secs(20),
             camera: [60., 0.05, 1000.],
             #[cfg(feature = "devtools")]
             panel: true,
@@ -83,10 +100,22 @@ pub trait WebApp: Sized + 'static {
     fn update(&mut self, context: &mut Context, frame: &Frame) -> Result<()>;
 
     /// Hand to the GPU what does not live in the scene: material tables, an environment,
-    /// settings of `context.lighting`. Called once before the first frame.
+    /// settings of `context.lighting`. Called before the first frame, and again with a new
+    /// `context.gpu` and `context.lighting` after the device was lost. The scene stays.
     fn upload(&mut self, context: &mut Context) -> Result<()> {
         let _ = context;
         Ok(())
+    }
+
+    /// A key, the mouse, a finger or the focus, right before [`Self::update`], in order.
+    fn input(&mut self, context: &mut Context, event: Event) {
+        let _ = (context, event);
+    }
+
+    /// The tab went to the background or came back. There are no frames in between, and
+    /// the time in between is not in any [`Frame::delta`].
+    fn visible(&mut self, context: &mut Context, visible: bool) {
+        let _ = (context, visible);
     }
 
     /// Pipelines of the application's own passes, compiled together with those of the
@@ -100,7 +129,8 @@ pub trait WebApp: Sized + 'static {
         context.draw(target)
     }
 
-    /// Something went wrong while running. GPU errors do not stop the loop, others do.
+    /// Something went wrong while running. The picture goes on after [`WebError::Gpu`], and
+    /// after [`WebError::Lost`] as soon as there is another device. Anything else stops it.
     fn error(&mut self, context: &mut Context, error: &WebError) {
         let _ = context;
         error.log();
@@ -119,6 +149,8 @@ pub struct Stats {
     /// The first frame is handed to the GPU.
     pub drawn_ms: f64,
     pub frames: u64,
+    /// Devices opened after a loss.
+    pub restores: u32,
     /// Pipelines a frame had to stop for. Every one is a visible hitch.
     pub stalls: u64,
     /// The last frame: the host and the application on the CPU, and the GPU if it tells.
@@ -133,6 +165,7 @@ pub struct Context {
     pub options: Options,
     pub size: CanvasSize,
     pub pixel_ratio: f32,
+    pub input: Input,
     pub app: App,
     /// The camera frames are drawn from.
     pub camera: Object,
@@ -147,7 +180,7 @@ pub struct Context {
 }
 
 impl Context {
-    pub fn new(gpu: Gpu, size: CanvasSize, options: Options) -> Self {
+    pub fn new(gpu: Gpu, size: CanvasSize, input: Input, options: Options) -> Self {
         let mut app = App::new();
         let [fov, near, far] = options.camera;
         let camera = app
@@ -160,6 +193,7 @@ impl Context {
             lighting: Self::lighting(&gpu, &options),
             size,
             pixel_ratio: 1.,
+            input,
             app,
             camera,
             #[cfg(feature = "devtools")]
@@ -242,6 +276,7 @@ pub struct State<A> {
     pub panel: Option<crate::panel::Panel>,
     /// GPU errors already told, so that one that repeats every frame is told once.
     pub told: Vec<String>,
+    pub restores: Restores,
 }
 
 /// How many different GPU errors are told apart before the rest is left to the console.
@@ -254,8 +289,17 @@ impl<A: WebApp> State<A> {
     pub fn frame(&mut self, time_ms: f64) -> Result<()> {
         let started = dom::now();
         let context = &mut self.context;
-        let since = (time_ms - self.last_ms).max(0.);
+        let since = if context.input.queue.away.take() {
+            0.
+        } else {
+            (time_ms - self.last_ms).max(0.)
+        };
         self.last_ms = time_ms;
+        let events = context.input.take();
+        for event in &events {
+            self.page.input(context, *event);
+        }
+        context.input.reuse(events);
         if !context.fit()? {
             return Ok(());
         }
@@ -295,6 +339,18 @@ impl<A: WebApp> State<A> {
         Ok(())
     }
 
+    /// Hand everything to the device and compile what the next frame needs. Returns the
+    /// pipelines that can wait.
+    pub async fn prepare(&mut self) -> Result<PipelineSet> {
+        let context = &mut self.context;
+        context.fit()?;
+        self.page.upload(context)?;
+        let mut first = context.lighting.frame_pipelines(&context.app.world.scene);
+        first.items.extend(self.page.pipelines(context).items);
+        first.compile().await;
+        Ok(context.lighting.pipelines())
+    }
+
     pub fn tell_gpu_errors(&mut self) {
         for message in self.context.gpu.take_errors() {
             if self.told.len() == TOLD_ERRORS || self.told.contains(&message) {
@@ -315,7 +371,7 @@ pub struct Shared<A> {
     pub request: Cell<Option<i32>>,
     pub tick: RefCell<Option<Tick>>,
     pub closed: Cell<bool>,
-    pub started_ms: f64,
+    pub visibility: RefCell<Option<Listener>>,
     pub stalls_before: u64,
 }
 
@@ -341,8 +397,11 @@ impl<A: WebApp> Shared<A> {
         }
     }
 
-    pub fn tick(&self, time_ms: f64) {
+    pub fn tick(self: &Rc<Self>, time_ms: f64) {
         self.request.set(None);
+        if self.restore_if_lost() {
+            return;
+        }
         let mut failed = false;
         if let Ok(mut state) = self.state.try_borrow_mut()
             && let Some(state) = &mut *state
@@ -361,8 +420,24 @@ impl<A: WebApp> Shared<A> {
         }
     }
 
+    /// Take the application out of the loop while a new device is on its way.
+    pub fn restore_if_lost(self: &Rc<Self>) -> bool {
+        let Ok(mut slot) = self.state.try_borrow_mut() else {
+            return false;
+        };
+        let lost = |state: &State<A>| state.context.gpu.lost();
+        let Some(why) = slot.as_ref().and_then(lost) else {
+            return false;
+        };
+        if let Some(state) = slot.take() {
+            spawn_local(restore(Rc::downgrade(self), state, why));
+        }
+        true
+    }
+
     pub fn close(&self) {
         self.closed.set(true);
+        self.visibility.take();
         self.cancel_request();
         // A running frame holds the state and drops it at its end.
         let state = self.state.try_borrow_mut().ok().and_then(|mut s| s.take());
@@ -394,24 +469,17 @@ impl<A: WebApp> Host<A> {
             w::Limits::default().max_texture_dimension_2d,
         )?;
         let gpu = Gpu::open(&canvas, pixels, &options).await?;
-        let mut context = Context::new(gpu, size, options);
+        let input = Input::listen(&canvas, options.input)?;
+        let mut context = Context::new(gpu, size, input, options);
         context.stats.device_ms = dom::now() - started_ms;
-        let mut page = open(&mut context).await?;
+        let page = open(&mut context).await?;
         context.stats.loaded_ms = dom::now() - started_ms;
-
-        context.fit()?;
-        page.upload(&mut context)?;
-        let mut first = context.lighting.frame_pipelines(&context.app.world.scene);
-        first.items.extend(page.pipelines(&context).items);
-        first.compile().await;
-        context.stats.compiled_ms = dom::now() - started_ms;
         #[cfg(feature = "devtools")]
         let panel = if context.options.panel {
             Some(crate::panel::Panel::new(&canvas)?)
         } else {
             None
         };
-        let rest = context.lighting.pipelines();
         let mut state = State {
             page,
             context,
@@ -419,8 +487,12 @@ impl<A: WebApp> Host<A> {
             #[cfg(feature = "devtools")]
             panel,
             told: Vec::with_capacity(TOLD_ERRORS),
+            restores: Restores::default(),
         };
-        state.frame(dom::now())?;
+        let rest = state.prepare().await?;
+        state.context.stats.compiled_ms = dom::now() - started_ms;
+        state.last_ms = dom::now();
+        state.frame(state.last_ms)?;
         state.context.stats.drawn_ms = dom::now() - started_ms;
 
         let shared = Rc::new(Shared {
@@ -428,9 +500,10 @@ impl<A: WebApp> Host<A> {
             request: Cell::new(None),
             tick: RefCell::new(None),
             closed: Cell::new(false),
-            started_ms,
+            visibility: RefCell::new(None),
             stalls_before,
         });
+        shared.visibility.replace(Some(watch_visibility(&shared)?));
         let loop_of = Rc::downgrade(&shared);
         let tick = Tick::new(move |time_ms| {
             if let Some(shared) = loop_of.upgrade() {
@@ -466,6 +539,21 @@ impl<A: WebApp> Drop for Host<A> {
     fn drop(&mut self) {
         self.shared.close();
     }
+}
+
+/// Tell the application when its tab goes and comes.
+pub fn watch_visibility<A: WebApp>(shared: &Rc<Shared<A>>) -> Result<Listener> {
+    let document = dom::document()?;
+    let (shared, page) = (Rc::downgrade(shared), document.clone());
+    Listener::new(&document, "visibilitychange", move |_: web_sys::Event| {
+        let visible = page.visibility_state() == web_sys::VisibilityState::Visible;
+        if let Some(shared) = shared.upgrade()
+            && let Ok(mut state) = shared.state.try_borrow_mut()
+            && let Some(state) = &mut *state
+        {
+            state.page.visible(&mut state.context, visible);
+        }
+    })
 }
 
 /// Compile the pipelines of every other setting, one at a time and only while the

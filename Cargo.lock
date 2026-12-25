@@ -2750,6 +2750,7 @@ name = "vela-web-tests"
 version = "0.0.0"
 dependencies = [
  "js-sys",
+ "serde_json",
  "vela-engine",
  "vela-time",
  "vela-web",

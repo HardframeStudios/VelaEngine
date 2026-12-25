@@ -108,6 +108,8 @@ fn canvas_sizes() {
         device: Some([602., 401.]),
     };
     assert_eq!(exact.pixels(1.5, 2., 8192).0, [602, 401]);
+    // Another screen, played by DevTools: the exact size is still the old one.
+    assert_eq!(exact.pixels(3., 4., 8192), ([1203, 801], 3.));
     assert_eq!(css(400., 300.).pixels(1.5, 2., 8192), ([600, 450], 1.5));
     // A phone offers three pixels per CSS pixel; the option allows two.
     assert_eq!(css(390., 844.).pixels(3., 2., 8192), ([780, 1688], 2.));
@@ -118,4 +120,84 @@ fn canvas_sizes() {
         assert_eq!(nothing.pixels(1., 2., 8192).0, [0, 0]);
     }
     assert_eq!(css(400., 0.2).pixels(1., 2., 8192).0, [400, 1]);
+}
+
+#[wasm_bindgen_test]
+fn two_thumbs() {
+    use vela::glam::Vec2;
+    use vela_web::{
+        Event,
+        touch::{Role, TouchOptions, Touches},
+    };
+    let options = TouchOptions {
+        stick_zone: 0.5,
+        stick_radius: 50.,
+        ..Default::default()
+    };
+    let mut touches = Touches::new(options);
+    let at = Vec2::new;
+    touches.down(7, at(50., 200.), 400., 0.);
+    touches.down(9, at(300., 200.), 400., 5.);
+    // Half way forward, then farther than the stick goes.
+    assert_eq!(
+        touches.moved(7, at(50., 175.)),
+        Some(Event::Stick(at(0., 0.5)))
+    );
+    assert_eq!(
+        touches.moved(7, at(250., 200.)),
+        Some(Event::Stick(at(1., 0.)))
+    );
+    assert_eq!(
+        touches.moved(9, at(310., 195.)),
+        Some(Event::Motion(at(10., -5.)))
+    );
+    // A third finger does not look around too, but can tap.
+    touches.down(4, at(350., 100.), 400., 1000.);
+    assert_eq!(touches.moved(4, at(352., 101.)), None);
+    assert_eq!(touches.up(4, 1100.), (None, Some(at(352., 101.))));
+    // Too long, or too far, is no tap. The stick springs back.
+    assert_eq!(touches.up(9, 1000.), (None, None));
+    assert_eq!(touches.up(7, 100.), (Some(Event::Stick(Vec2::ZERO)), None));
+    // Taken away by the system: released, and no tap however short it was.
+    touches.down(1, at(10., 10.), 400., 2000.);
+    assert_eq!(touches.active(Role::Stick).map(|finger| finger.id), Some(1));
+    assert_eq!(touches.cancel(1), Some(Event::Stick(Vec2::ZERO)));
+    assert_eq!(touches.up(1, 2001.), (None, None));
+    assert!(touches.fingers.is_empty());
+}
+
+#[wasm_bindgen_test]
+fn events_reach_actions() {
+    use vela::{glam::Vec2, input::Actions};
+    use vela_web::{
+        Event, Key,
+        input::{STICK_X, STICK_Y},
+    };
+    assert_eq!(Key::from_code("KeyW"), Some(Key::KeyW));
+    assert_eq!(Key::from_code("LaunchMail"), None);
+    let mut actions = Actions::default();
+    actions
+        .axis('x', STICK_X, 1., 0.1)
+        .axis('y', STICK_Y, 1., 0.1)
+        .bind('y', Key::KeyW)
+        .bind('f', vela::input::Control::Mouse(0));
+    Event::Stick(Vec2::new(0., 1.)).feed(&mut actions);
+    assert_eq!(actions.direction('x', 'y'), Vec2::Y);
+    // A tap goes down and up between two frames, and still counts.
+    for down in [true, false] {
+        Event::Button { button: 0, down }.feed(&mut actions);
+    }
+    let tap = actions.state('f');
+    assert!(tap.pressed && tap.released && !tap.down());
+    Event::Cancel.feed(&mut actions);
+    assert_eq!(actions.direction('x', 'y'), Vec2::ZERO);
+}
+
+#[wasm_bindgen_test]
+fn losses_in_a_row_are_limited() {
+    let mut restores = vela_web::restore::Restores::default();
+    let mut lose = |now| restores.allow(now, 1000., 2);
+    assert_eq!([500., 600., 700.].map(&mut lose), [true, true, false]);
+    // Quiet for a while: a new row.
+    assert!(lose(5000.));
 }

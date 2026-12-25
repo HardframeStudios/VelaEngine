@@ -1,12 +1,13 @@
 //! A web server for one page and its files, on a free port of this machine.
-use crate::Outcome;
+use crate::{Outcome, devtools::DevTools};
+use serde_json::{Value, json};
 use std::{
     fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{TcpListener, TcpStream},
     path::{Component, Path, PathBuf},
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, OnceLock,
         mpsc::{Receiver, Sender, channel},
     },
     thread,
@@ -29,6 +30,8 @@ pub struct Site {
 pub struct Server {
     pub url: String,
     pub verdict: Receiver<String>,
+    /// The browser that shows the page, for the calls of the page.
+    pub tools: Arc<OnceLock<Arc<DevTools>>>,
 }
 
 impl Server {
@@ -38,24 +41,32 @@ impl Server {
         let (send, verdict) = channel();
         let site = Arc::new(site);
         let asked = Arc::new(Mutex::new(Vec::with_capacity(32)));
+        let tools = Arc::<OnceLock<Arc<DevTools>>>::default();
+        let calls = Arc::clone(&tools);
         thread::spawn(move || {
             // One thread per connection: Chrome opens some that it never uses.
             for stream in listener.incoming().flatten() {
                 let (send, site, asked) = (send.clone(), Arc::clone(&site), Arc::clone(&asked));
-                thread::spawn(move || answer(stream, &site, &asked, &send));
+                let calls = Arc::clone(&calls);
+                thread::spawn(move || answer(stream, &site, &asked, &calls, &send));
             }
         });
-        Ok(Self { url, verdict })
+        Ok(Self {
+            url,
+            verdict,
+            tools,
+        })
     }
 }
 
 /// Answer one request. A page posts its verdict to `/`; `/asked` lists the paths requested
-/// so far. The same files misbehave under `/slow/` (come in pieces), `/cut/` (end half way)
+/// so far, and a call posted to `/devtools` goes to Chrome. The same files misbehave under `/slow/` (come in pieces), `/cut/` (end half way)
 /// and `/garbage/` (hold something else).
 pub fn answer(
     mut stream: TcpStream,
     site: &Site,
     asked: &Mutex<Vec<String>>,
+    tools: &OnceLock<Arc<DevTools>>,
     verdict: &Sender<String>,
 ) -> io::Result<()> {
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -83,6 +94,14 @@ pub fn answer(
         {
             fs::create_dir_all(shots)?;
             fs::write(shots.join(name), body)?;
+        } else if path == "/devtools" {
+            let answer =
+                call(tools, &body).unwrap_or_else(|error| json!({ "error": error.to_string() }));
+            return send(
+                &mut stream,
+                "application/json",
+                answer.to_string().as_bytes(),
+            );
         } else {
             // Fails when the verdict is already in.
             let _ = verdict.send(String::from_utf8_lossy(&body).into_owned());
@@ -142,6 +161,14 @@ pub fn answer(
         }
         _ => send(&mut stream, kind, &body),
     }
+}
+
+/// Pass `{"method": .., "params": .., "browser": true}` on to Chrome.
+pub fn call(tools: &OnceLock<Arc<DevTools>>, body: &[u8]) -> Outcome<Value> {
+    let mut wish: Value = serde_json::from_slice(body)?;
+    let tools = tools.get().ok_or("the browser is not attached yet")?;
+    let method = wish["method"].as_str().unwrap_or_default().to_owned();
+    tools.call(&method, wish["params"].take(), wish["browser"] != true)
 }
 
 /// One file name, with no way out of its directory.

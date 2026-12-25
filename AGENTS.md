@@ -1,23 +1,27 @@
-# Vela — mandatory rules
+# AGENTS.md
 
-- **Speed comes first.** Benchmark hot paths before and after changes. Use any measured optimization, including custom allocators, SIMD, assembly or `unsafe`. Document safety invariants and provide portable fallbacks. Keep builds fast.
-- **Preallocate.** Reserve known sizes (`with_capacity`), reuse buffers instead of reallocating, and never grow `Vec::new()` by pushing. Benchmark it.
-- **No commit makes the engine slower.** Before committing engine code or shaders, run `cargo run -p vela-compare -- garden` (or the examples the edit touches). It builds the base and the working copy, runs them in turns for up to 90 s per example and answers `no difference`, `faster`, `SLOWER` (exit code 1) or `too noisy to tell`. `--base REV` picks another base; `--seconds N` buys a finer answer.
-- **Commit before benchmarking.** Commit code first, then run `--benchmark --save` so the tested commit hash enters `benchmarks/<date>_<commit>_<hardware>.{json,md}`, then commit the results.
-- **One technology = one Rust crate.** Keep the core in one crate. Gate optional capabilities and dependencies behind additive Cargo features. Preserve `--no-default-features`.
-- **Open, Three.js-style API.** Favor scene graphs, composable objects and fluent methods. Make every engine type, field, function and method publicly reachable. No private or crate-only APIs. Expose native handles and hooks directly.
-- **Idiomatic Rust, not C in Rust.** Prefer slices, iterators, pattern matching, `Option`/`Result` combinators, and native stdlib methods (`chunks`, `as_chunks`, `zip`, `retain`, `fill`, `copy_from_slice`, `div_ceil`, `saturating_*`) over C-style index loops, sentinel values, and raw pointers unless a benchmark proves the low-level form faster.
-- **No `unwrap()` or `expect()`**, including in tests, examples and build scripts. Propagate errors with `?` or handle them explicitly.
-- **No `#[allow(...)]` or `#[expect(...)]` lint suppressions**, including `#[allow(clippy::too_many_arguments)]`, `#[allow(dead_code)]`, and `#[allow(unsafe_code)]`. Fix the design instead (for example, group parameters into typed structs). Enforced by workspace `[workspace.lints.clippy]` and `clippy.toml`.
-- **No magic numbers in configurable APIs.** Expose tunable numeric parameters through public typed options or fields, and provide sensible `Default` values whenever the caller does not specify them.
-- **1,000 lines maximum per production file.** Split by responsibility before exceeding the limit.
-- **GLSL (`#version 450`) and TSL (Rust arena)** for authored GPU shaders, compiled through `vela-shader`'s common `ShaderContract` → WGSL → `wgpu` (build-time for engine shaders, build-time or runtime for custom materials).
-- **Visual examples first.** Put runnable demos in root `examples/`. Show live statistics for performance work. Minimize unit tests; keep essential, fast automated checks in separate integration crates under `tests/` (no long-running tests).
-- **A new test is a module, not a new file in `tests/`.** Each file directly under `tests/` links the whole engine again. Add it to `tests/cpu`, `tests/gpu` (device and read-back from `support`) or `tests/threads` (needs the worker pool to itself); in `crates/*` to `tests/suite`. Run `cargo test --workspace --all-features --tests -j 6`: `--tests` skips linking every example. The doctests of `vela-audio` and `vela-ui` run apart: `cargo test --doc -p vela-audio -p vela-ui`.
-- **A green `cargo check` for wasm32 does not mean it runs.** Clocks, sleeps and threads of `std` compile for a browser and panic there: use `vela_time::Instant` and never block. After changing engine code that a browser runs, run `cargo run -p vela-web-tests` (`lint` + `cpu` in Node + `shaders`, the WGSL of every engine shader compiled by Chrome + `chrome`, one read-back frame + `host`, `examples/web` on `vela-web`; name steps to run only those). It needs `wasm-bindgen-cli` in the version of `Cargo.lock`, Node and Chrome.
-- **Always enable `devtools` in all applications and examples by default.** Keep `"devtools"` in `default` features and in every `[[example]]` `required-features`, and wire DevTools into every runnable application/example so `cargo run --release --example <name>` (as well as `--features="devtools"`) always runs with `devtools` enabled.
-- Before finishing, run `cargo run -p vela-lint` (formatting, Clippy with default, all and a few reduced feature sets; under a minute) and relevant examples (with `devtools` enabled). A reduced set that broke goes into `REDUCED` of `tests/lint`. After moving code between features, also run `cargo run -p vela-lint -- each`: every feature by itself, ten to fifteen minutes. Report results and measured performance changes.
-- **Skill:** `skills/vela/SKILL.md` → load only relevant references. Update them alongside code; prefer code, math, edge cases.
-- **What goes into the skill.** Its reader is an agent building an application on Vela, and every line costs it tokens. Add a line only if it changes the code that agent writes: what to call, the default, when to change it, what breaks. One option takes one or two lines. If the change alters nothing for an application, leave the skill alone; otherwise rewrite the line that is there before adding another.
-  - Keep numbers an application must obey (limits, sizes, units). Leave out benchmark results, hardware they came from, how the engine works inside, test coverage and history. Those go to `benchmarks/`, doc comments, `CHANGELOG.md` or the commit message.
-  - Good: "`settings.split_cutouts` (default `false`): faster prepass on Apple GPUs with much hidden geometry; some pixels may flicker. Leave it off when comparing pictures on Metal."
+Vela (Rust 2024): core `vela-engine` (`src/`, lib `vela`), subsystems `crates/vela-*`, demos `examples/`, tests & runners `tests/`.
+
+## Linked Guides (read before acting)
+
+- **Tests, lint & browser checks:** [`tests/AGENTS.md`](tests/AGENTS.md) — read before adding tests, running suites, moving code between features, or changing browser-run code.
+- **Benchmarks & perf gates:** [`benchmarks/AGENTS.md`](benchmarks/AGENTS.md) — read before committing engine/shader code (`vela-compare`) or recording benchmarks (`--benchmark --save`).
+- **Skills:** [`skills/AGENTS.md`](skills/AGENTS.md) — read before loading or updating `skills/vela/` (load only relevant references; update alongside code).
+
+## Core Rules
+
+- **Speed first:** benchmark hot paths before/after; measured opts (custom allocators, SIMD, asm, `unsafe`) allowed with safety invariants & portable fallbacks; keep builds fast. No commit makes the engine slower.
+- **Preallocate:** `with_capacity`, reuse buffers, never grow `Vec::new()` by pushing; benchmark it.
+- **One tech = one crate:** gate optional capabilities & dependencies behind additive Cargo features; preserve `--no-default-features` (not checked by `vela-lint`).
+- **Open Three.js-style API:** scene graphs, composable objects, fluent methods; `pub` everywhere (incl. fields; no private/`pub(crate)`/`pub(super)` APIs); expose native handles & hooks.
+- **Idiomatic Rust:** slices, iterators, pattern matching, `Option`/`Result` combinators, stdlib (`chunks`, `as_chunks`, `zip`, `retain`, `fill`, `copy_from_slice`, `div_ceil`, `saturating_*`) over index loops, sentinels, raw pointers unless benchmarked faster.
+- **No `unwrap()`/`expect()`** (incl. tests, examples, `build.rs`; `?` or explicit handling). **No `#[allow(...)]`/`#[expect(...)]`**—fix design (typed structs; `[workspace.lints.clippy]` + `clippy.toml` ≤7 args; `#[expect]` banned by policy).
+- **No magic numbers in configurable APIs:** public typed options/fields with `Default`. **≤1,000 lines/production file** (split by responsibility).
+- **Shaders:** authored GLSL `#version 450` & TSL (Rust arena) → `vela-shader` `ShaderContract` → WGSL → `wgpu` (build-time engine; build-time/runtime custom).
+- **wasm32:** `cargo check` passes on panicking `std` clocks/sleeps/threads—use `vela_time::Instant`, never block.
+- **Visual examples first:** runnable demos in `examples/` with live stats; keep `"devtools"` in `default` & every `[[example]]` `required-features`, wired into every app/example.
+
+## Before Finishing
+
+- Run `cargo run -p vela-lint` (<1 min) and affected examples (`cargo run --release --example <name>`, `devtools` on; add `--all-features`/required features if not in `default`).
+- Report check results and measured performance changes.

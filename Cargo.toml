@@ -21,7 +21,7 @@ edition.workspace = true
 description = "Vector Engine for Live Agents — a scene and simulation core with native rendering hooks"
 license-file.workspace = true
 repository.workspace = true
-include = ["build.rs", "src/**", "examples/**", "tests/**", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
+include = ["build.rs", "src/**", "examples/**", "tests/**", "!**/AGENTS.md", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
 
 [lib]
 name = "vela"

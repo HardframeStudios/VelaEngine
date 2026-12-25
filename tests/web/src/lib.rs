@@ -22,6 +22,9 @@ use vela::{
 };
 use wasm_bindgen::prelude::*;
 
+#[cfg(feature = "costs")]
+pub mod costs;
+
 const SIZE: u32 = 64;
 const FRAMES: u32 = 4;
 const FRAME_GAP_MS: i32 = 5;

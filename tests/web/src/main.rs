@@ -1,4 +1,4 @@
-//! `cargo run -p vela-web-tests [-- lint|cpu|chrome|chrome-software|host|host-software|site|serve ...]`
+//! `cargo run -p vela-web-tests [-- lint|cpu|chrome|chrome-software|host|host-software|costs|site|serve ...]`
 //!
 //! `cargo check` for wasm32 stays green over calls that panic in a browser, so this runs
 //! what it cannot see. Without arguments: all of `lint`, `cpu`, `chrome` and `host`.
@@ -10,6 +10,8 @@
 //! - `host`: `examples/web` on `vela-web` in headless Chrome: files over the network, their
 //!   errors, sizes, DevTools, closing. `VELA_WEB_SITE` names a directory where the example
 //!   is already built, for a machine without the browser target.
+//! - `costs`: what each pipeline outside the lighting costs a cold Chrome, in the median of
+//!   several runs. Not part of a run without arguments.
 //! - `site`: only build that example, for `VELA_WEB_SITE`.
 //! - `serve`: build the same example and serve it until interrupted, to look at it.
 mod browser;
@@ -32,6 +34,8 @@ use std::{
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const WASM: &str = "wasm32-unknown-unknown";
+/// An odd number has a median.
+const COST_RUNS: usize = 5;
 /// Longer than the page takes on a loaded machine.
 const VERDICT: Duration = Duration::from_secs(240);
 
@@ -50,10 +54,11 @@ fn main() -> ExitCode {
             "chrome-software" => chrome(true),
             "host" => host::check(false),
             "host-software" => host::check(true),
+            "costs" => costs(),
             "site" => host::site().map(|site| site.display().to_string()),
             "serve" => host::serve(),
             _ => Err(
-                "expected lint, cpu, chrome, host, site, serve, or -software after a browser"
+                "expected lint, cpu, chrome, host, costs, site, serve, or -software after a browser"
                     .into(),
             ),
         };
@@ -127,8 +132,10 @@ fn tools_hint() -> &'static str {
 }
 
 /// Build `package` for the browser and put `page.js` and its wasm into `site`.
-fn build_page(package: &str, site: &Path) -> Outcome {
-    run(cargo("build").args(["-p", package, "--lib", "--release"]))?;
+fn build_page(package: &str, features: &[&str], site: &Path) -> Outcome {
+    run(cargo("build")
+        .args(["-p", package, "--lib", "--release"])
+        .args(features))?;
     fs::create_dir_all(site)?;
     let wasm = package.replace('-', "_") + ".wasm";
     run(Command::new("wasm-bindgen")
@@ -145,18 +152,48 @@ fn target() -> PathBuf {
 
 fn chrome(software: bool) -> Outcome<String> {
     let site = target().join("web-check");
-    build_page("vela-web-tests", &site)?;
+    build_page("vela-web-tests", &[], &site)?;
     let server = Server::start(Site {
         index: include_str!("index.html").into(),
         dir: site,
         shots: None,
     })?;
-    judge(&server, software, &[])
+    judge(&server, software, false, &[])
+}
+
+/// Every run is a browser that has compiled nothing yet.
+fn costs() -> Outcome<String> {
+    let site = target().join("web-costs");
+    build_page("vela-web-tests", &["--features", "costs"], &site)?;
+    let server = Server::start(Site {
+        index: include_str!("index.html").replace("page.check()", "page.costs()"),
+        dir: site,
+        shots: None,
+    })?;
+    let mut rows: Vec<(String, Vec<f64>)> = Vec::with_capacity(64);
+    for _ in 0..COST_RUNS {
+        for (at, line) in judge(&server, false, true, &[])?.lines().enumerate() {
+            let (name, ms) = line.rsplit_once('\t').ok_or("a row without a time")?;
+            if at == rows.len() {
+                rows.push((name.replace('\t', ": "), Vec::with_capacity(COST_RUNS)));
+            }
+            rows[at].1.push(ms.parse()?);
+        }
+    }
+    let mut table = String::with_capacity(rows.len() * 80);
+    table.push_str("Milliseconds: median, least, most\n");
+    for (name, times) in &mut rows {
+        times.sort_by(f64::total_cmp);
+        let (least, most) = (times[0], times[times.len() - 1]);
+        let median = times[times.len() / 2];
+        table.push_str(&format!("{median:8.1} {least:8.1} {most:8.1}  {name}\n"));
+    }
+    Ok(table)
 }
 
 /// Open the page in Chrome and wait for its verdict.
-fn judge(server: &Server, software: bool, flags: &[&str]) -> Outcome<String> {
-    let browser = Browser::open(&server.url, software, flags)?;
+fn judge(server: &Server, software: bool, cold: bool, flags: &[&str]) -> Outcome<String> {
+    let browser = Browser::open(&server.url, software, cold, flags)?;
     // Fails only the second time.
     let _ = server.tools.set(Arc::clone(&browser.tools));
     let said = server.verdict.recv_timeout(VERDICT);

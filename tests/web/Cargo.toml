@@ -17,6 +17,10 @@ name = "vela-web-tests"
 path = "src/main.rs"
 test = false
 
+[features]
+# `vela-web-tests -- costs`: everything that creates pipelines apart from the lighting.
+costs = ["vela/caustics", "vela/clouds", "vela/decals", "vela/gpu-crawlers", "vela/gpu-particles", "vela/gpu-skinning", "vela/gpu-water", "vela/hdr-liquid", "vela/hdr-water", "vela/hud-images", "vela/lighting", "vela/mip-blur", "vela/motion-vectors", "vela/taa"]
+
 # The DevTools protocol of the browser. Cargo builds the runner for wasm32 too, with the tests.
 [dependencies]
 serde_json = "1"

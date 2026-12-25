@@ -7,16 +7,23 @@ use super::{
     BakedLightSettings, LightingSettings, STAGE_HDR,
     baked::{BakedLightError, BakedScene, LevelLight, LitGroup},
     gpu::{BakedInputs, LitRenderer},
-    gpu_baked::{GROUP, HEADER, LEVEL, MAPPED, NO_LIGHT, header},
+    gpu_baked::{GROUP, HEADER, LEVEL, MAPPED, NO_LIGHT, PAGED_SHIFT, header},
 };
 use crate::{
     asset::light::{AssetLight, MAX_ACTIVE_LAYERS},
-    gpu::{BufferTooLarge, GeometryPool, RangeFreeList, RenderError, wgpu as w},
+    gpu::{BufferTooLarge, GeometryPool, RenderError, wgpu as w},
     store::KeyMap,
     texture::{Texture, TextureError, TextureLayout},
     view::{RenderList, lod},
 };
 use std::sync::Arc;
+
+#[path = "lighting_baked_pages.rs"]
+pub mod pages;
+#[path = "lighting_baked_planes.rs"]
+pub mod planes;
+pub use pages::{PAGE, PagedLevel};
+pub use planes::{HeldPlane, Plane, PlanePool};
 
 /// Room for baked light on the GPU.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,187 +38,6 @@ impl Default for BakedLightOptions {
         Self {
             map_places: MAX_ACTIVE_LAYERS as u32 + 1,
             spare_layers: 1,
-        }
-    }
-}
-
-/// One word for every vertex of a geometry.
-#[derive(Clone)]
-pub enum Plane {
-    LightUvs(Arc<[[u16; 2]]>),
-    Light(Arc<[u32]>),
-}
-impl Plane {
-    /// Unique while the plane is held.
-    pub fn key(&self) -> usize {
-        match self {
-            Self::LightUvs(uvs) => uvs.as_ptr() as usize,
-            Self::Light(light) => light.as_ptr() as usize,
-        }
-    }
-    pub fn bytes(&self) -> &[u8] {
-        match self {
-            Self::LightUvs(uvs) => bytemuck::cast_slice(uvs),
-            Self::Light(light) => bytemuck::cast_slice(light),
-        }
-    }
-    pub fn words(&self) -> u64 {
-        self.bytes().len() as u64 / 4
-    }
-}
-
-pub struct HeldPlane {
-    pub plane: Plane,
-    pub start: u32,
-    /// [`PlanePool::turn`] of its last use.
-    pub used: u64,
-}
-
-/// Light UVs and light by vertex in one buffer. A plane that is not used any more stays
-/// until its room is needed, so changing back is free.
-#[derive(Default)]
-pub struct PlanePool {
-    pub buffer: Option<w::Buffer>,
-    /// In words, as the lengths below.
-    pub capacity: u64,
-    pub len: u64,
-    pub free: RangeFreeList,
-    pub held: KeyMap<HeldPlane>,
-    pub turn: u64,
-    pub missing: Vec<Plane>,
-    /// Since creation.
-    pub written_bytes: u64,
-    pub buffers_created: u32,
-}
-
-impl PlanePool {
-    /// Start naming the planes that the scene uses now.
-    pub fn begin(&mut self) {
-        self.turn += 1;
-        self.missing.clear();
-    }
-
-    pub fn require(&mut self, plane: Plane) {
-        match self.held.get_mut(&plane.key()) {
-            Some(held) => held.used = self.turn,
-            None => self.missing.push(plane),
-        }
-    }
-
-    pub fn start(&self, key: usize) -> Option<u32> {
-        self.held.get(&key).map(|held| held.start)
-    }
-
-    /// Bring what is missing to the GPU. `places` says how many layers the light in use is
-    /// made of, to size the spare room.
-    pub fn commit(
-        &mut self,
-        device: &w::Device,
-        queue: &w::Queue,
-        places: u64,
-        options: &BakedLightOptions,
-    ) -> Result<(), BufferTooLarge> {
-        let mut missing = std::mem::take(&mut self.missing);
-        missing.sort_unstable_by_key(Plane::key);
-        missing.dedup_by_key(|plane| plane.key());
-        let mut starts = Vec::with_capacity(missing.len());
-        let fits = self.place(&missing, &mut starts) || {
-            self.release_unused();
-            self.place(&missing, &mut starts)
-        };
-        if !fits {
-            // Pack everything in use, into a larger buffer if it has to be.
-            missing.extend(self.held.drain().map(|(_, held)| held.plane));
-            let (mut total, mut light) = (0, 0);
-            for plane in &missing {
-                total += plane.words();
-                light += u64::from(matches!(plane, Plane::Light(_))) * plane.words();
-            }
-            self.free.clear();
-            self.len = 0;
-            let limit = GeometryPool::storage_limit(device) / 4;
-            if total > limit {
-                return Err(BufferTooLarge {
-                    required: total * 4,
-                    limit: limit * 4,
-                });
-            }
-            let spare = light.div_ceil(places.max(1)) * u64::from(options.spare_layers);
-            if total + spare > self.capacity || self.buffer.is_none() {
-                let grown = self.capacity + self.capacity / 2;
-                self.capacity = (total + spare).max(grown).clamp(4, limit.max(4));
-                self.buffer = Some(GeometryPool::storage_buffer(
-                    device,
-                    "vela baked vertices",
-                    self.capacity * 4,
-                ));
-                self.buffers_created += 1;
-            }
-            self.place(&missing, &mut starts);
-        }
-        self.write(queue, missing, &starts);
-        Ok(())
-    }
-
-    /// Find room for all `planes` or for none.
-    pub fn place(&mut self, planes: &[Plane], starts: &mut Vec<u32>) -> bool {
-        starts.clear();
-        for plane in planes {
-            let words = plane.words();
-            let (free, len) = (&mut self.free, &mut self.len);
-            match GeometryPool::alloc_range(free, len, self.capacity, words) {
-                Some(start) => starts.push(start as u32),
-                None => {
-                    for (plane, &start) in planes.iter().zip(&*starts) {
-                        self.free.free(u64::from(start), plane.words());
-                    }
-                    self.free.trim_tail(&mut self.len);
-                    return false;
-                }
-            }
-        }
-        self.buffer.is_some()
-    }
-
-    pub fn release_unused(&mut self) {
-        let (turn, free) = (self.turn, &mut self.free);
-        self.held.retain(|_, held| {
-            let used = held.used == turn;
-            if !used {
-                free.free(u64::from(held.start), held.plane.words());
-            }
-            used
-        });
-        self.free.trim_tail(&mut self.len);
-    }
-
-    /// Neighbours in the buffer go up in one write.
-    pub fn write(&mut self, queue: &w::Queue, planes: Vec<Plane>, starts: &[u32]) {
-        let Some(buffer) = &self.buffer else { return };
-        let mut placed = Vec::with_capacity(planes.len());
-        placed.extend(starts.iter().copied().zip(planes));
-        placed.sort_unstable_by_key(|(start, _)| *start);
-        let end = |(start, plane): &(u32, Plane)| u64::from(*start) + plane.words();
-        for run in placed.chunk_by(|a, b| end(a) == u64::from(b.0)) {
-            let size = run.iter().map(|(_, plane)| plane.words() * 4).sum();
-            let offset = u64::from(run[0].0) * 4;
-            let Some(mut dst) = w::BufferSize::new(size)
-                .and_then(|size| queue.write_buffer_with(buffer, offset, size))
-            else {
-                continue;
-            };
-            let mut at = 0;
-            for (_, plane) in run {
-                let bytes = plane.bytes();
-                dst.slice(at..at + bytes.len()).copy_from_slice(bytes);
-                at += bytes.len();
-            }
-            self.written_bytes += size;
-        }
-        for (start, plane) in placed {
-            let used = self.turn;
-            self.held
-                .insert(plane.key(), HeldPlane { plane, start, used });
         }
     }
 }
@@ -284,6 +110,8 @@ pub struct BuiltFrom {
     pub rows: usize,
     /// [`GeometryPool::vertex_moves`].
     pub vertices: u64,
+    /// [`crate::streaming::PageLight::moves`].
+    pub pages: u64,
 }
 
 /// Baked light of one pipeline. The scene says what is lit, see [`super::baked`].
@@ -301,9 +129,17 @@ pub struct BakedLighting {
     pub shown: Option<(u64, u64, BakedLightSettings)>,
     /// The last frame saw a surface with baked light.
     pub visible: bool,
-    /// How often all records were written, and how often only the groups.
+    /// Levels drawn from pages, by geometry.
+    pub paged: Vec<PagedLevel>,
+    /// [`crate::streaming::PageLight::change_count`] that [`Self::words`] follow.
+    pub pages_seen: u64,
+    /// [`BakedScene::version`] that the pool knows the planes of.
+    pub pages_scene: Option<u64>,
+    /// How often all records were written, how often only the groups, and how many groups of
+    /// clusters got or lost their light in place.
     pub rebuilds: u64,
     pub group_writes: u64,
+    pub page_writes: u64,
     /// Record buffers and map arrays since creation. See also [`PlanePool::buffers_created`].
     pub resources_created: u32,
 }
@@ -414,9 +250,10 @@ impl BakedLighting {
             scene: scene.version,
             rows: view.table.len(),
             vertices: pool.vertex_moves,
+            pages: pool.streamer.light.moves,
         };
         let shown = (scene.weights_version, self.maps_version, settings.baked);
-        if self.built != Some(built) {
+        if self.built != Some(built) || !self.follow_pages(queue, pool, scene) {
             self.built = None;
             self.build(&renderer.device, queue, pool, scene, view.table.len())?;
             self.show(scene, &settings.baked, built.rows)?;
@@ -455,15 +292,28 @@ impl BakedLighting {
         rows: usize,
     ) -> Result<(), BufferTooLarge> {
         self.planes.begin();
+        self.paged.clear();
+        self.pages_seen = pool.streamer.light.change_count;
+        let assets: KeyMap<_> = pool.streamer.assets.iter().map(|a| (a.key, a)).collect();
         for level in &scene.levels {
-            match &level.light {
-                LevelLight::Mapped { light_uvs, .. } => {
-                    self.planes.require(Plane::LightUvs(Arc::clone(light_uvs)));
+            if level.whole(pool) {
+                match &level.light {
+                    LevelLight::Mapped { light_uvs, .. } => {
+                        self.planes.require(Plane::LightUvs(Arc::clone(light_uvs)));
+                    }
+                    LevelLight::Vertices(planes) => planes.iter().flatten().for_each(|plane| {
+                        let part = 0..level.vertices;
+                        self.planes.require(Plane::Light(Arc::clone(plane), part));
+                    }),
                 }
-                LevelLight::Vertices(planes) => planes
-                    .iter()
+            }
+            if let Some(asset) = assets.get(&level.geometry).filter(|_| level.paged) {
+                let pages = asset.groups.iter().enumerate();
+                let pages = pages.filter(|(_, page)| page.resident);
+                pages
+                    .flat_map(|(gid, _)| level.page_planes(asset, gid))
                     .flatten()
-                    .for_each(|plane| self.planes.require(Plane::Light(Arc::clone(plane)))),
+                    .for_each(|plane| self.planes.require(plane));
             }
         }
         let places = scene.groups.iter().map(|g| g.active.layers().count()).max();
@@ -471,18 +321,18 @@ impl BakedLighting {
         self.planes.commit(device, queue, places, &self.options)?;
 
         let groups = HEADER + rows;
-        let words = &mut self.words;
+        let tables = scene.levels.iter().filter(|level| level.paged);
+        let tables = tables.filter_map(|level| assets.get(&level.geometry));
+        let tables = tables.map(|asset| asset.groups.len() * PAGE).sum::<usize>();
+        let mut words = std::mem::take(&mut self.words);
         words.clear();
         words.reserve(
             groups
+                + tables
                 + scene.groups.len() * GROUP
                 + (scene.records.len() + scene.levels.len()) * LEVEL,
         );
         words.resize(groups + scene.groups.len() * GROUP, 0);
-        let start = |plane: Option<usize>| {
-            let start = plane.and_then(|key| self.planes.start(key));
-            start.unwrap_or(NO_LIGHT)
-        };
         for record in &scene.records {
             let at = words.len();
             let levels = &scene.levels[record.levels.clone()];
@@ -499,31 +349,52 @@ impl BakedLighting {
                 record.texels_per_metre.to_bits(),
             ]);
             words.extend(union.map(f32::to_bits));
-            let mut resident = 0;
+            let (mut whole, mut paged) = (0, 0);
             for level in levels {
                 let slot = pool.slot(level.geometry);
                 let Some(slot) = slot.filter(|slot| slot.index_count != 0) else {
                     continue;
                 };
-                resident += 1;
+                whole += 1;
                 words.extend([slot.base_vertex, slot.vertex_count]);
                 match &level.light {
                     LevelLight::Mapped { light_uvs, rect } => {
-                        words.push(start(Some(light_uvs.as_ptr() as usize)));
+                        words.push(self.start(Some(light_uvs.as_ptr() as usize)));
                         words.extend(within(*rect, union).map(f32::to_bits));
                     }
                     LevelLight::Vertices(planes) => {
                         let key = |plane: &Option<Arc<[u32]>>| {
                             plane.as_ref().map(|plane| plane.as_ptr() as usize)
                         };
-                        words.extend(planes.each_ref().map(|plane| start(key(plane))));
+                        words.extend(planes.each_ref().map(|plane| self.start(key(plane))));
                         words.push(0);
                     }
                 }
             }
-            words[at + 1] = resident | if record.mapped { MAPPED } else { 0 };
+            for (i, level) in levels.iter().enumerate().filter(|(_, level)| level.paged) {
+                let Some(asset) = assets.get(&level.geometry) else {
+                    continue;
+                };
+                paged += 1;
+                let table = words.len();
+                words.extend([asset.residency_offset, asset.groups.len() as u32, 0]);
+                let (rect, table) = match level.light {
+                    LevelLight::Mapped { rect, .. } => (within(rect, union), None),
+                    LevelLight::Vertices(_) => ([0.; 4], Some(table)),
+                };
+                words.extend(rect.map(f32::to_bits));
+                self.paged.push(PagedLevel {
+                    geometry: level.geometry,
+                    level: record.levels.start + i,
+                    table,
+                });
+            }
+            let mapped = if record.mapped { MAPPED } else { 0 };
+            words[at + 1] = whole | paged << PAGED_SHIFT | mapped;
             words[HEADER + record.rows.start..HEADER + record.rows.end].fill(at as u32);
         }
+        self.words = words;
+        self.build_tables(scene, &assets);
         Ok(())
     }
 

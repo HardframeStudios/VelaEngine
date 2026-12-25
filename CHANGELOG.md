@@ -103,6 +103,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
+  that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal
   or emission of a surface in `LightingPipeline` before it is lit, by its place in the world or
   the object, by a mask and by the direction of the eye. `SurfaceDetail::App(id)` picks the

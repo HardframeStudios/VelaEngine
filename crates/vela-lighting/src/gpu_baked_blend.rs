@@ -59,6 +59,7 @@ impl BakedBlend {
             ],
             immediate_size: 0,
         });
+        let wraps = renderer.map_wraps.clone();
         Self {
             pipeline: LazyPipeline::slow(device, move |device| {
                 create_lit_pipeline_spec(
@@ -71,6 +72,7 @@ impl BakedBlend {
                         depth_write: false,
                         depth_compare: w::CompareFunction::Greater,
                         blend: Some(TRANSPARENT_BLEND),
+                        options: wraps.options(),
                     },
                 )
             }),

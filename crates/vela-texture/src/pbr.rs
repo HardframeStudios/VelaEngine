@@ -1,6 +1,6 @@
 //! Standard forward material inputs. Color maps use the texture's transfer
 //! function (normally sRGB); alpha, tangent normals and ORM are linear data.
-pub use crate::AlphaMode;
+pub use crate::{AlphaMode, Wrap};
 use crate::{Texture, TextureError};
 
 /// Base-color atlas addressing under `buckets`: bit 29 selects the bucket,
@@ -24,6 +24,10 @@ pub struct PbrMaterial {
     pub alpha: AlphaMode,
     /// Parallax occlusion mapping depth scale in UV height units (`0.0` = disabled; height stored in `orm.a`).
     pub parallax_scale: f32,
+    /// Along U and V, for all maps of the material. The shader turns the coordinate, so it
+    /// takes no sampler and materials with [`Wrap::Repeat`] do not pay for it. For a
+    /// table whose sampler repeats, as the default one does.
+    pub wrap: [Wrap; 2],
 }
 
 impl Default for PbrMaterial {
@@ -38,6 +42,7 @@ impl Default for PbrMaterial {
             opacity: 1.,
             alpha: AlphaMode::Opaque,
             parallax_scale: 0.,
+            wrap: [Wrap::Repeat; 2],
         }
     }
 }
@@ -45,6 +50,16 @@ impl Default for PbrMaterial {
 impl PbrMaterial {
     pub fn with_parallax_scale(mut self, scale: f32) -> Self {
         self.parallax_scale = scale.clamp(0., 0.25);
+        self
+    }
+
+    /// Whether it does anything but repeat.
+    pub fn wraps(&self) -> bool {
+        self.wrap != [Wrap::Repeat; 2]
+    }
+
+    pub fn with_wrap(mut self, u: Wrap, v: Wrap) -> Self {
+        self.wrap = [u, v];
         self
     }
 }
@@ -78,6 +93,12 @@ impl MaterialTable {
             buckets_extra: [const { None }; 8],
             entries: entries.into(),
         }
+    }
+
+    /// Whether a material mirrors its maps or holds their edge. Pipelines have the code for
+    /// it only then.
+    pub fn wraps(&self) -> bool {
+        self.entries.iter().any(PbrMaterial::wraps)
     }
 
     /// Configure the shared material sampler (e.g. anisotropy clamp or wrap mode).
@@ -125,7 +146,8 @@ impl MaterialTable {
     }
 
     /// std430 uvec4 + vec4. One-based layers leave zero for no sample. Two
-    /// high bits of the base word carry the alpha mode, one of normal the codec.
+    /// high bits of the base word carry the alpha mode, one of normal the codec, two of
+    /// ORM and of emissive how the maps go on along U and along V.
     pub fn pack(&self, entry: PbrMaterial) -> [u32; 8] {
         let layer = |slot: usize, id: Option<u32>| {
             let Some(i) = id else {
@@ -180,12 +202,13 @@ impl MaterialTable {
             AlphaMode::Blend => (2, 0.),
             AlphaMode::Glass => (3, 0.),
         };
+        let [wrap_u, wrap_v] = entry.wrap.map(|wrap| u32::from(wrap.code()) << 30);
         let (normal, xy) = layer(1, entry.normal_map);
         [
             layer(0, entry.base_map).0 | (mode << 30),
             normal | (u32::from(xy) << 31),
-            layer(2, entry.orm_map).0,
-            layer(3, entry.emissive_map).0,
+            layer(2, entry.orm_map).0 | wrap_u,
+            layer(3, entry.emissive_map).0 | wrap_v,
             entry.normal_scale.to_bits(),
             entry.occlusion_strength.clamp(0., 1.).to_bits(),
             entry.opacity.clamp(0., 1.).to_bits(),

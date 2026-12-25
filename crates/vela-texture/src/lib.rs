@@ -35,6 +35,30 @@ pub mod ktx2_write;
 #[cfg(feature = "ktx2-write")]
 pub use ktx2_write::{LevelCompression, write_ktx2};
 
+/// How the maps of a material go on where a texture coordinate leaves `0..1`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Wrap {
+    #[default]
+    Repeat,
+    /// Every other copy is a mirror image, so the edges meet.
+    Mirror,
+    /// The last texel goes on for ever.
+    Clamp,
+}
+
+impl Wrap {
+    pub const ALL: [Self; 3] = [Self::Repeat, Self::Mirror, Self::Clamp];
+
+    /// The place in [`Self::ALL`], as material records and `.vela` files keep it.
+    pub const fn code(self) -> u8 {
+        self as u8
+    }
+
+    pub fn from_code(code: u8) -> Option<Self> {
+        Self::ALL.get(usize::from(code)).copied()
+    }
+}
+
 /// How a material reads the alpha of its base map.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub enum AlphaMode {

@@ -69,7 +69,8 @@ pub use pipeline::{AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineK
 pub use reflect::{ReflectedBlock, ReflectedMember};
 #[cfg(feature = "wgpu")]
 pub use wgpu_ext::{
-    FAST_PIPELINE_OPTIONS, create_checked_shader_module, create_trusted_shader_module,
+    FAST_PIPELINE_OPTIONS, WRAP_PIPELINE_OPTIONS, create_checked_shader_module,
+    create_trusted_shader_module,
 };
 
 #[cfg(feature = "pipeline-cache")]

@@ -140,9 +140,9 @@ impl BakedState {
                     Some(&prepass_bgl),
                 ],
             );
-            let module = prepass_mod.clone();
+            let (module, wraps) = (prepass_mod.clone(), renderer.map_wraps.clone());
             LazyPipeline::new(device, move |device| {
-                create_baked_prepass_pipeline(device, &layout, &module, entry)
+                create_baked_prepass_pipeline(device, &layout, &module, entry, wraps.options())
             })
         };
         let resolve_layout = layout(
@@ -309,6 +309,7 @@ pub fn create_baked_prepass_pipeline(
     layout: &w::PipelineLayout,
     shader: &w::ShaderModule,
     entry: &str,
+    options: w::PipelineCompilationOptions<'static>,
 ) -> w::RenderPipeline {
     let buffers = mesh_vertex_buffers();
     let whole = entry == "prepass_vs";
@@ -333,7 +334,7 @@ pub fn create_baked_prepass_pipeline(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some("prepass_fs"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
+            compilation_options: options,
             targets: &[
                 Some(VIS_FORMAT.into()),
                 #[cfg(feature = "materials")]

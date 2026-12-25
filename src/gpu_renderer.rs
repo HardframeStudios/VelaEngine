@@ -68,8 +68,7 @@ impl Renderer {
     pub fn prewarm(&mut self, clouds: bool) -> &mut Self {
         lock_scene(&self.scene_gpu)
             .instances
-            .scatter
-            .get_or_insert_with(|| super::pool::InstanceScatterState::new(&self.device));
+            .prepare_scatter(&self.device);
         #[cfg(feature = "clouds")]
         if clouds {
             self.cloud

@@ -2,6 +2,7 @@
 //! kernels along jets and flattens them across sheets. A single instanced pass
 //! accumulates nearest depth and optical path, independent of submission order.
 use super::{DEPTH_FORMAT, effects::Stream};
+use crate::shader::gpu_bridge::{LazyPipeline, LazyRender};
 use crate::{fluid::Liquid, view::RenderList};
 use glam::{Mat3A, Vec3, Vec3A};
 use wgpu as w;
@@ -27,7 +28,8 @@ pub struct LiquidPass {
     /// Exposure in seconds for disconnected spray, zero for a still image.
     pub shutter: f32,
     pub splat: Stream,
-    pub composite: w::RenderPipeline,
+    pub composite: LazyRender,
+    pub layer_layout: w::BindGroupLayout,
     pub group: w::BindGroup,
     pub scene: w::TextureView,
     pub front: w::TextureView,
@@ -74,35 +76,50 @@ impl LiquidPass {
             ],
             false,
         )?;
-        let composite = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("liquid composite"),
-            layout: None,
-            vertex: w::VertexState {
-                module: &module,
-                entry_point: Some("screen"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(w::FragmentState {
-                module: &module,
-                entry_point: Some("resolve"),
-                targets: &[Some(format.into())],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: Some(w::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(w::CompareFunction::Always),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: Default::default(),
-            cache: vela_shader::pipeline_cache!(device),
-            multiview_mask: None,
+        // The composite reads the layers, not the drops of binding 1.
+        let mut bindings = crate::shader_contracts::liquid_contract().bind_group_layout_entries(0);
+        bindings.retain(|entry| entry.binding != 1);
+        let layer_layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+            label: Some("liquid layers"),
+            entries: &bindings,
         });
+        let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("liquid composite"),
+            bind_group_layouts: &[Some(&layer_layout)],
+            immediate_size: 0,
+        });
+        let composite = LazyPipeline::new(device, move |device| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("liquid composite"),
+                layout: Some(&layout),
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("screen"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some("resolve"),
+                    targets: &[Some(format.into())],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(w::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(w::CompareFunction::Always),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                cache: vela_shader::pipeline_cache!(device),
+                multiview_mask: None,
+            })
+        })
+        .ahead();
         let (scene, front, column, group) =
-            Self::targets(device, format, size, &splat.uniform, &composite);
+            Self::targets(device, format, size, &splat.uniform, &layer_layout);
         Some(Self {
             sun: Vec3::new(-0.23, 0.94, -0.11).normalize(),
             absorption: Vec3::new(0.83, 0.29, 0.11),
@@ -110,6 +127,7 @@ impl LiquidPass {
             shutter: 0.,
             splat,
             composite,
+            layer_layout,
             scene,
             front,
             column,
@@ -125,7 +143,7 @@ impl LiquidPass {
         format: w::TextureFormat,
         size: w::Extent3d,
         uniform: &w::Buffer,
-        pipeline: &w::RenderPipeline,
+        layout: &w::BindGroupLayout,
     ) -> (w::TextureView, w::TextureView, w::TextureView, w::BindGroup) {
         let make = |format| {
             device
@@ -146,7 +164,7 @@ impl LiquidPass {
         let column = make(w::TextureFormat::R16Float);
         let group = device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("liquid layers"),
-            layout: &pipeline.get_bind_group_layout(0),
+            layout,
             entries: &[
                 w::BindGroupEntry {
                     binding: 0,
@@ -175,7 +193,7 @@ impl LiquidPass {
                 self.scene.texture().format(),
                 size,
                 &self.splat.uniform,
-                &self.composite,
+                &self.layer_layout,
             );
             self.layers_gen = self.layers_gen.wrapping_add(1);
         }

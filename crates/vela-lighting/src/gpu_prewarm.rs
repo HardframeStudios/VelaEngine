@@ -171,13 +171,26 @@ impl LitRenderer {
             }
         }
         // The resolve writes the target itself unless something needs the picture first.
-        let linear = needs.intermediate || settings.hdr.linear_output;
+        let mut settings = *settings;
+        settings.hdr.linear_output |= needs.intermediate;
+        let linear = settings.hdr.linear_output;
         let filtered = settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit;
         #[cfg(feature = "mip-blur")]
-        let filtered = filtered || {
+        let blurred = {
             let (width, height) = (self.screen.width, self.screen.height);
-            crate::gpu_mip_blur::required_mip_levels(true, settings, width, height) > 0
+            crate::gpu_mip_blur::required_mip_levels(true, &settings, width, height) > 0
         };
+        #[cfg(feature = "mip-blur")]
+        if blurred {
+            let mips = &self.vis_resolve.mip_pipelines;
+            set.add(if linear && settings.hdr.mip_blur.is_none() {
+                &mips.pipeline_linear
+            } else {
+                &mips.pipeline
+            });
+        }
+        #[cfg(feature = "mip-blur")]
+        let filtered = filtered || blurred;
         if linear || filtered || needs.blend {
             set.add(&self.vis_resolve.filtered_pipeline)
                 .add(&self.resolve_pipeline);
@@ -234,6 +247,9 @@ impl LitRenderer {
             if let Some(surface) = &self.surface {
                 surface.add_pipelines(&mut set);
             }
+            #[cfg(feature = "mip-blur")]
+            set.add(&self.vis_resolve.mip_pipelines.pipeline)
+                .add(&self.vis_resolve.mip_pipelines.pipeline_linear);
             set
         };
         set

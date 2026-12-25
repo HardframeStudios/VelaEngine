@@ -22,9 +22,13 @@ use vela::{
 };
 use wasm_bindgen::prelude::*;
 
-const SIZE: u32 = 64;
-const FRAMES: u32 = 4;
-const FRAME_GAP_MS: i32 = 5;
+#[cfg(feature = "costs")]
+pub mod costs;
+pub mod effects;
+
+pub const SIZE: u32 = 64;
+pub const FRAMES: u32 = 4;
+pub const FRAME_GAP_MS: i32 = 5;
 /// Headless Chrome answers `None` while its GPU process still starts.
 const ADAPTER_TRIES: u32 = 20;
 const ADAPTER_RETRY_MS: i32 = 100;
@@ -33,7 +37,7 @@ const READ_BACK_MS: u32 = 50_000;
 const POLL_MS: i32 = 2;
 /// Brightest and darkest a channel may be to count as off and as lit.
 const DARK: u8 = 8;
-const LIT: u8 = 150;
+pub const LIT: u8 = 150;
 
 /// Counts the pipelines the browser is told to create at once, and returns the counter.
 /// It wraps the methods of the prototype, below what the engine replaces on a device.
@@ -330,6 +334,14 @@ pub async fn draw() -> Checked<String> {
     if stalls() != 0 {
         return Err(format!(
             "the frames stopped to build {} pipelines",
+            stalls()
+        ));
+    }
+
+    effects::check(&device, &queue, &target).await?;
+    if stalls() != 0 {
+        return Err(format!(
+            "a frame with post, glass and a HUD stopped to build {} pipelines",
             stalls()
         ));
     }

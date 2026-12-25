@@ -2,6 +2,7 @@
 //! encode once before shadows/color. Share `geometry` across followers of the
 //! same pose, never across independent players. Use movable (uncached) casters.
 use super::{GeometryPool, w};
+use crate::shader::gpu_bridge::{LazyCompute, LazyPipeline};
 use crate::{
     animation::{AnimationError, BonePalette, Influence, Result},
     geometry::{Bounds, Data, Geometry},
@@ -12,7 +13,7 @@ use w::util::DeviceExt;
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/skinning.wgsl"));
 
 pub struct SkinningPipeline {
-    pub pipeline: w::ComputePipeline,
+    pub pipeline: LazyCompute,
     pub layout: w::BindGroupLayout,
 }
 impl SkinningPipeline {
@@ -21,15 +22,27 @@ impl SkinningPipeline {
             label: Some("Vela skinning"),
             source: w::ShaderSource::Wgsl(SHADER.into()),
         });
-        let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+        let layout = crate::shader_contracts::skinning_contract().create_bind_group_layout(
+            device,
+            0,
+            Some("Vela skinning"),
+        );
+        let pass = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
             label: Some("Vela skinning"),
-            layout: None,
-            module: &module,
-            entry_point: Some("skin"),
-            compilation_options: Default::default(),
-            cache: vela_shader::pipeline_cache!(device),
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
-        let layout = pipeline.get_bind_group_layout(0);
+        let pipeline = LazyPipeline::new(device, move |device| {
+            device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some("Vela skinning"),
+                layout: Some(&pass),
+                module: &module,
+                entry_point: Some("skin"),
+                compilation_options: Default::default(),
+                cache: vela_shader::pipeline_cache!(device),
+            })
+        })
+        .ahead();
         Self { pipeline, layout }
     }
 }

@@ -1,15 +1,22 @@
 //! Far-only color pyramid. The base attachment doubles as the sharp image;
 //! the two disjoint subresources cost another 5/16 of its storage.
 use crate::gpu_targets::{HDR_FORMAT, ScreenTargets};
+use vela_shader::{LazyCompute, LazyPipeline};
 use wgpu as w;
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/mip_blur.wgsl"));
 
-pub struct MipPass {
+/// The pipelines of [`MipPass`]. They outlive it: it goes whenever no mips are needed.
+#[derive(Clone)]
+pub struct MipPipelines {
     pub bgl: w::BindGroupLayout,
-    pub pipeline: w::ComputePipeline,
+    pub pipeline: LazyCompute,
     /// Linear-HDR reduction pipeline (`mip_blur_linear_cs`) bypassing alpha premultiplication.
-    pub pipeline_linear: w::ComputePipeline,
+    pub pipeline_linear: LazyCompute,
+}
+
+pub struct MipPass {
+    pub pipelines: MipPipelines,
     pub group: w::BindGroup,
     /// Optional second reduction (mip 2 -> mips 3 & 4) when `hdr_texture` has 5 mip levels.
     pub group_coarse: Option<w::BindGroup>,
@@ -37,9 +44,8 @@ pub fn required_mip_levels(hdr_on: bool, s: &crate::LightingSettings, w: u32, h:
     }
 }
 
-impl MipPass {
-    pub fn new(device: &w::Device, screen: &ScreenTargets) -> Self {
-        let label = Some("vela-lighting far color mips");
+impl MipPipelines {
+    pub fn new(device: &w::Device) -> Self {
         let bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("vela-lighting far color mips bgl"),
             entries: &[
@@ -80,38 +86,45 @@ impl MipPass {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        // SAFETY: build-time GLSL validation against mip_blur_contract. Each
-        // invocation owns its output rectangle and reads only its source level.
-        let module =
-            unsafe { crate::gpu_layouts::create_trusted_shader_module(device, label, SHADER) };
-        let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label,
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("mip_blur_cs"),
-            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            cache: vela_shader::pipeline_cache!(device),
-        });
-        let pipeline_linear = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label: Some("vela-lighting linear hdr mips"),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("mip_blur_linear_cs"),
-            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            cache: vela_shader::pipeline_cache!(device),
-        });
-        let (group, group_coarse) = Self::bind_levels_with_layout(device, &bgl, screen);
+        let make = |label: &'static str, entry: &'static str| {
+            let layout = layout.clone();
+            LazyPipeline::new(device, move |device| {
+                // SAFETY: build-time GLSL validation against mip_blur_contract. Each
+                // invocation owns its output rectangle and reads only its source level.
+                let module = unsafe {
+                    crate::gpu_layouts::create_trusted_shader_module(device, Some(label), SHADER)
+                };
+                device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&layout),
+                    module: &module,
+                    entry_point: Some(entry),
+                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
+                    cache: vela_shader::pipeline_cache!(device),
+                })
+            })
+        };
         Self {
+            pipeline: make("vela-lighting far color mips", "mip_blur_cs"),
+            pipeline_linear: make("vela-lighting linear hdr mips", "mip_blur_linear_cs"),
             bgl,
-            pipeline,
-            pipeline_linear,
+        }
+    }
+}
+
+impl MipPass {
+    pub fn new(device: &w::Device, screen: &ScreenTargets, pipelines: MipPipelines) -> Self {
+        let (group, group_coarse) = Self::bind_levels_with_layout(device, &pipelines.bgl, screen);
+        Self {
+            pipelines,
             group,
             group_coarse,
         }
     }
 
     pub fn rebind(&mut self, device: &w::Device, screen: &ScreenTargets) {
-        let (group, group_coarse) = Self::bind_levels_with_layout(device, &self.bgl, screen);
+        let (group, group_coarse) =
+            Self::bind_levels_with_layout(device, &self.pipelines.bgl, screen);
         self.group = group;
         self.group_coarse = group_coarse;
     }
@@ -205,9 +218,9 @@ impl MipPass {
             timestamp_writes,
         });
         pass.set_pipeline(if linear {
-            &self.pipeline_linear
+            &self.pipelines.pipeline_linear
         } else {
-            &self.pipeline
+            &self.pipelines.pipeline
         });
         pass.set_bind_group(0, &self.group, &[]);
         pass.dispatch_workgroups(

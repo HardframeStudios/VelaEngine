@@ -5,7 +5,10 @@
 pub mod software;
 use crate::{
     gpu::{DEPTH_FORMAT, wgpu as w},
-    shader::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module},
+    shader::{
+        FAST_PIPELINE_OPTIONS, create_trusted_shader_module,
+        gpu_bridge::{LazyPipeline, LazyRender, PipelineSet},
+    },
 };
 use font8x8::legacy::BASIC_LEGACY;
 
@@ -60,8 +63,8 @@ pub struct HudBatch {
 pub struct HudImages {
     pub format: w::TextureFormat,
     pub depth_format: Option<w::TextureFormat>,
-    pub pipeline: Option<w::RenderPipeline>,
-    pub pipeline_no_depth: Option<w::RenderPipeline>,
+    pub pipeline: Option<LazyRender>,
+    pub pipeline_no_depth: Option<LazyRender>,
     pub bind_group_layout: Option<w::BindGroupLayout>,
     pub default_sampler: Option<w::Sampler>,
     pub textures: Vec<Option<w::BindGroup>>,
@@ -140,48 +143,52 @@ impl HudImages {
         let module =
             unsafe { create_trusted_shader_module(device, Some("vela hud image"), source) };
         let make = |depth: Option<w::TextureFormat>| {
-            device.create_render_pipeline(&w::RenderPipelineDescriptor {
-                label: Some("vela hud image"),
-                layout: Some(&pipeline_layout),
-                vertex: w::VertexState {
-                    module: &module,
-                    entry_point: Some("vertex"),
-                    compilation_options: FAST_PIPELINE_OPTIONS,
-                    buffers: &[Some(w::VertexBufferLayout {
-                        array_stride: size_of::<HudImageQuad>() as u64,
-                        step_mode: w::VertexStepMode::Instance,
-                        attributes: &w::vertex_attr_array![
-                            0 => Float32x4,
-                            1 => Float32x4,
-                            2 => Unorm8x4
-                        ],
-                    })],
-                },
-                fragment: Some(w::FragmentState {
-                    module: &module,
-                    entry_point: Some("fragment"),
-                    compilation_options: FAST_PIPELINE_OPTIONS,
-                    targets: &[Some(w::ColorTargetState {
-                        format: self.format,
-                        blend: Some(w::BlendState::ALPHA_BLENDING),
-                        write_mask: w::ColorWrites::ALL,
-                    })],
-                }),
-                primitive: w::PrimitiveState {
-                    topology: w::PrimitiveTopology::TriangleStrip,
-                    ..Default::default()
-                },
-                depth_stencil: depth.map(|df| w::DepthStencilState {
-                    format: df,
-                    depth_write_enabled: Some(false),
-                    depth_compare: Some(w::CompareFunction::Always),
-                    stencil: Default::default(),
-                    bias: Default::default(),
-                }),
-                multisample: Default::default(),
-                multiview_mask: None,
-                cache: vela_shader::pipeline_cache!(device),
+            let (module, layout, format) = (module.clone(), pipeline_layout.clone(), self.format);
+            LazyPipeline::new(device, move |device| {
+                device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                    label: Some("vela hud image"),
+                    layout: Some(&layout),
+                    vertex: w::VertexState {
+                        module: &module,
+                        entry_point: Some("vertex"),
+                        compilation_options: FAST_PIPELINE_OPTIONS,
+                        buffers: &[Some(w::VertexBufferLayout {
+                            array_stride: size_of::<HudImageQuad>() as u64,
+                            step_mode: w::VertexStepMode::Instance,
+                            attributes: &w::vertex_attr_array![
+                                0 => Float32x4,
+                                1 => Float32x4,
+                                2 => Unorm8x4
+                            ],
+                        })],
+                    },
+                    fragment: Some(w::FragmentState {
+                        module: &module,
+                        entry_point: Some("fragment"),
+                        compilation_options: FAST_PIPELINE_OPTIONS,
+                        targets: &[Some(w::ColorTargetState {
+                            format,
+                            blend: Some(w::BlendState::ALPHA_BLENDING),
+                            write_mask: w::ColorWrites::ALL,
+                        })],
+                    }),
+                    primitive: w::PrimitiveState {
+                        topology: w::PrimitiveTopology::TriangleStrip,
+                        ..Default::default()
+                    },
+                    depth_stencil: depth.map(|df| w::DepthStencilState {
+                        format: df,
+                        depth_write_enabled: Some(false),
+                        depth_compare: Some(w::CompareFunction::Always),
+                        stencil: Default::default(),
+                        bias: Default::default(),
+                    }),
+                    multisample: Default::default(),
+                    multiview_mask: None,
+                    cache: vela_shader::pipeline_cache!(device),
+                })
             })
+            .ahead()
         };
         let no_depth = make(None);
         let with_depth = match self.depth_format {
@@ -198,7 +205,8 @@ impl HudImages {
         view: &w::TextureView,
         sampler: Option<&w::Sampler>,
     ) -> Option<w::BindGroup> {
-        self.ensure_layout(device);
+        // With the image come the pipelines that draw it, in time for `Hud::pipelines`.
+        self.ensure_pipelines(device);
         let layout = self.bind_group_layout.as_ref()?;
         let sampler = sampler.or(self.default_sampler.as_ref())?;
         Some(device.create_bind_group(&w::BindGroupDescriptor {
@@ -219,8 +227,8 @@ impl HudImages {
 }
 
 pub struct Hud {
-    pub pipeline: w::RenderPipeline,
-    pub pipeline_no_depth: w::RenderPipeline,
+    pub pipeline: LazyRender,
+    pub pipeline_no_depth: LazyRender,
     pub buffer: Option<w::Buffer>,
     pub glyphs: Vec<Glyph>,
     /// NDC size of one physical pixel; Y is negative.
@@ -297,7 +305,9 @@ impl Hud {
         // SAFETY: Build-time Naga-validated `hud.glsl` matching `hud_contract()`.
         let module = unsafe { create_trusted_shader_module(device, Some("vela hud"), source) };
         let make = |depth: Option<w::TextureFormat>| {
-            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+            let module = module.clone();
+            LazyPipeline::new(device, move |device| {
+                device.create_render_pipeline(&w::RenderPipelineDescriptor {
                 label: Some("vela hud"),
                 layout: None,
                 vertex: w::VertexState {
@@ -335,6 +345,8 @@ impl Hud {
                 multiview_mask: None,
                 cache: vela_shader::pipeline_cache!(device),
             })
+            })
+            .ahead()
         };
         let pipeline_no_depth = make(None);
         let pipeline = match depth_format {
@@ -354,6 +366,21 @@ impl Hud {
             #[cfg(feature = "hud-images")]
             images: HudImages::new(format, depth_format),
         }
+    }
+
+    /// What drawing needs, images included once one is registered. In a browser, compile
+    /// them before the first frame.
+    pub fn pipelines(&self) -> PipelineSet {
+        let mut set = PipelineSet::with_capacity(4);
+        set.add(&self.pipeline).add(&self.pipeline_no_depth);
+        #[cfg(feature = "hud-images")]
+        for lazy in [&self.images.pipeline, &self.images.pipeline_no_depth]
+            .into_iter()
+            .flatten()
+        {
+            set.add(lazy);
+        }
+        set
     }
 
     pub fn begin(&mut self, width: u32, height: u32) {

@@ -37,6 +37,14 @@ same bytes as before, except with `--profile astc`.
   `LazyPipeline` handles that dereference to the `wgpu` pipeline, and
   `filtered_pipeline` is no `Option` any more. `VisResolveState::with_pipeline` is
   gone, and `draw_shadow_stream` takes the handles.
+- The same goes for the post chain, glass, water, liquid, decals, crawlers, clouds,
+  particles, HUD, debug lines, skinning and sparse instance updates. In a browser their
+  constructors build no pipeline; `LightingPipeline::frame_pipelines` includes the post
+  chain, glass and clouds that the scene and settings ask for. Wait for
+  `Hud::pipelines()`, `DebugDraw::pipelines()` and `particles::gpu::Pipeline::pipelines()` yourself.
+  `gpu::Renderer` still builds its own in `new`.
+- `optics::gpu::Renderer` keeps its pipelines in `pipelines`, and so does `CloudRenderer`.
+  Custom tone mapping and display transforms of the post chain are `LazyRender`.
 - `--max-texture-size` averages colour in linear light. Capped textures are no
   longer darker than the original: a black and white checker becomes 188, not 128.
 - Base maps of `BLEND` materials weight colour by alpha, and so do those of `MASK`

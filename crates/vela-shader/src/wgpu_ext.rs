@@ -42,6 +42,7 @@ pub const fn wgpu_view_dim(dim: TextureDim) -> w::TextureViewDimension {
         TextureDim::D2 => w::TextureViewDimension::D2,
         TextureDim::D2Array => w::TextureViewDimension::D2Array,
         TextureDim::Cube => w::TextureViewDimension::Cube,
+        TextureDim::CubeArray => w::TextureViewDimension::CubeArray,
         TextureDim::D3 => w::TextureViewDimension::D3,
     }
 }

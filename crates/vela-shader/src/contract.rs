@@ -84,6 +84,7 @@ pub enum TextureDim {
     D2,
     D2Array,
     Cube,
+    CubeArray,
     D3,
 }
 

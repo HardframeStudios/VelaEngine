@@ -18,7 +18,7 @@ layout(location = 0) out vec4 o_color;
 
 void main() {
     vec3 ng = cross(dFdx(v_p), dFdy(v_p));
-    Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false
+    Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false, instance_environment(v_glow.w)
 #ifdef BLENDED
         , 1.0
 #endif
@@ -26,6 +26,7 @@ void main() {
         , baked_light(max(dot(frame.view_z_row, vec4(v_p, 1.0)), 0.001))
 #endif
     );
+    surface.glow.w = instance_roughness(v_glow.w);
     float alpha = 1.0;
 #ifdef VELA_MATERIALS
     surface.n = normalize(surface.n);

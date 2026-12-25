@@ -229,7 +229,7 @@ impl LitRenderer {
         let fallback = FallbackResources::new(device, queue);
         let shadow_sampler = crate::gpu_targets::reverse_z_shadow_sampler(device);
         #[cfg(feature = "ibl")]
-        let environment = crate::gpu_ibl::Environment::new(device, 1);
+        let environment = crate::gpu_ibl::Environment::none(device);
         let linear_sampler = device.create_sampler(&w::SamplerDescriptor {
             label: Some("vela-lighting linear"),
             min_filter: w::FilterMode::Linear,

@@ -173,16 +173,7 @@ layout(set = 0, binding = 3) uniform texture2D gtao_tex;
 layout(set = 0, binding = 4) uniform texture2D contact_tex;
 #endif
 layout(set = 0, binding = 5) uniform sampler linear_sampler;
-#ifdef VELA_IBL
-layout(set = 0, binding = 18) uniform textureCube environment_cube;
-layout(std140, set = 0, binding = 19) uniform Environment {
-    vec4 sh[9];
-    vec4 params; // sin(yaw), cos(yaw), intensity, max mip
-} probe;
-vec3 probe_direction(vec3 d) {
-    return vec3(d.x * probe.params.y - d.z * probe.params.x, d.y, dot(d.xz, probe.params.xy));
-}
-#endif
+#include "environment.glsl"
 layout(std430, set = 0, binding = 6) readonly buffer LightsBuf {
     GpuLocalLight lights[];
 };
@@ -614,6 +605,7 @@ struct Surface {
     vec2 pixel;
     float ao;
     bool blend;
+    uint environment; // see `Mesh::environment`
 #ifdef BLENDED
     float opacity;
 #endif
@@ -621,6 +613,11 @@ struct Surface {
     Baked baked;
 #endif
 };
+
+// The number of the environment is stored over the roughness, which is at most 1 and carries a
+// flag of the prepass in its sign.
+uint instance_environment(float stored) { return uint(abs(stored) * 0.5); }
+float instance_roughness(float stored) { return abs(stored) - 2.0 * float(instance_environment(stored)); }
 
 #include "surface_detail.glsl"
 
@@ -728,14 +725,9 @@ Lighting shade(Surface i, vec4 reflection) {
     float sky_weight = specular_sky_weight(n.y, refl.y, rough);
     vec3 env_spec = mix(frame.ground.rgb, frame.sky.rgb, sky_weight);
 #ifdef VELA_IBL
-    if (probe.params.y != 0.0 || probe.params.x != 0.0) {
-        vec3 d = probe_direction(indirect_n);
-        vec3 diffuse = probe.sh[0].rgb + probe.sh[1].rgb*d.x + probe.sh[2].rgb*d.y + probe.sh[3].rgb*d.z
-            + probe.sh[4].rgb*d.x*d.y + probe.sh[5].rgb*d.y*d.z + probe.sh[6].rgb*d.z*d.x
-            + probe.sh[7].rgb*(d.x*d.x-d.y*d.y) + probe.sh[8].rgb*(3.0*d.z*d.z-1.0);
-        hemi = max(diffuse, vec3(0.0)) * probe.params.z;
-        env_spec = textureLod(samplerCube(environment_cube, linear_sampler), probe_direction(refl),
-                              rough * probe.params.w).rgb * probe.params.z;
+    if (environment_installed(i.environment)) {
+        hemi = environment_diffuse(i.environment, indirect_n);
+        env_spec = environment_specular(i.environment, refl, rough);
     }
 #endif
 #ifdef VELA_BAKED

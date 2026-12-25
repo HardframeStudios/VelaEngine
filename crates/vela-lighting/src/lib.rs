@@ -641,7 +641,7 @@ pub fn shader_include_dir() -> &'static std::path::Path {
 }
 
 /// Preprocessor defines matching the enabled `vela-lighting` Cargo features for Group 0 GLSL shaders.
-pub const fn lit_group0_defines() -> [(bool, &'static str); 16] {
+pub const fn lit_group0_defines() -> [(bool, &'static str); 20] {
     LitGroup0Flags::compiled().defines()
 }
 

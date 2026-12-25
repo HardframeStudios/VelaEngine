@@ -45,6 +45,12 @@ pub struct ScatterPipeline {
 }
 
 impl ScatterPipeline {
+    /// Whether sparse edits may go this way. A browser compiles the pipeline behind the first
+    /// frame, and until then the edits are written as one range.
+    pub fn ready(&self) -> bool {
+        cfg!(not(target_arch = "wasm32")) || self.pipeline.is_built()
+    }
+
     pub fn new(device: &w::Device) -> Self {
         let bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("vela instance scatter bgl"),
@@ -349,7 +355,10 @@ impl InstanceBuffer {
                         let (a, b) = self.runs[idx];
                         self.write(queue, table, a as usize, b as usize + 1);
                     }
-                } else if !allow_scatter || run_rows.saturating_mul(2) >= span_rows {
+                } else if !allow_scatter
+                    || !self.scatter_pipeline.ready()
+                    || run_rows.saturating_mul(2) >= span_rows
+                {
                     self.write(queue, table, first as usize, last as usize + 1);
                 } else {
                     self.upload_hybrid_scatter(device, queue, table)?;

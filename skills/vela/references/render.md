@@ -42,7 +42,8 @@ wasm_bindgen_futures::spawn_local(pipe.pipelines().compile_each()); // the rest,
 ```
 
 - `PipelineSet`: `compile()` all at once (shortest, frames stutter), `compile_each()` one at a time (frames keep pace), `build()` waits here, `pending()` counts. `vela::shader::gpu_bridge::stalls()` counts the pipelines this thread had to build in the middle of a frame. Skip `pipelines()` and the first switch of HDR, edge AA or blending stops the picture for up to 2 s.
-- `frame_pipelines(&scene)` covers lighting, the post chain, glass (`Dielectric`, panorama, caustics) and clouds (`SphereCloud`) of **this** scene and these settings: ask again before adding the first lens or cloud, or enabling post.
+- `frame_pipelines(&scene)` covers lighting, the post chain, glass (`Dielectric`, panorama, caustics) and clouds (`SphereCloud`) of **this** scene and these settings: ask again before adding the first lens, cloud, sun, lamp, cluster mesh, cluster tree or `BakedLight`, or enabling post. What the scene lacks is left out, so ask with a scene that has one of each kind the first frame will show.
+- **Compile time follows the Cargo features, not the settings:** `csm`, `clustered-lights`, `height-fog`, `volumetric-fog` each put their code into every lit shader, also with the stage off. A scene that lives on baked light builds without them (68 KB of WGSL instead of 154 KB in the resolve).
 - What the application owns it adds itself: `let mut set = pipe.frame_pipelines(&scene); set.append(hud.pipelines()); set.append(particle_pipeline.pipelines()); set.add(&water.pipeline); set.compile().await;`. Register HUD images before `hud.pipelines()`, or their pipelines are missing.
 - Still built where it is made: `gpu::Renderer` (forward).
 - Natively `new` builds everything on threads. Opt out: `LightingPipeline::with_renderer(LitRenderer::deferred(..), scene_gpu)`.

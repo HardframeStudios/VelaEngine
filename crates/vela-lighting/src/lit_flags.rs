@@ -20,6 +20,10 @@ pub struct LitGroup0Flags {
     pub area_lights: bool,
     pub local_shadows: bool,
     pub spot_cookies: bool,
+    pub csm: bool,
+    pub clustered_lights: bool,
+    pub height_fog: bool,
+    pub volumetric_fog: bool,
 }
 
 impl LitGroup0Flags {
@@ -42,11 +46,15 @@ impl LitGroup0Flags {
             area_lights: cfg!(feature = "area-lights"),
             local_shadows: cfg!(feature = "local-shadows"),
             spot_cookies: cfg!(feature = "spot-cookies"),
+            csm: cfg!(feature = "csm"),
+            clustered_lights: cfg!(feature = "clustered-lights"),
+            height_fog: cfg!(feature = "height-fog"),
+            volumetric_fog: cfg!(feature = "volumetric-fog"),
         }
     }
 
     /// Preprocessor define pairs suitable for `PreprocessedGlsl::define_enabled`.
-    pub const fn defines(self) -> [(bool, &'static str); 16] {
+    pub const fn defines(self) -> [(bool, &'static str); 20] {
         [
             (self.ssr, "VELA_SSR"),
             (self.aerial_perspective, "VELA_AERIAL"),
@@ -64,6 +72,11 @@ impl LitGroup0Flags {
             (self.area_lights, "VELA_AREA_LIGHTS"),
             (self.local_shadows, "VELA_LOCAL_SHADOWS"),
             (self.spot_cookies, "VELA_SPOT_COOKIES"),
+            // Without them the lit shaders leave out code that no stage can reach.
+            (self.csm, "VELA_CSM"),
+            (self.clustered_lights, "VELA_CLUSTERED_LIGHTS"),
+            (self.height_fog, "VELA_FOG"),
+            (self.volumetric_fog, "VELA_VOLUMES"),
         ]
     }
 }

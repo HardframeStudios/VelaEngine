@@ -127,7 +127,8 @@ pub struct BakedLighting {
     pub built: Option<BuiltFrom>,
     /// Weights, maps and settings in the records.
     pub shown: Option<(u64, u64, BakedLightSettings)>,
-    /// The last frame saw a surface with baked light.
+    /// The last frame drew with the pipelines for baked light: it saw a surface that has some,
+    /// or the others are not built yet.
     pub visible: bool,
     /// Levels drawn from pages, by geometry.
     pub paged: Vec<PagedLevel>,
@@ -277,7 +278,7 @@ impl BakedLighting {
         }
         let rows = &self.words[HEADER..];
         let lit = |&row: &u32| rows[(row & lod::ROW_MASK) as usize] != 0;
-        self.visible = view.rows().iter().any(lit);
+        self.visible = view.rows().iter().any(lit) || !renderer.draws_unbaked();
         renderer.set_baked_frame(self.inputs.as_ref().filter(|_| self.visible));
         Ok(())
     }

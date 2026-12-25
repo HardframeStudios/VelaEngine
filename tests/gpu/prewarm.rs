@@ -10,8 +10,8 @@ use vela::{
     shader::gpu_bridge,
 };
 
-const SIZE: u32 = 64;
-const FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
+pub const SIZE: u32 = 64;
+pub const FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 
 /// Clusters reaching out of view, whole instances, movable and static casters, a lamp: every kind of draw.
 fn scene(lit: bool) -> Result<(Scene, Object)> {
@@ -58,7 +58,7 @@ fn scene(lit: bool) -> Result<(Scene, Object)> {
 
 /// Give a block and the flat clusters light by vertex.
 #[cfg(feature = "baked-light")]
-fn bake(scene: &mut Scene) -> Result<()> {
+pub fn bake(scene: &mut Scene) -> Result<()> {
     use std::sync::Arc;
     use vela::{
         asset::light::{

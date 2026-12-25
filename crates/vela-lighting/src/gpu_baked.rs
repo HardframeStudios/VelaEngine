@@ -272,6 +272,15 @@ impl BakedState {
         self.inputs = Some(inputs.clone());
     }
 
+    /// The resolve into the HDR intermediate, or straight into the target.
+    pub fn resolve_into(&self, intermediate: bool) -> &LazyRender {
+        if intermediate {
+            &self.filtered_pipeline
+        } else {
+            &self.resolve_pipeline
+        }
+    }
+
     /// Group 3 of the prepass and its third target, in a frame with baked light.
     pub fn prepass(&self) -> Option<(&w::BindGroup, &w::TextureView)> {
         let (group, _) = self.groups.as_ref().filter(|_| self.active)?;

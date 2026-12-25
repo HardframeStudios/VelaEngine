@@ -159,10 +159,8 @@ impl Pipelines {
         if let Some(custom) = self.custom.as_ref().filter(|_| topology.custom) {
             set.add(custom);
         }
-        #[cfg(feature = "motion-vectors")]
+        #[cfg(any(feature = "taa", feature = "motion-vectors"))]
         let exported = topology.export_motion;
-        #[cfg(not(feature = "motion-vectors"))]
-        let exported = false;
         #[cfg(feature = "taa")]
         if topology.taa && !exported {
             set.add(&self.temporal);

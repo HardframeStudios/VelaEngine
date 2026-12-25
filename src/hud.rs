@@ -205,7 +205,8 @@ impl HudImages {
         view: &w::TextureView,
         sampler: Option<&w::Sampler>,
     ) -> Option<w::BindGroup> {
-        self.ensure_layout(device);
+        // With the image come the pipelines that draw it, in time for `Hud::pipelines`.
+        self.ensure_pipelines(device);
         let layout = self.bind_group_layout.as_ref()?;
         let sampler = sampler.or(self.default_sampler.as_ref())?;
         Some(device.create_bind_group(&w::BindGroupDescriptor {

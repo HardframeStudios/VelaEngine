@@ -7,7 +7,7 @@
 ## Invariants
 
 - **Built-in GPU shaders (`LightingPipeline`, `gpu::Renderer`) IGNORE `with_colors` & `with_tangents`** — they read `Vertex { position, normal }` + `uvs` only (tangents via screen-space derivatives).
-- `with_light_uvs` (`asset-light`) holds the second UV set for light maps → [assets](assets.md).
+- `with_light_uvs` (`asset-light`) holds the second UV set for light maps; `virtualized*` keeps it, `virtualized_lit` carries light by vertex → [assets](assets.md).
 - `with_uvs`/`with_colors`/`with_tangents`/`clustered`/`virtualized` fail `GeometryError::Deformable` on `GpuSkin.geometry` — attach UVs **before** `GpuSkin::new`.
 - `Mesh::new` defaults `double_sided: true` & `cast_shadows: true` (set `.with_double_sided(false)` on closed solids; `.as_static()` only on immobile casters). Linear RGB (`0xRRGGBB` converts sRGB→linear).
 

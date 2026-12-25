@@ -1,6 +1,13 @@
 #ifdef VELA_MATERIALS
 #include "material_maps.glsl"
 
+// The entries that can draw transparent surfaces. The opacity of glass takes the place of
+// diffuse light only: it shows its whole reflection however clear it is. For every other
+// surface opacity is a part of the coverage.
+#if defined(VELA_BLEND) && (defined(ENTRY_fragment) || defined(ENTRY_blend_fs))
+#define BLENDED
+#endif
+
 #if defined(ENTRY_vertex) || defined(ENTRY_prepass_vs) || defined(ENTRY_depth_masked) || defined(ENTRY_vertex_virtual) || defined(ENTRY_prepass_vs_virtual) || defined(ENTRY_depth_virtual)
 layout(std430, set = 1, binding = 2) readonly buffer MapIds { uint map_ids[]; };
 layout(std430, set = 1, binding = 7) readonly buffer Uvs { vec2 uvs[]; };
@@ -14,6 +21,10 @@ struct Factors {
     vec3 orm;
     vec3 emission;
     bool blend;
+#ifdef BLENDED
+    float cover;   // how much of the pixel the surface covers
+    float opacity; // of the body of glass, where it does; 1 for the rest
+#endif
 };
 
 // Raster derivatives, never differences between adjacent visibility IDs.
@@ -30,7 +41,7 @@ Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
     vec3 py = dFdy(world);
     SurfaceMaps mat = materials[v_map];
 #ifdef ENTRY_prepass_fs
-    if ((mat.layers.x >> 30u) == 2u) { discard; }
+    if ((mat.layers.x >> 30u) >= 2u) { discard; }
 #endif
 #ifdef VELA_PARALLAX
     vec2 uv = parallax_uv(mat, v_uv, normal, view_dir, px, py, dx, dy);
@@ -38,6 +49,10 @@ Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
     vec2 uv = v_uv;
 #endif
     vec4 color = base_sample_uv(mat.layers.x, uv, dx, dy);
+#ifdef BLENDED
+    bool glass = (mat.layers.x >> 30u) == 3u;
+    float cover = color.a;
+#endif
     color.a = coverage_alpha(mat, color.a);
     normal = mapped_normal_uv(mat, uv, normal, px, py, dx, dy);
     vec3 orm = vec3(1.0);
@@ -49,7 +64,11 @@ Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
     if (mat.layers.w != 0u) {
         emission = emissive_sample_uv(mat.layers.w, uv, dx, dy);
     }
-    return Factors(color, orm, emission, (mat.layers.x >> 30u) == 2u);
+    return Factors(color, orm, emission, (mat.layers.x >> 30u) >= 2u
+#ifdef BLENDED
+        , glass ? cover : color.a, glass ? mat.factors.z : 1.0
+#endif
+    );
 }
 #endif
 #endif

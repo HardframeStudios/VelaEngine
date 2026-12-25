@@ -264,7 +264,7 @@ pub struct Surface {
     pub occlusion_strength: f32,
     /// Base, normal, ORM, emissive array layers.
     pub maps: [u32; 4],
-    /// 0 opaque, 1 mask, 2 blend.
+    /// 0 opaque, 1 mask, 2 blend, 3 glass: the modes of `AlphaMode` in their order.
     pub alpha: u32,
     pub cutoff: f32,
     pub double_sided: u32,

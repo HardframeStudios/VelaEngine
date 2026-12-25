@@ -11,6 +11,7 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- `SurfaceDetail` has a variant with a field, so `as u8` is now `code()`.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
@@ -80,6 +81,17 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `surface-shader`: a GLSL function of the application changes the colour, roughness, normal
+  or emission of a surface in `LightingPipeline` before it is lit, by its place in the world or
+  the object, by a mask and by the direction of the eye. `SurfaceDetail::App(id)` picks the
+  meshes. Without such a function nothing is compiled, bound or drawn otherwise. Example
+  `surface_shader`.
+- `AlphaMode::Glass`: transparent like `Blend`, but in `LightingPipeline` opacity no longer
+  dims what a dielectric reflects. A window of opacity 0.12 with `Blend` shows an eighth of
+  the light it mirrors, with `Glass` all of it. `Blend` fades the whole surface, as glTF
+  describes it, and importers go on choosing it: set `PbrMaterial::alpha`, or 3 in
+  `asset::Surface::alpha` before a bake. The version of `.vela` stays, but an older engine
+  refuses a file that holds glass.
 - `baked-light`: light maps and light by vertex in `LightingPipeline`, up to four
   weighted layers that change without a new buffer, texture or scene. Virtual geometry
   loads the light with its pages, and transparent surfaces take it too. Example

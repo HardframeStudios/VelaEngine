@@ -180,6 +180,9 @@ pub struct LitRenderer {
     /// See [`Self::baked_light`].
     #[cfg(feature = "baked-light")]
     pub baked: std::sync::OnceLock<crate::gpu_baked::BakedState>,
+    /// See [`Self::set_surface_shader`].
+    #[cfg(feature = "surface-shader")]
+    pub surface: Option<crate::gpu_surface::SurfaceState>,
 }
 
 impl LitRenderer {
@@ -292,7 +295,7 @@ impl LitRenderer {
                         format: HDR_FORMAT,
                         depth_write: false,
                         depth_compare: w::CompareFunction::Greater,
-                        blend: Some(w::BlendState::ALPHA_BLENDING),
+                        blend: Some(crate::gpu_layouts::TRANSPARENT_BLEND),
                     },
                 )
             })
@@ -302,7 +305,7 @@ impl LitRenderer {
             HDR_FORMAT,
             false,
             w::CompareFunction::Greater,
-            Some(w::BlendState::ALPHA_BLENDING),
+            Some(crate::gpu_layouts::TRANSPARENT_BLEND),
         );
         let lit_ldr_pipeline = lit(surface_format, true, w::CompareFunction::Greater, None);
         #[cfg(feature = "hdr")]
@@ -824,6 +827,8 @@ impl LitRenderer {
             timers,
             #[cfg(feature = "baked-light")]
             baked: std::sync::OnceLock::new(),
+            #[cfg(feature = "surface-shader")]
+            surface: None,
         }
     }
 

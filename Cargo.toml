@@ -110,6 +110,8 @@ asset-scene = ["asset"]
 asset-light = ["asset", "dag-uv"]
 # Light maps and light by vertex in `LightingPipeline`; choose the texture format of the maps apart.
 baked-light = ["asset-light", "advanced-lighting", "vela-lighting/baked-light"]
+# A function of the application that changes a surface of `LightingPipeline` before it is lit.
+surface-shader = ["advanced-lighting", "vela-lighting/surface-shader"]
 virtual-geometry = []
 asset = ["virtual-geometry", "dep:bytemuck", "bytemuck/extern_crate_alloc"]
 asset-cache = ["asset"]
@@ -135,7 +137,7 @@ devtools-video = ["devtools-capture", "vela-devtools/video"]
 softbuffer = ["software", "desktop", "dep:softbuffer"]
 debug-draw = ["gpu"]
 devtools = ["dep:vela-devtools", "diagnostics", "desktop", "hud", "debug-draw"]
-glsl = ["shader", "vela-shader/glsl", "vela-post?/glsl"]
+glsl = ["shader", "vela-shader/glsl", "vela-post?/glsl", "vela-lighting?/glsl"]
 packed-vertices = ["shader", "vela-shader/packed-vertices"]
 clouds = []
 gpu = ["shader", "dep:wgpu", "dep:bytemuck", "vela-shader/wgpu", "vela-lighting?/gpu"]
@@ -296,6 +298,10 @@ required-features = ["devtools", "asset", "textured-geometry", "hdr-transparency
 [[example]]
 name = "baked_light"
 required-features = ["lighting", "baked-light", "texture-rgba16f", "hud", "devtools", "preview"]
+
+[[example]]
+name = "surface_shader"
+required-features = ["lighting", "surface-shader", "glsl", "ibl", "ssr", "hdr-transparency", "texture-rgba8", "hud", "devtools", "preview"]
 
 [[example]]
 name = "atom"

@@ -614,6 +614,9 @@ struct Surface {
     vec2 pixel;
     float ao;
     bool blend;
+#ifdef BLENDED
+    float opacity;
+#endif
 #ifdef VELA_BAKED
     Baked baked;
 #endif
@@ -630,6 +633,9 @@ struct Lighting {
     vec3 indirect;
     vec2 csm;
     uint light_count;
+#ifdef BLENDED
+    float alpha; // what the surface keeps from the eye: its opacity and what it reflects
+#endif
 };
 
 Lighting shade(Surface i, vec4 reflection) {
@@ -748,8 +754,25 @@ Lighting shade(Surface i, vec4 reflection) {
     indirect_diff += baked * energy.diffuse;
 #endif
     vec3 indirect_spec = env_spec * energy.specular * spec_ao;
+#ifdef BLENDED
+    // What a dielectric mirrors stays whole. The reflection of a metal is its colour and goes
+    // with the opacity, or a metal could not be faded at all.
+    float kept = 1.0 - metal;
+    float mirrored = kept * dot(energy.specular, vec3(1.0 / 3.0));
+    float alpha = max(mix(mirrored, 1.0, i.opacity), 1e-4);
+    float shine = mix(i.opacity, 1.0, kept) / alpha;
+    // Blending multiplies by alpha again. Fog in between is linear, so it stays right.
+    direct_diff *= i.opacity / alpha;
+    indirect_diff *= i.opacity / alpha;
+    direct_spec *= shine;
+    indirect_spec *= shine;
+#endif
 
-    return Lighting(direct_diff+direct_spec,indirect_diff+indirect_spec,vec2(sun_vis,csm.y),cell_light_count);
+    return Lighting(direct_diff+direct_spec,indirect_diff+indirect_spec,vec2(sun_vis,csm.y),cell_light_count
+#ifdef BLENDED
+        , alpha
+#endif
+    );
 }
 
 // Apply view-dependent fog and debug modes once, never on the secondary ray.
@@ -833,67 +856,7 @@ vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
 }
 #endif
 
-#if defined(ENTRY_fragment) || defined(ENTRY_blend_fs)
-#if defined(ENTRY_blend_fs) && defined(VELA_SSR)
-layout(set = 2, binding = 10) uniform utexture2D vis_tex;
-layout(set = 2, binding = 11) uniform texture2D vis_depth_tex;
-layout(set = 2, binding = 13) uniform texture2D hdr_snapshot;
-#include "reflections.glsl"
-#endif
-layout(location = 0) in vec3 v_p;
-layout(location = 1) in vec3 v_n;
-layout(location = 2) flat in vec4 v_base;
-layout(location = 3) flat in vec4 v_glow;
-layout(location = 4) in vec3 v_object_p;
-layout(location = 5) flat in uint v_lod;
-
-layout(location = 0) out vec4 o_color;
-
-void main() {
-    vec3 ng = cross(dFdx(v_p), dFdy(v_p));
-    Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false
-#ifdef VELA_BAKED
-        , baked_light(max(dot(frame.view_z_row, vec4(v_p, 1.0)), 0.001))
-#endif
-    );
-    float alpha = 1.0;
-#ifdef VELA_MATERIALS
-    surface.n = normalize(surface.n);
-    vec3 map_v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));
-    Factors m = read_maps(surface.n, v_p, map_v);
-#ifndef VELA_BLEND
-    if (m.blend) { discard; }
-#else
-    if (m.blend && (frame.flags.x & STAGE_HDR) == 0u && m.color.a < 0.5) { discard; }
-#endif
-    surface.base.rgb *= m.color.rgb;
-    if (surface.base.w >= 0.0) { surface.base.w *= m.orm.b; }
-    surface.glow *= vec4(m.emission, m.orm.g);
-    surface.ao = m.orm.r;
-    surface.blend = m.blend;
-    alpha = m.color.a;
-#endif
-    if (!lod_visible(gl_FragCoord.xy, v_lod)) {
-        discard;
-    }
-    if (frame.flags.z == DEBUG_GEOMETRY_CLUSTERS) {
-        o_color = cluster_debug(uint(v_base.x), normalize(v_n));
-        return;
-    }
-    vec4 reflection = vec4(0.0);
-#if defined(ENTRY_blend_fs) && defined(VELA_SSR)
-    if (frame.ssr.w > 0.0) {
-        surface.n = normalize(surface.n);
-        vec4 hit = trace_reflection(surface);
-        if (hit.w > 0.0) {
-            reflection = vec4(texelFetch(hdr_snapshot, ivec2(hit.xy), 0).rgb, hit.w);
-        }
-    }
-#endif
-    vec4 color = finish_surface(surface.p, surface.glow.rgb, surface.pixel, shade(surface, reflection), false);
-    o_color = vec4(min(color.rgb, vec3(65504.0)), alpha);
-}
-#endif
+#include "forward_fragment.glsl"
 
 #ifdef ENTRY_vis_resolve_fs
 #ifdef VELA_MATERIALS

@@ -235,6 +235,20 @@ impl LitRenderer {
             Some((baked, _)) => &baked.filtered_pipeline,
             None => pipeline,
         };
+        #[cfg(feature = "surface-shader")]
+        if let Some(surface) = &mut self.surface {
+            surface.bind(&self.device, &self.screen);
+        }
+        #[cfg(feature = "surface-shader")]
+        let surface = self.surface.as_ref();
+        #[cfg(feature = "surface-shader")]
+        let pipeline = surface.map_or(pipeline, |surface| {
+            #[cfg(feature = "baked-light")]
+            let baked = baked.is_some();
+            #[cfg(not(feature = "baked-light"))]
+            let baked = false;
+            surface.pipeline(std::ptr::eq(output, &self.screen.hdr_view), baked)
+        });
         let tc = if self.vis_resolve.linear_output {
             clear.min(Vec3::splat(65504.))
         } else {
@@ -280,7 +294,10 @@ impl LitRenderer {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.lit_bg, &[]);
         pass.set_bind_group(1, inst_bg, &[]);
-        pass.set_bind_group(2, &self.vis_resolve.bg, &[]);
+        let screen = &self.vis_resolve.bg;
+        #[cfg(feature = "surface-shader")]
+        let screen = surface.map_or(screen, |s| s.group.as_ref().map_or(screen, |(_, g)| g));
+        pass.set_bind_group(2, screen, &[]);
         #[cfg(feature = "baked-light")]
         if let Some((_, group)) = baked {
             pass.set_bind_group(3, group, &[]);

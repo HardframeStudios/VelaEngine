@@ -1,15 +1,12 @@
 //! Material arrays for lit meshes. The resolve only needs instance data and the
 //! rasterized factors; it never resamples textures across visibility boundaries.
 use super::{LightingPipeline, LightingSettings, gpu::LitRenderer};
+#[cfg(feature = "hdr-transparency")]
+use crate::gpu::{StreamInput, lock_scene};
 use crate::{
     gpu::{BufferTooLarge, GeometryPool, GpuScene, pbr, wgpu as w},
     texture::{MaterialTable, Texture, TextureError},
     view::RenderList,
-};
-#[cfg(feature = "hdr-transparency")]
-use crate::{
-    gpu::{StreamInput, lock_scene},
-    texture::AlphaMode,
 };
 
 pub struct LightingMaterials {
@@ -211,7 +208,7 @@ impl LightingMaterials {
                     .key
                     .material_id
                     .and_then(|i| table.entries.get(i as usize));
-                if entry.is_some_and(|m| m.alpha == AlphaMode::Blend) {
+                if entry.is_some_and(|m| m.alpha.blends()) {
                     let center = glam::Vec3::new(rows.cx[row], rows.cy[row], rows.cz[row]);
                     self.blended.push(pbr::BlendDraw {
                         z: camera.transform_point3(center).z,
@@ -238,14 +235,14 @@ impl LightingMaterials {
 impl LightingPipeline {
     /// Install or replace a validated array table before extraction. Masked
     /// coverage also participates in CSM. Without `hdr-transparency`, Blend
-    /// falls back to a 50% cutout. Reinstall after edits to refresh shadows.
+    /// and Glass fall back to a 50% cutout. Reinstall after edits to refresh shadows.
     pub fn set_materials(&mut self, table: MaterialTable) -> Result<&mut Self, TextureError> {
         #[cfg(not(feature = "hdr-transparency"))]
         let table = {
             use crate::texture::AlphaMode;
             let mut table = table;
             for mat in &mut table.entries {
-                if mat.alpha == AlphaMode::Blend {
+                if mat.alpha.blends() {
                     mat.alpha = AlphaMode::Mask(0.5);
                 }
             }
@@ -254,7 +251,7 @@ impl LightingPipeline {
         self.materials.records = pbr::material_buffer(&self.renderer.device, &table)?;
         #[cfg(feature = "hdr-transparency")]
         {
-            self.materials.has_blend = table.entries.iter().any(|m| m.alpha == AlphaMode::Blend);
+            self.materials.has_blend = table.entries.iter().any(|m| m.alpha.blends());
         }
         self.materials.table = Some(table);
         self.materials.stamp = None;

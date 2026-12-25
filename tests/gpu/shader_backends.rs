@@ -50,6 +50,7 @@ pub const ROOT_SWITCHES: &[Switch] = &[
 pub const LIGHTING_SWITCHES: &[Switch] = &[
     // Set for whole contracts, see `variant`.
     ("VELA_BAKED", false, None),
+    ("VELA_APP_SURFACE", false, None),
     ("VELA_MIP_BLUR", cfg!(feature = "mip-blur"), None),
     ("VELA_AERIAL", cfg!(feature = "aerial-perspective"), None),
     ("VELA_SUNSET_CLOUDS", cfg!(feature = "sunset-clouds"), None),
@@ -382,6 +383,12 @@ pub fn shader_sets() -> Vec<ShaderSet> {
                     vela::lighting::baked_contracts::prepass_baked_contract(),
                     vela::lighting::baked_contracts::vis_resolve_baked_contract(),
                 ],
+                #[cfg(feature = "surface-shader")]
+                vec![
+                    vela::lighting::surface_shader::surface_resolve_contract(),
+                    #[cfg(feature = "baked-light")]
+                    vela::lighting::surface_shader::surface_resolve_baked_contract(),
+                ],
             ]
             .concat(),
             LIGHTING_SWITCHES,
@@ -395,11 +402,19 @@ pub fn shader_sets() -> Vec<ShaderSet> {
     ]
 }
 
+/// The resolve with the shortest function of an application.
+pub const APP_SURFACE: &str = "\n#define VELA_APP_SURFACE 1\n#define VELA_APP_SURFACE_SOURCE \
+    Surface app_surface(Surface s, uint id) { return s; }";
+pub const APP_SURFACE_BAKED: &str = "\n#define VELA_BAKED 1\n#define VELA_APP_SURFACE 1\n\
+    #define VELA_APP_SURFACE_SOURCE Surface app_surface(Surface s, uint id) { return s; }";
+
 /// The file of a contract, and the switch it always sets.
 pub fn variant(contract: &str) -> (&str, &'static str) {
     match contract {
         "prepass_baked" => ("prepass", "\n#define VELA_BAKED 1"),
         "vis_resolve_baked" => ("forward_lit", "\n#define VELA_BAKED 1"),
+        "surface_resolve" => ("forward_lit", APP_SURFACE),
+        "surface_resolve_baked" => ("forward_lit", APP_SURFACE_BAKED),
         name => (name, ""),
     }
 }

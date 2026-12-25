@@ -12,7 +12,9 @@ use crate::{baked_light::*, support};
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 use vela::{
-    asset::light::{AssetLight, BakedSurface, LightEncoding, LightStream, pack_rgb9e5},
+    asset::light::{
+        AssetLight, BakedSurface, LightContent, LightEncoding, LightStream, pack_rgb9e5,
+    },
     dag::DagBuildConfig,
     gpu::{RenderError, lock_scene, wgpu as w},
     lighting::{
@@ -128,7 +130,7 @@ fn sheets(quantize_vertices: bool) -> Result<Sheets> {
     })
 }
 
-/// The first two materials are opaque and cut out, the last lets half of the light through.
+/// Opaque, cut out and half transparent. The others are for what keeps its reflection.
 fn materials(b: &mut Bench) -> Result<()> {
     // The left half of the base map is a hole.
     let texels: Vec<u8> = (0..16)
@@ -148,6 +150,11 @@ fn materials(b: &mut Bench) -> Result<()> {
         },
         &[&texels],
     )?;
+    let clear = |alpha, opacity| PbrMaterial {
+        alpha,
+        opacity,
+        ..Default::default()
+    };
     let table = [
         PbrMaterial::default(),
         PbrMaterial {
@@ -160,6 +167,9 @@ fn materials(b: &mut Bench) -> Result<()> {
             opacity: 0.5,
             ..Default::default()
         },
+        clear(AlphaMode::Glass, 0.),
+        clear(AlphaMode::Glass, 0.5),
+        clear(AlphaMode::Blend, 0.),
     ];
     b.pipe.set_materials(MaterialTable::new(base, table))?;
     Ok(())
@@ -168,6 +178,11 @@ fn materials(b: &mut Bench) -> Result<()> {
 const OPAQUE: u32 = 0;
 const CUTOUT: u32 = 1;
 const GLASS: u32 = 2;
+/// Mirrors keep their reflection: `AlphaMode::Glass` of opacity 0 and 0.5.
+const PANE: u32 = 3;
+const TINTED: u32 = 4;
+/// `AlphaMode::Blend` of opacity 0.
+const GONE: u32 = 5;
 
 fn put(b: &mut Bench, x: f32, geometry: &Geometry, material: u32) -> Object {
     let mesh = Mesh::new(geometry.clone(), matte(1.)).with_material_id(material);
@@ -391,6 +406,61 @@ fn transparent_surfaces_take_baked_light() -> Result<()> {
             b.scene.remove(glass)?;
             b.scene.remove(solid)?;
         }
+    }
+    Ok(())
+}
+
+/// The pass with baked light keeps the reflection of glass like the one without it: opacity
+/// takes the baked light and leaves the mirrored sky.
+#[test]
+fn glass_with_baked_light_keeps_its_reflection() -> Result<()> {
+    let Some(mut b) = Bench::new()? else {
+        return Ok(());
+    };
+    let sheets = sheets(true)?;
+    materials(&mut b)?;
+    b.environment(Vec3::splat(4.));
+    let mut light = (*sheets.light).clone();
+    for layer in &mut light.layers {
+        layer.contains = LightContent::LOCAL;
+    }
+    let group = b.group(&Arc::new(light), &[(1, 1.)])?;
+    let sheet = put(&mut b, -2., &sheets.whole, PANE);
+    let mesh = b.scene.get_mut::<Mesh>(sheet).context("mesh")?;
+    mesh.material.roughness = 0.1;
+    for mirrors in [false, true] {
+        b.pipe.settings.set_stage(STAGE_SSR, mirrors);
+        let mut show = |material: u32, baked: bool| -> Result<Vec<Vec3>> {
+            let mesh = b.scene.get_mut::<Mesh>(sheet).context("mesh")?;
+            mesh.material_id = Some(material);
+            if baked {
+                let surface = BakedSurface::Vertices { stream: 1 };
+                b.scene.insert(sheet, BakedLight::new(group, surface))?;
+            } else {
+                drop(b.scene.take::<BakedLight>(sheet));
+            }
+            let shown = picture(&mut b)?;
+            ensure!(b.pipe.baked.visible == baked, "drawn by the other pass");
+            Ok(shown)
+        };
+        let live = show(PANE, false)?;
+        let [clear, tinted, solid, gone] = [PANE, TINTED, OPAQUE, GONE].map(|m| show(m, true));
+        let (clear, tinted, solid, gone) = (clear?, tinted?, solid?, gone?);
+        let (far, bright) = apart(&clear, &live, -2.);
+        ensure!(bright > 0.1, "no reflection: {bright}");
+        ensure!(far < ROUNDING, "reflections {mirrors}: {far} off");
+        let half: Vec<_> = clear
+            .iter()
+            .zip(&solid)
+            .map(|(a, b)| (*a + *b) / 2.)
+            .collect();
+        let (far, bright) = apart(&half, &tinted, -2.);
+        ensure!(
+            bright > 0.5 && far < ROUNDING,
+            "tinted: {far} off, {bright}"
+        );
+        let (_, left) = apart(&gone, &gone, -2.);
+        ensure!(left == 0., "a trace of what is gone: {left}");
     }
     Ok(())
 }

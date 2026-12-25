@@ -9,7 +9,8 @@ use crate::{
     gpu::LitRenderer,
     gpu_baked::BakedState,
     gpu_layouts::{
-        LitPipelineSpec, create_lit_pipeline_spec, create_trusted_shader_module, lit_entries,
+        LitPipelineSpec, TRANSPARENT_BLEND, create_lit_pipeline_spec, create_trusted_shader_module,
+        lit_entries,
     },
     gpu_targets::HDR_FORMAT,
 };
@@ -72,7 +73,7 @@ impl BakedBlend {
                         format: HDR_FORMAT,
                         depth_write: false,
                         depth_compare: w::CompareFunction::Greater,
-                        blend: Some(w::BlendState::ALPHA_BLENDING),
+                        blend: Some(TRANSPARENT_BLEND),
                     },
                 )
             }),

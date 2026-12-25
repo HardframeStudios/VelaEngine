@@ -15,6 +15,8 @@ pub mod baked_contracts;
 pub mod contracts;
 #[cfg(any(feature = "contracts", feature = "gpu"))]
 pub mod passes;
+#[cfg(feature = "surface-shader")]
+pub mod surface_shader;
 
 #[cfg(feature = "csm")]
 pub mod csm;
@@ -88,6 +90,8 @@ pub mod gpu;
 pub mod gpu_baked;
 #[cfg(all(feature = "baked-light", feature = "hdr-transparency"))]
 pub mod gpu_baked_blend;
+#[cfg(feature = "surface-shader")]
+pub mod gpu_surface;
 
 #[cfg(feature = "gpu")]
 pub mod gpu_cull;

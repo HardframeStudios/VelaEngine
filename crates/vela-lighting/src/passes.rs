@@ -68,6 +68,10 @@ pub fn all_pass_contracts() -> Vec<ShaderContract> {
             "forward_lit" => passes.extend([
                 lit_pass_contract(),
                 vis_resolve_contract(),
+                #[cfg(feature = "surface-shader")]
+                crate::surface_shader::surface_resolve_contract(),
+                #[cfg(all(feature = "surface-shader", feature = "baked-light"))]
+                crate::surface_shader::surface_resolve_baked_contract(),
                 #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
                 blend_ssr_contract(),
             ]),

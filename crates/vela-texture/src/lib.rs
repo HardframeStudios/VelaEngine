@@ -43,7 +43,20 @@ pub enum AlphaMode {
     /// Keep coverage >= cutoff, including in the shadow map.
     Mask(f32),
     /// Straight source alpha, sorted by instance center. No depth or shadow writes.
+    /// Opacity fades the whole surface, reflection and all, as glTF describes it.
     Blend,
+    /// Like [`Self::Blend`], but opacity is that of the body: what a dielectric reflects
+    /// stays whole however clear it is, and hides what is behind. The reflection of a metal
+    /// is its colour and fades. The alpha of the map still removes everything. Only
+    /// `LightingPipeline` tells the two apart.
+    Glass,
+}
+
+impl AlphaMode {
+    /// Drawn after the opaque surfaces, over what is behind.
+    pub fn blends(self) -> bool {
+        matches!(self, Self::Blend | Self::Glass)
+    }
 }
 
 #[derive(Debug)]

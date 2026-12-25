@@ -34,8 +34,47 @@ fn errors(lease: &support::Lease, need: StageResources) -> Result<Vec<String>> {
     #[cfg(feature = "baked-light")]
     pipe.renderer.baked_light();
     pipe.pipelines().build();
+    #[cfg(all(feature = "surface-shader", feature = "glsl"))]
+    resolve_with_an_application(pipe, (&device, &queue))?;
     let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
     Ok(seen.clone())
+}
+
+/// Its pipelines join `pipelines` once there is a shader.
+#[cfg(all(feature = "surface-shader", feature = "glsl"))]
+fn resolve_with_an_application(
+    mut pipe: LightingPipeline,
+    (device, queue): (&w::Device, &w::Queue),
+) -> Result<()> {
+    use vela::{
+        lighting::{gpu_surface::SurfaceInputs, surface_shader::SurfaceShader},
+        texture::{Texture, TextureLayout},
+    };
+    let glsl = "Surface app_surface(Surface s, uint id) { return s; }";
+    let layout = TextureLayout {
+        size: w::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        format: w::TextureFormat::Rgba8Unorm,
+        mip_count: 1,
+    };
+    let map = Texture::upload(device, queue, layout, &[&[0; 4]])?;
+    let inputs = SurfaceInputs {
+        params: device.create_buffer(&w::BufferDescriptor {
+            label: None,
+            size: 16,
+            usage: w::BufferUsages::UNIFORM,
+            mapped_at_creation: false,
+        }),
+        maps: map.view.clone(),
+        sampler: map.sampler.clone(),
+    };
+    let shader = SurfaceShader::compile(glsl)?;
+    pipe.renderer.set_surface_shader(Some((&shader, inputs)));
+    pipe.pipelines().build();
+    Ok(())
 }
 
 #[test]
@@ -47,6 +86,8 @@ fn passes_bind_exactly_what_is_asked_for() -> Result<()> {
     let need = all_pass_contracts()
         .iter()
         .filter(|pass| !pass.name.ends_with("_hdr"))
+        // Without `glsl` this test has no shader of an application.
+        .filter(|pass| cfg!(feature = "glsl") || !pass.name.starts_with("surface_"))
         .map(ShaderContract::resources)
         .fold(StageResources::default(), StageResources::max);
     let seen = errors(&lease, need)?;
@@ -100,6 +141,51 @@ fn baked_light_fits_the_guaranteed_limits() -> Result<()> {
         #[cfg(not(feature = "texture-buckets"))]
         ensure!(blend.sampled_textures <= least.max_sampled_textures_per_shader_stage);
     }
+    Ok(())
+}
+
+/// The bindings of an application on top of all that: one more texture and sampler.
+#[cfg(feature = "surface-shader")]
+#[test]
+fn an_application_adds_one_texture_to_the_resolve() -> Result<()> {
+    use vela::lighting::{passes, surface_shader as app};
+    let live = passes::vis_resolve_contract().resources();
+    let mut want = live;
+    want.sampled_textures += 1;
+    want.samplers += 1;
+    want.uniform_buffers += 1;
+    ensure!(app::surface_resolve_contract().resources() == want);
+    #[cfg(feature = "baked-light")]
+    {
+        let baked = app::surface_resolve_baked_contract().resources();
+        let least = w::Limits::default();
+        ensure!(baked.sampled_textures == live.sampled_textures + 3);
+        ensure!(baked.sampled_textures <= least.max_sampled_textures_per_shader_stage);
+        ensure!(baked.storage_buffers <= least.max_storage_buffers_per_shader_stage);
+    }
+    Ok(())
+}
+
+/// A device that offers too little is refused by name.
+#[test]
+fn a_refused_device_names_the_limit() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let mut descriptor = gpu::device_descriptor(&lease.adapter);
+    let offered = lease.adapter.limits().max_sampled_textures_per_shader_stage;
+    descriptor
+        .required_limits
+        .max_sampled_textures_per_shader_stage = offered + 1;
+    let Err(error) = lease.open_with(&descriptor) else {
+        anyhow::bail!("a device with more than the adapter offers");
+    };
+    let error = format!("{error:#}");
+    println!("refused: {error}");
+    ensure!(
+        error.contains("max_sampled_textures_per_shader_stage"),
+        "{error}"
+    );
     Ok(())
 }
 

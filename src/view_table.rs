@@ -233,7 +233,7 @@ pub fn pack_row(mesh: &Mesh, world: Affine3A, visible: bool) -> (Bounds, Instanc
     if mesh.surface_detail != crate::geometry::SurfaceDetail::Standard
         && instance.color_metallic[3] == 0.
     {
-        instance.color_metallic[3] = -f32::from(mesh.surface_detail as u8);
+        instance.color_metallic[3] = -mesh.surface_detail.code();
     }
     if !mesh.cast_contact_shadows {
         instance.emission_roughness[3] = -instance.emission_roughness[3];

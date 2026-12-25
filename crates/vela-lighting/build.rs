@@ -59,6 +59,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &baked,
             )?;
         }
+        #[cfg(all(feature = "surface-shader", feature = "glsl"))]
+        {
+            let source = vela_shader::preprocess_file("src/shaders/forward_lit.glsl")?.source;
+            let out = std::path::Path::new(&std::env::var("OUT_DIR")?).join("surface_resolve.glsl");
+            std::fs::write(out, source)?;
+        }
         #[cfg(feature = "gtao")]
         compile("gtao", &all)?;
         #[cfg(feature = "contact-shadows")]

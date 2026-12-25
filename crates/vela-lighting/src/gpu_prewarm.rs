@@ -185,6 +185,13 @@ impl LitRenderer {
         if !linear && !filtered {
             set.add(&self.vis_resolve.pipeline);
         }
+        #[cfg(feature = "surface-shader")]
+        if let Some(surface) = &self.surface {
+            #[cfg(feature = "baked-light")]
+            set.add(surface.pipeline(linear || filtered, needs.baked));
+            #[cfg(not(feature = "baked-light"))]
+            set.add(surface.pipeline(linear || filtered, false));
+        }
         // Frames that see no lit surface keep drawing with the pipelines above.
         #[cfg(feature = "baked-light")]
         if needs.baked {
@@ -222,6 +229,10 @@ impl LitRenderer {
             #[cfg(feature = "baked-light")]
             if let Some(baked) = self.baked.get() {
                 baked.add_pipelines(&mut set);
+            }
+            #[cfg(feature = "surface-shader")]
+            if let Some(surface) = &self.surface {
+                surface.add_pipelines(&mut set);
             }
             set
         };

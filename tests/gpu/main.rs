@@ -7,6 +7,7 @@ pub mod baked_virtual;
 pub mod capture;
 pub mod dag_residency;
 pub mod fog_gpu_intervals;
+pub mod glass;
 pub mod light_grid;
 pub mod limits;
 #[cfg(all(feature = "gpu-liquid", not(target_arch = "wasm32")))]
@@ -27,6 +28,7 @@ pub mod shaders;
 pub mod shadow_projection;
 pub mod shadow_settle;
 pub mod ssr;
+pub mod surface_shader;
 pub mod volumetrics;
 
 /// Device setup and read-back.

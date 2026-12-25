@@ -530,7 +530,7 @@ impl<'a> Asset<'a> {
                         .get(index)
                         .and_then(Option::as_ref)
                         .is_none_or(|image| layer > image.header.layers)
-            }) || s.alpha > 2
+            }) || s.alpha > 3
                 || s.double_sided > 1
                 || !s
                     .base

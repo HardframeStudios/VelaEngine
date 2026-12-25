@@ -6,6 +6,7 @@ pub mod baked_light;
 pub mod capture;
 pub mod dag_residency;
 pub mod fog_gpu_intervals;
+pub mod glass;
 pub mod light_grid;
 pub mod limits;
 #[cfg(all(feature = "gpu-liquid", not(target_arch = "wasm32")))]

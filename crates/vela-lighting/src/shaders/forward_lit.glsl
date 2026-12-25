@@ -645,6 +645,9 @@ struct Surface {
     vec2 pixel;
     float ao;
     bool blend;
+#ifdef BLENDED
+    float opacity;
+#endif
 #ifdef VELA_BAKED
     Baked baked;
 #endif
@@ -661,6 +664,9 @@ struct Lighting {
     vec3 indirect;
     vec2 csm;
     uint light_count;
+#ifdef BLENDED
+    float alpha; // what the surface keeps from the eye: its opacity and what it reflects
+#endif
 };
 
 Lighting shade(Surface i, vec4 reflection) {
@@ -775,8 +781,25 @@ Lighting shade(Surface i, vec4 reflection) {
     indirect_diff += baked * energy.diffuse;
 #endif
     vec3 indirect_spec = env_spec * energy.specular * spec_ao;
+#ifdef BLENDED
+    // What a dielectric mirrors stays whole. The reflection of a metal is its colour and goes
+    // with the opacity, or a metal could not be faded at all.
+    float kept = 1.0 - metal;
+    float mirrored = kept * dot(energy.specular, vec3(1.0 / 3.0));
+    float alpha = max(mix(mirrored, 1.0, i.opacity), 1e-4);
+    float shine = mix(i.opacity, 1.0, kept) / alpha;
+    // Blending multiplies by alpha again. Fog in between is linear, so it stays right.
+    direct_diff *= i.opacity / alpha;
+    indirect_diff *= i.opacity / alpha;
+    direct_spec *= shine;
+    indirect_spec *= shine;
+#endif
 
-    return Lighting(direct_diff+direct_spec,indirect_diff+indirect_spec,vec2(sun_vis,csm.y),cell_light_count);
+    return Lighting(direct_diff+direct_spec,indirect_diff+indirect_spec,vec2(sun_vis,csm.y),cell_light_count
+#ifdef BLENDED
+        , alpha
+#endif
+    );
 }
 
 // Apply view-dependent fog and debug modes once, never on the secondary ray.
@@ -878,7 +901,11 @@ layout(location = 0) out vec4 o_color;
 
 void main() {
     vec3 ng = cross(dFdx(v_p), dFdy(v_p));
-    Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false);
+    Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false
+#ifdef BLENDED
+        , 1.0
+#endif
+    );
     float alpha = 1.0;
 #ifdef VELA_MATERIALS
     surface.n = normalize(surface.n);
@@ -895,6 +922,10 @@ void main() {
     surface.ao = m.orm.r;
     surface.blend = m.blend;
     alpha = m.color.a;
+#ifdef BLENDED
+    // Without the HDR stage nothing blends.
+    if ((frame.flags.x & STAGE_HDR) != 0u) { surface.opacity = m.opacity; }
+#endif
 #endif
     if (!lod_visible(gl_FragCoord.xy, v_lod)) {
         discard;
@@ -913,7 +944,13 @@ void main() {
         }
     }
 #endif
-    vec4 color = finish_surface(surface.p, surface.glow.rgb, surface.pixel, shade(surface, reflection), false);
+    Lighting lit = shade(surface, reflection);
+    vec3 glow = surface.glow.rgb;
+#ifdef BLENDED
+    glow *= surface.opacity / lit.alpha;
+    alpha = m.cover * lit.alpha;
+#endif
+    vec4 color = finish_surface(surface.p, glow, surface.pixel, lit, false);
     o_color = vec4(min(color.rgb, vec3(65504.0)), alpha);
 }
 #endif

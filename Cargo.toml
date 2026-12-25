@@ -125,6 +125,8 @@ mip-reuse = ["texture-streaming"]
 profile-bc = ["asset", "texture-bc1", "texture-bc4", "texture-bc5", "texture-bc6h", "texture-bc7"]
 profile-astc = ["asset", "texture-astc", "texture-rgba16f", "texture-rgba8"]
 profile-etc2 = ["asset", "texture-etc2", "texture-rgba16f", "texture-rgba8"]
+# No block compression, for devices that offer none of the above.
+profile-plain = ["asset", "texture-rgb9e5", "texture-rgba16f", "texture-rgba8"]
 diagnostics = []
 devtools-capture = ["devtools", "vela-devtools/capture"]
 devtools-video = ["devtools-capture", "vela-devtools/video"]
@@ -329,3 +331,9 @@ debug = 0
 # Nobody steps through third-party code; its line tables only slow the linker.
 [profile.dev.package."*"]
 debug = false
+
+# It counts on wrapping sums in the 2x2 weight grids of UASTC HDR 6x6, so valid files
+# stop at an overflow check.
+[profile.dev.package.basisu]
+debug = false
+overflow-checks = false

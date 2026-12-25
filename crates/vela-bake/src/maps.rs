@@ -645,6 +645,44 @@ pub fn filter_layer(
     Ok(())
 }
 
+/// Encode one RGBA8 image in the format of `profile`; `bc` says which BC format
+/// unless `bc1` is set.
+pub fn encode_level(
+    profile: vela::asset::Profile,
+    bc1: bool,
+    bc: &Settings,
+    rgba: &[u8],
+    [w, h]: [u32; 2],
+    out: &mut [u8],
+) -> Result<()> {
+    use vela::asset::Profile;
+    match profile {
+        Profile::Plain => {
+            ensure!(rgba.len() == out.len(), "invalid level");
+            out.copy_from_slice(rgba);
+            Ok(())
+        }
+        Profile::Astc | Profile::Etc2 => {
+            #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
+            return crate::mobile::encode(profile, rgba, w as usize, h as usize, out);
+            #[cfg(not(any(feature = "profile-astc", feature = "profile-etc2")))]
+            anyhow::bail!("mobile baking profile not enabled");
+        }
+        Profile::Bc if bc1 => {
+            #[cfg(feature = "profile-bc")]
+            {
+                let blocks = vela_texture::encode::encode_bc1(w, h, rgba)?;
+                ensure!(blocks.len() == out.len(), "BC1 encoded length mismatch");
+                out.copy_from_slice(&blocks);
+                Ok(())
+            }
+            #[cfg(not(feature = "profile-bc"))]
+            anyhow::bail!("BC1 profile not enabled");
+        }
+        Profile::Bc => encode_bc(rgba, w, h, bc, out),
+    }
+}
+
 /// Build and compress the mip chain of every layer by the rules of its
 /// [`map_kind`]; `opts.masks` is not read.
 pub fn compress_sources(
@@ -728,24 +766,7 @@ pub fn compress_sources(
                 let start = offset + stride * layer;
                 let out = &mut bytes[start..start + stride];
                 (offset, mip) = (offset + len, mip + 1);
-                if profile != vela::asset::Profile::Bc {
-                    #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
-                    return crate::mobile::encode(profile, rgba, w as usize, h as usize, out);
-                    #[cfg(not(any(feature = "profile-astc", feature = "profile-etc2")))]
-                    anyhow::bail!("mobile baking profile not enabled");
-                }
-                if use_bc1 {
-                    #[cfg(feature = "profile-bc")]
-                    {
-                        let blocks = vela_texture::encode::encode_bc1(w, h, rgba)?;
-                        ensure!(blocks.len() == stride, "BC1 encoded length mismatch");
-                        out.copy_from_slice(&blocks);
-                        return Ok(());
-                    }
-                    #[cfg(not(feature = "profile-bc"))]
-                    anyhow::bail!("BC1 profile not enabled");
-                }
-                encode_bc(rgba, w, h, &settings, out)
+                encode_level(profile, use_bc1, &settings, rgba, [w, h], out)
             },
         )?;
         if let Some(out) = variance_out.as_deref_mut() {

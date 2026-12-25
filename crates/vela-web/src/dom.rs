@@ -9,6 +9,12 @@ pub fn window() -> Result<Window> {
     web_sys::window().ok_or_else(|| WebError::Js("not a page: there is no window".into()))
 }
 
+pub fn document() -> Result<web_sys::Document> {
+    window()?
+        .document()
+        .ok_or_else(|| WebError::Js("the page has no document".into()))
+}
+
 /// Milliseconds since the page opened, on the clock of `requestAnimationFrame`.
 pub fn now() -> f64 {
     web_sys::window()

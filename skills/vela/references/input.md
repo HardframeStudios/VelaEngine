@@ -1,6 +1,6 @@
 # Input: `Actions<A>`, Mouse Look, Gamepad & UI
 
-Features: `input` (`Actions`, `Control`, `State`), `desktop` (`KeyCode`, `MouseButton`, `window_event`), `gamepad` (`gilrs`), `ui`+`input` (`ui_input`).
+Features: `input` (`Actions`, `Control`, `State`), `desktop` (`KeyCode`, `MouseButton`, `window_event`), `gamepad` (`gilrs`), `ui`+`input` (`ui_input`). In a browser `vela_web::Event::feed` takes the place of `window_event` ([web](web.md)).
 
 ## Invariants
 

@@ -21,7 +21,7 @@ asset = ["vela/asset-cache"]
 # Everything is for the browser: a native build of the workspace compiles an empty crate.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
-vela = { package = "vela-engine", path = "../..", version = "0.1.13", default-features = false, features = ["gpu", "hdr"] }
+vela = { package = "vela-engine", path = "../..", version = "0.1.13", default-features = false, features = ["gpu", "hdr", "input"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 
@@ -29,10 +29,10 @@ wasm-bindgen-futures = "0.4"
 version = "0.3"
 features = [
     "AbortController", "AbortSignal", "console", "CssStyleDeclaration", "Document", "DomRectReadOnly", "Element",
-    "Event", "EventTarget", "Headers", "HtmlCanvasElement", "HtmlElement", "Node", "Performance",
+    "DomRect", "Event", "EventTarget", "FocusOptions", "Headers", "HtmlCanvasElement", "HtmlElement", "KeyboardEvent", "MouseEvent", "Node", "Performance", "PointerEvent",
     "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "ResizeObserver",
     "ResizeObserverBoxOptions", "ResizeObserverEntry", "ResizeObserverOptions", "ResizeObserverSize",
-    "Response", "Window",
+    "Response", "VisibilityState", "WheelEvent", "Window",
 ]
 
 [package.metadata.docs.rs]

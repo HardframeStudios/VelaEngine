@@ -80,7 +80,9 @@ same bytes as before.
   loaders is a placeholder. `BakeOptions::max_decompressed_size` limits the decoded size.
 - Crate `vela-web`: runs an application on a canvas with WebGPU. It opens the device,
   compiles what the first frame needs without blocking the page, follows the size of the
-  canvas, loads files by URL and hands every failure to the application.
+  canvas, loads files by URL and hands every failure to the application. Keys, mouse with
+  pointer lock and fingers arrive as events for `Actions`; a lost device is replaced and
+  the scene handed to the new one.
   `examples/web` uses it, `cargo run -p vela-web-tests -- serve` shows it.
 - `CachedAsset::{upload_materials, upload_environment}` and `SharedImage::image`: an asset
   that owns its bytes uploads its textures at once, like a borrowed `Asset`.

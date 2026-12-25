@@ -1,34 +1,45 @@
-# Physics: Collision, SpatialWorld, Character, Dynamics & Fracture
+# Physics: Collision, `SpatialWorld`, `Character`, `Dynamics`, Ragdolls & Fracture
 
-Features: `collision`, `spatial`, `character`, `dynamics`, `voxel-cache` (`PlanePatchCache`), `crawlers`, `articulated` (opt-in Featherstone ABA ragdoll), `physics-serde` / `physics-serde-strict` (`deny_unknown_fields`), `fracture` (`gameplay` pulls `character`). 3D fluid/SPH → [fluids-water](fluids-water.md).
-**Imports:** `use vela::physics::{Aabb, Capsule, Character, Collider, Contact, Filter, OrientedBox, Ray, RayHit, Shape, SpatialWorld, Sphere as PhysSphere, SweepHit, narrowphase};` (`prelude::Sphere` is `CloudSphere`!)
+Features: `collision`, `spatial`, `character`, `dynamics`, `voxel-cache` (`PlanePatchCache`), `crawlers`, `crawler-view`, `articulated` (opt-in Featherstone ABA ragdoll), `physics-serde` / `physics-serde-strict` (`deny_unknown_fields`), `fracture` (`gameplay` pulls `character`).
+**Imports:** `use vela::physics::{Aabb, Capsule, Character, Collider, Contact, Filter, OrientedBox, OrientedCapsule, Ray, RayHit, Shape, SpatialWorld, Sphere as PhysSphere, SweepHit, narrowphase};` (`prelude::Sphere` is `CloudSphere`).
+
+## Contents
+
+- [Math & Invariants](#math--invariants)
+- [Public API Cheat-Sheet](#public-api-cheat-sheet)
+- [Kinematic Door & Batched Swarm Query](#kinematic-door--batched-swarm-query)
+- [Crawlers & Deformable Swarms](#crawlers--deformable-swarms)
+- [`Dynamics` & `Voronoi` Fracture](#dynamics--voronoi-fracture)
+- [Stairs, Voxel Cache & Unbounded Spatial Hash](#stairs-voxel-cache--unbounded-spatial-hash)
 
 ## Math & Invariants
 
-- **`Capsule` vs `OrientedCapsule`:** `Capsule` is Y-aligned (`[center ± Y*half_segment]`); **`OrientedCapsule { a, b, radius }`** (`Shape::OrientedCapsule`) supports arbitrary 3D endpoints (limbs/ragdolls/weapons) with native raycast, overlap, sweep (`SpatialWorld::{overlap_oriented_capsule, sweep_oriented_capsule[_hits]}`), OBB/triangle/capsule/sphere narrowphase, and zero `Shape` size bloat.
-- **`Capsule::separation(Shape) -> Option<Contact>` sign convention:** `signed_separation = -depth`; `normal` pushes capsule out of obstacle; **`depth > 0` hit, `depth == 0` touch, `depth < 0` gap → ALWAYS filter `depth >= 0.`** (or use `space.overlap_capsule`).
-- **BVH & SIMD Batch Queries:** `SpatialWorld::rebuild()` **reorders `colliders` in place** (key by `Collider.id`, never index). Each `Collider` carries a zero-cost `surface: u32` material tag (returned in `RayHit::surface` + `TriangleSurface` helper). Use `SpatialWorld::query_with_bounds(aabb, filter, |col, bounds| ...)` (avoids recomputing leaf AABBs) and **SIMD `SpatialWorld::query_batch(&[Aabb], filter, |query_idx, col, bounds| ...)`** (single traversal for up to 64 limb AABBs). **`PlanePatchCache` (`voxel-cache`):** call `cache.sync_dynamic(&world)` once per tick for dynamic OBB culling (`resolve_spheres_a`, `support_for_spheres_a`, `resolve_sphere_synced`, `support_for_sphere_synced`), plus `PlanePatchConfig::{min_wall_rise, max_scratch_patches}`.
-- **Crawlers & Articulated Ragdolls:** `ChainStepInput::speed_scale` scales per-worm locomotion speed; `project_chain_contacts_with` supports severed chunk boundaries (`ChainContactOptions`), per-bead friction, and dead-mask drag. Opt-in **`articulated` (`vela::physics::articulated`)** provides SIMD 6D Featherstone ABA (`ArticulatedBody`, `JointKind::{Fixed, Revolute, Spherical}`, `JointLimits`, PD `JointMotor`, O(depth) `unit_impulse_velocity` & `apply_world_impulse`, 3×3 Coulomb friction PGS contact solver via `SpatialWorld::query_batch`).
-- **Contact precision:** gaps are judged against the rounding error of their inputs (`contact_rounding(a, b, extent)`, `4·ε·max(|a|, |b|, extent)`), never against zero or a fixed epsilon: one `f32` step is 15 µm at 200 m, 1 mm at 10 km.
-- **`Aabb::move_and_slide(&obstacles, delta)`:** crosses seams of flush boxes, rests exactly on the face (`rest_on`), SIMD-rejects far boxes (`visit_swept`). No skin or step: tops that differ by more than rounding are a real ledge and block. Place tiles from one height (`top - half.y`), don't accumulate `+=` per tile; use `Character` for `skin` + `step_height`. In your own loop over `sweep_face`, set the hit axis to `rest_on(obstacle, axis, sign)`: `center += delta * fraction` alone creeps inside by a few f32 steps, and `sweep` treats that as a touch, not a push-out.
+- **`Capsule` vs `OrientedCapsule`:** `Capsule` is Y-aligned (`center ± Y * half_segment`); `OrientedCapsule { a, b, radius }` (`Shape::OrientedCapsule`) supports arbitrary 3D endpoints (limbs/weapons/ragdolls) with native raycast, overlap, sweep (`SpatialWorld::{overlap_oriented_capsule, sweep_oriented_capsule[_hits]}`, `OrientedCapsule::sweep_long` for 10+ km sweeps), and OBB/triangle/capsule/sphere narrowphase.
+- **`Capsule::separation(Shape) -> Option<Contact>` sign convention:** `signed_separation = -depth`; `normal` pushes capsule out of the obstacle. `depth > 0` = penetration, `depth == 0` = touch, `depth < 0` = separated — filter `depth >= 0.` (or call `space.overlap_capsule`) so separated pairs are not treated as hits.
+- **BVH & batch queries:** `SpatialWorld::rebuild()` reorders `colliders` in place (key by `Collider.id`, not slice index) and bumps `SpatialWorld::epoch: u64`. Each `Collider` carries `surface: u32` (returned in `RayHit::surface` + `TriangleSurface`). Use `query_with_bounds(aabb, filter, |col, bounds| ...)` to avoid recomputing leaf AABBs, and `query_batch(&[Aabb], filter, |query_idx, col, bounds| ...)` (chunks any slice in groups of 64 boxes, 1 BVH traversal per chunk).
+- **Articulated ragdolls (`articulated`, `vela::physics::articulated`):** 6D Featherstone ABA (`ArticulatedBody`, `Link`, `LinkShape`, `JointKind::{Fixed, Revolute, Spherical}`, `JointLimits`, PD `JointMotor`, O(depth) `unit_impulse_velocity` / `apply_world_impulse`, 3×3 Coulomb friction PGS contact solver via `query_batch`). Step against the world with `body.step_world(&world, filter, dt)`.
+- **Contact precision:** gaps compare against input rounding (`contact_rounding(a, b, extent)` = `4 * ε * max(|a|, |b|, extent)`), not zero or a fixed epsilon (1 `f32` ULP is 15 µm at 200 m, 1 mm at 10 km).
+- **`Aabb::move_and_slide(&obstacles, delta)`:** crosses flush box seams, rests on faces (`rest_on`), and rejects far boxes (`visit_swept`). No skin or step height: tops differing by more than rounding act as ledges (place tiles from one height `top - half.y`, don't accumulate `+=`; use `Character` for `skin` + `step_height`). In custom `sweep_face` loops, snap the hit axis with `rest_on(obstacle, axis, sign)` so `center += delta * fraction` does not creep inward by rounding error.
 - **`Character::step(space, motion_xz, jump, dt)`:** `motion` is **XZ displacement** (Y ignored); does not continuously sweep rotating obstacles. **`Dynamics`:** swept spheres + `Distance` links only (no rotation, no body-body).
 
 ## Public API Cheat-Sheet
 
 ```rust
-Shape::{ Box(Aabb), OrientedBox(OrientedBox), Sphere(PhysSphere), Capsule(Capsule), Triangle([Vec3; 3]) } // .bounds() -> Aabb
+Shape::{ Box(Aabb), OrientedBox(OrientedBox), Sphere(PhysSphere), Capsule(Capsule), OrientedCapsule(OrientedCapsule), Triangle([Vec3; 3]) } // .bounds() -> Aabb
 Aabb { center, half } // from_min_max, overlaps, contact, sweep, sweep_face -> FaceHit, move_and_slide, transformed, swept, attached(pose,j,m)
 OrientedBox { center, half, rotation: Quat } // new, from_aabb, from_transform(local_aabb, pos, rot), valid, bounds
-PhysSphere { center, radius } // contact(Sphere), contact_box(Aabb), contact_oriented_box(OrientedBox), contact_triangle([Vec3;3])
-Ray { origin, direction } // slab(aabb,lim), oriented_box(obb,lim), relative_slabs(lo,hi,lim), triangle(tri), capsule(c), hit(col,lim)
-Collider { id: u32, layers: u32, shape: Shape }   // new(id, shape) -> layers = u32::MAX
-Filter   { layers: u32, ignore: Option<u32> }     // Default: all layers, None
-// narrowphase::{ point_triangle(p, tri), edge_delta(c, a, b), segment_box_delta(a, v, half), capsule_oriented_box(c, obb) }
+PhysSphere { center, radius } // contact(Sphere), contact_box(Aabb), contact_oriented_box(OrientedBox), contact_oriented_capsule(OrientedCapsule), contact_triangle([Vec3;3])
+Ray { origin, direction } // slab(aabb,lim), oriented_box(obb,lim), relative_slabs(lo,hi,lim), triangle(tri), capsule(c), oriented_capsule(c), hit(col,lim)
+Collider { id: u32, layers: u32, surface: u32, shape: Shape } // new(id, shape) -> layers=u32::MAX, surface=0; .with_layers(l), .with_surface(s)
+Filter   { layers: u32, ignore: Option<u32> }                 // Default: all layers, None
+// narrowphase::{ point_triangle(p, tri), edge_delta(c, a, b), segment_box_delta(a, v, half),
+//   segment_box_closest, segment_segment_closest, capsule_oriented_box(c, obb),
+//   oriented_capsule_oriented_box, oriented_capsule_triangle }
 // Character::new(body) defaults: gravity=19.6, jump_speed=6.2, slope_limit=45°(rad), snap=0.12, step_height=0., skin=0.001, climb: ClimbConfig::default()
 // Geometry::append_colliders(&self, world: Affine3A, id, &mut Vec<Collider>); Geometry::contact_sphere(world, sphere)
 ```
 
-## Kinematic Door (`OrientedBox`) + Batched Swarm Query
+## Kinematic Door & Batched Swarm Query
 
 ```rust
 let mut space = SpatialWorld::new(static_colliders); // exclude moving leaf from static append_colliders
@@ -51,9 +62,7 @@ for p in &mut chain_nodes {
 }
 ```
 
-## Worms: deformable swarms (`examples/worms`)
-
-`cargo run --release --example worms` runs 600 independently driven chains. Move to lure, click to scatter, right-drag to orbit, wheel to zoom, `A` to resume the tour. Use `-- --worms 600 --benchmark --save` for GPU-complete timings or `-- --frames 300 --burst 220 --output /tmp/worms.ppm` for a snapshot.
+## Crawlers & Deformable Swarms
 
 ```rust
 use vela::physics::crawlers::{Block, Colony, Settings};
@@ -62,12 +71,10 @@ let mut sim = Colony::new(Settings::default(), &[dock])?; // Option, CPU-only `c
 sim.step(dock.top()); // 1/60 s, manual target overrides this goal
 ```
 
-- The wave travels head → tail: phase `ωt + φ - i·wave_spacing`; `rest = link·(1 - contraction·(1 + cos(phase))/2)`. Local curvature corrections have zero sum (`-½, 1, -½`). Heading changes pad velocity **only** at a supporting contact. On a wall the component pressing into the wall redirects up, on release gravity takes over. Impulses change velocities, never the two interpolated poses.
-- Front pads steer; rear pads progressively favor sliding along the spine. `adhesion` holds pads on loaded walls and `crest_links` controls how early to slow at a rim. On other bodies, the upper worm pushes back against the lower one. Alternate odd/even batches of disjoint bonds before and after contacts to restore length.
-- `SphereGrid::project` (`spatial`) visits each overlapping pair at most once per sweep. Return the correction to `i`; `j` gets its negative. Skip direct bonds and limit tangential slip by `friction·penetration`. The 27-cell query precedes insertion; rebuild on the next sweep because projection can invalidate a bin. HUD pairs count candidates, not collisions.
-- `Field` bakes XZ candidate masks for ≤32 floor extrusions and optional `Settings::ceiling: Option<f32>` (`Field::with_ceiling`) to clamp `p.y <= ceiling - radius` before and after links. `Colony::shift_origin(delta)` rebases all poses/target for floating-origin worlds; `Colony::scatter_scaled(origin, speed)` scales burst velocity cleanly.
-- **Reusable chain primitives (`vela::physics::crawlers::*`):** `FREQ_PACK_SCALE` (`0.1` shader ABI constant), `ChainGaitConfig` (all gait/steering/wave/grip + downhill climb suppression knobs), `ScatterConfig` + free `scatter_chain`/`scatter_chains`, `StackedContactConfig` + `project_chain_contacts` (tangential friction + upper-worm riding thrust), variable-length SIMD `solve_chain_links` (no 64-bead cap), `step_chain_locomotion`, and `pack_chain_spines`. Optional `serde` on configs via `physics-serde`. Linear-HDR GPU rendering: `gpu-crawlers` ([lighting.md](lighting.md)).
-- `crawler-view`: `Habitat::simulation()` builds a fixed-update plugin for `App`, or use `preview::run::<CrawlerView>` for a complete window/headless view. `route` animates only the lure.
+- **Locomotion & waves:** phase `ωt + φ - i * wave_spacing`, `rest = link * (1 - contraction * (1 + cos(phase)) / 2)`; local curvature corrections sum to zero (`-½, 1, -½`). Heading steers pad velocity only at a supporting contact; wall-normal push redirects upward, release returns to gravity. Impulses edit velocities, not interpolated poses. Front pads steer; rear pads slide along the spine; `adhesion` holds loaded walls; `crest_links` slows at rims. Alternate odd/even disjoint bond batches before and after contacts.
+- **Swarm & field helpers:** `SphereGrid::project` (`spatial`) visits each overlapping pair at most once per sweep (return correction for `i`, `j` gets `-corr`; skip direct bonds, clamp tangential slip by `friction * penetration`; 27-cell query precedes insertion, rebuild next sweep). `Field` bakes XZ masks for ≤32 floor extrusions + optional `Settings::ceiling: Option<f32>` (`Field::with_ceiling`) clamping `p.y <= ceiling - radius`. `Colony::shift_origin(delta)` rebases poses/target; `Colony::scatter_scaled(origin, speed)` scales burst velocity.
+- **Chain primitives (`vela::physics::crawlers::*`):** `FREQ_PACK_SCALE` (`0.1`), `ChainGaitConfig`, `ChainStepInput::speed_scale`, `ScatterConfig` + `scatter_chain`/`scatter_chains`, `StackedContactConfig` + `project_chain_contacts[_with]` (`ChainContactOptions`: severed boundaries, per-bead friction, dead-mask drag), variable-length `solve_chain_links`, `step_chain_locomotion`, `pack_chain_spines`. `physics-serde` derives `Serialize`/`Deserialize` on crawler, climb, dynamics, plane-patch, and articulated configs.
+- **`crawler-view`:** `Habitat::simulation(self) -> anyhow::Result<Simulation>` builds a fixed-update plugin for `App`; `preview::run::<CrawlerView>` provides a window/headless host (`route` animates the lure only).
 
 ## `Dynamics` & `Voronoi` Fracture
 
@@ -78,13 +85,14 @@ sim.bodies.push(Body { sphere: PhysSphere { center: Vec3::Y, radius: 0.5 }, velo
 sim.constraints.push(Distance { a: 0, b: 1, length: 2. });
 sim.step(&space, Vec3::NEG_Y * 19.6, dt, 4);
 ```
-- **Fracture (`fracture`):** `Voronoi::new(sites, cuts).fracture(aabb, &cuts, &sites, |face| ...)` (extra planes `n.dot(p) <= w`; copy face in callback; outward winding; vol = `Σ a·(b×c)/6`, first moment = `Σ (a·(b×c)/6)*(a+b+c)/4`).
 
-## Stairs, Chains & Unbounded Spatial Hash
+- **Fracture (`fracture`):** `Voronoi::new(sites, cuts).fracture(aabb, &cuts /* &[Vec4] */, &sites /* &[Vec3] */, |face| ...) -> bool` (extra planes `n.dot(p) <= w`; copy face in callback; outward winding; vol = `Σ a·(b×c)/6`, first moment = `Σ (a·(b×c)/6)*(a+b+c)/4`).
 
-- **Stair climbing, coyote jump & landing (`character`):** `Character::{step_with_outcome -> StepOutcome { motion, landed_speed }, last_landing_speed, jump_ungrounded()}` + `Character::last_climb: Option<ClimbOutcome>` (`ClimbOutcome::{Climbed { rise, normal, collider_id }, Rejected(ClimbRejection)}`, where `ClimbRejection` is `{NoHorizontalMotion, BlockedHeadroom, BlockedForward, NoLandingSurface, UnwalkableLanding, RiseOutOfRange}`). Tune probes/tolerances via `Character::climb: ClimbConfig` (`grazing_normal_y`, `slide_iterations`, `overhang_clearance`, `lip_probe_inward`, `lip_probe_lateral`). Handles narrow open-riser treads (bottom-hemisphere lip probes), grazing corridor walls (`|ny| < grazing_normal_y` filtered on vertical sweeps & ground-snap), horizontal slide during lifted advance, and strictly non-forward sideways shift off wall conduits/handrails while rejecting real low ceilings.
-- **BVH, Rays & Sphere Fast Paths (`spatial`):** `SpatialWorld::raycast_any(origin, dir, limit, filter) -> bool` iterative SIMD early-exit shadow/occlusion raycast; `SpatialWorld::overlaps_aabb(aabb, filter) -> bool`; `SpatialWorld::epoch: u64` bumps on `rebuild()`; `Capsule::separation(Shape::Triangle)` fast-paths `half_segment == 0.` directly to `Sphere::contact_triangle`; `raycast::PreparedRay::new(ray)` uses Ize-2013 watertight slabs.
-- **Voxel Plane-Patch Cache (`voxel-cache`):** `PlanePatchCache` (`PlanePatchConfig { cell_size, query_pad, normal_cos, plane_epsilon, merge_gap, max_patches_per_voxel, backside_tolerance_factor, max_back_pen, max_voxels, max_cached_blocks }` (`sync_dynamic(&world, filter)` refreshes dynamic AABB blocks; `OrientedCapsule::sweep_long` handles 10+ km sweeps; `Collider::surface` / `TriangleSurface` carries per-triangle metadata)) caches static triangles, `OrientedBox` faces, and non-planar static `Sphere`/`Capsule`s (plus live `world.dynamic` uncached so moving doors stay fresh) into `PlanePatch` blocks with doorway-safe `merge_gap`, rounded edge/corner projection, unclamped `top_y`, and `support_for_sphere(&space, filter, p, r, max_step)` with wall-over-floor priority.
+## Stairs, Voxel Cache & Unbounded Spatial Hash
+
+- **Stair climbing, coyote jump & landing (`character`):** `Character::{step_with_outcome -> StepOutcome { motion, landed_speed }, last_landing_speed, jump_ungrounded()}` and `Character::last_climb: Option<ClimbOutcome>` (`Climbed { rise, normal, collider_id }` | `Rejected(ClimbRejection::{NoHorizontalMotion, BlockedHeadroom, BlockedForward, NoLandingSurface, UnwalkableLanding, RiseOutOfRange})`). Tune via `Character::climb: ClimbConfig` (`grazing_normal_y`, `slide_iterations`, `overhang_clearance`, `lip_probe_inward`, `lip_probe_lateral`).
+- **BVH & ray fast paths (`spatial`):** `SpatialWorld::raycast_any(origin, dir, limit, filter) -> bool` early-exit occlusion raycast; `SpatialWorld::overlaps_aabb(aabb, filter) -> bool`; `Capsule::separation(Shape::Triangle)` fast-paths `half_segment == 0.` to `Sphere::contact_triangle`; `raycast::PreparedRay::new(ray)` stores `{ ray, inv_dir, axis_zero }` (SIMD `Packet::ray_mask_prepared` applies a 4-ULP outward slab pad).
+- **Voxel `PlanePatchCache` (`voxel-cache`):** caches static `Triangle`, `Box`, `OrientedBox`, `Sphere`, and `Capsule` colliders (leaving `world.dynamic` live) into `PlanePatch` blocks (`PlanePatchConfig { cell_size, query_pad, normal_cos, plane_epsilon, merge_gap, min_wall_rise, max_patches_per_voxel, max_scratch_patches, backside_tolerance_factor, max_back_pen, max_voxels, max_cached_blocks }`). Call **`cache.sync_dynamic(&world, filter)`** once per tick for dynamic OBB culling (`resolve_spheres_a`, `support_for_spheres_a`, `resolve_sphere_synced`, `support_for_sphere_synced`, `support_for_sphere`).
 - **Dense chains / fabric (`dynamics`, `spatial`):**
-  - Set `sim.config = DynamicsConfig { swept_constraints, island_broadphase }` before `sim.step(&space, gravity, dt, iterations)` — reuses `prev_centers` & `scratch_colliders` with zero steady-state allocations; disable `swept_constraints` for soft chains and enable `island_broadphase` to share one broadphase slice per connected island.
-  - `vela::physics::spatial_hash::SpatialHash3D` provides an unbounded spatial hash across arbitrary coordinates (`project_built` counts only non-zero pushes): `build(&positions, cell_size)` / `build_a(&positions_a, cell_size)`, `for_each_pair(&positions, radius, |i, j, delta, dist_sq| ...)` / `for_each_pair_a(...)`, `visit_built_pairs(r2, |i, j, delta: [f32; 3], dist_sq| ...)`, and in-place Gauss-Seidel `project_built(&mut points, diameter, query_radius, |i, j, delta: Vec3A, dist_sq| -> Vec3A)`. Pair callbacks are **unordered** (both `i < j` and `j < i` can occur across cells) — ALWAYS skip bonded chain neighbors symmetrically with `i.abs_diff(j) == 1`, never `j == i + 1`!
+  - `sim.config = DynamicsConfig { swept_constraints, island_broadphase }` reuses scratch buffers with zero steady-state allocs (disable `swept_constraints` for soft chains; enable `island_broadphase` to share one broadphase slice per island).
+  - `vela::physics::spatial_hash::SpatialHash3D` handles unbounded coordinates (`build`/`build_a`, `for_each_pair`/`for_each_pair_a`, `visit_built_pairs`, in-place Gauss-Seidel `project_built`). Pair callbacks are unordered (`i < j` and `j < i` both occur across cells) — skip bonded neighbors symmetrically with `i.abs_diff(j) == 1` rather than `j == i + 1` so opposite-order pairs are not double-pushed.

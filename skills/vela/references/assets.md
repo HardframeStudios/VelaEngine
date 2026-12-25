@@ -1,91 +1,93 @@
 # Bake & Load Assets (`.vela`, `.vanim`, `.vaud`, `.ktx2`, `.obj`)
 
-`ResidencyManager::prepare_view` charges the DAG hierarchy, feedback, residency and pinned cut for GPU-only clustered batches. CPU draws and mixed batches also need indexed data. Retry `Ok(false)` on the next frame; `BufferTooLarge` needs a larger cap.
+Features: `asset`, `asset-scene` (V4), `asset-light` (V6 data), `baked-light` (V6 rendering), `texture-buckets`, `texture-buckets-4`, `profile-{bc,astc,etc2,plain}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`. `vela-bake` opt-in features: `scene`, `animation`, `audio` (WAV/QOA only), `vorbis`, `opus`, `flac`, `baked-light`, `basis`, `texture-buckets`, `texture-buckets-4`, `profile-{astc,etc2}`.
 
-`vela-bake` enables CPU-only `dag-uv` so V5 virtual meshes retain UVs even without a renderer. `ResourceCache` differentiates flat and virtual bakes of identical indexed data.
+## Contents
 
-`KHR_texture_transform`: the extension's `texCoord` overrides each map's fallback set.
+- [Invariants & glTF Fidelity](#invariants--gltf-fidelity)
+- [Bake & Load](#bake--load)
+- [Baked Light (`asset-light`, V6)](#baked-light-asset-light-v6)
+- [LOD Folding & Containers](#lod-folding--containers)
 
-- The transform is baked into the UVs: do not apply it again.
+## Invariants & glTF Fidelity
 
-- One UV stream per primitive. The first map in the order base, emissive, metallic-roughness, normal, occlusion decides set and transform (`MaterialMaps`; emissive with a black factor comes last). Maps with another set or transform are left out with a `Material` warning: roughness/metallic take the mean of the map, emissive becomes 0, normal scale and occlusion strength 1. Remap them before export to keep them, `--strict` to refuse the file.
-
-Features: `asset`, `asset-scene` (V4), `asset-light` (V6, baked light), `texture-buckets`, `profile-{bc,astc,etc2,plain}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`.
-
-## Invariants & glTF Fidelity Checklist
-
-- **Pure-Rust `vela-bake`** (glTF/GLB, OBJ, PNG, HDR, WAV/FLAC/Opus/Vorbis — no external DCC CLI or Python).
-- **Automatic conversions (never apply twice):**
-  - Normals: `vela-bake` auto-flips glTF green (`flip_green`) from `-dP/dv` → Vela **`+dP/dv`** before mip filtering.
-  - Lights (`scene` feature): glTF `KHR_lights_punctual` point/spot candela × **`4π`** → V4 `Component.value`; `Component::attach` divides by `4π` back to `PointLight`/`SpotLight`.
+- **Pure-Rust `vela-bake`:** reads glTF/GLB, OBJ, PNG, HDR, KTX2, and WAV/QOA (`audio`), plus Vorbis/Opus/FLAC when those separate Cargo features (`vorbis`, `opus`, `flac`) are enabled. No external DCC CLI or Python.
+- **Automatic conversions (do not apply twice):**
+  - Normals: `vela-bake` flips glTF green (`-dP/dv` → Vela `+dP/dv`) before mip filtering.
+  - Lights (`scene` feature): glTF `KHR_lights_punctual` point/spot candela × `4π` → V4 `Component.value`; `Component::attach` divides by `4π` back to `PointLight`/`SpotLight`.
   - `WORLD` component spawns `HemisphereLight` (visible hemispheres sum — check `asset.components` before adding fill).
-- **glTF import & V4/V5 baking (`vela-bake --features scene,texture-buckets-4`):** applies `KHR_texture_transform` (offset/rotation/scale) to UVs, imports `CAMERA` + `KHR_lights_punctual` (`SUN`/`POINT`/`SPOT` with `light.range()`), imports `AREA`/`WORLD`/`VIEW_COLOR` via `VELA_scene` glTF extras or `--scene-sidecar FILE.json` (strict key/enum validation, accepts both `snake_case` and `PascalCase` `ViewTransform`/`ViewLook`, `cast_shadow`, `light_shadows`, `active_camera`), deduplicates images by content hash, folds normal variance into ORM mips (`--toksvig`), and supports `--dag` (offline Stage 3/4 `ClusterDag` in `.vela` V5), `--compress-bc1` (4 bpp BC1 with opaque/alpha bucket splitting + `bc1_blocked_by` in `--report`), `--max-texture-size`/`--max-{base,normal,orm,emissive}`, `--effort`, `--light-units compat|photometric`, `--fold-constants`, `--preserve-orm-height`, `--strip-tangents`, `--linear`, `--slot`. `COLOR_0` is stored in `.vela` but ignored by built-in GPU shaders.
-- **Vertices are welded, geometries shared:** vertex numbers are not those of the source, triangle order and picking IDs are. Primitives with the same accessors, mode and UV mapping share one geometry, so `geometries.len()` can be below the primitive count.
-- **Compressed & quantized glTF (feature `meshopt`, default):** `KHR_meshopt_compression`, `EXT_meshopt_compression` and `KHR_mesh_quantization` are read as they are, up to `BakeOptions::max_decompressed_size` (2 GiB). In your own import code call `gltf::document`, then read positions/UVs with `gltf::quantized::vectors::<N>`, normals/tangents with `directions::<N>`; the readers of the gltf crate divide integers that are not normalized. The scale is in the node or in `KHR_texture_transform`, never in the vertices.
-- **KTX2 & Basis sources (`vela-bake` features `ktx2`, default, and `basis`):** a material slot (`--slot`, `Bake::set_slot_map`/`set_slot_texture`) and a texture file of its own take RGBA8 KTX2 and, with `basis` (pure-Rust `basisu`), ETC1S, UASTC, UASTC HDR 4×4 and 6×6. Nothing is transcoded at run time. **Bake from the source image whenever it exists:** the way over Basis loses quality in colour and normals. Name `--role normal`: normals look like data. sRGB and role must agree, else it is an error. Images inside a glTF (`KHR_texture_basisu`) are not read. A `dev` build outside this workspace needs `[profile.dev.package.basisu] overflow-checks = false`, else valid 6×6 light maps fail.
-- **Texture per device (`vela_texture::roles`):** `TextureProfile::{Bc,Astc,Etc2,Plain}` × `TextureRole::{Color,Data,Normal,Light}` → `format(role)`. Files are named `hall.bc.ktx2` (`file_name`). Pick before the download: `TextureProfile::choose(device.features(), &roles, &baked)`; `Plain` (RGBA8/RGB9E5, 4× the memory) runs everywhere. Light: BC6H and RGB9E5 are linear, ASTC holds `light = range * texel²` (square after filtering) with `Ktx2::light_range()`, `NativeTexture::encoding()` for the `LightMap`.
-- **ASTC light range:** `--light-range` defaults to the brightest texel. The 99.99th percentile is more precise; at the 99th the lights themselves are cut off.
-- **Cameras:** perspective only; an orthographic one becomes a warning. Without `zfar` the far plane is `BakeOptions::open_far` (2e6). `active_camera` and `light_shadows` accept the name of the glTF node or of the camera/light itself.
-- **Nothing is dropped silently:** `Bake::warnings` lists what the source holds and the bake lacks or never draws (`Warning { kind, place, detail }`: extensions, extra scenes, animations, points and lines, `COLOR_0`, OBJ materials). The CLI prints it as `warning: …` and adds `warnings` to `--report`; `BakeOptions::strict` / `--strict` turns it into an error. For `.vanim`: `animation::import_with_warnings`.
-- **Inspect without Python binary parsers:** use `vela-bake ... --report out.json` (`devtools`) + `jq`, or `Asset::read(&bytes)?` in Rust. Match bake profile to app (`bc`→`profile-bc`, `astc`→`profile-astc`, `etc2`→`profile-etc2`, `plain`→`profile-plain`).
+- **`KHR_texture_transform` & single UV stream:** the extension's `texCoord` overrides each map's fallback set and is baked into UVs (do not apply again). Each primitive keeps one UV stream; the first map in order `base, emissive, metallic-roughness, normal, occlusion` (`MaterialMaps`; black-factor emissive goes last) picks the set and transform. Maps with a different set or transform are dropped with a `Material` warning (roughness/metallic take map mean, emissive becomes `0`, normal scale and occlusion strength `1`); remap before export or pass `--strict` to fail.
+- **glTF import & V4/V5 baking (`vela-bake`, Cargo features `scene`, `texture-buckets-4`):**
+  - Imports `CAMERA` + `KHR_lights_punctual` (`SUN`/`POINT`/`SPOT` with `light.range()`) and `AREA`/`WORLD`/`VIEW_COLOR` via `VELA_scene` glTF extras or `--scene-sidecar FILE.json` (strict key/enum validation; accepts `snake_case` and `PascalCase` `ViewTransform`/`ViewLook`, `extra_point_lights`, `area_lights`, `cast_shadow`, `light_shadows`, `active_camera`).
+  - Deduplicates images by content hash, folds normal variance into ORM mips (`--toksvig`), and supports `--dag` / `--dag-quality` (offline `ClusterDag` in `.vela` V5; CPU-only `dag-uv` keeps V5 UVs without a renderer), `--compress-bc1` (4 bpp BC1 with opaque/alpha splitting + `bc1_blocked_by` in `--report`), `--max-texture-size`/`--max-{base,normal,orm,emissive}`, `--effort`, `--light-units compat|photometric`, `--fold-constants`, `--preserve-orm-height`, `--strip-tangents`, `--linear`, `--slot`. `COLOR_0` is stored in `.vela` but ignored by built-in GPU shaders.
+  - Omit `texture-buckets*` when baking for WebGPU's default 16-texture limit.
+- **Welding & geometry sharing:** vertices are welded (indices differ from source; triangle order and picking IDs match); primitives sharing accessors, mode, and UV mapping share one geometry (`geometries.len()` can be less than primitive count). `ResourceCache` distinguishes flat and virtual bakes of identical indexed data.
+- **Compressed & quantized glTF (`meshopt`, default):** reads `KHR_meshopt_compression`, `EXT_meshopt_compression`, and `KHR_mesh_quantization` up to `BakeOptions::max_decompressed_size` (2 GiB). In custom importers call `gltf::document`, then read positions/UVs with `gltf::quantized::vectors::<N>` and normals/tangents with `directions::<N>` (scale lives in the node or `KHR_texture_transform`, not vertices).
+- **KTX2 & Basis sources (`ktx2` default; `basis` opt-in):** `--slot` / `Bake::set_slot_{map,texture}` and standalone textures accept RGBA8 KTX2 and (with `basis`) ETC1S, UASTC, UASTC HDR 4×4/6×6; nothing transcodes at runtime. Prefer source images over Basis intermediates (avoids quality loss). Pass `--role normal` for normal maps; sRGB and role must agree. `KHR_texture_basisu` inside glTF is not read. Dev builds outside this workspace need `[profile.dev.package.basisu] overflow-checks = false` so 6×6 HDR lightmaps do not trip overflow checks.
+- **Texture profiles (`vela_texture::roles`):** `TextureProfile::{Bc, Astc, Etc2, Plain}` × `TextureRole::{Color, Data, Normal, Light}` → `format(role)` and `file_name` (e.g. `hall.bc.ktx2`). Pick before download with `TextureProfile::choose(device.features(), &roles, &baked)` (`Plain` = RGBA8/RGB9E5, 4× memory, runs everywhere).
+  - Light encoding: BC6H and RGB9E5 are linear; ASTC stores `light = range * texel²` (square after filtering) with `Ktx2::light_range()` at runtime and `vela_bake::ktx2::NativeTexture::encoding()` when baking. `--light-range` defaults to brightest texel (99.99th percentile is more accurate; 99th clips lights).
+- **Cameras & warnings:** perspective cameras only (ortho emits a warning); missing `zfar` uses `BakeOptions::open_far` (`2e6`). `active_camera` and `light_shadows` accept node or camera/light names. Nothing is dropped silently: `Bake::warnings` (`Warning { kind, place, detail }`) prints `warning: ...` and populates `--report`; `--strict` / `BakeOptions::strict` turns warnings into errors (`.vanim`: `animation::import_with_warnings`).
+- **Inspect without Python parsers:** use `vela-bake ... --report out.json` + `jq`, or `Asset::read(&bytes)?` in Rust. Match bake profile to app feature (`profile-{bc,astc,etc2,plain}`).
+- **Streaming budget note:** `ResidencyManager::prepare_view` charges DAG hierarchy, feedback, residency, and pinned cut for GPU-only clustered batches (CPU/mixed batches also charge indexed data); retry `Ok(false)` next frame, raise budget on `BufferTooLarge`.
 
 ## Bake & Load
 
 ```sh
-cargo install vela-bake --features scene,texture-buckets-4,animation,audio
-vela-bake scene.glb scene.vela --environment sky.hdr --max-orm 2048 --dag --report scene.json # + --profile bc|astc|etc2 --effort fast|default|slow --compress-bc1 --light-units photometric --scene-sidecar extras.json (supports `extra_point_lights`, `area_lights`, `light_shadows`, `active_camera`)
-vela-bake light.hdr hall.bc.ktx2 --profile bc # light map; astc|etc2|plain, --light-range 8, --zstd
-vela-bake wall.ktx2 wall.astc.ktx2 --profile astc --role color # feature basis; color|data|normal|light, --flip-y
+# audio = WAV/QOA only; add vorbis,opus,flac as needed; omit texture-buckets* for WebGPU 16-texture builds
+cargo install vela-bake --features scene,texture-buckets-4,animation,audio,vorbis,opus,flac,baked-light
+vela-bake scene.glb scene.vela --environment sky.hdr --max-orm 2048 --dag --report scene.json
+vela-bake light.hdr hall.bc.ktx2 --profile bc                 # astc|etc2|plain, --light-range 8, --zstd
+vela-bake wall.ktx2 wall.astc.ktx2 --profile astc --role color # requires basis; color|data|normal|light, --flip-y
 vela-bake actor.glb actor.vanim
-vela-bake clip.wav clip.vaud --audio-codec i16 --audio-channels auto --audio-rate 48000 # or --audio-codec qoa; accepts input dir for batch conversion
+vela-bake clip.wav clip.vaud --audio-codec i16 --audio-channels auto --audio-rate 48000 # or qoa; dirs batch-convert
 ```
 
 ```rust
-// AssetData { materials: Vec<Surface>, geometries: Vec<Geometry>, nodes: Vec<(Node, N)>, #[cfg(asset-scene)] components: Vec<Component>, images, #[cfg(asset-light)] light: AssetLight, diffuse }
-// vela::asset::components: `Component::kind` is a `ComponentKind` newtype (use `c.kind_code()`, `c.flags()`, `c.is_active()`, `c.cast_shadow()` — `c.kind == CAMERA` is a compile error!). SUN=1..VIEW_COLOR=7, FLAG_CAST_SHADOW/ACTIVE/NO_SHADOW, `asset.active_camera_node()`.
+// AssetData { materials: Vec<Surface>, geometries: Vec<Geometry>, nodes: Vec<(Node, N)>,
+//   #[cfg(asset-scene)] components: Vec<Component>, images, #[cfg(asset-light)] light: AssetLight, diffuse }
+// vela::asset::components: Component::kind is a ComponentKind newtype:
+//   use c.kind_code(), c.flags(), c.is_active(), c.cast_shadow() (`c.kind == CAMERA` will not compile!).
+//   SUN=1..VIEW_COLOR=7, FLAG_CAST_SHADOW/ACTIVE/NO_SHADOW; active camera: `asset.active_camera_node()` or
+//   `asset.components.iter().find(|c| c.kind_code() == CAMERA && c.is_active())`.
 // ColorManagement { view_transform: ViewTransform, look: ViewLook, exposure: f32, gamma: f32 }
-use vela::{asset::Asset, prelude::*};
+use vela::{asset::{Asset, MaterialUploadOptions}, prelude::*};
 
 let bytes = std::fs::read("scene.vela")?;
 let asset = Asset::read(&bytes)?;
-let ids = asset.instantiate(&mut scene)?; // static_caster=true (`instantiate_dynamic` for movable props; `instantiate_with_lods` folds `_LOD1`/`LOD1/` carriers and redirects slots to live base handles; `instantiate_with_lod_options` adds `LodTierThreshold::{Absolute, RelativeToRadius}`, `bias`/`tier_biases`, and `Option<Object>` carrier tracking)
+let ids = asset.instantiate(&mut scene)?; // static_caster=true; instantiate_dynamic for movable props
+// LOD folding: instantiate_with_lods / instantiate_with_lod_options (LodTierThreshold::{Absolute, RelativeToRadius}, bias, tier_biases)
 scene.update_world();
 if !asset.materials.is_empty() {
-    pipe.set_materials(asset.upload_materials_with_options(&device, &queue, MaterialUploadOptions::default())?)?; // `upload_materials_with_cache(..., &mut SamplerCache)` across multiple assets, or `upload_materials_with_extra`
+    pipe.set_materials(asset.upload_materials_with_options(&device, &queue, MaterialUploadOptions::default())?)?;
+    // Multi-asset: upload_materials_with_cache(..., &mut SamplerCache), or upload_materials_with_extra
 }
 asset.upload_environment(&mut pipe.renderer, &queue)?; // ibl
 if let Some(cm) = asset.color_management() { cm.apply(&mut post.settings); } // asset-scene + post
 ```
 
-## Baked Light (`asset-light`, V6; baker feature `baked-light`)
+## Baked Light (`asset-light`, V6)
 
-`asset.light: vela::asset::light::AssetLight { layers, groups, surfaces, streams }`. References are one-based, zero = absent. `asset-light` only carries the data; `baked-light` draws it: `asset.attach_light(..)` and `pipe.baked.load_map(..)` in [lighting.md](lighting.md#baked-light-baked-light).
+`asset.light: vela::asset::light::AssetLight { layers, groups, surfaces, streams }` (1-based refs; `0` = absent). `asset-light` carries data; `baked-light` draws it (`asset.attach_light`, `pipe.baked.load_map`).
 
-- **Layer** = linear light a white matte surface sends out, `≥ 0`, no `π`. Result: `Σ weight · layer` over at most `MAX_ACTIVE_LAYERS` = 4 places of a `LightGroup`, from at most `MAX_LAYERS` = 256 layers. Bake switchable light as the difference to the rest, never as a second full set.
-- `LightContent::{SUN, SKY, LOCAL}` says what a layer replaces. `group.replaced(&layers)?` → live diffuse light to leave out; it counts layers of weight 0, and fails if two active layers replace different light. Call it again after changing weights.
-- **Surface** of a node: `BakedSurface::Vertices { stream }`, or `Maps { rect, texels_per_metre }` with map position `rect.xy + light_uv · rect.zw`. `Geometry::light_uvs()` is unorm16×2.
-- **Stream** = one geometry + a plane per layer, RGB9E5 per vertex (`pack_rgb9e5`/`unpack_rgb9e5`, error ≤ `max(rgb)/510`). `None` = no light of that layer here. Nodes share the mesh, never copy it for other light. With a hierarchy (`build_dag`) a plane goes on past `vertices().len()` with the cluster vertices: cluster `c` starts at `vertices().len() + dag.light_start(c)`.
-- **Maps** are files of their own (`LightMap { file, size, encoding }`): one size, all `Linear` or all `SquareRoot { range }` (`range · texel²`, square after filtering; ranges may differ, multiply the weight by `encoding.range()`).
-- **Clusters and light:** `DagBuildConfig::light_metres_per_unit` (default 0.5, baker `BakeOptions::light_metres_per_unit`): more keeps finer clusters where the light changes, 0 lets the shape alone decide. Sharp shadows by vertex keep more triangles and lengthen the bake. By hand: `geometry.virtualized_lit(config, &planes)?`.
-- Folding levels (`instantiate_with_lods`) changes objects, not node numbers: look light up by the node of the asset (`attach_light` does).
+- **Layer & group:** linear exitance `≥ 0` (no `π`), combined as `Σ weight · layer` across ≤ `MAX_ACTIVE_LAYERS = 4` slots per `LightGroup` from ≤ `MAX_LAYERS = 256` layers. Bake switchable lights as deltas. `LightContent::{SUN, SKY, LOCAL}` defines what live diffuse light a layer replaces; `group.replaced(&layers)?` counts weight-0 layers and fails if two active layers conflict (re-call after weight changes).
+- **Surface & stream:** `BakedSurface::Vertices { stream }` or `Maps { rect, texels_per_metre }` (UV = `rect.xy + light_uv * rect.zw`; `Geometry::light_uvs()` is `unorm16×2`). Streams store RGB9E5 per vertex (`pack_rgb9e5`/`unpack_rgb9e5`, error ≤ `max(rgb)/510`); with a DAG, cluster `c` starts at `vertices().len() + dag.light_start(c)`. Nodes share meshes rather than cloning for different light.
+- **Maps & clusters:** `LightMap { file, size, encoding }` — all `Linear` or all `SquareRoot { range }` (`range * texel²`; multiply weight by `encoding.range()`). `DagBuildConfig::light_metres_per_unit` (default `0.5`, `BakeOptions::light_metres_per_unit`) controls cluster fidelity along light gradients (`0` = geometry only); manual build: `geometry.virtualized_lit(config, &planes)?`. Folding LODs preserves asset node indices (`attach_light` looks up by asset node).
 
 ```rust
-use vela_bake::{BakeOptions, gltf::import_with_options, light::*}; // --features baked-light, API only
+use vela_bake::{BakeOptions, gltf::import_with_options, light::*}; // baker feature `baked-light`, Rust API only
 let light = LightInput {
     layers, groups,
-    // glTF (node, primitive), zero-based. Planes: one value per accessor element, in source order.
+    // glTF (node, primitive), 0-based; planes = 1 value per accessor element in source order:
     surfaces: [((node, 0), SourceLight { group: 1, light: SourceSurface::Vertices(planes) })].into(),
 };
 let opts = BakeOptions { light: Some(light.into()), light_uv: Some(1), ..Default::default() };
 let bytes = import_with_options(&glb, None, &opts)?.encode()?;
 ```
 
-- Light joins **before** the weld; after it, vertex numbers no longer match the source and neighbours with other light are one.
-- `light_uv` names the `TEXCOORD` set, kept only by geometries some node lights by map. It must stay in `0..1`; place it with `rect`.
-- A wrong length, group or weight fails the bake. Light for a node or primitive outside the baked scene is a `Light` warning.
-- V6 is written only with light. A build without `asset-light` answers `UnsupportedVersion(6)`.
+- Light joins **before** welding (neighbors with differing light split cleanly). `light_uv` names the `TEXCOORD` set (must stay in `0..1`, placed via `rect`). Wrong length/group/weight fails the bake; light for a missing node/primitive emits a `Light` warning. V6 is written only when light is present (builds without `asset-light` return `UnsupportedVersion(6)`).
 
-- Runtime containers: `.ktx2` → `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; `.obj` → `vela::obj::decode_groups(&bytes)?`; caching/async → [streaming.md](streaming.md).
+## LOD Folding & Containers
 
-- **Levels by node name (`asset::lod::plan`):** `X_LOD1`, `X.LOD1`, `LOD1/X` fold into `X`, else `X_LOD0`, else the finest rank present; closest common parent first. Parts match by material (then in order if both have as many), and must have the same rotation, size and place within the object; the offset between the named nodes is taken for a layout. `LodInstantiation::plan` lists `folds`, `hidden` (no counterpart: not drawn, the finer mesh stays) and `stray` (rank taken: drawn on its own); `vela-bake` reports the last two and levels drawn with a material of their base. Plain `instantiate` folds nothing.
-- **LOD bias convention (`LodInstantiateOptions`):** `lod_bias` and per-tier `bias` divide projected error (`base_err / (global_bias * tier_bias)`), so `bias > 1.0` switches to coarser LODs earlier and `bias < 1.0` holds finer LODs longer. `upload_materials_with_extra` / `combine_resident_with_extra` share canonicalized `SamplerCache` samplers across buckets.
+- **Runtime containers:** `.ktx2` → `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; `.obj` → `vela::obj::decode_groups(&bytes)?`.
+- **Levels by node name (`asset::lod::plan`):** `X_LOD1`, `X.LOD1`, `LOD1/X` fold into `X`, else `X_LOD0`, else finest rank present (closest common parent first). Parts match by material (or order on equal count) with matching rotation, size, and local offset. `LodInstantiation::plan` reports `folds`, `hidden` (unmatched carrier), and `stray` (duplicate rank). Plain `instantiate` folds nothing.
+- **LOD bias (`LodInstantiateOptions`):** `bias` and per-tier `tier_biases` divide projected error (`base_err / (bias * tier_bias)`), so `> 1.0` switches coarser earlier and `< 1.0` holds finer longer. `upload_materials_with_extra` / `combine_resident_with_extra` share `SamplerCache` samplers across buckets.

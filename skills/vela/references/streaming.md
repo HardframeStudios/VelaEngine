@@ -4,22 +4,26 @@ Features: `asset-cache` (`ResourceCache`/`CachedAsset`/`SharedImage`), `async-as
 
 ## Invariants
 
-- Keep `AssetHandle` alive while using the asset (dropping all handles cancels work & releases CPU cache). `loader.invalidate(path)` reloads changed files; `ResourceCache::prune()` drops dead entries.
-- `ResourceBudget.texture_bytes` **must** include `manager.display_bytes` or `update()` returns `TextureError::InvalidSize`.
-- Never draw when `prepare_view` returns `Ok(false)` (budget deferred): call `queue.submit([])` and retry next frame. Single mesh exceeding `upload_bytes_per_frame`/`geometry_bytes` returns `Err(BufferTooLarge { required, limit })`.
-- Drop the `gpu::lock_scene` guard **before** `set_materials` or `render_captured`. Rebind materials/env only when `manager.generation` changes.
+- Keep `AssetHandle` alive while using the asset (dropping all handles cancels work and releases CPU cache). `loader.invalidate(path)` reloads changed files; `ResourceCache::prune()` drops dead entries.
+- `ResourceBudget.texture_bytes` must include `manager.display_bytes` or `update()` returns `TextureError::InvalidSize`.
+- Do not draw when `prepare_view` returns `Ok(false)` (budget deferred): call `queue.submit([])` and retry next frame. A single mesh exceeding `upload_bytes_per_frame`/`geometry_bytes` returns `Err(BufferTooLarge { required, limit })`.
+- Drop the `gpu::lock_scene` guard **before** `set_materials` or `render_captured`. Rebind materials/environment only when `manager.generation` changes.
 
 ## Setup & Frame Loop
 
 ```rust
-// Default ResourceBudget: { geometry_bytes: 128<<20, texture_bytes: 256<<20, upload_bytes_per_frame: 8<<20 } (or ResourceBudget::high_vram() = 512 MiB textures); AssetLoader default max_file_bytes = 4 GiB
+use vela::asset::{Slot, loader::AssetLoader, residency::{ResidencyManager, ResourceBudget}};
+use vela::streaming::StreamingPolicy;
+
+// Default ResourceBudget: { geometry_bytes: 128<<20, texture_bytes: 256<<20, upload_bytes_per_frame: 8<<20 }
+// (ResourceBudget::high_vram() = 512 MiB textures, 256 MiB geom, 16 MiB/frame); AssetLoader default max_file_bytes = 4 GiB
 let loader = AssetLoader { metadata_budget: Some(256 << 20), ..Default::default() }; // range-streaming
-let handle = loader.request("world.vela")?; // poll handle.get() (or handle.wait() for tools)
+let handle = loader.request("world.vela")?; // poll handle.get() (or handle.wait() in CLI tools)
 // Once Some(Ok(asset)): asset.instantiate(&mut scene)?; scene.update_world();
 let mut manager = ResidencyManager::new(&device, &queue, ResourceBudget::default());
 
 // Per frame after transforms settle:
-pipe.capture_view(&mut scene, camera, &target)?; // do NOT mutate transforms after
+pipe.capture_view(&mut scene, camera, &target)?; // do not mutate transforms after
 let mut gpu = vela::gpu::lock_scene(&pipe.scene_gpu);
 manager.begin_frame(&mut gpu.pool);
 let ready = manager.prepare_view(&mut gpu.pool, asset, &pipe.list, height)?; // mesh LODs + projected mips
@@ -37,6 +41,6 @@ if manager.generation != last_gen {
 pipe.render_captured(&queue, &mut scene, camera, &target, |_| {})?;
 ```
 
-- **`InstanceStream` (`range-streaming`):** `InstanceStream::new(&device, source, page_bytes /* % 4 == 0 */, cap)` → `stream.request(offset, prio)` → `manager.stream_instances(stream, allowance)?` before `update`.
-- **Standalone DAG budget:** `gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` (coarse cut pinned first, `ADMISSION_FRAMES = 8`). Baked light by vertex counts in `max_resident_bytes` and goes with its group → [lighting.md](lighting.md).
+- **`InstanceStream` (`range-streaming`):** `let mut stream = InstanceStream::new(&device, source, page_bytes /* % 4 == 0 */, cap)?;` → `stream.request(offset, prio)?;` → `manager.stream_instances(&mut stream, allowance)?;` before `update`.
+- **Standalone DAG budget:** `gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` (coarse cut pinned first, `ADMISSION_FRAMES = 8`). Per-vertex baked light counts in `max_resident_bytes` and loads/evicts with its `BakedGroup`.
 - **Diagnostics:** `stats` (`ResourceStats`), `gpu.pool.streaming_stats()`, `pipe.supports_gpu_cull()`.

@@ -1,25 +1,38 @@
 # Offscreen GPU Capture & `Inspector::readback`
 
-Features: `devtools-capture` (`Inspector::readback` — pooled staging + BGRA unpack, ≤36 Mi px); `gpu` for manual staging.
+Features: `devtools` (`devtools::readback::save_image`/`save_ppm_rgb`), `devtools-capture` (PNG encoding + `Inspector::readback` pooled staging + BGRA unpack, ≤36 Mi px), `preview` (`headless_adapter`, `create_headless_target`), `gpu` (manual staging).
 
 ## Invariants
 
-- **Prefer `Inspector::readback(&device, &queue, &texture)`** over manual staging buffers whenever `devtools-capture` is enabled.
-- **Overlay closure lifetime:** annotate `|encoder: &mut w::CommandEncoder|` explicitly to avoid `FnOnce` not-general-enough errors.
+- **Prefer `Inspector::readback(&device, &queue, &texture)`** over manual staging when `devtools-capture` is enabled. It auto-downscales up to 16× above 36 Mi px and returns `anyhow::Result<Readback>` (calling `readback()?` polls the device and returns `Image`).
+- **Silent PPM fallback trap:** `devtools::readback::save_image(&device, &queue, &tex, path)` writes PNG **only** when `devtools-capture` is enabled; without it, it writes binary PPM regardless of filename extension.
+- **Overlay closure lifetime:** annotate `|encoder: &mut w::CommandEncoder|` explicitly to avoid `FnOnce` higher-ranked lifetime errors.
 - **Clippy `as_chunks`:** use `mapped.chunks_exact(stride as usize)` for dynamic row strides, and `row.as_chunks::<4>().0` / `as_chunks_mut::<4>().0` for constant 4-byte pixel chunks.
-- Offscreen readback does not validate desktop presentation ([desktop.md](desktop.md)).
+- Offscreen readback validates rendering only, not desktop window presentation or DPI scaling.
 
-## Preferred Readback (`devtools-capture`)
+## Minimal Headless Screenshot (`preview` + `lighting` + `devtools-capture`)
 
 ```rust
-use vela::gpu::wgpu as w;
+use vela::{
+    devtools::readback::save_image,
+    gpu::{self, wgpu as w},
+    lighting::LightingPipeline,
+    prelude::*,
+    preview::{create_headless_target, headless_adapter},
+};
+
+let adapter = headless_adapter(w::PowerPreference::HighPerformance)?;
+let (device, queue) = gpu::block_on(gpu::request_device(&adapter))?;
+let format = w::TextureFormat::Rgba8UnormSrgb;
+let (output, target) = create_headless_target(&device, [640, 360], format, "shot");
+let mut pipe = LightingPipeline::new(&device, &queue, format, 640, 360, 1024);
 pipe.render_with(&queue, &mut scene, camera, &target, |encoder: &mut w::CommandEncoder| {
     // optional HUD/overlay with LoadOp::Load
 })?;
-let readback = inspector.readback(&device, &queue, &output)?; // Rgba8|Bgra8 Unorm|Srgb, COPY_SRC
-let frame = readback()?;
-// Zero-copy streaming PNG export from a reused RGB buffer (avoids copying RGB + PNG bytes):
-// vela::devtools::readback::write_png_rgb(&mut file, width, height, &rgb)?;
+save_image(&device, &queue, &output, "out.png")?; // PNG with `devtools-capture`, PPM otherwise
+// Or via Inspector::readback (&Rgba8|Bgra8 Unorm|Srgb with COPY_SRC):
+// let frame = inspector.readback(&device, &queue, &output)?()?;
+// Streaming PNG from reused RGB buffer: vela::devtools::readback::write_png_rgb(&mut file, width, height, &rgb)?;
 ```
 
 ## Manual Staging Readback (No `devtools-capture`)
@@ -32,5 +45,5 @@ let stride = row.next_multiple_of(w::COPY_BYTES_PER_ROW_ALIGNMENT);
 for r in mapped.chunks_exact(stride as usize) {
     let pixels = &r[..row as usize]; // swap R/B via pixels.as_chunks::<4>() if BGRA8
 }
-// Drop mapped view before staging.unmap(). Lock camera/exposure/TAA warmup for A/B checks (coordinates.md).
+// Drop mapped view before staging.unmap(). Lock camera/exposure/TAA warmup for A/B comparisons.
 ```

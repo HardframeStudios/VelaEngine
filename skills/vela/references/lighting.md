@@ -1,18 +1,27 @@
 # Lighting: Sun, Fill, Local Lights, Area Lights, Local Shadows & HDR Cameras
 
-Changing `CascadeConfig::shadow_layers` forces a page rebuild even with unchanged camera and caster revision.
+Features: `vela::lights` (base); `lighting` (`csm, shadow-cache, hdr, gtao, contact-shadows, clustered-lights, volumetric-fog`, no `gpu`); `area-lights`; `local-shadows`; `spot-cookies`; `parallax`; `ssr`; `height-fog`; `mip-blur`; `hdr-transparency`; `decals`; `gpu-crawlers`; `hdr-water`; `hdr-liquid`; `baked-light`; `surface-shader`.
 
-Local shadow slots reuse culling only for unchanged, non-deforming caster tables. Driving `SceneLightingExtractor` yourself: after encoding call `confirm_shadows_rendered(generation)`; without it cascade pages and local slots are drawn again next frame. `LightingPipeline` does this for you. Reallocating the atlas invalidates depth. With two-phase occlusion and fog, refresh the sampled Hi-Z prefix after late draws; the same-camera coarse tail stays conservative.
+## Contents
 
-Features: `lights` (base); `lighting` (`csm,shadow-cache,hdr,gtao,contact-shadows,clustered-lights,volumetric-fog`, no `gpu`); `area-lights`; `local-shadows`; `spot-cookies`; `parallax`; `ssr`; `height-fog`; `mip-blur`; `hdr-transparency`; `decals`; `gpu-crawlers`; `hdr-water`; `hdr-liquid`; `baked-light` ([below](#baked-light-baked-light)).
+- [Invariants & Formulas](#invariants--formulas)
+- [Structs & Reference Scene](#structs--reference-scene)
+- [Baked Light (`baked-light`)](#baked-light-baked-light)
+- [Offscreen Linear-HDR Camera (PiP Scopes / Monitors)](#offscreen-linear-hdr-camera-pip-scopes--monitors)
+- [Surface Shader (`surface-shader`)](#surface-shader-surface-shader)
 
 ## Invariants & Formulas
 
-- Only `LightingPipeline` shades clustered point/spot/area lights (`Canvas`/`gpu::Renderer` use 1 sun + summed hemispheres). `STAGE_ALL` leaves **fog & SSR OFF**; toggle bits with `settings.set_stage(bit, true)`.
-- **SSR (`ssr`):** `SsrConfig { distance: 32., thickness: 0.25, max_roughness: 0.5, strength: 1., steps: 24 }` — honors roughness down to `0.005` (no `0.08` SSR cutoff, so mirrors/water work with low `max_roughness`). With `hdr-transparency` + `ssr`, `AlphaMode::{Blend, Glass}` surfaces also trace reflections against an automatic HDR snapshot.
-- **HDR Blur Mips (`mip-blur`):** configure `pipe.settings.hdr.blur_mips = Some(HdrBlurMips::{Off, AfterOpaque, AfterEffects, Manual})` (calling `pipe.encode_hdr_blur_mips(enc)` mid-`effects` sets `mips_encoded` to skip redundant trailing dispatch). Linear HDR uses `mip_blur_linear_cs` (no alpha premul). Sample **`pipe.screen_views().hdr_blur_view`** (disjoint mips `1..N`) + `max_blur_lod()` while writing to `hdr_view` (mip 0) with zero wgpu subresource hazard.
-- **Linear-HDR Effects (`gpu-crawlers`, `hdr-water`, `decals`, `hdr-liquid`):** inside `effects`, call `pipe.draw_crawlers_hdr(&crawler_pass, enc, count)` (`CrawlerHdrPass::{new, with_bead_count}`, `prepare_chunks` with `CrawlerChunkMeta` for severed halves/wounds, full visual knobs & `HdrExtraSpot`), `pipe.draw_water_hdr(...)` (`HdrWaterPass` + Gerstner waves + sliding bilinear ripples + `STAGE_HEIGHT_FOG` + 2-slot dual-camera cache), `pipe.draw_decals_hdr(&mut decals, enc, count)` (`decals`: reverse-Z back-face OBB projected decals with `vis_view` oct-normals, Group 0 lighting, `ColorWrites::COLOR`, 2-slot cache), and `pipe.draw_liquid_hdr(...)` (`hdr-liquid`: Group 0 lit screen-space liquid), **`CrawlerHdrPass`** (`gpu-crawlers`: fixed non-chunk `wetness` + procedural gore hooks `tear_flare`, `tear_jaggedness`, `core_bulge`, `wound_gash_depth`, `time`, and `CrawlerChunkMeta::wound_angle`), and **`HdrDecalsPass`** (`decals`: read-only `depth_view` early-Z + `scene_depth` projection, `DecalInstance::params = [age, stable_seed, drip_rate, kind]` with `.with_seed`/`.with_age`/`.with_drip_rate`/`.with_kind` for ring-buffer-stable splatters, gravity wall drips, spall, and scorch). Custom build-time GLSL effects can `#include "lit_group0.glsl"` using `vela_lighting::shader_include_dir()`, `lit_group0_defines()`, and `contracts::lit_group0_contract_with(name, LitGroup0Flags)` (available with zero `wgpu` via `shader-contracts`).
-- **Spotlight cookies (`spot-cookies`):** `SpotLight::with_cookie_map(layer)` / `LocalLight::with_cookie_map(layer)` + `pipe.set_spot_cookies(Some(texture.view.clone()))` projects 2D-array masks into spotlight cones. Give the texture mips. `MAX_LOCAL_SHADOWS = 32` (`local_shadows.budget` defaults to **`8`**, with dual static/movable shadow caching, `shadow_layers` filtering, and volumetric occlusion); `lights_buffer` grows dynamically from `1024`; `max_lights_per_cell` defaults `128` (`1..=256`). Zero-intensity lights & zero-sun CSM/contact shadows are auto-bypassed.
+- **Clustered shading & stages:** only `LightingPipeline` shades clustered point/spot/area lights (`Canvas`/`gpu::Renderer` use 1 sun + summed hemispheres). `STAGE_ALL` leaves **fog & SSR OFF**; enable bits via `settings.set_stage(bit, true)`.
+- **Shadow caching:** changing `CascadeConfig::shadow_layers` forces a page rebuild even when camera and caster revision are unchanged. Local shadow slots reuse culling only for unchanged, non-deforming caster tables; reallocating the atlas invalidates depth. When driving `SceneLightingExtractor` directly (outside `LightingPipeline`), call `confirm_shadows_rendered(generation)` after encoding or cascade pages and local slots redraw every frame. With two-phase occlusion and fog, refresh the sampled Hi-Z prefix after late draws (same-camera coarse tail stays conservative).
+- **SSR (`ssr`):** `SsrConfig { distance: 32., thickness: 0.25, max_roughness: 0.5, strength: 1., steps: 24 }` — ray-marches roughness down to `0.005` (no `0.08` SSR cutoff, though direct GGX shading in `forward_lit` clamps roughness to `[0.08, 1.0]`). With `hdr-transparency` + `ssr`, `AlphaMode::{Blend, Glass}` surfaces trace reflections against an automatic HDR snapshot.
+- **HDR Blur Mips (`mip-blur`):** set `pipe.settings.hdr.blur_mips = Some(HdrBlurMips::{Off, AfterOpaque, AfterEffects, Manual})`; calling `pipe.encode_hdr_blur_mips(enc)` mid-`effects` skips a trailing duplicate dispatch. Linear HDR uses `mip_blur_linear_cs` (no alpha premul). Sample `pipe.screen_views().hdr_blur_view` (disjoint mips `1..N`) + `max_blur_lod()` while writing `hdr_view` (mip 0) to avoid wgpu subresource hazards.
+- **Linear-HDR Effects (run inside `render_captured_with_effects`):**
+  - `gpu-crawlers`: `pipe.draw_crawlers_hdr(&crawler_pass, enc, count)` (`CrawlerHdrPass::{new, with_bead_count}`, `prepare_chunks` with `CrawlerChunkMeta { wound_angle, .. }`, non-chunk `wetness`, procedural tear/wound knobs `tear_flare`, `tear_jaggedness`, `core_bulge`, `wound_gash_depth`, `time`, and `HdrExtraSpot`).
+  - `decals`: `pipe.draw_decals_hdr(&mut decals, enc, count)` (`HdrDecalsPass`: reverse-Z back-face OBB projection using read-only `depth_view` early-Z + `vis_view` oct-normals, Group 0 lighting, `ColorWrites::COLOR`, 2-slot dual-camera cache; `DecalInstance::params = [age, stable_seed, drip_rate, kind]` with `.with_seed`/`.with_age`/`.with_drip_rate`/`.with_kind`).
+  - `hdr-water` / `hdr-liquid`: `pipe.draw_water_hdr(...)` (`HdrWaterPass`, Gerstner waves, sliding ripples, `STAGE_HEIGHT_FOG`, 2-slot cache) and `pipe.draw_liquid_hdr(...)` (`HdrLiquidResolve`, Group 0 lit screen-space liquid).
+  - Custom build-time GLSL effects can `#include "lit_group0.glsl"` using `vela_lighting::shader_include_dir()`, `lit_group0_defines()`, and `contracts::lit_group0_contract_with(name, LitGroup0Flags)` (zero `wgpu` via `shader-contracts`).
+- **Spotlight cookies & local shadows:** `SpotLight::with_cookie_map(layer)` / `LocalLight::with_cookie_map(layer)` + `pipe.set_spot_cookies(Some(texture.view.clone()))` (supply mips). `MAX_LOCAL_SHADOWS = 32` (`local_shadows.budget` defaults to `8`, with static/movable caching, `shadow_layers` filtering, and volumetric occlusion); `max_lights_per_cell` defaults to `128` (`1..=256`). Zero-intensity lights and zero-sun CSM/contact shadows are bypassed automatically.
 - **Light math:**
   - Sun dir toward sun = `normalize(pos - target)`; radiance = `color * intensity` (not distance-attenuated).
   - Hemisphere diffuse blends `ground -> sky` by `(1 + n.y) / 2` (replaced by installed IBL `Probe`).
@@ -42,37 +51,41 @@ pipe.render(&queue, &mut scene, camera, &target)?;
 let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, local_shadow_slots, local_shadow_renders, local_shadow_cache_hits
 ```
 
-- **Diagnose:** `pipe.settings.debug_view = DebugView::{Lit, Cascades, CacheStatus, DirectOnly, IndirectOnly, Gtao, BentNormals, ContactShadows, LightClusters, GeometryClusters, FogTransmittance, VolumetricInscatter, LocalFogTiles}`. Return to `Lit` before tuning [post.md](post.md).
-- **ScreenViews & reverse-Z sampler:** `pipe.screen_views()` exposes `{ depth_view, vis_view, surface_view, hdr_view, hdr_pyramid_view, hdr_mip_count, width, height, generation, hdr_generation }` (key custom bind groups on `generation`/`hdr_generation`). Use `vela::lighting::gpu::reverse_z_shadow_sampler(&device)` (`CompareFunction::GreaterEqual`) for custom reverse-Z shadow sampling.
+- **Diagnose:** `pipe.settings.debug_view = DebugView::{Lit, Cascades, CacheStatus, DirectOnly, IndirectOnly, Gtao, BentNormals, ContactShadows, LightClusters, GeometryClusters, FogTransmittance, VolumetricInscatter, LocalFogTiles}`. Return to `Lit` before tuning post-processing.
+- **ScreenViews & reverse-Z sampler:** `pipe.screen_views()` exposes `{ depth_view, vis_view, surface_view, hdr_view, hdr_pyramid_view, hdr_blur_view, hdr_mip_count, width, height, generation, hdr_generation }` (key custom bind groups on `generation`/`hdr_generation`). Use `vela::lighting::gpu::reverse_z_shadow_sampler(&device)` (`CompareFunction::GreaterEqual`) for custom reverse-Z shadow sampling.
 
 ## Baked Light (`baked-light`)
 
-Light maps and light by vertex on opaque, cut out and transparent meshes, in place of the live diffuse light. Types and `.vela` V6: [assets.md](assets.md). Maps also need a texture feature (`texture-rgba16f`, `texture-bc6h`, ...). Demo: `cargo run --release --example baked_light`.
+Lightmaps and per-vertex baked light on opaque, cutout, and transparent meshes in place of live diffuse light. Maps also require a texture feature (`texture-rgba16f`, `texture-bc6h`, etc.).
 
 ```rust
-use vela::{asset::light::LightGroup, lighting::baked::{BakedGroup, BakedLight}};
+use std::sync::Arc;
+use vela::{
+    asset::light::LightGroup,
+    lighting::{STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS, STAGE_GTAO, baked::{BakedGroup, BakedLight}},
+};
 let light = Arc::new(std::mem::take(&mut asset.light));
-// A map per layer first. `layout` is one layer; the pipeline copies it into its array.
+// Load one map per layer first (`layout` describes one layer; pipeline copies into its array):
 pipe.baked.load_map(&device, &queue, (&light, 1), layout, &mip_levels)?;
 let groups = asset.attach_light(&mut scene, &light, &made.resolved, &made.plan)?; // after instantiate_with_lod_options
 let groups = asset.attach_light(&mut scene, &light, &objects, &Default::default())?; // after instantiate
-// By hand: a group object, then one surface per mesh level (finest first), or per instance and level.
-let group = scene.add("hall").with(BakedGroup::new(&light, 1).context("no group 1")?).id();
+// Manual setup: one BakedGroup object, then one surface per mesh level (finest first) or per instance & level:
+let group = scene.add("hall").with(BakedGroup::new(&light, 1).ok_or("no group 1")?).id();
 scene.insert(wall, BakedLight::new(group, surface))?;
-// Every frame if you like: a few words to the GPU. Other layers: `group.active = LightGroup::new(&[(2, 1.), (3, 0.)])?`.
-scene.get_mut::<BakedGroup>(group).context("group")?.set_weight(1, 0.4);
+// Per-frame weight updates (few words uploaded); switch active layers via `group.active = LightGroup::new(&[(2, 1.), (3, 0.)])?`:
+scene.get_mut::<BakedGroup>(group).ok_or("group")?.set_weight(1, 0.4);
 ```
 
-- **Replaces, never doubles:** an active `SUN` layer takes the diffuse sun away (its glint and shadow stay), `SKY` the hemisphere/IBL diffuse, `LOCAL` only adds. **Layers of weight 0 replace too**: drop a layer from the group to get the live light back. A lamp in a `LOCAL` layer must not also be a live light near lit surfaces.
-- `settings.baked: BakedLightSettings { reflection_dimming: 1., ambient_occlusion: 0. }`: environment reflections of `SKY` surfaces scale by `min(luma(baked) / luma(open sky), 1)`; screen GTAO on baked light is off because the bake holds it (the AO map of the material always counts).
-- **`STAGE_GTAO` and `STAGE_CONTACT_SHADOWS` stay on in a baked scene until you switch them off.** GTAO still dims reflections, the live sky without a `SKY` layer and surfaces without baked light; contact shadows cut the live sun. With all light baked and no live sun, switch them off before `frame_pipelines`: `for stage in [STAGE_GTAO, STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS] { pipe.settings.set_stage(stage, false); }`. Reflections in corners then stay undimmed.
-- `pipe.baked.options: BakedLightOptions { map_places: 5, spare_layers: 1 }`, read when the first map loads / the buffer grows. Cross-fade: load layer B, activate `(A, 1.), (B, 0.)`, move the weights, then drop A. Buffers, array, scene and geometry stay. A new map takes a free place, then the oldest no group used in the last frame, else `LightMapError::Full`. Maps of another size, format, mip count or encoding: `unload_maps()` first.
-- `prepare`/`render` return `RenderError::BakedLight(..)` instead of drawing wrong light: `NeedsHdr` (`STAGE_HDR` + `settings.hdr.enabled` are required), `Map` (weight > 0, map not loaded), `Geometry` (stream of another vertex count, without the light of the clusters for a mesh drawn from pages, or no light UVs), `Surfaces`, `Layers`, `Group`.
-- Levels of one mesh are all by map or all by vertex; `None` for a level = live light. `gpu::Renderer` and `Canvas` know no baked light.
-- **Virtual geometry:** build it with `virtualized_lit` (a baked file has the light already), then attach light as to any mesh. The light by vertex of a group is loaded and dropped with the group: `max_resident_bytes` counts `4 bytes · light vertices · active planes` and 12 bytes per cluster. Layers of weight 0 take memory too. `pipe.extractor.baked.paged_levels` counts such meshes, `pipe.baked.page_writes` the groups that came or went without a rebuild.
-- **`AlphaMode::{Blend, Glass}`** (`hdr-transparency`) draw the source mesh and take the same light, with `ssr` on or off, also when an opaque instance shares the mesh. They have no screen AO or contact shadows on lit surfaces, and the whole mesh with its light is resident.
-- **Cost:** nothing until a lit surface is in view; then more bindings (limits in [embedding.md](embedding.md)). `pipe.baked.{visible, rebuilds, group_writes, planes.written_bytes}` tell what happened.
-- Add the first `BakedLight` before `frame_pipelines(&scene)`: it then compiles the pipelines for baked light **in place of** those for live light; the rest come with `pipelines()`.
+- **Replaces, never doubles:** an active `SUN` layer removes live diffuse sun (keeping its specular glint and shadow), `SKY` replaces hemisphere/IBL diffuse, `LOCAL` adds only. **Weight-0 layers still replace live light** — drop a layer from the group to restore live light. Do not leave a live lamp near surfaces already lit by a `LOCAL` layer.
+- `settings.baked: BakedLightSettings { reflection_dimming: 1., ambient_occlusion: 0. }`: environment reflections of `SKY` surfaces scale by `min(luma(baked) / luma(open sky), 1)`; screen GTAO on baked light defaults off because the bake includes AO (material AO maps still apply).
+- **`STAGE_GTAO` and `STAGE_CONTACT_SHADOWS` stay on until disabled:** GTAO still dims reflections, live-sky surfaces without `SKY`, and unbaked meshes; contact shadows still occlude the live sun. In a fully baked scene with no live sun, disable them before `frame_pipelines`:
+  `for stage in [STAGE_GTAO, STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS] { pipe.settings.set_stage(stage, false); }`
+- `pipe.baked.options: BakedLightOptions { map_places: 5, spare_layers: 1 }` (read on first load / buffer growth). Cross-fade: load B, activate `(A, 1.), (B, 0.)`, ramp weights, drop A. New maps reuse a free slot, then the oldest unused slot from the prior frame, else `LightMapError::Full`. Changing map size/format/mips/encoding requires `unload_maps()` first.
+- `prepare`/`render` return `RenderError::BakedLight(..)` (`NeedsHdr`, `Map`, `Geometry`, `Surfaces`, `Layers`, `Group`) rather than drawing invalid lighting.
+- Levels of one mesh must be all-map or all-vertex (`None` = live light). `gpu::Renderer` and `Canvas` ignore baked light.
+- **Virtual geometry:** build with `virtualized_lit` (baked `.vela` files include it) and attach normally. Per-vertex light pages load/evict per group (`max_resident_bytes` counts `4 B * light_verts * active_planes + 12 B/cluster`; weight-0 layers still consume memory). Inspect `pipe.extractor.baked.paged_levels` and `pipe.baked.page_writes`.
+- **`AlphaMode::{Blend, Glass}`** (`hdr-transparency`) draw the source mesh with baked light (with or without `ssr`), no screen AO/contact shadows, and keep the full mesh + light resident.
+- **Cost & precompile:** zero binding overhead until a baked surface enters view (`pipe.baked.{visible, rebuilds, group_writes, planes.written_bytes}`). Attach the first `BakedLight` before `frame_pipelines(&scene)` so baked-light pipelines compile in place of live-light ones.
 
 ## Offscreen Linear-HDR Camera (PiP Scopes / Monitors)
 
@@ -81,20 +94,20 @@ let mut scope = LightingPipeline::hdr_with_gpu_scene(&device, &queue, 512, 512, 
 // Exclude viewmodels via Camera.layers & Mesh.layers; install MaterialTable/IBL on `scope` if textured.
 let hdr = scope.render_hdr(&queue, &mut scene, scope_cam, [512, 512])?; // HdrTarget { view, depth, extent, generation }
 // Key lens bind group on `hdr.generation`; composite `hdr.view` in main `render_captured_with_effects` before post.
-// Zero-latency bone-mounted PiP (no scene mutation / no shadow-cache epoch bump): scope.capture_extent_at(&scene, scope_cam, world_mat4, [512, 512])?;
+// Zero-latency bone-mounted PiP (no scene mutation / shadow-cache epoch bump): scope.capture_extent_at(&scene, scope_cam, world_mat4, [512, 512])?;
 // Also: render_hdr_with, capture_extent, render_captured_hdr[_with_effects], prepare_hdr_target, hdr_target().
 ```
 
 ## Surface Shader (`surface-shader`)
 
-One GLSL function of the application changes an opaque surface before the BRDF. Try maps first: whatever does not depend on the eye (wear, dirt, grain, stains) is a base, ORM or normal map and costs nothing here. This is for what a map cannot hold, e.g. pile that is light along its lean and dark against it. Demo: `cargo run --release --example surface_shader`.
+One application GLSL function modifies opaque surfaces before the BRDF (use standard base/ORM/normal maps for view-independent detail; reserve this for view-dependent effects like directional pile).
 
 ```rust
 use vela::lighting::{gpu_surface::SurfaceInputs, surface_shader::SurfaceShader};
-let shader = SurfaceShader::compile(include_str!("rug.glsl"))?; // feature `glsl`; longer than a frame
+let shader = SurfaceShader::compile(include_str!("rug.glsl"))?; // requires `glsl`; slow — prefer build.rs in shipping apps
 pipe.renderer.set_surface_shader(Some((&shader, SurfaceInputs { params, maps, sampler })));
-mesh.surface_detail = SurfaceDetail::App(0); // 0..=255, reaches the function as `id`
-queue.write_buffer(&params, 0, bytes);       // new values any time; new inputs = set again
+mesh.surface_detail = SurfaceDetail::App(0); // 0..=255, passed to app_surface as `id`
+queue.write_buffer(&params, 0, bytes);       // update uniform data any time; re-call set_surface_shader if inputs change
 ```
 ```glsl
 layout(std140, set = 2, binding = 20) uniform Params { vec4 dirt; } app; // >= 16 bytes
@@ -107,9 +120,7 @@ Surface app_surface(Surface s, uint id) { // s.p world, s.object_p, s.n, s.base 
 }
 ```
 
-- **Where it runs:** the visibility resolve, whole and virtual meshes alike, with baked light and in SSR hits. Not in: transparent surfaces, frames without `STAGE_HDR`, shadows, GTAO, depth. No UVs, no derivatives (`textureLod` only).
-- **Dielectrics only:** `App(id)` sits in the metalness slot, so `Material::metalness` must be 0; the function may set `s.base.w`. Without a shader `App` draws as `Standard`.
-- **One function per renderer:** branch on `id`. `None` returns the untouched pipelines.
-- **Compiled when first used:** `pipe.frame_pipelines(&scene).compile().await` before the frame.
-- **16 textures hold every feature together but `texture-buckets*`** (up to 28 with `texture-buckets-4`). `gpu::required_resources()` tells; a device that offers less refuses with `max_sampled_textures_per_shader_stage`.
-- **Without a compiler in the program:** call `SurfaceShader::compile` in `build.rs` with the same `vela-lighting` features and store its public WGSL fields.
+- **Execution scope:** runs in visibility resolve (whole and virtual meshes, baked light, and SSR hits). Does not run on transparents, non-`STAGE_HDR` frames, shadows, GTAO, or depth. No UVs or derivatives (`textureLod` only).
+- **Dielectrics only:** `App(id)` shares the metalness slot, so `Material::metalness` must be `0.0` (the function may write `s.base.w`). Without an installed shader, `App` draws as `Standard`.
+- **One function per renderer:** branch on `id`; pass `None` to restore untouched pipelines. Precompile with `pipe.frame_pipelines(&scene).compile().await`.
+- **Texture limit & zero-compiler builds:** 16 sampled textures hold all features together except `texture-buckets*` (up to 28 with `texture-buckets-4`; check `gpu::required_resources()`). For zero runtime compiler, run `SurfaceShader::compile` in `build.rs` with matching `vela-lighting` features and embed its public WGSL fields.

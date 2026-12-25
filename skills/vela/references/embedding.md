@@ -9,20 +9,25 @@ Features: `gpu`+`hdr` (`ScreenTargets`), `advanced-lighting` (`surface_view`), `
 | `width`, `height`, `generation` | `u32`, `u64` | Rebuild `depth`/`vis`/`surface` bind groups when `generation` changes |
 | `depth_texture`, `depth_view` | `Depth32Float` | Reverse-Z (`1` near → `0` far); bind as `.texture_2d(..., false)` for `texelFetch` |
 | `vis_texture`, `vis_view` (`hdr`) | `Rg32Uint` | `utexture2D`: `vis.x == 0u` sky; `row = (vis.x & 0x7FFFFFFFu) - 1u`; `vis.y` = oct normal |
-| `surface_view` (`advanced-lighting`) | `Rgba32Uint` | `utexture2D` (no `surface_texture`): `.x`=[ao,r,m], `.y/.z/.w`=half2x16 base+emissive |
+| `surface_view` (`advanced-lighting`) | `Rgba32Uint` | `utexture2D` (no `surface_texture`): `.x`=[ao, r, m], `.y/.z/.w`=half2x16 base + emissive |
 | `hdr_texture`, `hdr_view`, `hdr_generation` | `Rgba16Float` | Linear HDR (`RENDER_ATTACHMENT\|TEXTURE_BINDING\|COPY_SRC`); rebuild bind groups on `hdr_generation` |
+| `hdr_pyramid_view`, `hdr_blur_view` (`mip-blur`) | `Rgba16Float` | 5-level HDR pyramid (`hdr_blur_view` = disjoint mips `1..N`, safe to sample while writing mip 0 `hdr_view`) |
 
-## Shadow maps and binding limits
+## Shadow Maps & Binding Limits
 
-- `pipe.renderer.shadow_targets`: one `Depth32Float` array. Layer `cascade` is drawn every frame, layer `STATIC_SHADOW_LAYER + cascade` (`4..8`, `shadow-cache`) is the static cache. `array_view` binds both; in GLSL `shadow_array` compares, `shadow_blockers` (the same view, unfilterable float) fetches depth.
-- A device limits bindings per shader stage and counts the whole pipeline layout, read or not. `gpu::required_resources()` is the most any pass of the enabled features binds; `gpu::device_limits(&offered)` asks for at least that, so a weak device is refused by name in `request_device`.
-- Your own pass: `contract.resources()` against `device.limits()`. Reusing group 0 costs 7 sampled textures, `ibl` +1, `local-shadows` +1, `spot-cookies` +1. `baked-light` adds 2 sampled textures and 1 storage buffer to the resolve, in a group of its own (3), and 1 of each to transparent surfaces.
-- Transparent surfaces (`hdr-transparency`) have a group 0 of their own, `prepare_blend()` with `blend_lit_bgl`: `lit_bg` without `gtao_tex` and `contact_tex` (bindings 3 and 4), which they do not read.
+- `pipe.renderer.shadow_targets`: one `Depth32Float` array. Layer `cascade` draws every frame; layer `STATIC_SHADOW_LAYER + cascade` (`4..8`, `shadow-cache`) holds the static cache. `array_view` binds both: in GLSL `shadow_array` compares, `shadow_blockers` (same view, unfilterable float) fetches depth.
+- Device limits apply per shader stage across the **whole pipeline layout** (read or not). `gpu::required_resources()` reports the maximum bindings of enabled features; `gpu::device_limits(&offered)` requests at least that so under-spec devices fail cleanly in `request_device`.
+- For custom passes, check `contract.resources()` against `device.limits()`. Reusing Group 0 costs **7** sampled textures, plus `ibl` (+1), `local-shadows` (+1), `spot-cookies` (+1). `baked-light` adds 2 sampled textures + 1 storage buffer in Group 3 for resolve, and 1 sampled texture + 2 storage buffers in layout (`baked_records` vertex/fragment + `baked_vertices` vertex) for transparents.
+- Transparent surfaces (`hdr-transparency`) use their own Group 0 (`prepare_blend()` / `blend_lit_bgl`): `lit_bg` without `gtao_tex` and `contact_tex` (bindings 3 and 4).
 
 ## Custom HDR Pass in `render_captured_with_effects`
 
 ```rust
-// Effects hook runs AFTER transparents, BEFORE post (and before `hdr_blur_mips` when `settings.hdr.hdr_blur_mips_after_effects = true`). Built-in HDR passes: `pipe.draw_crawlers_hdr(...)` (`gpu-crawlers`), `pipe.draw_water_hdr(...)` (`hdr-water`), `pipe.encode_hdr_blur_mips(enc)` (`mip-blur`). `list.clip` is TAA-jittered (upload `list.clip.to_cols_array_2d()`).
+// Effects hook runs AFTER transparents, BEFORE post (and before HDR blur mips when
+// `settings.hdr.blur_mips = Some(HdrBlurMips::AfterEffects)`). Built-in HDR passes:
+// `pipe.draw_crawlers_hdr(...)` (`gpu-crawlers`), `pipe.draw_water_hdr(...)` (`hdr-water`),
+// `pipe.draw_decals_hdr(...)` (`decals`), `pipe.draw_liquid_hdr(...)` (`hdr-liquid`),
+// `pipe.encode_hdr_blur_mips(enc)` (`mip-blur`). `list.clip` is TAA-jittered (upload `list.clip.to_cols_array_2d()`).
 // Pipeline target: `Rgba16Float`, depth: `DEPTH_FORMAT` (`Depth32Float`), `GreaterEqual`, `depth_write_enabled: false`.
 pipe.capture_view(&mut scene, camera, &target)?;
 pipe.render_captured_with_effects(&queue, &mut scene, camera, &target, (
@@ -56,11 +61,11 @@ uvec4 vis = texelFetch(vis_tex, px, 0);
 if (vis.x != 0u) {
     uint row = (vis.x & 0x7FFFFFFFu) - 1u;
     vec3 n = unpack_oct_normal(vis.y);
-    float z = texelFetch(depth_tex, px, 0).r; // world: h = inv_clip_rel * vec4(uv*2-1, 1-uv.y*2 -> ndc, z, 1); p = eye + h.xyz/h.w
+    float z = texelFetch(depth_tex, px, 0).r; // world: h = inv_clip_rel * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, z, 1.0); p = eye + h.xyz/h.w
     uvec4 s = texelFetch(surface_tex, px, 0);
     vec3 orm = unpackUnorm4x8(s.x).rgb; vec2 be = unpackHalf2x16(s.z);
     vec3 base = vec3(unpackHalf2x16(s.y), be.x), emit = vec3(be.y, unpackHalf2x16(s.w));
 }
 ```
 
-- **Standalone `wgpu`:** Reuse `Scene`/`RenderList`, `ShaderContract`, `PostProcessor`, `Hud`, `Inspector`, `FramePacer`, `physics`, `audio` independently. Camera matrices without `Mat4::look_at_rh`/`perspective_rh`: `let mut t = Transform::from_xyz(x,y,z); t.look_at(target, Vec3::Y); let view = t.affine().inverse(); let proj = Camera::perspective(fov, n, f).projection_matrix(aspect)?;`.
+- **Standalone `wgpu`:** reuse `Scene`/`RenderList`, `ShaderContract`, `PostProcessor`, `Hud`, `Inspector`, `FramePacer`, `physics`, and `audio` independently. Camera matrices (`glam 0.34`): `vela::glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y)` (or `let mut t = Transform::from_xyz(x, y, z); t.look_at(target, Vec3::Y); let view = t.affine().inverse();`) + reverse-Z `Camera::perspective(fov, n, f).projection_matrix(aspect)?`.

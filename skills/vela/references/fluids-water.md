@@ -4,10 +4,10 @@ Features: `fluid` (2D MAC `Fluid`), `liquid` (3D PBD/SPH `Liquid`), `gpu-liquid`
 
 ## Formulas & Invariants
 
-- **Kernel & hash geometry:** cell width & cutoff `h = 2 * spacing`; pairs are unordered (`a != b`, no `b < a` ordering guarantee) with `|p_a - p_b|^2 < h^2`. CFL stability: `max_speed * dt < spacing`.
+- **Kernel & hash geometry:** cell width & cutoff `h = 2 * spacing`; pairs are unordered (`a != b`, no `b < a` guarantee) with `|p_a - p_b|^2 < h^2`. CFL stability: `max_speed * dt < spacing`.
 - **No world bounds:** enforce domain/collider projection on `liquid.parcels` after each step.
 - **Pair buffer never auto-grows:** initial cap = `32 * capacity`; overflow increments `liquid.dropped_pairs`. Reserve `liquid.pairs.try_reserve(dropped)` and re-hash when exact pairs matter.
-- **`neighbors()` hashes `scratch[i].predicted`; call `refresh_neighbors()` outside `step()`** (copies `parcels[i].position -> scratch[i].predicted` first).
+- **`neighbors()` hashes `scratch[i].predicted`:** call `refresh_neighbors()` outside `step()` (copies `parcels[i].position -> scratch[i].predicted` first).
 - **`LiquidPass::upload_layers`** returns `false` on ortho views (`view.parallel.is_some()`), empty slices, or capacity overflow.
 
 ## Structs & Tagged 3D Liquid
@@ -31,7 +31,7 @@ for p in &mut liq.parcels {
 
 ## Standalone 3D Spatial Hash (Swarms / PBD Chains)
 
-For large/unbounded point swarms or PBD chains without SPH fluid state, prefer **`vela::physics::spatial_hash::SpatialHash3D`** ([physics.md](physics.md)) — SIMD-accelerated, zero steady-state allocations, and unbounded coordinates.
+For large or unbounded point swarms without SPH state, prefer `vela::physics::spatial_hash::SpatialHash3D` (zero steady-state allocs, unbounded coords). For bounded `Liquid`-backed hashing:
 
 ```rust
 let mut hash = Liquid::new(n, radius * 0.5).ok_or("hash")?; // h = 2 * spacing = radius
@@ -47,7 +47,15 @@ for pair in &hash.pairs { /* pair.a, pair.b within radius */ }
 ## Surface Mesh, GPU Splat & Water
 
 - **`LiquidSurface` (`liquid-surface`):** `LiquidSurface::new(samples, cells, quads)` (`threshold: 0.55`, `dx = 0.78 * spacing`, `R = 2.4`), `rebuild(&liq) -> bool`, outputs `vertices`/`triangles`.
-- **`LiquidPass` (`gpu-liquid`):** `LiquidPass::new(&device, format, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, cap) -> Option<Self>` (`absorption: (0.83,0.29,0.11)`, `ior: 1.333`, `shutter: 0.`), `resize`, `upload`/`upload_layers`, `accumulate(&mut enc, &depth)`, `draw(&mut pass)`.
-- **Outdoor vs Indoor Water & Liquid:** `WaterPatch` (`gpu-water`) and `LiquidPass::draw` (`gpu-liquid`) are outdoor LDR sky/sun shaders. For **indoor / physically-lit linear-HDR water**, use **`HdrWaterPass`** (`hdr-water`, `pipe.draw_water_hdr`): Group 0 lighting + `STAGE_HEIGHT_FOG` + `HdrExtraSpot`, 4 Gerstner `HdrWaterWave`s combined **additively** with capillary micro-ripples (`wave_amp`/`wave_freq`) + TAA distance fade, sliding bilinear `Ripples` patch rect (`ripple_origin`, `ripple_spacing`, `ripple_edge_fade_cells`, `set_shared_ripples`), `ColorWrites::COLOR` (preserves HDR alpha), `roughness` floor `0.02`, shoreline fade/meniscus, configurable SSR knobs, upward-weighted indoor `ceiling_bounce`, optional `cull_frustum` (skips full-res HDR copy when off-screen via `basin_bounds()`), and a 2-slot dual-camera cache. For **indoor linear-HDR SPH liquid splats** (e.g. blood/fluid under `RectAreaLight`s), enable **`hdr-liquid`** and call `pipe.draw_liquid_hdr(&mut liquid_pass, &mut hdr_resolve, &queue, enc, list, HdrLiquidConfig)` (`HdrLiquidResolve`, full Group 0 lighting + `ColorWrites::COLOR`).
-- **SIMD 2D Shallow-Water `Ripples` (`ripples`):** `Ripples::new(width, height, spacing, depth) -> Option<Self>` uses a 1-cell halo (`stride = width + 2`, `rows()` yields `height` interior rows; `max_elevation()`). `splash(point: Vec2, radius, speed) -> bool` returns `false` (no-op) on out-of-bounds or invalid `radius <= 0` and skips solids; `step(dt) -> usize` substeps CFL-safely and returns `0` (no-op) when required substeps exceed `256`. Shift sliding patches zero-alloc in-place via `ripples.shift_cells(dx, dy)` (updates `origin`, shifts the `degree` solid obstacle mask alongside elevation/velocity, and recomputes exact 4-neighbor fluid degrees). Interior wall obstacles: call `set_solid_mask(&[u8])` (non-zero = solid, Neumann reflecting boundary; `clear_solid_mask()`, `is_solid(x, y)`). Zero-alloc upload helpers: `pack_interior(&mut [f32])` (for `R32Float` GPU textures) and `write_water_cells(&mut [[f32; 4]])` (for `WaterPatch::cells`).
-- **Outdoor Water & 2D MAC:** `Water` (≤8 Gerstner waves) + `WaterPatch::new(&device, format, [w,h], spacing) -> Option<Self>` (`cells: Vec<[f32; 4]>` = `[y, vy, dye, foam]`, `sides: bool`), `upload(&queue, &list, &water, t, dynamic)`, `draw(&mut pass)`. `Fluid::new(nx, ny, dx)` = 2D MAC grid.
+- **`LiquidPass` (`gpu-liquid`, `vela::gpu::liquid::LiquidPass`):** `LiquidPass::new(&device, format, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, cap) -> Option<Self>` (`absorption: (0.83, 0.29, 0.11)`, `ior: 1.333`, `shutter: 0.`), `resize`, `upload`/`upload_layers`, `accumulate(&mut enc, &depth)`, `draw(&mut pass)`.
+- **Indoor linear-HDR water (`hdr-water`, `vela::lighting::{HdrWaterPass, HdrWaterConfig, HdrWaterWave}`):**
+  - Construct via `HdrWaterPass::new(&device, &pipe.renderer.lit_bgl)` and invoke `pipe.draw_water_hdr(&mut pass, &queue, enc, list, HdrWaterConfig)` inside `effects`.
+  - Group 0 lighting + `STAGE_HEIGHT_FOG` + `HdrExtraSpot`, 4 Gerstner `HdrWaterWave`s combined additively with capillary micro-ripples (`wave_amp`/`wave_freq`) + TAA distance fade, sliding bilinear `Ripples` patch rect (`ripple_origin`, `ripple_spacing`, `ripple_edge_fade_cells`, `set_shared_ripples`), `ColorWrites::COLOR` (preserves HDR alpha), `roughness` floor `0.02`, shoreline fade/meniscus, configurable SSR knobs, upward-weighted `ceiling_bounce`, optional `cull_frustum` (skips full-res HDR copy when off-screen via `basin_bounds()`), and a 2-slot dual-camera cache.
+- **Indoor linear-HDR SPH liquid (`hdr-liquid`, `vela::lighting::{HdrLiquidResolve, HdrLiquidConfig}`):**
+  - Construct via `HdrLiquidResolve::new(&device, &pipe.renderer.lit_bgl)` and call `pipe.draw_liquid_hdr(&mut liquid_pass, &mut hdr_resolve, &queue, enc, list, HdrLiquidConfig)` inside `effects` (Group 0 lighting + `ColorWrites::COLOR`).
+  - **Default absorption trap:** `HdrLiquidConfig::default().absorption` is deep crimson `[0.35, 5.5, 6.5]` (not clear water like `LiquidPass`'s `[0.83, 0.29, 0.11]`). Override `absorption` for clear water or colored fluids.
+- **2D Shallow-Water `Ripples` (`ripples`):** `Ripples::new(width, height, spacing, depth) -> Option<Self>` uses a 1-cell halo (`stride = width + 2`, `rows()` yields `height` interior rows; `max_elevation()`).
+  - `splash(point: Vec2, radius, speed) -> bool` returns `false` on out-of-bounds or `radius <= 0` and skips solids; `step(dt) -> usize` substeps CFL-safely and returns `0` when required substeps exceed `256`.
+  - Sliding patches: `ripples.shift_cells(dx, dy)` shifts elevation, velocity, and solid masks in place (zero alloc) and recomputes 4-neighbor degrees.
+  - Obstacles & uploads: `set_solid_mask(&[u8])` (non-zero = solid, Neumann boundary; `clear_solid_mask()`, `is_solid(x, y)`), `pack_interior(&mut [f32])` (`R32Float`), and `write_water_cells(&mut [[f32; 4]])` (`WaterPatch::cells`).
+- **Outdoor LDR Water & 2D MAC:** `Water` (≤8 Gerstner waves) + `vela::gpu::effects::WaterPatch::new(&device, format, [w, h], spacing) -> Option<Self>` (`cells: Vec<[f32; 4]>` = `[y, vy, dye, foam]`, `sides: bool`), `upload(&queue, &list, &water, t, dynamic)`, `draw(&mut pass)`. `Fluid::new(nx, ny, dx) -> Option<Self>` = 2D MAC grid.

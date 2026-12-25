@@ -1,14 +1,22 @@
 # GLSL `#version 450`, `ShaderContract` & Naga Rules
 
-Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl` (`compile_glsl_{str,file}`, `preprocess_{file,str}[_with_includes]`, `define_enabled`, `compile_preprocessed`), `gpu` (`create_bind_group_layout`, `create_{checked_}shader_module`, `wgpu_attr_format`), `packed-vertices`.
+Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl` (`compile_glsl_{str,file}`, `preprocess_{file,str}[_with_includes]`, `define_enabled`, `compile_preprocessed`), `gpu` (`create_bind_group_layout`, `create_{checked_}shader_module`, `wgpu_attr_format`), `packed-vertices`, `shader-contracts`.
+
+## Contents
+
+- [Invariants & Naga GLSL 450 Dialect](#invariants--naga-glsl-450-dialect)
+- [`ShaderContract` Surface & Runtime Example](#shadercontract-surface--runtime-example)
+- [Build-Time (`build.rs`) & Dynamic Uniform Ring](#build-time-buildrs--dynamic-uniform-ring)
+- [Reflection, `switch`, `parallax.glsl`, `ggx_interval` & Material Previews](#reflection-switch-parallaxglsl-ggx_interval--material-previews)
 
 ## Invariants & Naga GLSL 450 Dialect
 
-- **Author custom GPU shaders in GLSL `#version 450` (or TSL) via `ShaderContract`, never raw WGSL.** `LightingPipeline` takes one function for opaque surfaces ([lighting.md](lighting.md), `surface-shader`), no per-mesh shader (use [embedding.md](embedding.md) `render_captured_with_effects` or `gpu::Renderer::with_glsl`).
-- **Naga strictness:** cast `uint i = uint(gl_VertexIndex);` + `1u`/`2u` before bitwise ops (mixed `int`/`uint` fails Validation); use `gl_VertexIndex`/`gl_InstanceIndex` (not `ID`); lowercase `inversesqrt`, `clamp(x, 0.0, 1.0)` (no `saturate`); avoid identifiers `near`, `far`, `packed`.
-- **Depth binding rule:** `.depth_texture_2d` rewrites to `Depth` (pair with `.comparison_sampler` + `texture(sampler2DShadow(t,s), vec3(uv,ref))`, rewritten to `textureSampleCompareLevel` with LOD `0`). For raw `texelFetch(depth_tex, px, 0).r` use **`.texture_2d(..., false)`**; for uint buffers use `utexture2D` + **`.utexture_2d(...)`**.
+- **Author custom GPU shaders in GLSL `#version 450` (or TSL) via `ShaderContract`, not raw WGSL.** `LightingPipeline` allows one opaque function (`surface-shader`), not arbitrary per-mesh shaders — use `render_captured_with_effects` or `gpu::Renderer::with_glsl` for full custom passes.
+- **Naga strictness:** cast `uint i = uint(gl_VertexIndex);` + `1u`/`2u` before bitwise ops (mixed `int`/`uint` fails validation); use `gl_VertexIndex`/`gl_InstanceIndex` (not `ID`); lowercase `inversesqrt`, `clamp(x, 0.0, 1.0)` (no `saturate`); avoid identifiers `near`, `far`, `packed`.
+- **Depth binding rule:** `.depth_texture_2d` rewrites to `Depth` (pair with `.comparison_sampler` + `texture(sampler2DShadow(t, s), vec3(uv, ref))`, rewritten to `textureSampleCompareLevel` at LOD `0`). For raw `texelFetch(depth_tex, px, 0).r` use `.texture_2d(..., false)`; for uint buffers use `utexture2D` + `.utexture_2d(...)`.
 - **Unit-test runtime shaders:** `compile_glsl_str` is unchecked by `cargo check`; add a `#[test]` calling `compile_glsl_str` for every runtime shader.
-- **Shadow hazard & dynamic offsets:** never bind a depth target as sampled in the pass writing it; pass one offset per dynamic binding in ascending binding order (incl. `0`).
+- **Shadow hazard & dynamic offsets:** do not bind a depth target as sampled in the pass writing it; pass one offset per dynamic binding in ascending binding order (including `0`).
+- **Runtime compile cost (`glsl` enabled):** `NodeMaterial::compile()` and `CompiledShader::from_wgsl()` perform an extra WGSL parse to populate `CompiledShader::layouts` — prefer `build.rs` or cache compiled shaders outside hot loops.
 
 ## `ShaderContract` Surface & Runtime Example
 
@@ -21,7 +29,7 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 //   .storage_texture_2d/3d(g,b,n,vis,fmt,access) .sampler/comparison_sampler(g,b,n,vis)
 //   .vertex_stream(slot,stride,VertexStep::Vertex|Instance,&[VertexAttrSpec{location,offset,format}])
 //   .override_const(n,id,ty) .vertex_entry[_invariant](n) .fragment_entry(n) .compute_entry(n,[wx,wy,wz])
-// CompiledShader { contract, wgsl, included_files }: create_shader_module, emit_rerun_if_changed, write_to_out_dir
+// CompiledShader { contract, wgsl, included_files, layouts }: create_shader_module, emit_rerun_if_changed, write_to_out_dir
 use vela::shader::{ShaderContract, StageMask, compile_glsl_str};
 
 let hdr = "layout(std140,set=0,binding=0) uniform Params { vec4 color; } f;";
@@ -44,14 +52,18 @@ let module = compiled.create_shader_module(&device, Some("tint")); // entry_poin
 ## Build-Time (`build.rs`) & Dynamic Uniform Ring
 
 ```rust
-// Recommended shared-contract pattern (zero runtime GLSL compile, single source of truth):
+// Shared-contract pattern (zero runtime GLSL compile, single source of truth):
 // [build-dependencies] vela-shader = { version = "0.1", default-features = false, features = ["glsl"] }
-// Or enable `vela-engine` with `default-features = false, features = ["shader-contracts"]` (ZERO `wgpu`) to access `vela::post::contracts::*` and `vela::lighting_contracts::contracts::lit_group0_contract_with(name, LitGroup0Flags)` directly in `build.rs`!
+// Or `vela-engine` with `default-features = false, features = ["shader-contracts"]` (zero `wgpu`) for
+// `vela::post::contracts::*` and `vela::lighting_contracts::contracts::lit_group0_contract_with(name, LitGroup0Flags)`.
 // Put `ShaderContract` builders in `src/shader_contracts.rs` importing `use shader::{ShaderContract, StageMask};`:
 //   - In `build.rs`: `use vela_shader as shader; #[path = "src/shader_contracts.rs"] mod shader_contracts;`
 //     println!("cargo:rerun-if-changed=src/shader_contracts.rs");
 //     let compiled = vela_shader::compile_glsl_file("shaders/fx.glsl", shader_contracts::fx())?;
-//     // (with defines/includes: let mut pp = vela_shader::preprocess_file_with_includes("shaders/fx.glsl", &[Path::new(vela_lighting::shader_include_dir())])?; pp.define_enabled(&vela_lighting::lit_group0_defines()); vela_shader::compile_preprocessed(pp, contract)?)
+//     // With defines/includes (`shader_include_dir()` already returns `&'static Path`):
+//     // let mut pp = vela_shader::preprocess_file_with_includes("shaders/fx.glsl", &[vela_lighting::shader_include_dir()])?;
+//     // pp.define_enabled(&vela_lighting::lit_group0_defines());
+//     // let compiled = vela_shader::compile_preprocessed(pp, contract)?;
 //     compiled.emit_rerun_if_changed(); compiled.write_to_out_dir("fx")?;
 //   - At runtime (`src/main.rs` or `lib.rs`): `use vela::shader; mod shader_contracts;`
 //     let module = shader::create_checked_shader_module(&device, Some("fx"), include_str!(concat!(env!("OUT_DIR"), "/fx.wgsl")));
@@ -63,14 +75,14 @@ let binding = w::BufferBinding { buffer: &ring, offset: 0, size: w::BufferSize::
 pass.set_bind_group(0, &group, &[u32::try_from(index * stride)?]); // 1 offset per dynamic binding
 ```
 
-## Reflection, `switch` Lookup, `parallax.glsl`, `ggx_interval` & Material Previews
+## Reflection, `switch`, `parallax.glsl`, `ggx_interval` & Material Previews
 
-- **GLSL `switch` with `return`:** terminating cases (`case 0u: return 1u; ... default: return 0u;`) are normalized automatically for WGSL across all Naga backends. Validation and WGSL writer errors report the contract name, entry points, and source path when compiled from file.
-- **Reflected member offsets (`CompiledShader::layouts`):** `compiled.block(group, binding)`, `compiled.member_offset(group, binding, "field")`, `compiled.assert_member_offsets(group, binding, &[("a", 0), ("b", 16)])?` (catches swapped equal-sized `vec4` lanes!), and `block.generate_offsets_rs("MAT")` for generating `pub const` byte offsets in `build.rs`.
+- **GLSL `switch` with `return`:** terminating cases (`case 0u: return 1u; ... default: return 0u;`) are normalized automatically for WGSL across all Naga backends. Validation and WGSL writer errors include contract name, entry points, and source path when compiled from file.
+- **Reflected member offsets (`CompiledShader::layouts`):** `compiled.block(group, binding)`, `compiled.member_offset(group, binding, "field")`, `compiled.assert_member_offsets(group, binding, &[("a", 0), ("b", 16)])?` (catches swapped equal-sized `vec4` lanes), and `block.generate_offsets_rs("MAT")` for generating `pub const` byte offsets in `build.rs`.
 - **Binding-free parallax & finite-window GGX helpers:**
   - Include or splice `vela::shader::PARALLAX_GLSL` (`#include "parallax.glsl"` via `vela_shader` built-in headers) for `height_ray_span`, `height_ray_depth`, `height_ray_march` (returns `vec3(hit_uv, depth)`), and `height_ray_shadow` taking any `(texture2D, sampler, vec4 channel, uv, dFdx(uv), dFdy(uv), ...)`.
-  - `lighting.glsl` (re-exported via `common.glsl` and mirrored on CPU as `vela::lighting::software::{ggx_cdf, ggx_interval}`) provides cancellation-free `ggx_interval(center, half_width, alpha)` for filtering finite bright windows consistently with `specular_sky_weight`.
-- **Fullscreen procedural material preview (no scene bindings):** pass `&[Path::new(vela::lighting::shader_include_dir())]` to `preprocess_str_with_includes` / `preprocess_file_with_includes` and `#include "common.glsl"` to reuse `brdf_energy`, `eval_pbr_split`, `ao_multibounce`, `ggx_interval`, and `tonemap`:
+  - `lighting.glsl` (re-exported via `common.glsl` and mirrored on CPU under feature `software` as `vela::lighting::software::{ggx_cdf, ggx_interval}`) provides cancellation-free `ggx_interval(center, half_width, alpha)` matching `specular_sky_weight`.
+- **Fullscreen procedural material preview (no scene bindings):** pass `&[vela::lighting::shader_include_dir()]` to `preprocess_str_with_includes` / `preprocess_file_with_includes` and `#include "common.glsl"` to reuse `brdf_energy`, `eval_pbr_split`, `ao_multibounce`, `ggx_interval`, and `tonemap`:
 
 ```glsl
 #version 450

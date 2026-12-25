@@ -1,12 +1,12 @@
 # UI & `vela::ui::kit`
 
-Features: `ui` (base `Ui`, `UiInput`, `TextureId`), `ui-kit` (`Surface`, `Editor`, `Palette`, layout, `scroll_y`, `table`, `canvas_drag`, `image`), `ui-charts` (`bars`, `waveform`, `sparkline`), `ui-editor` (opt-in `dropdown_trigger`/`dropdown_popup`, `virtual_list`, `color_input`/`ColorEditor`). Stateful borrowed panels & tests → [editors.md](editors.md).
+Features: `ui` (`Ui`, `UiInput`, `TextureId`), `ui-kit` (`Surface`, `Editor`, `Palette`, layout, `scroll_y`, `table`, `canvas_drag`, `image`), `ui-charts` (`bars`, `waveform`, `sparkline`), `ui-editor` (opt-in `dropdown_trigger`/`dropdown_popup`, `virtual_list`, `color_input`/`ColorEditor`).
 
 ## Invariants
 
-- **`prelude::*` shadows `ui::kit`:** base `button`/`row`/`column`/`text` collide with kit — always `use vela::ui::kit::*;` or qualify `kit::...`.
-- **Colors are LINEAR RGBA bytes** (`[r,g,b,a]`, not sRGB). `Surface::update` requires a fresh `build` each frame and returns at most 1 `Event::{Click(M), Change(M, f32), Edit(M, Command), Drag(M, Drag), Scroll(M, f32)}` — keep view construction pure, reduce event afterward.
-- **Stable IDs:** use unique item-ID `Msg` (`Copy + Eq`), not list indices, so focus/capture survive reordering.
+- **`prelude::*` shadows `ui::kit`:** base `button`/`row`/`column`/`text` collide with kit — import `use vela::ui::kit::*;` or qualify `kit::...`.
+- **Colors are LINEAR RGBA bytes** (`[r, g, b, a]`, not sRGB). `Surface::update` requires a fresh `build` each frame and returns at most one `Event::{Click(M), Change(M, f32), Edit(M, Command), Drag(M, Drag), Scroll(M, f32)}` — keep view construction pure, reduce the event afterward.
+- **Stable IDs:** use unique item-ID `Msg` (`Copy + Eq`), not list indices, so focus and capture survive reordering.
 - **Input order:** `actions.window_event(&ev)` → `actions.ui_input(Click, Prev, Next, Accept)` → UI first, gameplay second → `actions.end_frame()` once per frame.
 
 ## Retained `Surface` + `Editor` Loop
@@ -37,16 +37,16 @@ if let Some(ev) = surface.show(&mut painter, [0., 0., w, h], Input { ui, command
 }
 ```
 
-- **Components:** containers `row` (centers), `column` (stretches), `card`, `tabs`, `radio_group`, `layers`, `dialog(dismiss, body)` (last in `layers`, traps focus, `Command::Dismiss` → `Click(dismiss)`), `spacer`, `divider`; display `heading`, `text`, `caption`, `badge`, `keycap`, `avatar`, `progress`, `meter`; controls `button`, `primary`, `checkbox`, `switch`, `radio`, `tab`, `chip`, `disclosure`, `swatch`, `field`, `slider`, `canvas(key)` (painted via `paint_with` in logical coords); charts (`ui-charts`) `bars`, `waveform`, `sparkline` (`[0,1]`).
-- **Modifiers:** `.grow(1.)`, `.padding(..)`, `.inset(..)`, `.width/.height` (minima), `.gap(..)`, `.align(Stretch|Start|Center|End)`, `.scale(..)`, `.color(..)`, `.accent(..)`, `.background(Paint::solid|gradient|outline)`, `.disabled(..)`. Children: tuples (1..12), arrays, `Option`, `each(iter)`.
-- **Text editing:** feed every key + repeat when focused (`surface.ui.focus == Some(Msg::Name)`) via `Command::{Step(±1), Home, End, Insert(&str), Backspace, Delete, Dismiss, Place(byte)}`. Tab focus: override `ui.navigate = if shift { -1 } else { 1 }`.
-- **DPI-aware layout:** `surface.build_scaled(viewport, pixels_per_unit, view)` / `show_scaled(...)` composes display DPI with fit-to-viewport scaling and projects `surface.ui.buttons` hit rectangles in a single pass. Use `surface.hit_rect(id)` / `surface.hit_center(id)` to query physical hit targets.
-- **Scrolling, tables, canvas drag & HUD images (`ui-kit`):**
-  - `scroll_y(id, offset, max_height, children).line_height(36.)` (or `scroll_y_with` + `ScrollState`): bounded vertical height, hardware scissor via `Painter::set_clip`, clipped pointer hits, distinct `scroll_lines` vs `scroll_pixels / zoom` wheel handling, and automatic reveal-on-focus (`Event::Scroll(id, next)`).
-  - `table(children)` + `selectable_row(selected, id, children)`: horizontal flex rows with a single hit/focus target and synchronized non-grow column widths across sibling rows.
-  - `canvas_drag(key, id)` (or `canvas(key).draggable(id)`): native pointer capture emitting `Event::Drag(id, Drag { phase: Start|Move|End|Cancel, position, delta, origin })` in logical coordinates, preserving single-frame press/release transitions.
-  - `image(TextureId, uv)` / `image_full(TextureId)`: draws registered GPU textures via `Painter::image` (pair with `hud-images`).
+- **Components:** containers `row` (centers), `column` (stretches), `card`, `tabs`, `radio_group`, `layers`, `dialog(dismiss, body)` (last in `layers`, traps focus, `Command::Dismiss` → `Click(dismiss)`), `spacer`, `divider`; display `heading`, `text`, `caption`, `badge`, `keycap`, `avatar`, `progress`, `meter`; controls `button`, `primary`, `checkbox`, `switch`, `radio`, `tab`, `chip`, `disclosure`, `swatch`, `field`, `slider`, `canvas(key)` (painted via `paint_with` in logical coords); charts (`ui-charts`) `bars`, `waveform`, `sparkline` (`[0, 1]`).
+- **Modifiers:** `.grow(1.)`, `.padding(..)`, `.inset(..)`, `.width`/`.height` (minima), `.gap(..)`, `.align(Stretch|Start|Center|End)`, `.scale(..)`, `.color(..)`, `.accent(..)`, `.background(Paint::solid(c, r) | Paint::gradient(top, bot, r))` (`.outline(width)` is a builder method on `Paint`, not a constructor), `.disabled(..)`. Children: tuples (`1..12`), arrays, `Option`, `each(iter)`.
+- **Text editing:** feed every key + repeat while focused (`surface.ui.focus == Some(Msg::Name)`) via `Command::{Step(±1), Page(±1), Home, End, Insert(&str), Backspace, Delete, Dismiss, Place(byte)}`. Tab focus: override `ui.navigate = if shift { -1 } else { 1 }`.
+- **DPI-aware layout:** `surface.build_scaled(viewport, pixels_per_unit, view)` / `show_scaled(...)` composes display DPI with fit-to-viewport scaling and projects `surface.ui.buttons` hit rects in one pass. Query physical targets via `surface.hit_rect(id)` / `surface.hit_center(id)`.
+- **Scrolling, tables, canvas drag & images (`ui-kit`):**
+  - `scroll_y(id, offset, max_height, children).line_height(36.)` (or `scroll_y_with` + `ScrollState`): bounded height, hardware scissor via `Painter::set_clip`, clipped pointer hits, `scroll_lines` vs `scroll_pixels / zoom` wheel handling, reveal-on-focus (`Event::Scroll(id, next)`).
+  - `table(children)` + `selectable_row(selected, id, children)`: horizontal flex rows with one hit/focus target and aligned non-grow columns.
+  - `canvas_drag(key, id)` (or `canvas(key).draggable(id)`): native pointer capture emitting `Event::Drag(id, Drag { phase: Start|Move|End|Cancel, position, delta, origin })` in logical coords.
+  - `image(TextureId, uv)` / `image_full(TextureId)`: draws registered GPU textures via `Painter::image` (pair with `hud-images`). **`uv` is `[u, v, du, dv]` (offset + size, not `[u0, v0, u1, v1]`).**
 - **Opt-in editor widgets (`ui-editor`):**
-  - **Anchored grouped dropdown:** `dropdown_trigger(label, state.open, trigger_id)` inline + `dropdown_popup(trigger_id, dismiss_id, scroll_id, max_height, state, &items, map_opt)` last in `layers(...)`. Skips `DropdownItem::Group` headings, flips above/below viewport, pages on `Command::Page(±1)`/Home/End without committing, dismisses on Escape or click-outside, and restores focus to `trigger_id`.
-  - **Bounded virtual list:** `VirtualListState::new(total_rows, row_extent, viewport)` + `let range = state.visible_range(1);` + `virtual_list(scroll_id, state, range, children)`. Mounts only visible rows, handles wheel & `Command::Page(±1)`, plus `reveal_index` / `reveal_by_id`.
-  - **Pigment color input:** `ColorEditor` + `color_input(editor, &palette, ColorInputIds { .. })` + `color_input_reduce(...)` with sRGB byte sliders, preset swatches, before/after preview, cancel/restore, and O(1) `SRGB_TO_LINEAR_U8` / `srgb_to_linear` / `linear_to_srgb`.
+  - **Dropdown:** `DropdownState { open, selected, scroll }`, `DropdownItem::{Group(&str), Option { label, value, disabled }}`; mount `dropdown_trigger(label, state.open, trigger_id)` inline + `dropdown_popup(trigger_id, dismiss_id, scroll_id, max_height, state, &items, map_opt)` last in `layers(...)`. Skips `Group` headings, flips above/below viewport, pages on `Command::Page(±1)`/Home/End without committing, dismisses on Escape/click-outside, restores focus to `trigger_id`.
+  - **Virtual list:** `VirtualListState::new(total_rows, row_extent, viewport)` + `let range = state.visible_range(1);` + `virtual_list(scroll_id, state, range, children)`. Mounts only visible rows; handles wheel, `Command::Page(±1)`, `reveal_index`, `reveal_by_id`.
+  - **Color input:** `ColorEditor` (`Copy`) + `color_input(editor /* by value */, &palette, ColorInputIds { .. })` + `color_input_reduce(&mut editor, &palette, &ids, event) -> bool` with sRGB byte sliders, swatches, before/after preview, cancel/restore, and `SRGB_TO_LINEAR_U8` / `srgb_to_linear` / `srgb_to_linear_rgb([u8; 3]) -> Color` / `linear_to_srgb`.

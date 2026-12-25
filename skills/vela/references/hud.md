@@ -1,11 +1,11 @@
-# HUD: bitmap text, alignment and DPI
+# HUD: Bitmap Text, Alignment, DPI & Registered Images
 
-`vela::hud_kit` (`ui`) provides `anchor`, `bounds`, `chip`, `meter`, `segments`, `bars` and drawing helpers such as `brackets` and `ticks`. Its `Element` helpers use the borrowed [base UI](ui.md), not `ui::kit::View`. For the final `Load` pass see [overlay & capture](capture.md).
+Features: `hud` (included in `devtools`), `hud-images` (opt-in, OFF in `default`), `ui` (`vela::hud_kit`), `software`+`hud`+`ui` (`vela::hud::software::SoftwareHud`).
 
-`hud` (included by `devtools`) draws rectangles and 8×8 bitmap glyphs, no layout engine. For buttons, focus, messages and charts use [UI](ui.md). For a photo or textured overlay use a separate fullscreen [shader pass](shaders.md) with alpha blending, after post and before the HUD. Retain `vela::hud::Hud::with_depth_format(&device, format, None)` for a color-only final pass. `Hud::new` also prepares a pipeline using Vela's default depth format.
+`hud` draws rectangles and 8×8 bitmap glyphs with no layout engine. `vela::hud_kit` (`ui`) provides `anchor`, `bounds`, `chip`, `meter`, `segments`, `bars`, `brackets`, and `ticks` using base `ui` elements (not `ui::kit::View`). For a full photo/textured overlay use a separate fullscreen shader pass with alpha blending after post and before the HUD. Retain `vela::hud::Hud::with_depth_format(&device, format, None)` for a color-only final pass (`Hud::new` also prepares a pipeline for Vela's default depth format).
 
 ```rust
-// Physical target extent, after resize; begin clears previous glyphs.
+// Physical target extent after resize; begin clears previous glyphs.
 hud.begin(width, height);
 let scale = (height as f32 / 900.).round().max(1.);
 let margin = 12. * scale;
@@ -14,16 +14,15 @@ let advance = title.chars().count() as f32 * 8. * scale;
 let right = (width as f32 - margin - advance).round();
 hud.rect([right - 4., margin - 4., advance + 8., 8. * scale + 8.], [0, 0, 0, 190]);
 hud.text([right, margin], scale, [255, 255, 255, 255], title);
-// After post, inside a color-only pass on the same target, Load + Store:
+// After post, inside a color-only pass on the same target (LoadOp::Load + StoreOp::Store):
 hud.draw_without_depth(&device, &queue, &mut pass);
 ```
 
-- Top-left physical pixels, +Y down. `scale` is pixels per font texel. For centered text use `((width as f32 - advance) * 0.5).round()`. Center each line separately. Spaces advance; unsupported characters draw `?`. Count **chars**, not UTF-8 bytes. Newline returns to origin X and advances `11 * scale`. A block of N ≥ 1 lines spans `(8 + 11*(N-1)) * scale`. Fit, wrap or shorten long labels before drawing.
-- Pick one scale policy: use the window scale factor for logical DPI, **or** `s = min(W/1600, H/900)` with centered offsets for a virtual canvas. Apply the same transform to rectangles and text, inverse to cursor coordinates. Round glyph scale/positions for crisp pixels. RGBA bytes are normalized linear values; use alpha for transparency.
-- Match **pass** format and depth, not scene format: `draw` for the configured depth mode, `draw_without_depth` for no depth. Wrong load op erases the picture; drawing before [post](post.md) blurs text and affects metering. For `LightingPipeline` use the overlay hook in [render](render.md). Check both screenshot and window paths include the overlay.
-- Live stats: retain `vela::diagnostics::FrameTimes::<120>::default()`, `record(wall_dt)` once per frame, display `summary().fps`, `mean_ms` and `p95_ms`. Reuse a `String` with `clear()` and `write!` rather than allocating each frame. Module: `vela::hud`.
-- **One-line overlay pass:** `hud.render_overlay(&mut encoder, &device, &queue, target)` opens the `LoadOp::Load` + `StoreOp::Store` color-only pass and draws without depth.
-- **MFD layout & zero-alloc formatters (`vela::hud_kit`):** `MfdLayout::for_viewport(w, h)` / `for_height(h)` provide HiDPI integer scale (`k`, `px`, `margin`, `pad`, `gap`); `DockPointer` manages hover/press/hit-testing; `chrome::{line, fmt_upper, fmt_count, fmt_millis}` format telemetry rows directly into reusable `String` slots with zero per-frame allocations.
-- **Scissor clipping (`hud`):** `hud.set_clip(Some([x, y, w, h]))` / `set_clip(None)` clamps physical scissor rectangles safely to `viewport` (skipping empty clips).
-- **Registered HUD textures (`hud-images`, opt-in):** avoid readback or per-item pipelines for cached material swatches/atlases via `let id = hud.register_texture(&device, &view, sampler)` (or `register_ui_texture` → `vela::ui::TextureId`), `hud.update_texture(...)`, `hud.unregister_texture(id)`, and `hud.image(rect, id, [u0, v0, du, dv], tint)` (also implements `Painter::image` for `kit::image` inside `scroll_y` / `table`).
-- **Software HUD (`software`+`hud`+`ui`):** `SoftwareHud(&mut rows)`; call `hud.clipped()` for scissor-capable `ClippedSoftwareHud`.
+- **Coordinates & metrics:** top-left physical pixels, `+Y` down; `scale` is pixels per font texel. Center each line via `((width as f32 - advance) * 0.5).round()`. Count **chars**, not UTF-8 bytes; unsupported chars draw `?`. Newline returns to origin X and advances `11 * scale`; `N >= 1` lines span `(8 + 11 * (N - 1)) * scale`.
+- **Scale policy:** pick either window scale factor for logical DPI **or** `s = min(W/1600, H/900)` with centered offsets for a virtual canvas; apply the same transform to rects and text, inverse to cursor coords, rounding scale/positions for crisp pixels. RGBA bytes are normalized linear values.
+- **Pass matching:** `draw` uses the configured depth format; `draw_without_depth` uses none. Drawing before post blurs text and skews exposure metering; `hud.render_overlay(&mut encoder, &device, &queue, target)` opens the color-only `Load`+`Store` pass in one call (use `LightingPipeline::render_with` overlay hook).
+- **Live stats:** retain `vela::diagnostics::FrameTimes::<120>::default()`, call `record(wall_dt)` once per frame, display `summary().{fps, mean_ms, p95_ms}`, and reuse a `String` via `clear()` + `write!`.
+- **MFD layout & `DockPointer` (`vela::hud_kit`):** `MfdLayout::for_viewport(w, h)` / `for_height(h)` give integer HiDPI metrics (`k`, `px`, `margin`, `pad`, `gap`). `DockPointer { cursor, down, pressed, released, rect }` exposes `hits(point) -> bool`, `reset()`, and `take_input() -> UiInput<'_>` (consumes edge flags). `chrome::{line, fmt_upper, fmt_count, fmt_millis}` format telemetry into reusable `String`s without allocating.
+- **Scissor clipping (`hud`):** `hud.set_clip(Some([x, y, w, h]))` / `set_clip(None)` clamps physical scissor rects to `viewport` (skipping empty clips).
+- **Registered HUD textures (`hud-images`, opt-in):** `let id: u32 = hud.register_texture(&device, &view, sampler: Option<&w::Sampler>)` (returns sentinel **`u32::MAX`** on failure; or `register_ui_texture` → `vela::ui::TextureId`), `hud.update_texture(&device, id, &view, Option<&w::Sampler>) -> bool`, `hud.unregister_texture(id)`, and `hud.image(rect, id /* u32 */, [u0, v0, du, dv], tint)` (also implements `Painter::image` for `kit::image`).
+- **Software HUD (`software`+`hud`+`ui`):** `vela::hud::software::SoftwareHud<'a, const WIDTH: usize>(&mut rows)` draws into packed **`0x00RRGGBB` `u32`** rows; call `hud.clipped()` for scissor-capable `ClippedSoftwareHud`.

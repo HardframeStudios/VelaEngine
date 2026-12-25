@@ -1,29 +1,46 @@
 # Browser Host (`vela-web`)
 
-Crate `vela-web` runs an application on a `<canvas>` with WebGPU: device and its loss, frame loop, size, keys, mouse, fingers, files over the network, DevTools panel. Empty crate outside `wasm32`. Complete application: `examples/web` → `cargo run -p vela-web-tests -- serve`.
+Crate `vela-web` (`0.1.0`, workspace crate; empty outside `wasm32`) runs Vela on an `<canvas>` with WebGPU: device & lost-device recovery, frame loop, resize, keyboard/mouse/touch input, async `fetch`, and DevTools panel.
 
 ```toml
 [lib]
 crate-type = ["cdylib"]
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-vela = { package = "vela-engine", version = "*", default-features = false, features = ["advanced-lighting", "lighting", "profile-bc", "profile-astc"] }
-vela-web = "0.1"          # features: devtools, asset (both default)
+vela = { package = "vela-engine", version = "0.1.13", default-features = false, features = ["advanced-lighting", "lighting", "ibl", "input", "profile-bc", "profile-astc"] }
+vela-web = { version = "0.1", default-features = false, features = ["asset"] } # default enables devtools + asset
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 ```
 
+```sh
+# Standalone wasm32 build (wasm-bindgen-cli version must match Cargo.lock):
+rustup target add wasm32-unknown-unknown
+cargo build --target wasm32-unknown-unknown --lib --release
+wasm-bindgen --target web --no-typescript --out-name page --out-dir site target/wasm32-unknown-unknown/release/<crate>.wasm
+# Minimal HTML/JS: <canvas id="c" style="display:block;width:100%;height:100%"></canvas>
+# import start, { open } from './page.js'; await start(); const page = await open(document.getElementById('c'));
+```
+
 ```rust
+#![cfg(target_arch = "wasm32")]
+use vela::asset::cache::CachedAsset;
+use vela_web::{Context, Frame, Host, HtmlCanvasElement, Loading, Options, Result, WebApp, WebError, dom, fetch};
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen(start)]
+pub fn start() { dom::log_panics(); }
+
 struct Room { asset: CachedAsset, more: Option<Loading<CachedAsset>> }
 impl WebApp for Room {
-    fn upload(&mut self, cx: &mut Context) -> Result<()> {          // material tables, environment, settings
+    fn upload(&mut self, cx: &mut Context) -> Result<()> { // material tables, environment, settings (re-runs on lost device)
         let table = self.asset.upload_materials(&cx.gpu.device, &cx.gpu.queue).map_err(WebError::app)?;
         cx.lighting.set_materials(table).map_err(WebError::app)?;
         Ok(())
     }
-    fn update(&mut self, cx: &mut Context, frame: &Frame) -> Result<()> { // then App::step and draw
-        match self.more.as_mut().and_then(Loading::take) {          // None while it is on the way
+    fn update(&mut self, cx: &mut Context, _frame: &Frame) -> Result<()> { // runs before App::step and draw
+        match self.more.as_mut().and_then(Loading::take) { // None while still fetching
             Some(Ok(asset)) => { asset.instantiate(&mut cx.app.world.scene)?; }
-            Some(Err(error)) => error.log(),                        // the loop goes on
+            Some(Err(error)) => error.log(),               // loop continues
             None => {}
         }
         Ok(())
@@ -39,24 +56,21 @@ pub async fn open(canvas: HtmlCanvasElement) -> Result<Page, JsValue> {
         asset.instantiate(&mut cx.app.world.scene)?;
         Ok(Room { asset, more: None })
     });
-    Ok(Page { host: host.await? })                                  // the first frame is drawn
+    Ok(Page { host: host.await? }) // resolves after the first frame is drawn
 }
 ```
 
-- **Order:** `check_webgpu` → adapter → device → your `open` → `upload` → `frame_pipelines` + `WebApp::pipelines` compiled asynchronously → first frame → `start` resolves → the other pipelines one at a time behind it. `Stats::{device_ms, loaded_ms, compiled_ms, drawn_ms, stalls}`; `stalls > 0` = a frame waited for a pipeline.
-- **Colour:** a canvas offers only `Rgba8Unorm`/`Bgra8Unorm`, the engine writes linear colour. The host draws through an sRGB view of the canvas texture: build own pipelines for `cx.gpu.format`, not `cx.gpu.config.format`. An own host without `view_formats` + sRGB view is too dark.
-- **Size:** CSS decides; the picture follows in exact device pixels, at most `Options::max_pixel_ratio` (2) per CSS pixel. Size zero or `display: none` = no frames.
-- **Camera:** `cx.camera` is in the scene already (`Options::camera` = vertical degrees, near, far).
-- **No `texture-buckets*` in a browser:** WebGPU guarantees 16 sampled textures per stage and all other features together already bind 16, so many devices refuse. Bake with a `vela-bake` built without the feature: it puts all maps of a slot into one array.
-- **Black frame, no panic?** Chrome refused the WGSL: naga takes what a browser does not. `dFdx`, `dFdy`, `fwidth` and `texture()` without a level must not stand behind a branch that depends on the pixel. Listen with `device.on_uncaptured_error`.
-- **Files:** `fetch::{bytes, bytes_sized(url, length), asset, asset_with(url, cache)}` start at the call → two run in parallel if both are created before the first `await`. `Loading` = future + `take()` per frame + `progress()`; dropping cancels. A brotli/gzip transfer names no length → its buffer doubles as it grows, and wasm memory never shrinks: name the unpacked length (`bytes_sized`, `Loading::sized`) for large files. Bake one file per texture family and pick by `cx.gpu.texture_profile()` (BC on desktop, ASTC on phones).
-- **Errors:** `WebError::code()`: `no-webgpu` (`secure: false` = page not on https/localhost), `no-adapter`, `no-device`, `canvas`, `network`, `http`, `asset`, `gpu`, `lost`, `gone`, `render`, `js`, `app`, `busy`. As a `JsValue` it is an `Error` with `code`, `url`, `status`. `Err` from `update`/`draw` stops the loop, after `WebApp::error`; GPU validation errors only call it, once per text.
-- **Page → application:** `host.with(|app, cx| ..)` (`Busy` from inside a frame). `Host::stop`/drop frees memory and GPU; the canvas can start another one.
-- **DevTools:** panel over the canvas (`Options::panel`), `host.tool("scene", "{}").await` = the MCP tools for the page's console. Paused → `Frame::delta` is zero; `update` still runs.
-- **Input:** `WebApp::input(cx, event)` gets `Event`s in order right before `update`; `event.feed(&mut actions)` passes them to `Actions<A>`, `actions.end_frame()` goes at the end of `update`. Bind `vela_web::Key` (names of `winit::KeyCode`, but other numbers), `Control::Mouse(0..=4)`, `Control::MotionX/Y`, and the on-screen stick `input::{STICK_X, STICK_Y}` with `actions.axis(.., scale, dead_zone)`.
-  - `Event::Motion` (CSS px, `y` down) comes only when something looks around: locked mouse, a button held, a finger. A passing mouse has `Event::Cursor` alone (picture px, for picking).
-  - Mouse lock: `InputOptions::lock_on_click`, or `cx.input.lock()` within a moment after a click; `Event::Locked(bool)`. Escape always lets go, and Chrome refuses a new lock for about a second after it.
-  - Touch: a finger that goes down in the left `TouchOptions::stick_zone` (0.45) is a floating stick, another one looks around at the same time, a short one is a tap = `Mouse(0)` with `Cursor`. `stick_zone: 0.` = every finger looks.
-  - Focus lost, tab hidden → `Event::Cancel`: everything held is up, no releases follow. Keys typed into a text field never arrive. The listeners set `touch-action: none` and `tabindex` on the canvas.
-- **Tab:** `WebApp::visible(cx, bool)` to stop sound; no frames in between, and that time is in no `Frame::delta`.
-- **Lost device:** driver reset, GPU process gone. `error(Lost)` → new device on the same canvas → `upload` again → picture. The scene, `cx.lighting.settings` and the application stay; everything else of `cx.lighting` and every own buffer, texture and pipeline must be made in `upload`. Keep assets as `CachedAsset`. `host.with` is `Busy` meanwhile. After `Options::restore_tries` (3) losses within `restore_window` (20 s): `error(Gone)`, no more frames. Try it: `Browser.crashGpuProcess` or `chrome://gpucrash`.
+- **Startup order:** `check_webgpu` → adapter → device → `open` → `upload` → `frame_pipelines` + `WebApp::pipelines` compiled async → first frame → `start` resolves → remaining pipelines warm via `compile_each()`. `Stats::{device_ms, loaded_ms, compiled_ms, drawn_ms, stalls}` (`stalls > 0` = mid-frame compile wait).
+- **Color, size & camera:** canvas offers linear `Rgba8Unorm`/`Bgra8Unorm`; host renders through an sRGB view — build custom pipelines for **`cx.gpu.format`**, not `cx.gpu.config.format` (missing `view_formats` + sRGB view renders too dark). CSS controls size (capped at `Options::max_pixel_ratio = 2.`; zero size / `display: none` pauses frames). `cx.camera` is pre-created (`Options::camera = [60., 0.05, 1000.]`).
+- **No `texture-buckets*` in browsers:** WebGPU guarantees 16 sampled textures per stage and other features already bind 16 — bake without `texture-buckets*` so all maps of a slot stay in one array.
+- **Runtime multi-`.vela` material merging:** when instantiating a second `.vela` asset at runtime, shift the new meshes' `material_id` by the existing `table.entries.len()`, extend `table.entries`, and re-call `cx.lighting.set_materials(table)` — and repeat the merged upload inside `WebApp::upload` for lost-device recovery.
+- **Black frame without panic:** browser WGSL validation is stricter than Naga — `dFdx`, `dFdy`, `fwidth`, and `texture()` without explicit LOD must not run inside non-uniform branches. Listen via `device.on_uncaptured_error`.
+- **Files & profiles:** `fetch::{bytes, bytes_sized(url, length), asset, asset_with(url, cache: Rc<ResourceCache>)}` start immediately on call (create two before first `await` to parallelize). `Loading` polls via `take()`/`progress()` and cancels on drop. Compressed transfers omit `Content-Length` and wasm memory never shrinks — pass unpacked length via `bytes_sized`/`Loading::sized` for large files. Pick compressed assets via `cx.gpu.texture_profile() -> Option<vela::asset::Profile>` (`asset` feature; `None` → fall back to `profile-plain`).
+- **Errors & host control:** `WebError::code()` returns one of `no-webgpu` (`secure: false` when not https/localhost), `no-adapter`, `no-device`, `canvas`, `network`, `http`, `asset`, `gpu`, `lost`, `gone`, `render`, `js`, `app`, `busy` (as `JsValue`: `Error` with `.code`, `.url`, `.status`). `Err` from `update`/`draw` stops the loop after `WebApp::error`; GPU validation errors notify once per message. Call into the app from JS via `host.with(|app, cx| ..)` (`Busy` during a frame); `Host::stop`/drop releases GPU/memory.
+- **DevTools (`vela-web`'s `devtools` feature):** overlay panel (`Options::panel = true`), `host.tool("scene", "{}").await` runs MCP tools from the page console. When paused, `Frame::delta` is zero while `update` continues.
+- **Input (`WebApp::input`):** runs before `update`; call `event.feed(&mut actions)` and `actions.end_frame()` at end of `update`. Bind `vela_web::Key` (same names as `winit::KeyCode`, different numeric IDs), `Control::Mouse(0..=4)`, `Control::MotionX/Y`, and `input::{STICK_X, STICK_Y}`.
+  - `Event::Motion` (CSS px, Y down) fires only while looking (locked mouse, held button, or look finger); hover emits `Event::Cursor` (picture px).
+  - Pointer lock: `InputOptions::lock_on_click` or `cx.input.lock()` right after a click (`Event::Locked(bool)`; Escape unlocks and Chrome blocks re-lock for ~1 s).
+  - Touch: left `TouchOptions::stick_zone` (`0.45`; `0.` = look only) is a floating stick; short tap emits `Mouse(0)` + `Cursor`. Listeners set `touch-action: none` and `tabindex`.
+- **Tab & focus:** focus/tab loss emits `Event::Cancel` and `WebApp::visible(cx, bool)` (hidden time is excluded from `Frame::delta`).
+- **Lost device:** `error(Lost)` → fresh device on same canvas → `upload` re-runs → resumes. Scene, `cx.lighting.settings`, and app state persist; recreate everything else in `cx.lighting` plus custom GPU resources inside `upload` (retain `CachedAsset`). After `Options::restore_tries` (`3`) losses within `restore_window` (`20 s`), emits `error(Gone)` and halts.

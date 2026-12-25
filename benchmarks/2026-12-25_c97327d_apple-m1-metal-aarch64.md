@@ -8,3 +8,12 @@
 | CPU / OS | Apple M1 (8 cores, `aarch64-macos`) |
 | SIMD Kernel | `NEON x4` |
 | Resolution | `1280x720` headless offscreen |
+
+## Surface shader (1280x720)
+
+480 frames each. Shader compilation: 51.1 ms.
+
+| GPU median (ms) | Prepass | Lighting | Total |
+| --- | ---: | ---: | ---: |
+| Plain material | 0.566 | 12.307 | 7.345 |
+| Surface function | 0.565 | 13.148 | 7.760 |

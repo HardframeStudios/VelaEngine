@@ -21,6 +21,10 @@
 | Lit PBR (sum of GPU stages) | 7.6544 | 7.7678 |
 | Lit PBR frame (sync wall) | 8.5637 | 8.9338 |
 
+ORM packing (512x512, p50): iterator 187.86 us, `pack_orm` 19.00 us.
+
+IBL bake (64 px, 128 samples, p50): 10.517 ms.
+
 ## Animation (12 joints, 4753 vertices, 960x540)
 
 | CPU workload | ns / update |
@@ -90,6 +94,8 @@ Median ns/tick (7 × 200,000 ticks): steering 25.97 from rest, 40.56 moving. UI 
 Extraction of 100000 objects (median): 263.0 us turning the camera, 260.2 us when one also dies and one is born.
 
 UI label measurement (median ns): 13.19 short, 19.87 256-byte, 30.21 multiline.
+
+Median ns: cell of a point in an offset grid 6.99 SIMD, 14.52 scalar. Motion input to direction 35.41. Trigger sensor update 50.23.
 
 ## Luna — Soviet lunar EVA (1440x810)
 
@@ -214,3 +220,21 @@ Scene: volumetrics canyon | Lighting: 6: All 5 Combined | Camera: deterministic 
 | TAA | 1.12 | 12.02 | 0.45 | 2.40 |
 | TAA + vectors | 1.07 | 12.11 | 0.41 | 2.49 |
 | TAA + SSR | 1.16 | 13.20 | 0.49 | 3.58 |
+
+## Baked light (1280x720)
+
+480 frames each. Bake: 278.7 ms.
+
+| GPU median (ms) | Prepass | Lighting | Total |
+| --- | ---: | ---: | ---: |
+| Live | 0.857 | 1.681 | 4.412 |
+| Baked | 1.051 | 2.046 | 4.960 |
+
+## Surface shader (1280x720)
+
+480 frames each. Shader compilation: 101.6 ms.
+
+| GPU median (ms) | Prepass | Lighting | Total |
+| --- | ---: | ---: | ---: |
+| Plain material | 1.279 | 2.280 | 5.890 |
+| Surface function | 1.283 | 2.369 | 6.038 |

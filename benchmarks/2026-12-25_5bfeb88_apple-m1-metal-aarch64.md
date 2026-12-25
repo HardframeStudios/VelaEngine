@@ -76,3 +76,12 @@ Cluster build, DAG included: **1899 ms** (8154 groups).
 | 35157 | 0.226 | 0.147 | 1.54x | 0.053 |
 | 62500 | 0.168 | 0.143 | 1.17x | 0.060 |
 | 140625 | 0.224 | 0.177 | 1.26x | 0.073 |
+
+## Baked light (1280x720)
+
+480 frames each. Bake: 373.4 ms.
+
+| GPU median (ms) | Prepass | Lighting | Total |
+| --- | ---: | ---: | ---: |
+| Live | 0.457 | 5.853 | 6.602 |
+| Baked | 0.538 | 5.883 | 6.686 |

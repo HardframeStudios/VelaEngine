@@ -1,7 +1,9 @@
-//! `EXT_meshopt_compression` and `KHR_mesh_quantization`, against another decoder.
+//! `KHR_meshopt_compression`, `EXT_meshopt_compression` and `KHR_mesh_quantization`, against
+//! another decoder.
 //!
-//! `fixtures/make_meshopt.mjs` writes both files. The fallback buffer of `packed.glb`
+//! `fixtures/make_meshopt.mjs` writes the first two files. The fallback buffer of `packed.glb`
 //! is the output of meshoptimizer, `plain.glb` the scene as glTF Transform reads it.
+//! `fixtures/make_meshopt_khr.mjs` writes `khr.glb`, streams of the newer extension alone.
 use anyhow::{Context, Result, ensure};
 use gltf::{
     binary::Glb,
@@ -21,7 +23,9 @@ use vela_bake::{
 
 const PACKED: &[u8] = include_bytes!("../fixtures/packed.glb");
 const PLAIN: &[u8] = include_bytes!("../fixtures/plain.glb");
+const KHR: &[u8] = include_bytes!("../fixtures/khr.glb");
 const NAME: &str = "EXT_meshopt_compression";
+const KHR_NAME: &str = "KHR_meshopt_compression";
 
 /// The file with another JSON chunk.
 fn edited(source: &[u8], edit: impl FnOnce(&mut Value) -> Option<()>) -> Result<Vec<u8>> {
@@ -50,16 +54,20 @@ fn changed(view: usize, field: &str, value: Value) -> Result<Vec<u8>> {
 /// A layout, its compressed bytes and what the other decoder makes of them.
 type Packed = (Layout, Vec<u8>, Vec<u8>);
 
-/// Every stream of the file.
+/// Every stream of the file of the older extension.
 fn streams() -> Result<Vec<Packed>> {
-    let glb = Glb::from_slice(PACKED)?;
+    streams_of(PACKED, NAME)
+}
+
+fn streams_of(file: &[u8], name: &str) -> Result<Vec<Packed>> {
+    let glb = Glb::from_slice(file)?;
     let json: Value = from_slice(&glb.json)?;
     let bin = glb.bin.context("BIN")?;
     let uri = json["buffers"][1]["uri"].as_str().context("fallback")?;
     let fallback = vela_bake::gltf::resource(uri, None)?;
     let views = json["bufferViews"].as_array().context("views")?;
     let read = |view: &Value| {
-        let e = &view["extensions"][NAME];
+        let e = &view["extensions"][name];
         let n = |v: &Value| v.as_u64().map(|v| v as usize);
         let layout = Layout {
             mode: Mode::parse(e["mode"].as_str()?)?,
@@ -109,9 +117,116 @@ fn every_mode_and_filter_decodes_to_the_same_bytes() -> Result<()> {
     Ok(())
 }
 
+/// Equal bytes. The decoders of meshoptimizer themselves differ by one in 65535 in some colours of 16 bits.
+fn same(layout: Layout, found: &[u8], expected: &[u8]) -> bool {
+    if (layout.filter, layout.stride) != (Filter::Color, 8) {
+        return found == expected;
+    }
+    let shorts = |b: &[u8]| -> Vec<_> {
+        b.as_chunks()
+            .0
+            .iter()
+            .map(|b| u16::from_le_bytes(*b))
+            .collect()
+    };
+    let (found, expected) = (shorts(found), shorts(expected));
+    found.len() == expected.len() && found.iter().zip(expected).all(|(a, b)| a.abs_diff(b) <= 1)
+}
+
+/// Every channel, every way to store a block and every width of a group is in the file.
+#[test]
+fn version_1_and_colours_decode_to_the_same_bytes() -> Result<()> {
+    let (mut channels, mut controls) = ([false; 3], [false; 4]);
+    let mut turned = false;
+    let streams = streams_of(KHR, KHR_NAME)?;
+    for (layout, source, expected) in &streams {
+        ensure!(source[0] == meshopt::VERTEX_HEADER_1, "{layout:?}: version");
+        let words = layout.stride / 4;
+        for &control in &source[1..=words] {
+            (0..4).for_each(|i| controls[usize::from(control >> (i * 2) & 3)] = true);
+        }
+        for &code in &source[source.len() - words..] {
+            channels[usize::from(code & 3)] = true;
+            turned |= code & 3 == 2 && code >> 4 != 0;
+        }
+        let mut bytes = vec![0; layout.size()?];
+        meshopt::decode(*layout, source, &mut bytes)?;
+        ensure!(same(*layout, &bytes, expected), "{layout:?}");
+        ensure!(layout.smallest() <= source.len(), "{layout:?}: lower bound");
+    }
+    ensure!(channels == [true; 3] && turned, "channels {channels:?}");
+    ensure!(controls == [true; 4], "controls {controls:?}");
+    for stride in [4, 8] {
+        let color = |l: Layout| (l.filter, l.stride) == (Filter::Color, stride);
+        ensure!(streams.iter().any(|s| color(s.0)), "colours of {stride}");
+    }
+    // The same through the import, with the views of the document.
+    let (doc, buffers) = document(KHR, None)?;
+    for (view, (layout, _, expected)) in doc.views().zip(&streams) {
+        let from = view.offset();
+        let bytes = buffers[view.buffer().index()].get(from..from + view.length());
+        let bytes = bytes.context("a view outside its buffer")?;
+        ensure!(same(*layout, bytes, expected), "{layout:?}: imported");
+    }
+    Ok(())
+}
+
+/// Written by `meshopt_encodeIndexBuffer` and `meshopt_encodeIndexSequence` of the C++ library.
+#[test]
+fn version_0_of_the_index_codecs_is_read() -> Result<()> {
+    let triangles = [
+        224, 254, 31, 16, 15, 16, 15, 255, 255, 15, 8, 2, 2, 2, 255, 4, 2, 3, 255, 44, 2, 3, 0,
+        118, 135, 86, 103, 120, 169, 134, 101, 137, 104, 152, 1, 105, 0, 0,
+    ];
+    let sequence = [
+        208, 0, 4, 12, 0, 10, 16, 14, 4, 12, 0, 10, 16, 14, 4, 12, 0, 10, 16, 8, 4, 6, 88, 4, 6, 0,
+        0, 0, 0,
+    ];
+    let list = [
+        0, 1, 4, 4, 1, 5, 1, 2, 5, 5, 2, 6, 2, 3, 6, 6, 3, 7, 9, 10, 8, 30, 31, 29,
+    ];
+    for (mode, source, expected) in [
+        (
+            Mode::Triangles,
+            &triangles[..],
+            [
+                0, 1, 4, 4, 1, 5, 5, 1, 2, 5, 2, 6, 6, 2, 3, 6, 3, 7, 9, 10, 8, 30, 31, 29,
+            ],
+        ),
+        (Mode::Indices, &sequence[..], list),
+    ] {
+        let layout = Layout {
+            mode,
+            filter: Filter::None,
+            stride: 2,
+            count: expected.len(),
+        };
+        let mut bytes = [0; 48];
+        meshopt::decode(layout, source, &mut bytes)?;
+        let found = bytes.as_chunks().0.iter().map(|b| u16::from_le_bytes(*b));
+        ensure!(found.eq(expected), "{mode:?}");
+    }
+    Ok(())
+}
+
+/// The older extension has no colours. A colour without its highest alpha bit has no scale.
+#[test]
+fn a_colour_out_of_place_is_an_error() -> Result<()> {
+    let error = document(&changed(5, "filter", "COLOR".into())?, None).err();
+    let error = format!("{:#}", error.context("COLOR in the older extension")?);
+    ensure!(error.contains("not in this extension"), "{error}");
+    ensure!(meshopt::color([1, 0, 0, 0], 255.).is_err(), "no scale");
+    ensure!(meshopt::color([127, 0, 0, 255], 255.)? == [127, 127, 127, 255]);
+    Ok(())
+}
+
 #[test]
 fn a_broken_stream_is_an_error() -> Result<()> {
-    for (layout, source, expected) in &streams()? {
+    let newer = streams_of(KHR, KHR_NAME)?.into_iter();
+    // Every byte is broken in turn, so only the short ones.
+    let newer = newer.filter(|(_, source, _)| source.len() < 256);
+    let streams = streams()?.into_iter().chain(newer);
+    for (layout, source, expected) in &streams.collect::<Vec<_>>() {
         let mut bytes = vec![0; expected.len()];
         for end in 0..source.len() {
             let cut = meshopt::decode(*layout, &source[..end], &mut bytes);
@@ -119,6 +234,9 @@ fn a_broken_stream_is_an_error() -> Result<()> {
         }
         // One byte between the data and the tail belongs to neither.
         let tail = match layout.mode {
+            Mode::Attributes if source[0] == meshopt::VERTEX_HEADER_1 => {
+                (layout.stride / 4 * 5).max(meshopt::VERTEX_TAIL_1)
+            }
             Mode::Attributes => meshopt::VERTEX_TAIL,
             Mode::Triangles => meshopt::TRIANGLE_TAIL,
             Mode::Indices => meshopt::SEQUENCE_TAIL,
@@ -133,7 +251,9 @@ fn a_broken_stream_is_an_error() -> Result<()> {
             for flip in [1, 0x0f, 0x80, 0xff] {
                 wrong[at] ^= flip;
                 let result = meshopt::decode(*layout, &wrong, &mut bytes);
-                ensure!(at != 0 || result.is_err(), "{layout:?}: header");
+                // The lowest bit of the header makes it another version.
+                let header = at == 0 && flip != 1;
+                ensure!(!header || result.is_err(), "{layout:?}: header");
                 wrong[at] = source[at];
             }
         }

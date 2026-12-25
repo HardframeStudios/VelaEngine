@@ -7,6 +7,11 @@ pub use group_simplify::*;
 #[path = "dag_prune.rs"]
 pub mod prune;
 pub use prune::*;
+#[cfg(feature = "asset-light")]
+#[path = "dag_light.rs"]
+pub mod light;
+#[cfg(feature = "asset-light")]
+pub use light::*;
 #[path = "dag_weld.rs"]
 pub mod weld;
 pub use weld::*;
@@ -18,7 +23,7 @@ use crate::{
     clusters::MAX_GPU_CLUSTER_TRIANGLES,
     dag::{
         ClusterDag, DAG_CUT_BUCKETS, DAG_GROUP_SIZE, DagBuildConfig, DagCluster, DagGroup,
-        DyadicLattice, INVALID_GROUP, MeshletRaw, build_dag_tiles, build_lod0_meshlets,
+        DyadicLattice, INVALID_GROUP, MeshletRaw, PageSource, build_dag_tiles, build_lod0_meshlets,
         morton_coarse_to_fine_order, pack_meshlet_attributes,
     },
     geometry::{Bounds, Vertex},
@@ -78,6 +83,8 @@ pub struct LevelSimplifyInputs<'a> {
     pub level_verts: &'a [Vertex],
     #[cfg(feature = "dag-uv")]
     pub uvs: Option<&'a [[f32; 2]]>,
+    #[cfg(feature = "asset-light")]
+    pub light: Option<(&'a LightValues, &'a LightSource<'a>)>,
     pub pos_remap: &'a [u32],
     pub locked_canon: &'a [bool],
     pub open_canon: &'a [bool],
@@ -124,6 +131,8 @@ pub fn simplify_level_groups(
                 vertices: inp.level_verts,
                 #[cfg(feature = "dag-uv")]
                 uvs: inp.uvs,
+                #[cfg(feature = "asset-light")]
+                light: inp.light,
                 pos_remap: inp.pos_remap,
                 locked_canon: inp.locked_canon,
                 open_canon: inp.open_canon,
@@ -172,6 +181,8 @@ pub fn simplify_level_groups(
                 vertices: inp.level_verts,
                 #[cfg(feature = "dag-uv")]
                 uvs: inp.uvs,
+                #[cfg(feature = "asset-light")]
+                light: inp.light,
                 pos_remap: inp.pos_remap,
                 locked_canon: inp.locked_canon,
                 open_canon: inp.open_canon,
@@ -272,6 +283,9 @@ pub struct BottomUpGroup {
     pub clusters: Vec<DagCluster>,
     pub vert_words: Vec<u32>,
     pub local_tris: Vec<u32>,
+    /// RGB9E5 of every plane, vertex by vertex.
+    #[cfg(feature = "asset-light")]
+    pub light: Vec<u32>,
     pub is_root: bool,
 }
 
@@ -300,6 +314,39 @@ pub fn build_cluster_dag_attributes(
     cfg: DagBuildConfig,
     #[cfg(feature = "dag-uv")] uvs: Option<&[[f32; 2]]>,
 ) -> (Vec<u32>, crate::clusters::Clusters, ClusterDag) {
+    let (indices, clusters, dag, _) = build_cluster_dag_lit(
+        vertices,
+        indices,
+        bounds,
+        cfg,
+        #[cfg(feature = "dag-uv")]
+        uvs,
+        #[cfg(feature = "asset-light")]
+        None,
+    );
+    (indices, clusters, dag)
+}
+
+/// Build the hierarchy and carry baked light through it. Returns the planes of the light in
+/// the order of [`ClusterDag::light_start`], as RGB9E5.
+pub fn build_cluster_dag_lit(
+    vertices: &[Vertex],
+    indices: &[u32],
+    bounds: Bounds,
+    cfg: DagBuildConfig,
+    #[cfg(feature = "dag-uv")] uvs: Option<&[[f32; 2]]>,
+    #[cfg(feature = "asset-light")] light: Option<&DagLight<'_>>,
+) -> (
+    Vec<u32>,
+    crate::clusters::Clusters,
+    ClusterDag,
+    Vec<Vec<u32>>,
+) {
+    #[cfg(feature = "asset-light")]
+    let light_source =
+        light.map(|light| LightSource::new(vertices, indices, light, cfg.light_metres_per_unit));
+    #[cfg(feature = "asset-light")]
+    let mut level_light = light_source.as_ref().map(|source| source.values.clone());
     #[cfg(feature = "dag-uv")]
     let mut level_uvs = uvs
         .filter(|u| u.len() == vertices.len())
@@ -307,6 +354,10 @@ pub fn build_cluster_dag_attributes(
     let lattice = DyadicLattice::from_bounds(bounds);
     let (mut cur_clusters, reordered, flat_clusters) =
         build_lod0_meshlets(vertices, indices, bounds, cfg);
+    #[cfg(feature = "asset-light")]
+    if let Some(source) = &light_source {
+        source.place(&mut cur_clusters);
+    }
 
     let leaf_clusters = cur_clusters.len() as u32;
     let leaf_triangles = (indices.len() / 3) as u32;
@@ -322,13 +373,18 @@ pub fn build_cluster_dag_attributes(
             .is_some_and(|uvs| uvs.iter().flatten().all(|x| (0.0..=1.0).contains(x)));
     // Extra words per vertex: shrink coarse pages in proportion to the
     // geometry stride so a refinement still fits a typical upload budget.
+    let extra = 0;
     #[cfg(feature = "dag-uv")]
-    let group_limit = if level_uvs.is_some() {
-        let stride = if cfg.quantize_vertices { 3 } else { 6 };
-        group_limit.min((DAG_GROUP_SIZE * stride).div_ceil(stride + if packed_uvs { 1 } else { 2 }))
-    } else {
-        group_limit
-    };
+    let extra = extra
+        + match level_uvs {
+            Some(_) if packed_uvs => 1,
+            Some(_) => 2,
+            None => 0,
+        };
+    #[cfg(feature = "asset-light")]
+    let extra = extra + usize::from(level_light.as_ref().is_some_and(|light| light.uvs));
+    let stride = if cfg.quantize_vertices { 3 } else { 6 };
+    let group_limit = group_limit.min((DAG_GROUP_SIZE * stride).div_ceil(stride + extra));
     let workers = crate::workers::cpu_count();
     let err_floor = (lattice.quantum * 0.5).max(1e-9);
     let sheet = SheetTally::of_mesh(vertices, indices, workers).axis();
@@ -360,6 +416,8 @@ pub fn build_cluster_dag_attributes(
             level_verts: &level_verts,
             #[cfg(feature = "dag-uv")]
             uvs: level_uvs.as_deref(),
+            #[cfg(feature = "asset-light")]
+            light: level_light.as_ref().zip(light_source.as_ref()),
             pos_remap: &pos_remap,
             locked_canon: &locked_canon,
             open_canon: &open_canon,
@@ -398,6 +456,8 @@ pub fn build_cluster_dag_attributes(
                 level_verts: &level_verts,
                 #[cfg(feature = "dag-uv")]
                 uvs: level_uvs.as_deref(),
+                #[cfg(feature = "asset-light")]
+                light: level_light.as_ref().zip(light_source.as_ref()),
                 pos_remap: &pos_remap,
                 locked_canon: &locked_canon,
                 open_canon: &open_canon,
@@ -418,12 +478,21 @@ pub fn build_cluster_dag_attributes(
         // Pack member clusters into bottom-up groups via dynamic work stealing and assemble
         // the next level's vertex/cluster arrays in deterministic group order.
         let prev_bu_len = bu_groups.len();
+        let source = PageSource {
+            vertices: &level_verts,
+            #[cfg(feature = "dag-uv")]
+            uvs: level_uvs.as_deref().map(|uvs| (uvs, packed_uvs)),
+            #[cfg(feature = "asset-light")]
+            light: level_light.as_ref(),
+        };
         let pack_one = |g_idx: &[usize], res: &GroupSimplifyOut| -> BottomUpGroup {
             let mut g_sphere = cur_clusters[g_idx[0]].sphere;
             let mut max_child_err = 0.0_f32;
             let mut vw = Vec::with_capacity(g_idx.len() * 256);
             let mut lt = Vec::with_capacity(g_idx.len() * max_t);
             let mut packed = Vec::with_capacity(g_idx.len());
+            #[cfg(feature = "asset-light")]
+            let mut light = Vec::new();
             for &ci in g_idx {
                 let c = &cur_clusters[ci];
                 g_sphere = merge_spheres(g_sphere, c.sphere);
@@ -433,14 +502,14 @@ pub fn build_cluster_dag_attributes(
                     max_child_err = max_child_err.max(cg.error);
                 }
                 let mut dc = pack_meshlet_attributes(
-                    &level_verts,
-                    #[cfg(feature = "dag-uv")]
-                    level_uvs.as_deref().map(|uvs| (uvs, packed_uvs)),
+                    &source,
                     c,
                     &lattice,
                     cfg.quantize_vertices,
                     &mut vw,
                     &mut lt,
+                    #[cfg(feature = "asset-light")]
+                    &mut light,
                 );
                 dc.generating_group = c.generating_group;
                 dc.lod_level = lod_level;
@@ -451,6 +520,9 @@ pub fn build_cluster_dag_attributes(
             }
             let g_err =
                 (max_child_err * 1.02 + res.local_error + err_floor).max(max_child_err + err_floor);
+            #[cfg(feature = "asset-light")]
+            let g_err = (res.clusters.iter().flat_map(|c| &c.samples))
+                .fold(g_err, |worst, sample| worst.max(sample.error));
             BottomUpGroup {
                 sphere: g_sphere,
                 error: g_err,
@@ -458,6 +530,8 @@ pub fn build_cluster_dag_attributes(
                 clusters: packed,
                 vert_words: vw,
                 local_tris: lt,
+                #[cfg(feature = "asset-light")]
+                light,
                 is_root: false,
             }
         };
@@ -504,6 +578,11 @@ pub fn build_cluster_dag_attributes(
                 &parts, workers,
             )));
         }
+        #[cfg(feature = "asset-light")]
+        if let Some(level) = &mut level_light {
+            let parts: Vec<_> = results.iter().map(|r| r.light.values.as_slice()).collect();
+            level.values = crate::workers::parallel_concat(&parts, workers);
+        }
         let next_verts = crate::workers::parallel_concat(&vert_parts, workers);
         let mut next_clusters = Vec::with_capacity(next_total_clusters);
         let mut v_base = 0u32;
@@ -532,11 +611,20 @@ pub fn build_cluster_dag_attributes(
 
     // Pin the entire last valid cut. In particular never truncate an oversized
     // root to a u16 cluster count, even when the depth cap stops construction.
+    let source = PageSource {
+        vertices: &level_verts,
+        #[cfg(feature = "dag-uv")]
+        uvs: level_uvs.as_deref().map(|uvs| (uvs, packed_uvs)),
+        #[cfg(feature = "asset-light")]
+        light: level_light.as_ref(),
+    };
     let terminal_pages = cur_clusters.len().div_ceil(group_limit);
     for page in cur_clusters.chunks(group_limit) {
         let mut vw = Vec::with_capacity(page.len() * 256);
         let mut lt = Vec::with_capacity(page.len() * max_t);
         let mut packed = Vec::with_capacity(page.len());
+        #[cfg(feature = "asset-light")]
+        let mut light = Vec::new();
         let mut r_sphere = page.first().map_or(
             BoundingSphere::new(bounds.center, bounds.half_size.length()),
             |c| c.sphere,
@@ -547,14 +635,14 @@ pub fn build_cluster_dag_attributes(
                 r_sphere = merge_spheres(r_sphere, bu_groups[c.generating_group as usize].sphere);
             }
             let mut dc = pack_meshlet_attributes(
-                &level_verts,
-                #[cfg(feature = "dag-uv")]
-                level_uvs.as_deref().map(|uvs| (uvs, packed_uvs)),
+                &source,
                 c,
                 &lattice,
                 cfg.quantize_vertices,
                 &mut vw,
                 &mut lt,
+                #[cfg(feature = "asset-light")]
+                &mut light,
             );
             dc.generating_group = c.generating_group;
             dc.lod_level = lod_level;
@@ -567,6 +655,8 @@ pub fn build_cluster_dag_attributes(
             clusters: packed,
             vert_words: vw,
             local_tris: lt,
+            #[cfg(feature = "asset-light")]
+            light,
             is_root: true,
         });
     }
@@ -673,12 +763,52 @@ pub fn build_cluster_dag_attributes(
     };
     dag.build_cut_table();
     let _ = simd::level();
-    (reordered, flat_clusters, dag)
+    #[cfg(not(feature = "asset-light"))]
+    let planes = Vec::new();
+    #[cfg(feature = "asset-light")]
+    let planes = {
+        let count = light.map_or(0, |light| light.planes.len());
+        let vertices = dag.light_vertices();
+        let plane = |plane| {
+            let mut values = Vec::with_capacity(vertices);
+            for group in &ordered {
+                values.extend(group.light.iter().skip(plane).step_by(count));
+            }
+            values
+        };
+        (0..count).map(plane).collect()
+    };
+    (reordered, flat_clusters, dag, planes)
 }
 
-/// Pair both sides of a seam by triangle adjacency, not by normal similarity:
-/// a smooth surface may share normals across completely different charts.
-/// Pin junctions and reject the whole collapse if either chart would fold.
+#[cfg(feature = "dag-uv")]
+/// Pair the wedges of both ends by their faces. A smooth surface may share normals across
+/// charts, so normals cannot tell. Junctions of more than two wedges stay.
+pub fn wedge_pairs(
+    ws: &crate::dag::SimplifyWorkspace,
+    u: usize,
+    v: usize,
+) -> Option<([[usize; 2]; 2], usize)> {
+    let a = ws.wedge_next[u] as usize;
+    let b = ws.wedge_next[v] as usize;
+    if a == u && b == v {
+        return Some(([[u, v]; 2], 1));
+    }
+    if a == u || b == v || ws.wedge_next[a] as usize != u || ws.wedge_next[b] as usize != v {
+        return None;
+    }
+    let adjacent = |i: usize, j: usize| {
+        ws.local_vtris[i]
+            .iter()
+            .any(|&t| ws.tri_alive[t as usize] && ws.tris[t as usize].contains(&(j as u32)))
+    };
+    let (x, y) = if adjacent(u, v) { (v, b) } else { (b, v) };
+    let paired = adjacent(u, x) && adjacent(a, y) && !adjacent(u, y) && !adjacent(a, x);
+    paired.then_some(([[u, x], [a, y]], 2))
+}
+
+/// Move the UVs of the vertices or of both sides of a seam to `p`. Rejects the whole
+/// collapse if either chart would fold.
 #[cfg(feature = "dag-uv")]
 pub fn collapse_uv(
     ws: &mut crate::dag::SimplifyWorkspace,
@@ -687,37 +817,21 @@ pub fn collapse_uv(
     v: usize,
     p: glam::Vec3,
 ) -> bool {
-    let a = ws.wedge_next[u] as usize;
-    let b = ws.wedge_next[v] as usize;
     ws.uv_targets = None;
-    if a == u && b == v {
-        let Some(next) = collapsed_uv(ws, uvs, u, v, p) else {
+    let Some((pairs, count)) = wedge_pairs(ws, u, v) else {
+        return false;
+    };
+    let mut next = [[0.; 2]; 2];
+    for (next, [from, to]) in next.iter_mut().zip(pairs).take(count) {
+        let Some(uv) = collapsed_uv(ws, uvs, from, to, p) else {
             return false;
         };
-        uvs[v] = next;
-        return true;
+        *next = uv;
     }
-    if a == u || b == v || ws.wedge_next[a] as usize != u || ws.wedge_next[b] as usize != v {
-        return false;
+    for (next, [_, to]) in next.into_iter().zip(pairs).take(count) {
+        uvs[to] = next;
     }
-    let adjacent = |i: usize, j: usize| {
-        ws.local_vtris[i]
-            .iter()
-            .any(|&ti| ws.tri_alive[ti as usize] && ws.tris[ti as usize].contains(&(j as u32)))
-    };
-    let (x, y) = if adjacent(u, v) { (v, b) } else { (b, v) };
-    if !adjacent(u, x) || !adjacent(a, y) || adjacent(u, y) || adjacent(a, x) {
-        return false;
-    }
-    let Some(first) = collapsed_uv(ws, uvs, u, x, p) else {
-        return false;
-    };
-    let Some(second) = collapsed_uv(ws, uvs, a, y, p) else {
-        return false;
-    };
-    uvs[x] = first;
-    uvs[y] = second;
-    ws.uv_targets = Some([x as u32, y as u32]);
+    ws.uv_targets = (count == 2).then(|| pairs.map(|[_, to]| to as u32));
     true
 }
 

@@ -114,6 +114,10 @@ impl EdgeHeap {
 
     /// Take the cheapest edge out: its index and its cost bits.
     #[inline]
+    pub fn first_cost(&self) -> Option<u32> {
+        self.keys.first().map(|key| (key >> 32) as u32)
+    }
+
     pub fn pop(&mut self) -> Option<(u32, u32)> {
         let last = self.keys.pop()?;
         let top = match self.keys.first() {

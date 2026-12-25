@@ -17,6 +17,8 @@ use glam::Vec3;
 pub struct GroupSimplifyOut {
     #[cfg(feature = "dag-uv")]
     pub uvs: Vec<[f32; 2]>,
+    #[cfg(feature = "asset-light")]
+    pub light: super::LightValues,
     pub vertices: Vec<Vertex>,
     pub clusters: Vec<MeshletRaw>,
     pub local_error: f32,
@@ -26,6 +28,8 @@ pub struct GroupSimplifyOut {
 pub struct GroupSimplifyCtx<'a> {
     #[cfg(feature = "dag-uv")]
     pub uvs: Option<&'a [[f32; 2]]>,
+    #[cfg(feature = "asset-light")]
+    pub light: Option<(&'a super::LightValues, &'a super::LightSource<'a>)>,
     pub vertices: &'a [Vertex],
     pub pos_remap: &'a [u32],
     pub locked_canon: &'a [bool],
@@ -321,6 +325,10 @@ pub fn simplify_one_group(
     {
         ws.uv_targets = None;
     }
+    #[cfg(feature = "asset-light")]
+    let mut lit = ctx
+        .light
+        .map(|(level, _)| super::GroupLight::take(ws, level));
     let cap = (in_tris * 4).next_power_of_two().max(64);
     let mask = cap - 1;
     ws.g_to_l_keys.clear();
@@ -350,7 +358,7 @@ pub fn simplify_one_group(
     let mut sheet = SheetTally::default();
     // Map unique group vertices into coupled canonical seam-wedge rings (split when normal dot <= 0.95).
     for c in group_clusters {
-        for &t in &c.tris {
+        for (_face, &t) in (0u32..).zip(&c.tris) {
             let mut lt = [0u32; 3];
             for k in 0..3 {
                 let gi = t[k];
@@ -374,6 +382,11 @@ pub fn simplify_one_group(
                                     .uvs
                                     .zip(local_uvs.as_ref())
                                     .is_none_or(|(src, local)| src[gi as usize] == local[cur]);
+                            #[cfg(feature = "asset-light")]
+                            let same = same
+                                && ctx.light.zip(lit.as_ref()).is_none_or(|((src, _), l)| {
+                                    src.of(gi as usize) == l.local.of(cur)
+                                });
                             if same {
                                 found = Some(cur as u32);
                                 break;
@@ -395,6 +408,10 @@ pub fn simplify_one_group(
                         #[cfg(feature = "dag-uv")]
                         if let Some((src, local)) = ctx.uvs.zip(local_uvs.as_mut()) {
                             local.push(src[gi as usize]);
+                        }
+                        #[cfg(feature = "asset-light")]
+                        if let Some(((src, _), l)) = ctx.light.zip(lit.as_mut()) {
+                            l.local.push(src, gi as usize);
                         }
                         ws.local_locked.push(ws.local_locked[head]);
                         ws.local_open.push(ws.local_open[head]);
@@ -432,6 +449,10 @@ pub fn simplify_one_group(
                         if let Some((src, local)) = ctx.uvs.zip(local_uvs.as_mut()) {
                             local.push(src[gi as usize]);
                         }
+                        #[cfg(feature = "asset-light")]
+                        if let Some(((src, _), l)) = ctx.light.zip(lit.as_mut()) {
+                            l.local.push(src, gi as usize);
+                        }
                         // Even a forced target cannot override a cross-group constraint.
                         ws.local_locked.push(ctx.locked_canon[cv as usize]);
                         ws.local_open.push(ctx.open_canon[cv as usize]);
@@ -465,6 +486,10 @@ pub fn simplify_one_group(
             ws.tris.push(lt);
             ws.orig_tris.push(lt);
             ws.tri_alive.push(true);
+            #[cfg(feature = "asset-light")]
+            if let Some(l) = &mut lit {
+                l.board(&c.samples, _face);
+            }
             let p0 = ws.local_pos[lt[0] as usize];
             let p1 = ws.local_pos[lt[1] as usize];
             let p2 = ws.local_pos[lt[2] as usize];
@@ -575,6 +600,11 @@ pub fn simplify_one_group(
         queue_collapse(ws, ei, ctx.lattice, None);
     }
 
+    #[cfg(feature = "asset-light")]
+    if let Some(l) = &mut lit {
+        l.unprice(ws);
+    }
+
     let max_t = (ctx.cfg.max_triangles as usize).clamp(1, MAX_GPU_CLUSTER_TRIANGLES);
     let max_v = (ctx.cfg.max_vertices as usize).clamp(3, MAX_CLUSTER_VERTICES);
     let mut alive_count = ws.tris.len();
@@ -589,6 +619,10 @@ pub fn simplify_one_group(
             retried = true;
             for ei in 0..ws.edges.len() {
                 queue_collapse(ws, ei, ctx.lattice, Some(min_area2));
+            }
+            #[cfg(feature = "asset-light")]
+            if let Some(l) = &mut lit {
+                l.unprice(ws);
             }
             continue;
         };
@@ -609,11 +643,24 @@ pub fn simplify_one_group(
             continue;
         }
 
+        #[cfg(feature = "asset-light")]
+        if let Some(((_, source), l)) = ctx.light.zip(lit.as_mut()) {
+            let Some(error) = l.plan(ws, source, [u, v], p_opt) else {
+                continue;
+            };
+            if !l.settle(ws, best_ei_u, error) {
+                continue;
+            }
+        }
         #[cfg(feature = "dag-uv")]
         if let Some(uvs) = &mut local_uvs
             && !super::collapse_uv(ws, uvs, u, v, p_opt)
         {
             continue;
+        }
+        #[cfg(feature = "asset-light")]
+        if let Some(l) = &mut lit {
+            ws.uv_targets = l.commit();
         }
         max_err = max_err.max(err);
         execute_collapse(
@@ -689,6 +736,10 @@ pub fn simplify_one_group(
             let ei_u = ws.dirty_edges[di];
             let ei = ei_u as usize;
             queue_collapse(ws, ei, ctx.lattice, retried.then_some(min_area2));
+            #[cfg(feature = "asset-light")]
+            if let Some(l) = &mut lit {
+                l.requeue(ws, ei_u);
+            }
         }
     }
 
@@ -734,6 +785,14 @@ pub fn simplify_one_group(
     ws.compact_map.resize(nv, u32::MAX);
     #[cfg(feature = "dag-uv")]
     let mut uvs = Vec::with_capacity(local_uvs.as_ref().map_or(0, Vec::len));
+    #[cfg(feature = "asset-light")]
+    let mut light = ctx.light.map_or_else(Default::default, |(level, _)| {
+        level.like(Vec::with_capacity(nv * level.stride()))
+    });
+    #[cfg(feature = "asset-light")]
+    if let Some(l) = &mut lit {
+        l.written.clear();
+    }
     ws.out_verts.clear();
     ws.out_tris.clear();
     for (ti, &alive) in ws.tri_alive.iter().enumerate() {
@@ -753,12 +812,20 @@ pub fn simplify_one_group(
                 if let Some(local) = &local_uvs {
                     uvs.push(local[lv]);
                 }
+                #[cfg(feature = "asset-light")]
+                if let Some(l) = &lit {
+                    light.push(&l.local, lv);
+                }
                 let p = ws.local_pos[lv];
                 ws.out_verts
                     .push(Vertex::new(p, ws.local_nrm[lv].normalize_or(Vec3::Y)));
                 id
             };
             nt[k] = ci;
+        }
+        #[cfg(feature = "asset-light")]
+        if let Some(l) = &mut lit {
+            l.written.push(ti as u32);
         }
         ws.out_tris.push(nt);
     }
@@ -778,6 +845,11 @@ pub fn simplify_one_group(
         max_v,
     );
 
+    #[cfg(feature = "asset-light")]
+    if let Some(l) = &lit {
+        l.leave(&mut out_clusters);
+    }
+
     // A group containing only one repeated face has no reducible topology.
     let terminal = in_tris > 1 && ws.orig_tris.len() == 1;
     if terminal || out_clusters.is_empty() || out_clusters.len() > group_clusters.len() {
@@ -787,6 +859,8 @@ pub fn simplify_one_group(
         out_clusters.clear();
         #[cfg(feature = "dag-uv")]
         uvs.clear();
+        #[cfg(feature = "asset-light")]
+        light.values.clear();
         ws.out_verts.clear();
         ws.g_to_l_keys.fill(u32::MAX);
         for &c in group_clusters {
@@ -803,6 +877,10 @@ pub fn simplify_one_group(
                     if let Some(src) = ctx.uvs {
                         uvs.push(src[*index as usize]);
                     }
+                    #[cfg(feature = "asset-light")]
+                    if let Some((src, _)) = ctx.light {
+                        light.push(src, *index as usize);
+                    }
                     ws.out_verts.push(ctx.vertices[*index as usize]);
                 }
                 *index = ws.g_to_l_vals[h];
@@ -815,11 +893,17 @@ pub fn simplify_one_group(
     if let Some(local) = local_uvs {
         ws.local_uvs = local;
     }
+    #[cfg(feature = "asset-light")]
+    if let Some(l) = lit {
+        ws.lit = l;
+    }
     let mut vertices = Vec::with_capacity(ws.out_verts.len());
     vertices.extend_from_slice(&ws.out_verts);
     GroupSimplifyOut {
         #[cfg(feature = "dag-uv")]
         uvs,
+        #[cfg(feature = "asset-light")]
+        light,
         vertices,
         clusters: out_clusters,
         local_error: max_err,

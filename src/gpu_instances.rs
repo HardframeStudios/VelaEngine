@@ -4,7 +4,10 @@
 
 use super::{BufferTooLarge, GeometryPool, w};
 use crate::{
-    shader::{FAST_PIPELINE_OPTIONS, StageResources, create_trusted_shader_module},
+    shader::{
+        FAST_PIPELINE_OPTIONS, StageResources, create_trusted_shader_module,
+        gpu_bridge::{LazyCompute, LazyPipeline},
+    },
     view::{Instance, InstanceTable},
 };
 use std::sync::{Mutex, MutexGuard};
@@ -33,41 +36,16 @@ pub struct GpuScatterItem {
 
 const _: () = assert!(size_of::<GpuScatterItem>() == 96);
 
-/// Lazy GPU compute state for scattering > [`MAX_UPLOAD_RUNS`] sparse instance updates
-/// in a single staging `queue.write_buffer` + single compute dispatch.
-pub struct InstanceScatterState {
-    pub pipeline: w::ComputePipeline,
+/// The compute pass of [`InstanceScatterState`]. Created with the instance buffer, so that a
+/// browser can compile it before the first sparse edit.
+#[derive(Clone)]
+pub struct ScatterPipeline {
     pub bgl: w::BindGroupLayout,
-    pub staging: w::Buffer,
-    /// Capacity in [`GpuScatterItem`] records (excluding the 16-byte header).
-    pub staging_capacity: u32,
-    pub bg: Option<w::BindGroup>,
-    pub bound_dst_gen: u64,
-    pub scratch: Vec<u8>,
-    pub pending_count: u32,
+    pub pipeline: LazyCompute,
 }
 
-impl InstanceScatterState {
-    pub const HEADER_BYTES: u64 = 16;
-    pub const ITEM_BYTES: u64 = size_of::<GpuScatterItem>() as u64;
-
-    /// Exact 16-byte-aligned SoA staging byte size for `count` scattered instances:
-    /// `16 B header + align16(4 * count) row indices + 80 * count instances`.
-    #[inline]
-    pub fn staged_bytes(count: u32) -> u64 {
-        let row_vec4s = u64::from(count).div_ceil(4);
-        Self::HEADER_BYTES + row_vec4s * 16 + u64::from(count) * size_of::<Instance>() as u64
-    }
-
+impl ScatterPipeline {
     pub fn new(device: &w::Device) -> Self {
-        // SAFETY: Build-time Naga-validated `instance_scatter.glsl` matching `instance_scatter_contract()`.
-        let module = unsafe {
-            create_trusted_shader_module(
-                device,
-                Some("vela instance scatter"),
-                INSTANCE_SCATTER_SHADER,
-            )
-        };
         let bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
             label: Some("vela instance scatter bgl"),
             entries: &[
@@ -98,19 +76,58 @@ impl InstanceScatterState {
             bind_group_layouts: &[Some(&bgl)],
             immediate_size: 0,
         });
-        let pipeline = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label: Some("vela instance scatter pipeline"),
-            layout: Some(&layout),
-            module: &module,
-            entry_point: Some("scatter"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            cache: vela_shader::pipeline_cache!(device),
+        let pipeline = LazyPipeline::new(device, move |device| {
+            // SAFETY: Build-time Naga-validated `instance_scatter.glsl` matching `instance_scatter_contract()`.
+            let module = unsafe {
+                create_trusted_shader_module(
+                    device,
+                    Some("vela instance scatter"),
+                    INSTANCE_SCATTER_SHADER,
+                )
+            };
+            device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some("vela instance scatter pipeline"),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some("scatter"),
+                compilation_options: FAST_PIPELINE_OPTIONS,
+                cache: vela_shader::pipeline_cache!(device),
+            })
         });
+        Self { bgl, pipeline }
+    }
+}
+
+/// Lazy GPU compute state for scattering > [`MAX_UPLOAD_RUNS`] sparse instance updates
+/// in a single staging `queue.write_buffer` + single compute dispatch.
+pub struct InstanceScatterState {
+    pub pipeline: ScatterPipeline,
+    pub staging: w::Buffer,
+    /// Capacity in [`GpuScatterItem`] records (excluding the 16-byte header).
+    pub staging_capacity: u32,
+    pub bg: Option<w::BindGroup>,
+    pub bound_dst_gen: u64,
+    pub scratch: Vec<u8>,
+    pub pending_count: u32,
+}
+
+impl InstanceScatterState {
+    pub const HEADER_BYTES: u64 = 16;
+    pub const ITEM_BYTES: u64 = size_of::<GpuScatterItem>() as u64;
+
+    /// Exact 16-byte-aligned SoA staging byte size for `count` scattered instances:
+    /// `16 B header + align16(4 * count) row indices + 80 * count instances`.
+    #[inline]
+    pub fn staged_bytes(count: u32) -> u64 {
+        let row_vec4s = u64::from(count).div_ceil(4);
+        Self::HEADER_BYTES + row_vec4s * 16 + u64::from(count) * size_of::<Instance>() as u64
+    }
+
+    pub fn new(device: &w::Device, pipeline: ScatterPipeline) -> Self {
         let initial_cap = 256u32;
         let staging = Self::create_staging(device, initial_cap);
         Self {
             pipeline,
-            bgl,
             staging,
             staging_capacity: initial_cap,
             bg: None,
@@ -156,6 +173,7 @@ pub struct InstanceBuffer {
     pub scatter_ranges: Vec<(usize, usize)>,
     /// Lazy GPU scatter state used by [`InstanceBuffer::upload_scattered`] + [`InstanceBuffer::flush_scatter`].
     pub scatter: Option<InstanceScatterState>,
+    pub scatter_pipeline: ScatterPipeline,
 }
 
 impl InstanceBuffer {
@@ -177,7 +195,15 @@ impl InstanceBuffer {
             runs: Vec::with_capacity(64),
             scatter_ranges: Vec::with_capacity(64),
             scatter: None,
+            scatter_pipeline: ScatterPipeline::new(device),
         }
+    }
+
+    /// Have the way for sparse edits ready before the first of them.
+    pub fn prepare_scatter(&mut self, device: &w::Device) -> &mut InstanceScatterState {
+        self.scatter_pipeline.pipeline.build();
+        self.scatter
+            .get_or_insert_with(|| InstanceScatterState::new(device, self.scatter_pipeline.clone()))
     }
 
     pub fn storage(device: &w::Device, capacity: u64) -> w::Buffer {
@@ -225,7 +251,7 @@ impl InstanceBuffer {
                 label: Some("vela instance scatter"),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(&scatter.pipeline);
+            pass.set_pipeline(&scatter.pipeline.pipeline);
             pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups(scatter.pending_count.div_ceil(64), 1, 1);
         }
@@ -466,9 +492,9 @@ impl InstanceBuffer {
             });
         }
 
-        let scatter = self
-            .scatter
-            .get_or_insert_with(|| InstanceScatterState::new(device));
+        let scatter = self.scatter.get_or_insert_with(|| {
+            InstanceScatterState::new(device, self.scatter_pipeline.clone())
+        });
         let max_items = ((limit.saturating_sub(InstanceScatterState::HEADER_BYTES + 16))
             / (Self::BYTES + 4)) as u32;
         if scatter_rows > scatter.staging_capacity {
@@ -484,7 +510,7 @@ impl InstanceBuffer {
         if scatter.bg.is_none() || scatter.bound_dst_gen != self.generation {
             scatter.bg = Some(device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("vela instance scatter bg"),
-                layout: &scatter.bgl,
+                layout: &scatter.pipeline.bgl,
                 entries: &[
                     w::BindGroupEntry {
                         binding: 0,

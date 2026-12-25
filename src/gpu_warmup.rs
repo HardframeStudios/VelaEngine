@@ -1,6 +1,6 @@
 #[cfg(feature = "clouds")]
 use super::CloudRenderer;
-use super::{lock_scene, pool::InstanceScatterState};
+use super::lock_scene;
 use crate::lighting::LightingPipeline;
 impl LightingPipeline {
     /// Warm sparse edits, HDR resolve and optional cloud output variants during loading.
@@ -9,8 +9,7 @@ impl LightingPipeline {
         let device = &r.device;
         lock_scene(&self.scene_gpu)
             .instances
-            .scatter
-            .get_or_insert_with(|| InstanceScatterState::new(device));
+            .prepare_scatter(device);
         #[cfg(feature = "hdr")]
         r.vis_resolve.filtered_pipeline.build();
         #[cfg(feature = "clouds")]

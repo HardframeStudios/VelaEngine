@@ -4,6 +4,7 @@
 
 use anyhow::{Context, Result};
 use std::{
+    collections::BTreeMap,
     fmt::Write,
     fs,
     path::Path,
@@ -15,6 +16,9 @@ use vela::{
     gpu::wgpu as w,
     simd,
 };
+
+pub mod report_sections;
+pub use report_sections::*;
 
 #[derive(Clone, Debug)]
 pub struct RunMeta {
@@ -539,6 +543,14 @@ pub fn render_terrain_md(out: &mut String, title: &str, section: &Value) {
 
 pub fn render_markdown(root: &Value) -> String {
     let mut out = String::with_capacity(4096);
+    // A section leaves this list when it is drawn; what stays is printed as plain fields.
+    let mut rest: BTreeMap<&str, &Value> = root
+        .as_object()
+        .into_iter()
+        .flatten()
+        .map(|(key, section)| (key.as_str(), section))
+        .collect();
+    rest.remove("metadata");
     let meta = root.get("metadata").unwrap_or(&Value::Null);
     let hw = meta.get("hardware").unwrap_or(&Value::Null);
     let date = meta
@@ -604,6 +616,7 @@ pub fn render_markdown(root: &Value) -> String {
 
     if let Some(rows) = root["shaders"]["rows"].as_array() {
         let section = &root["shaders"];
+        rest.remove("shaders");
         let _ = writeln!(
             out,
             "\n## Shader gallery ({} frames, {})\n",
@@ -634,7 +647,7 @@ pub fn render_markdown(root: &Value) -> String {
         ("animation", "Animation"),
         ("animation_taa", "Animation + lit TAA"),
     ] {
-        let Some(animation) = root.get(key) else {
+        let Some(animation) = rest.remove(key) else {
             continue;
         };
         let (width, height) = resolution(animation);
@@ -658,7 +671,7 @@ pub fn render_markdown(root: &Value) -> String {
             opt_f(animation.get("wall_ms"), 3)
         );
     }
-    if let Some(r) = root.get("pelagia") {
+    if let Some(r) = rest.remove("pelagia") {
         let (width, height) = resolution(r);
         let _ = writeln!(
             out,
@@ -719,7 +732,7 @@ pub fn render_markdown(root: &Value) -> String {
             );
         }
     }
-    if let Some(r) = root.get("worms") {
+    if let Some(r) = rest.remove("worms") {
         let (width, height) = resolution(r);
         let _ = writeln!(
             out,
@@ -734,7 +747,7 @@ pub fn render_markdown(root: &Value) -> String {
             opt_f(r.get("wall_p95_ms"), 3)
         );
     }
-    if let Some(r) = root.get("swarm") {
+    if let Some(r) = rest.remove("swarm") {
         let (width, height) = resolution(r);
         let _ = writeln!(
             out,
@@ -754,7 +767,7 @@ pub fn render_markdown(root: &Value) -> String {
             r["rebuilds"]
         );
     }
-    if let Some(r) = root.get("studio") {
+    if let Some(r) = rest.remove("studio") {
         let (width, height) = resolution(r);
         let _ = writeln!(
             out,
@@ -769,7 +782,7 @@ pub fn render_markdown(root: &Value) -> String {
             r["frames"]
         );
     }
-    if let Some(r) = root.get("gameplay") {
+    if let Some(r) = rest.remove("gameplay") {
         let (width, height) = resolution(r);
         let _ = writeln!(
             out,
@@ -809,7 +822,7 @@ pub fn render_markdown(root: &Value) -> String {
             opt_f(ns.get(2), 2)
         );
     }
-    if let Some(r) = root.get("luna") {
+    if let Some(r) = rest.remove("luna") {
         let (width, height) = resolution(r);
         let _ = writeln!(
             out,
@@ -833,7 +846,7 @@ pub fn render_markdown(root: &Value) -> String {
             let _ = writeln!(out, "| {label} | {} |", opt_f(r.get(key), 2));
         }
     }
-    if let Some(o) = root.get("optics") {
+    if let Some(o) = rest.remove("optics") {
         let _ = writeln!(
             out,
             "## Optics — spectral orrery\n\n{} lenses, {} photons. Mean frame time (ms): {} without optics, {} with optics. Photon generation (µs): {} scalar, {} four lanes, {} widest lanes.\n",
@@ -846,129 +859,47 @@ pub fn render_markdown(root: &Value) -> String {
             opt_f(o.get("wide_us"), 2)
         );
     }
-    if let Some(garden) = root.get("garden") {
-        render_garden_md(&mut out, garden);
+    render_section(&mut out, &mut rest, "garden", render_garden_md);
+    for (key, title) in [
+        ("terrain_shadows", "Terrain Clusters (With Shadows)"),
+        (
+            "terrain_no_shadows",
+            "Terrain Clusters (No Shadows / Main View)",
+        ),
+    ] {
+        render_section(&mut out, &mut rest, key, |out, section| {
+            render_terrain_md(out, title, section)
+        });
     }
-    if let Some(ts) = root.get("terrain_shadows") {
-        render_terrain_md(&mut out, "Terrain Clusters (With Shadows)", ts);
+    render_section(&mut out, &mut rest, "volumetrics", render_volumetrics_md);
+    render_section(&mut out, &mut rest, "post", render_post_md);
+    if let Some(r) = rest.remove("baked_light") {
+        render_pair_md(
+            &mut out,
+            "Baked light",
+            r,
+            resolution(r),
+            ("Bake", "bake_ms"),
+            [("Live", "live"), ("Baked", "baked")],
+        );
     }
-    if let Some(tn) = root.get("terrain_no_shadows") {
-        render_terrain_md(&mut out, "Terrain Clusters (No Shadows / Main View)", tn);
+    if let Some(r) = rest.remove("surface_shader") {
+        render_pair_md(
+            &mut out,
+            "Surface shader",
+            r,
+            resolution(r),
+            ("Shader compilation", "compile_ms"),
+            [
+                ("Plain material", "plain"),
+                ("Surface function", "function"),
+            ],
+        );
     }
-    if let Some(vol) = root.get("volumetrics") {
-        render_volumetrics_md(&mut out, vol);
-    }
-    if let Some(post) = root.get("post") {
-        render_post_md(&mut out, post);
+    for (key, section) in rest {
+        render_any_md(&mut out, key, section);
     }
     out
-}
-
-pub fn render_volumetrics_md(out: &mut String, section: &Value) {
-    let _ = writeln!(out, "\n## Volumetric & Fog Implementations\n");
-    if let Some(rows) = section.get("gpu_presets").and_then(Value::as_array) {
-        let _ = writeln!(
-            out,
-            "| Preset | CPU p50 (ms) | Frame p50 (ms) | FPS | God-Rays (ms) | Froxel (ms) | Lighting (ms) | GPU Total (ms) | LFVs | Froxels |"
-        );
-        let _ = writeln!(
-            out,
-            "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-        );
-        for r in rows {
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-                r.get("label").and_then(Value::as_str).unwrap_or(""),
-                opt_f(r.get("cpu_ms_p50"), 2),
-                opt_f(r.get("frame_ms_p50"), 2),
-                opt_f(r.get("wall_fps"), 1),
-                opt_f(r.get("god_rays_ms"), 2),
-                opt_f(r.get("froxel_fog_ms"), 2),
-                opt_f(r.get("lighting_ms"), 2),
-                opt_f(r.get("total_ms"), 2),
-                r.get("visible_fog_volumes")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(0),
-                r.get("active_froxels").and_then(Value::as_u64).unwrap_or(0),
-            );
-        }
-    }
-    if let Some(s) = section.get("simd_micro") {
-        let isa = s.get("isa").and_then(Value::as_str).unwrap_or("SIMD");
-        let _ = writeln!(
-            out,
-            "\n### Volumetric CPU & SIMD Micro-benchmarks (`{isa}`)\n"
-        );
-        let _ = writeln!(out, "| Kernel | Scalar (ms) | SIMD (ms) | Speedup |");
-        let _ = writeln!(out, "| --- | ---: | ---: | ---: |");
-        let _ = writeln!(
-            out,
-            "| `fast_exp2` + `fast_erf` (1M floats) | {} | {} | {}x |",
-            opt_f(s.get("transcendentals_scalar_ms"), 3),
-            opt_f(s.get("transcendentals_simd_ms"), 3),
-            opt_f(s.get("transcendentals_speedup"), 2),
-        );
-        let _ = writeln!(
-            out,
-            "| Dual-Layer Height + Mie23 (1280x720 rays) | {} | {} | {}x |",
-            opt_f(s.get("height_fog_scalar_ms"), 3),
-            opt_f(s.get("height_fog_simd_ms"), 3),
-            opt_f(s.get("height_fog_speedup"), 2),
-        );
-        let _ = writeln!(
-            out,
-            "| LFV 3-Stage `Z->Y->X` Tile Cull (256 vols, {} dedup hits) | {} | {} | {}x |",
-            s.get("lfv_dedup_hits").and_then(Value::as_u64).unwrap_or(0),
-            opt_f(s.get("lfv_cull_scalar_ms"), 3),
-            opt_f(s.get("lfv_cull_simd_ms"), 3),
-            opt_f(s.get("lfv_cull_speedup"), 2),
-        );
-        let _ = writeln!(
-            out,
-            "| Froxel `phi1(-u)` Integration (80x45x64) | {} | {} | {}x |",
-            opt_f(s.get("froxel_integrate_scalar_ms"), 3),
-            opt_f(s.get("froxel_integrate_simd_ms"), 3),
-            opt_f(s.get("froxel_integrate_speedup"), 2),
-        );
-    }
-}
-
-pub fn render_post_md(out: &mut String, section: &Value) {
-    let _ = writeln!(out, "\n## Post-Processing (Controlled A/B)\n");
-    if let Some(c) = section.get("controlled") {
-        let _ = writeln!(
-            out,
-            "Scene: {} | Lighting: {} | Camera: {} | Warmup: {} | Frames: {}\n",
-            c.get("scene").and_then(Value::as_str).unwrap_or("unknown"),
-            c.get("lighting_preset")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown"),
-            c.get("camera_motion")
-                .and_then(Value::as_str)
-                .unwrap_or("unknown"),
-            c.get("warmup").and_then(Value::as_u64).unwrap_or(0),
-            c.get("frames").and_then(Value::as_u64).unwrap_or(0),
-        );
-    }
-    if let Some(rows) = section.get("rows").and_then(Value::as_array) {
-        let _ = writeln!(
-            out,
-            "| Post | Submitted CPU p50 (ms) | Frame Wall p50 (ms) | CPU vs Off (ms) | Frame vs Off (ms) |"
-        );
-        let _ = writeln!(out, "| --- | ---: | ---: | ---: | ---: |");
-        for r in rows {
-            let _ = writeln!(
-                out,
-                "| {} | {} | {} | {} | {} |",
-                r.get("label").and_then(Value::as_str).unwrap_or(""),
-                opt_f(r.get("submitted_cpu_ms_p50"), 2),
-                opt_f(r.get("frame_wall_ms_p50"), 2),
-                opt_f(r.get("cpu_delta_ms_p50"), 2),
-                opt_f(r.get("frame_delta_ms_p50"), 2),
-            );
-        }
-    }
 }
 
 pub fn save_section(req: SaveRequest<'_>) -> Result<()> {

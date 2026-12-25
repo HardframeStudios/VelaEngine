@@ -3,7 +3,8 @@
 //! pipeline: `rug.glsl`. The rug on the floor is one mesh, the rolled one is made of clusters.
 //! On the right a dark passage through glass, which mirrors the window behind the camera.
 //! Space holds the camera, `S` switches the function off and on, `V` goes to the glass.
-//! `--headless [--frames N] [--view rug|glass] [--plain] [--opacity 0..1] [--output PNG]`,
+//! `--headless [--frames N] [--view rug|glass] [--plain] [--opacity 0..1] [--output PNG]`:
+//! prints the GPU time of both views and saves the asked one,
 //! `--benchmark [--save]`.
 #[path = "../garden_sim/report.rs"]
 pub mod report;
@@ -276,6 +277,18 @@ impl WindowHost for Demo {
     }
 }
 
+/// Median GPU time of `frames` frames. `None` where the device has no timestamps.
+pub fn gpu_ms(demo: &mut Demo, view: &w::TextureView, frames: u32) -> Result<Option<f64>> {
+    let mut samples = Vec::with_capacity(frames as usize);
+    for _ in 0..frames {
+        demo.draw(view, Duration::from_millis(16))?;
+        demo.device.poll(w::PollType::wait_indefinitely())?;
+        samples.extend(demo.pipe.renderer.poll_timings().total_ms());
+    }
+    samples.sort_unstable_by(f64::total_cmp);
+    Ok(samples.get(samples.len() / 2).copied())
+}
+
 /// Median GPU time of the scene without and with the function, in turns.
 pub fn measure(
     demo: &mut Demo,
@@ -368,13 +381,24 @@ pub fn main() -> Result<()> {
         }
         return Ok(());
     }
-    for _ in 0..opts.frames.unwrap_or(8) {
-        demo.draw(&view, Duration::from_millis(16))?;
-        demo.device.poll(w::PollType::wait_indefinitely())?;
+    // Both views, the asked one last: `vela-compare` then judges the glass as well.
+    let other = match opts.view {
+        View::Rug => View::Glass,
+        View::Glass => View::Rug,
+    };
+    let frames = opts.frames.unwrap_or(8);
+    let mut medians = [None; 2];
+    for (at, median) in [other, opts.view].into_iter().zip(&mut medians) {
+        demo.view = at;
+        *median = gpu_ms(&mut demo, &view, frames)?;
     }
     if let Some(path) = &opts.output {
         vela::devtools::readback::save_image(&demo.device, &demo.queue, &target, path)?;
     }
     println!("rug.glsl compiled in {:.0} ms", demo.compile_ms);
+    if let [Some(first), Some(asked)] = medians {
+        let (sum, view) = (first + asked, opts.view);
+        println!("gpu {sum:.3} ms: {other:?} {first:.3} ms, {view:?} {asked:.3} ms");
+    }
     Ok(())
 }

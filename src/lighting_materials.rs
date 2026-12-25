@@ -285,8 +285,7 @@ impl LightingPipeline {
                 && self.settings.ssr.strength > 0.;
             let _ = self.renderer.prepare_blend_ssr(encoder, copy_hdr);
         }
-        #[cfg(feature = "baked-light")]
-        self.renderer.prepare_baked_blend();
+        let lit = self.renderer.prepare_blend().clone();
         let (Some(group), Some(rows)) = (&self.materials.group, &self.color.buffer) else {
             return;
         };
@@ -318,19 +317,14 @@ impl LightingPipeline {
             #[cfg(feature = "baked-light")]
             let baked = self.renderer.baked.get().and_then(|b| b.blend());
             #[cfg(not(feature = "baked-light"))]
-            let baked: Option<(
-                &crate::shader::LazyRender,
-                &w::BindGroup,
-                &w::BindGroup,
-            )> = None;
+            let baked: Option<(&crate::shader::LazyRender, &w::BindGroup)> = None;
+            pass.set_bind_group(0, &lit, &[]);
             // Setting a pipeline builds it: never the one that this frame does not draw with.
-            if let Some((pipeline, lit, light)) = baked {
+            if let Some((pipeline, light)) = baked {
                 pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, lit, &[]);
                 pass.set_bind_group(3, light, &[]);
             } else {
                 pass.set_pipeline(&self.renderer.blend_pipeline);
-                pass.set_bind_group(0, &self.renderer.lit_bg, &[]);
             }
             pass.set_bind_group(1, group, &[]);
             #[cfg(feature = "ssr")]

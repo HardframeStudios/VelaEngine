@@ -121,9 +121,9 @@ impl LitRenderer {
         }
 
         self.lit_bg = build_lit_bg(self.lit_bind_inputs());
-        #[cfg(all(feature = "baked-light", feature = "hdr-transparency"))]
-        if let Some(baked) = self.baked.get_mut() {
-            baked.blend.lit_group = None;
+        #[cfg(feature = "hdr-transparency")]
+        {
+            self.blend_lit_bg = None;
         }
 
         #[cfg(feature = "hdr")]
@@ -153,6 +153,27 @@ impl LitRenderer {
 }
 
 impl LitRenderer {
+    /// Make the bind groups of transparent surfaces that a change of the frame took away, and
+    /// return group 0 for them. It has no occlusion of the opaque surfaces: a transparent one
+    /// does not read it, and with it the pass samples more textures than WebGPU guarantees.
+    #[cfg(feature = "hdr-transparency")]
+    pub fn prepare_blend(&mut self) -> &w::BindGroup {
+        #[cfg(feature = "baked-light")]
+        self.prepare_baked_blend();
+        let made = self.blend_lit_bg.take().unwrap_or_else(|| {
+            let mut entries = Vec::with_capacity(24);
+            // `gtao_tex` and `contact_tex`.
+            let bound = |entry: &w::BindGroupEntry<'_>| !matches!(entry.binding, 3 | 4);
+            entries.extend(lit_entries(&self.lit_bind_inputs()).filter(bound));
+            self.device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("vela-lighting blend lit bg"),
+                layout: &self.blend_lit_bgl,
+                entries: &entries,
+            })
+        });
+        self.blend_lit_bg.insert(made)
+    }
+
     /// Snapshot `screen.hdr_texture` (when `copy_hdr` is true) and return the cached Group 2
     /// SSR bind group for `blend_pipeline` (`AlphaMode::Blend`).
     #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]

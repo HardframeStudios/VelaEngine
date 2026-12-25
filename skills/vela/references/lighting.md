@@ -110,5 +110,5 @@ Surface app_surface(Surface s, uint id) { // s.p world, s.object_p, s.n, s.base 
 - **Dielectrics only:** `App(id)` sits in the metalness slot, so `Material::metalness` must be 0; the function may set `s.base.w`. Without a shader `App` draws as `Standard`.
 - **One function per renderer:** branch on `id`. `None` returns the untouched pipelines.
 - **Cost:** 2 resolve pipelines (4 with `baked-light`), compiled when first used: `pipe.frame_pipelines(&scene).compile().await` before the frame. +1 texture, +1 sampler, +1 uniform buffer in the resolve: 16 of WebGPU's 16 textures with `baked-light` and every other feature, 7 of 8 storage buffers.
-- **Over 16 textures without it too:** `texture-buckets*` (up to 29) and `ssr` + `hdr-transparency` with everything else (17). `gpu::required_resources()` tells; a device that offers less refuses with `max_sampled_textures_per_shader_stage`.
+- **16 textures hold every feature together but `texture-buckets*`** (up to 28 with `texture-buckets-4`). `gpu::required_resources()` tells; a device that offers less refuses with `max_sampled_textures_per_shader_stage`.
 - **Without a compiler in the program:** call `SurfaceShader::compile` in `build.rs` with the same `vela-lighting` features and store its public WGSL fields.

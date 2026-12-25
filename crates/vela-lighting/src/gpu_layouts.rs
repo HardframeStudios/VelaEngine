@@ -445,9 +445,18 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
         Some("vela-lighting lit bgl"),
     )
 }
+/// Group 0 of the transparent passes: [`create_lit_bgl`] without the occlusion of what is behind.
+#[cfg(feature = "hdr-transparency")]
+pub fn create_blend_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
+    crate::passes::blend_contract().create_bind_group_layout(
+        device,
+        0,
+        Some("vela-lighting blend lit bgl"),
+    )
+}
 #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
 pub fn create_blend_ssr_bgl(device: &w::Device) -> w::BindGroupLayout {
-    crate::passes::blend_ssr_contract().create_bind_group_layout(
+    crate::passes::blend_contract().create_bind_group_layout(
         device,
         2,
         Some("vela-lighting blend ssr bgl"),

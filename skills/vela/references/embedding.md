@@ -16,7 +16,8 @@ Features: `gpu`+`hdr` (`ScreenTargets`), `advanced-lighting` (`surface_view`), `
 
 - `pipe.renderer.shadow_targets`: one `Depth32Float` array. Layer `cascade` is drawn every frame, layer `STATIC_SHADOW_LAYER + cascade` (`4..8`, `shadow-cache`) is the static cache. `array_view` binds both; in GLSL `shadow_array` compares, `shadow_blockers` (the same view, unfilterable float) fetches depth.
 - A device limits bindings per shader stage and counts the whole pipeline layout, read or not. `gpu::required_resources()` is the most any pass of the enabled features binds; `gpu::device_limits(&offered)` asks for at least that, so a weak device is refused by name in `request_device`.
-- Your own pass: `contract.resources()` against `device.limits()`. Reusing group 0 costs 7 sampled textures, `ibl` +1, `local-shadows` +1, `spot-cookies` +1. `baked-light` adds 2 sampled textures and 1 storage buffer to the resolve, in a group of its own (3), and takes 1 texture from and adds 1 storage buffer to transparent surfaces.
+- Your own pass: `contract.resources()` against `device.limits()`. Reusing group 0 costs 7 sampled textures, `ibl` +1, `local-shadows` +1, `spot-cookies` +1. `baked-light` adds 2 sampled textures and 1 storage buffer to the resolve, in a group of its own (3), and 1 of each to transparent surfaces.
+- Transparent surfaces (`hdr-transparency`) have a group 0 of their own, `prepare_blend()` with `blend_lit_bgl`: `lit_bg` without `gtao_tex` and `contact_tex` (bindings 3 and 4), which they do not read.
 
 ## Custom HDR Pass in `render_captured_with_effects`
 

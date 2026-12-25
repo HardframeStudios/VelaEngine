@@ -42,9 +42,11 @@ wasm_bindgen_futures::spawn_local(pipe.pipelines().compile_each()); // the rest,
 ```
 
 - `PipelineSet`: `compile()` all at once (shortest, frames stutter), `compile_each()` one at a time (frames keep pace), `build()` waits here, `pending()` counts. `vela::shader::gpu_bridge::stalls()` counts the pipelines this thread had to build in the middle of a frame. Skip `pipelines()` and the first switch of HDR, edge AA or blending stops the picture for up to 2 s.
-- Not covered, still built where they are made: post graph, glass, water, clouds, particles, HUD, `gpu::Renderer`.
+- `frame_pipelines(&scene)` covers lighting, the post chain, glass (`Dielectric`, panorama, caustics) and clouds (`SphereCloud`) of **this** scene and these settings: ask again before adding the first lens or cloud, or enabling post.
+- What the application owns it adds itself: `let mut set = pipe.frame_pipelines(&scene); set.append(hud.pipelines()); set.append(particle_pipeline.pipelines()); set.add(&water.pipeline); set.compile().await;`. Register HUD images before `hud.pipelines()`, or their pipelines are missing.
+- Still built where it is made: `gpu::Renderer` (forward).
 - Natively `new` builds everything on threads. Opt out: `LightingPipeline::with_renderer(LitRenderer::deferred(..), scene_gpu)`.
-- Own pipelines: `LazyPipeline::new(&device, move |device| device.create_render_pipeline(..))` (`vela::shader::gpu_bridge`; `slow` for a thread of its own) derefs to the pipeline. The closure creates **exactly one** pipeline, the same each call: in a browser it runs twice.
+- Own pipelines: `LazyPipeline::new(&device, move |device| device.create_render_pipeline(..))` (`vela::shader::gpu_bridge`; `slow` for a thread of its own) derefs to the pipeline. The closure creates **exactly one** pipeline, the same each call: in a browser it runs twice. `.ahead()` builds it now, except in a browser. Take bind group layouts from the shader contract, never from `get_bind_group_layout`: that builds the pipeline.
 
 ## Hooks & Telemetry
 

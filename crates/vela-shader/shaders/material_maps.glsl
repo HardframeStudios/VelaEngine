@@ -50,10 +50,11 @@ layout(constant_id = 100) const bool MAPS_WRAP = false;
 // How a map goes on beyond its edges: two bits for U, two for V. 0 repeats, bit 0 mirrors every
 // other copy, bit 1 holds the last texel. The sampler repeats; the shader turns the coordinate.
 uint mat_wrap(SurfaceMaps mat) {
+    if (!MAPS_WRAP) { return 0u; }
     return (mat.layers.z >> 30u) | ((mat.layers.w >> 30u) << 2u);
 }
-uint mat_orm(SurfaceMaps mat) { return mat.layers.z & 0x3fffffffu; }
-uint mat_emissive(SurfaceMaps mat) { return mat.layers.w & 0x3fffffffu; }
+uint mat_orm(SurfaceMaps mat) { return MAPS_WRAP ? mat.layers.z & 0x3fffffffu : mat.layers.z; }
+uint mat_emissive(SurfaceMaps mat) { return MAPS_WRAP ? mat.layers.w & 0x3fffffffu : mat.layers.w; }
 
 // The largest anisotropy whose taps are kept apart below, that of the default sampler.
 const float WRAP_ANISOTROPY = 8.0;

@@ -282,19 +282,9 @@ void main() {
     vec3 env_diff = hemi * energy.diffuse;
     vec3 env_spec = hemi * energy.specular * 0.35 * spec_boost;
 #ifdef VELA_IBL
-    if (probe.params.z > 0.0) {
-        vec3 pn = probe_direction(n);
-        vec3 sh = probe.sh[0].rgb
-            + probe.sh[1].rgb * pn.y + probe.sh[2].rgb * pn.z + probe.sh[3].rgb * pn.x
-            + probe.sh[4].rgb * (pn.x * pn.y) + probe.sh[5].rgb * (pn.y * pn.z)
-            + probe.sh[6].rgb * (3.0 * pn.z * pn.z - 1.0)
-            + probe.sh[7].rgb * (pn.x * pn.z)
-            + probe.sh[8].rgb * (pn.x * pn.x - pn.y * pn.y);
-        env_diff = max(sh, vec3(0.0)) * probe.params.z * energy.diffuse;
-        vec3 r = reflect(-v, n);
-        float lod = rough * probe.params.w;
-        vec3 pref = textureLod(samplerCube(environment_cube, linear_sampler), probe_direction(r), lod).rgb * probe.params.z;
-        env_spec = pref * energy.specular * spec_boost;
+    if (environment_installed(0u)) {
+        env_diff = environment_diffuse(0u, n) * energy.diffuse;
+        env_spec = environment_specular(0u, reflect(-v, n), rough) * energy.specular * spec_boost;
     }
 #endif
 

@@ -890,6 +890,7 @@ pub const fn naga_dim(dim: TextureDim) -> (ImageDimension, bool) {
         TextureDim::D2 => (ImageDimension::D2, false),
         TextureDim::D2Array => (ImageDimension::D2, true),
         TextureDim::Cube => (ImageDimension::Cube, false),
+        TextureDim::CubeArray => (ImageDimension::Cube, true),
         TextureDim::D3 => (ImageDimension::D3, false),
     }
 }

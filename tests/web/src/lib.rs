@@ -25,6 +25,7 @@ use wasm_bindgen::prelude::*;
 #[cfg(feature = "costs")]
 pub mod costs;
 pub mod effects;
+pub mod environments;
 
 pub const SIZE: u32 = 64;
 pub const FRAMES: u32 = 4;
@@ -322,6 +323,7 @@ pub async fn draw() -> Checked<String> {
     if own.length() != 0 {
         return Err(format!("the device object keeps {own:?}"));
     }
+    let environments = environments::check(&mut pipe, &device, &queue, &target).await?;
     // Baked light needs the stage that goes now.
     for panel in baked {
         app.world.scene.take::<BakedLight>(panel);
@@ -357,7 +359,7 @@ pub async fn draw() -> Checked<String> {
 
     let software = adapter.get_info().device_type == w::DeviceType::Cpu;
     let renderer = if software { "software" } else { "GPU" };
-    Ok(format!("{drawn} on {renderer}"))
+    Ok(format!("{drawn}, {environments} on {renderer}"))
 }
 
 /// Says what is in the picture, or that it is not the scene. `baked`: with the light of [`bake`].

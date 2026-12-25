@@ -89,14 +89,14 @@ impl SoftwareVolumetricScratch {
                 {
                     use crate::lighting::software::{SurfacePoint, shade_surface_split};
                     let [r, g, b, metallic] = instance.color_metallic;
-                    let [er, eg, eb, roughness] = instance.emission_roughness;
+                    let [er, eg, eb, _] = instance.emission_roughness;
                     let surface = SurfacePoint {
                         position: p,
                         normal: n,
                         view_dir: v,
                         base_color: Vec3::new(r, g, b),
                         metallic: metallic.max(0.0),
-                        roughness: roughness.abs(),
+                        roughness: instance.roughness(),
                         emission: Vec3::new(er, eg, eb),
                     };
                     let split = shade_surface_split(

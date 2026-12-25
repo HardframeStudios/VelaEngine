@@ -74,10 +74,16 @@ same bytes as before, except with `--profile astc`.
   answer with an error in a browser, which cannot wait for its host, instead of
   panicking. `Hub::await_fresh` and the HTTP server (`vela_devtools::web`) are not
   built there.
+- Bindings 18 and 19 of the lighting group are an array of cubes and an array of 16 records.
+  A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
+  `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
+  `Environment::none(&device)` is the empty one.
 
 ### Fixed
 
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
+- Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
+  from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.
@@ -94,6 +100,10 @@ same bytes as before, except with `--profile astc`.
   the object, by a mask and by the direction of the eye. `SurfaceDetail::App(id)` picks the
   meshes. Without such a function nothing is compiled, bound or drawn otherwise. Example
   `surface_shader`.
+- Several environments in one scene: `LitRenderer::set_environments` takes up to 16 of one
+  size and format, and `Mesh::with_environment` picks the one that lights an object and shows
+  in it. They share one texture binding. `Environment::write` replaces one in a running scene,
+  `AssetData::environment` reads it from a `.vela` file.
 - `AlphaMode::Glass`: transparent like `Blend`, but in `LightingPipeline` opacity no longer
   dims what a dielectric reflects. A window of opacity 0.12 with `Blend` shows an eighth of
   the light it mirrors, with `Glass` all of it. `Blend` fades the whole surface, as glTF

@@ -527,6 +527,40 @@ impl Asset<'_> {
         let image = self.images[Slot::Environment as usize].as_ref();
         upload_environment(renderer, queue, image, self.diffuse.as_ref())
     }
+
+    /// The environment of the asset, for a scene with several: see
+    /// `LitRenderer::set_environments`. `None`: it has none.
+    #[cfg(feature = "ibl")]
+    pub fn environment(
+        &self,
+    ) -> Result<Option<crate::lighting::gpu_ibl::EnvironmentData<'_>>, TextureError> {
+        self.images[Slot::Environment as usize]
+            .as_ref()
+            .map(|image| environment_data(image, self.diffuse.as_ref()))
+            .transpose()
+    }
+}
+
+/// Environment of an asset, to be written into a place of `LitRenderer::environment`. Levels of
+/// `image` are borrowed.
+#[cfg(feature = "ibl")]
+pub fn environment_data<'a>(
+    image: &'a Image<'_>,
+    diffuse: Option<&'a [[f32; 4]; 9]>,
+) -> Result<crate::lighting::gpu_ibl::EnvironmentData<'a>, TextureError> {
+    let layout = image.header.layout(0)?;
+    if layout.size.depth_or_array_layers != 6 || layout.size.width != layout.size.height {
+        return Err(TextureError::InvalidSize);
+    }
+    Ok(crate::lighting::gpu_ibl::EnvironmentData {
+        layout: crate::lighting::gpu_ibl::EnvironmentLayout {
+            size: layout.size.width,
+            format: layout.format,
+            mips: layout.mip_count,
+        },
+        levels: &image.levels,
+        diffuse: diffuse.ok_or(TextureError::InvalidSize)?,
+    })
 }
 
 /// `false` without an image: the asset has no environment.
@@ -546,6 +580,7 @@ pub fn upload_environment(
     Ok(true)
 }
 
+/// Draw the whole scene with the cube in `texture`.
 #[cfg(feature = "ibl")]
 pub fn install_environment(
     renderer: &mut crate::lighting::gpu::LitRenderer,
@@ -553,20 +588,10 @@ pub fn install_environment(
     texture: &Texture,
     sh: &[[f32; 4]; 9],
 ) {
-    use crate::lighting::{gpu_ibl::Environment, gpu_layouts::uniform_buffer};
-    let env = Environment {
-        installed: true,
-        cube: texture.texture.create_view(&w::TextureViewDescriptor {
-            dimension: Some(w::TextureViewDimension::Cube),
-            ..Default::default()
-        }),
-        uniform: uniform_buffer(&renderer.device, "vela SH", 160),
-        max_lod: (texture.texture.mip_level_count() - 1) as f32,
-    };
-    queue.write_buffer(&env.uniform, 0, bytemuck::bytes_of(sh));
-    env.set_orientation(queue, 0., 1.);
-    renderer.environment = env;
-    renderer.rebuild_bind_groups();
+    use crate::lighting::gpu_ibl::Environment;
+    let mut environment = Environment::over(&renderer.device, &texture.texture);
+    environment.set_diffuse(queue, 0, sh);
+    renderer.install_environment(environment);
 }
 
 /// Build a combined array texture containing `resident` baked layers (GPU-copied

@@ -81,6 +81,10 @@ uint eval_clustered_local_lights(
     uvec2 header = cell_headers[cell_idx];
     uint cell_light_count = header.x;
     uint start = header.y;
+#ifdef VELA_SPOT_COOKIES
+    mat2x3 footprint = mat2x3(0.0);
+    if (cell_light_count > 0u) { footprint = surface_footprint(v, ng, view_depth); }
+#endif
 
     for (uint k = 0u; k < cell_light_count; k = k + 1u) {
         uint light_id = k;
@@ -149,7 +153,6 @@ uint eval_clustered_local_lights(
                 if (cuv.x < 0.0 || cuv.x > 1.0 || cuv.y < 0.0 || cuv.y > 1.0) {
                     continue;
                 }
-                mat2x3 footprint = surface_footprint(v, ng, view_depth);
                 vec2 cdx = clamp(spot_cookie_uv(light, p + footprint[0]) - cuv, vec2(-0.25), vec2(0.25));
                 vec2 cdy = clamp(spot_cookie_uv(light, p + footprint[1]) - cuv, vec2(-0.25), vec2(0.25));
                 cookie = textureGrad(

@@ -26,6 +26,7 @@ use wasm_bindgen::prelude::*;
 pub mod costs;
 pub mod effects;
 pub mod environments;
+pub mod transparent;
 
 pub const SIZE: u32 = 64;
 pub const FRAMES: u32 = 4;
@@ -311,7 +312,10 @@ pub async fn draw() -> Checked<String> {
     }
 
     let pixels = read_back(&device, &queue, &target).await?;
-    let drawn = judge(&pixels, true)?;
+    let drawn = judge(&pixels, true).map_err(|wrong| {
+        let errors = errors.lock().unwrap_or_else(PoisonError::into_inner);
+        format!("{wrong}. WebGPU errors: {}", errors.join("; "))
+    })?;
 
     // The rest compiles behind the frames. Then another path needs no build either.
     pipe.pipelines().compile_each().await;
@@ -348,6 +352,14 @@ pub async fn draw() -> Checked<String> {
         ));
     }
 
+    let [mirrors, plain] = transparent::check(&device, &queue, &target).await?;
+    if stalls() != 0 {
+        return Err(format!(
+            "a transparent surface stopped the frame to build {} pipelines",
+            stalls()
+        ));
+    }
+
     let errors = errors.lock().unwrap_or_else(PoisonError::into_inner);
     if !errors.is_empty() {
         return Err(format!("WebGPU errors: {}", errors.join("; ")));
@@ -359,7 +371,9 @@ pub async fn draw() -> Checked<String> {
 
     let software = adapter.get_info().device_type == w::DeviceType::Cpu;
     let renderer = if software { "software" } else { "GPU" };
-    Ok(format!("{drawn}, {environments} on {renderer}"))
+    Ok(format!(
+        "{drawn}, {environments}, puddle with SSR {mirrors:?}, without {plain:?} on {renderer}"
+    ))
 }
 
 /// Says what is in the picture, or that it is not the scene. `baked`: with the light of [`bake`].

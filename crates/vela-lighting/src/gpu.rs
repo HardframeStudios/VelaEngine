@@ -59,6 +59,12 @@ pub struct LitRenderer {
     pub mesh_bgl: w::BindGroupLayout,
     #[cfg(feature = "hdr-transparency")]
     pub blend_pipeline: LazyRender,
+    /// Group 0 of the transparent passes, [`Self::lit_bgl`] without the occlusion textures.
+    #[cfg(feature = "hdr-transparency")]
+    pub blend_lit_bgl: w::BindGroupLayout,
+    /// See [`Self::prepare_blend`].
+    #[cfg(feature = "hdr-transparency")]
+    pub blend_lit_bg: Option<w::BindGroup>,
     #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
     pub blend_ssr_bgl: w::BindGroupLayout,
     #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
@@ -261,7 +267,7 @@ impl LitRenderer {
             bind_group_layouts: &[Some(&lit_bgl), Some(&instances_bgl)],
             immediate_size: 0,
         });
-        let lit = |format, depth_write, depth_compare, blend| {
+        let lit = |format, depth_write, depth_compare| {
             let (layout, module) = (lit_layout.clone(), lit_mod.clone());
             LazyPipeline::slow(device, move |device| {
                 create_lit_pipeline(
@@ -271,17 +277,23 @@ impl LitRenderer {
                     format,
                     depth_write,
                     depth_compare,
-                    blend,
+                    None,
                 )
             })
         };
         #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
         let blend_ssr_bgl = crate::gpu_layouts::create_blend_ssr_bgl(device);
-        #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+        #[cfg(feature = "hdr-transparency")]
+        let blend_lit_bgl = crate::gpu_layouts::create_blend_lit_bgl(device);
+        #[cfg(feature = "hdr-transparency")]
         let blend_pipeline = {
+            #[cfg(feature = "ssr")]
+            let screen = Some(&blend_ssr_bgl);
+            #[cfg(not(feature = "ssr"))]
+            let screen = None;
             let blend_layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-                label: Some("vela-lighting blend ssr layout"),
-                bind_group_layouts: &[Some(&lit_bgl), Some(&instances_bgl), Some(&blend_ssr_bgl)],
+                label: Some("vela-lighting blend layout"),
+                bind_group_layouts: &[Some(&blend_lit_bgl), Some(&instances_bgl), screen],
                 immediate_size: 0,
             });
             let module = lit_mod.clone();
@@ -300,16 +312,9 @@ impl LitRenderer {
                 )
             })
         };
-        #[cfg(all(feature = "hdr-transparency", not(feature = "ssr")))]
-        let blend_pipeline = lit(
-            HDR_FORMAT,
-            false,
-            w::CompareFunction::Greater,
-            Some(crate::gpu_layouts::TRANSPARENT_BLEND),
-        );
-        let lit_ldr_pipeline = lit(surface_format, true, w::CompareFunction::Greater, None);
+        let lit_ldr_pipeline = lit(surface_format, true, w::CompareFunction::Greater);
         #[cfg(feature = "hdr")]
-        let lit_hdr_pipeline = lit(HDR_FORMAT, false, w::CompareFunction::GreaterEqual, None);
+        let lit_hdr_pipeline = lit(HDR_FORMAT, false, w::CompareFunction::GreaterEqual);
         #[cfg(feature = "csm")]
         let (
             shadow_uniform,
@@ -728,6 +733,10 @@ impl LitRenderer {
             spot_cookies: None,
             #[cfg(feature = "hdr-transparency")]
             blend_pipeline,
+            #[cfg(feature = "hdr-transparency")]
+            blend_lit_bgl,
+            #[cfg(feature = "hdr-transparency")]
+            blend_lit_bg: None,
             #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
             blend_ssr_bgl,
             #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]

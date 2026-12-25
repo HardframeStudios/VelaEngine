@@ -30,9 +30,13 @@ pub fn encode(profile: Profile, rgba: &[u8], w: usize, h: usize, out: &mut [u8])
     Ok(())
 }
 
-/// ASTC LDR 4×4, one partition, direct RGBA (CEM 12), 16 QUANT_4 weights.
+/// ASTC LDR 4×4, one partition, direct RGBA (CEM 12), 16 QUANT_4 weights. Blocks
+/// without transparency go to [`astc_rgb`], which has twice the weights to spend.
 #[cfg(feature = "profile-astc")]
 pub fn astc(block: &Block) -> [u8; 16] {
+    if block.iter().all(|p| p[3] == 255) {
+        return astc_rgb(&block.map(|[r, g, b, _]| [r, g, b].map(f32::from)));
+    }
     let farthest = |p: [u8; 4]| {
         block
             .iter()
@@ -64,6 +68,95 @@ pub fn astc(block: &Block) -> [u8; 16] {
         weights |= (t.round().clamp(0., 3.) as u32) << (2 * i);
     }
     (bits | (u128::from(weights.reverse_bits()) << 96)).to_le_bytes()
+}
+
+/// Weights of ASTC with three bits, out of 64.
+#[cfg(feature = "profile-astc")]
+pub const ASTC_WEIGHTS: [f32; 8] = [0., 9., 18., 27., 37., 46., 55., 64.];
+
+/// ASTC LDR 4×4 without alpha: direct RGB (CEM 8) and 16 QUANT_8 weights. Takes texels
+/// in `0..=255` before rounding, which smooth gradients need.
+#[cfg(feature = "profile-astc")]
+pub fn astc_rgb(block: &[[f32; 3]; 16]) -> [u8; 16] {
+    use vela::glam::Vec3;
+    let texels = block.map(Vec3::from_array);
+    let mean = texels.iter().sum::<Vec3>() / 16.;
+    // Principal axis by power iteration, from the texel farthest from the mean.
+    let start = texels
+        .iter()
+        .map(|&p| p - mean)
+        .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
+    let mut axis = start.unwrap_or(Vec3::ONE).normalize_or(Vec3::ONE);
+    for _ in 0..4 {
+        let next = |sum: Vec3, &p: &Vec3| sum + (p - mean) * (p - mean).dot(axis);
+        axis = texels.iter().fold(Vec3::ZERO, next).normalize_or(axis);
+    }
+    let (lo, hi) = texels.iter().fold((0f32, 0f32), |(lo, hi), &p| {
+        let t = (p - mean).dot(axis);
+        (lo.min(t), hi.max(t))
+    });
+    let fit = |a: Vec3, b: Vec3| {
+        let along = b - a;
+        let scale = 1. / along.length_squared().max(f32::MIN_POSITIVE);
+        let mut error = 0.;
+        let indices = texels.map(|p| {
+            let t = ((p - a).dot(along) * scale).clamp(0., 1.) * 64.;
+            let index = ASTC_WEIGHTS.partition_point(|&w| w < t).min(7);
+            let below = index.saturating_sub(1);
+            let nearer = t - ASTC_WEIGHTS[below] < ASTC_WEIGHTS[index] - t;
+            let index = if nearer { below } else { index };
+            error += (a + along * (ASTC_WEIGHTS[index] / 64.) - p).length_squared();
+            index
+        });
+        (error, a, b, indices)
+    };
+    // Rounding both ends the same way flattens gradients finer than one step, so
+    // rounding away from the middle is tried too.
+    let rounded = |a: Vec3, b: Vec3| {
+        let inside = |v: Vec3| v.clamp(Vec3::ZERO, Vec3::splat(255.));
+        let near = fit(inside(a).round(), inside(b).round());
+        let (low, high) = (a.min(b).floor(), a.max(b).ceil());
+        let pick = |v: Vec3, other: Vec3| Vec3::select(v.cmple(other), low, high);
+        let wide = fit(inside(pick(a, b)), inside(low + high - pick(a, b)));
+        if wide.0 < near.0 { wide } else { near }
+    };
+    let mut best = rounded(mean + axis * lo, mean + axis * hi);
+    for _ in 0..2 {
+        // Least squares for both ends, with the weights of the best try.
+        let (mut aa, mut ab, mut bb) = (0f32, 0f32, 0f32);
+        let (mut pa, mut pb) = (Vec3::ZERO, Vec3::ZERO);
+        for (&p, &index) in texels.iter().zip(&best.3) {
+            let t = ASTC_WEIGHTS[index] / 64.;
+            aa += (1. - t) * (1. - t);
+            ab += (1. - t) * t;
+            bb += t * t;
+            pa += p * (1. - t);
+            pb += p * t;
+        }
+        let det = aa * bb - ab * ab;
+        if det < 1e-3 {
+            break;
+        }
+        let next = rounded((pa * bb - pb * ab) / det, (pb * aa - pa * ab) / det);
+        if next.0 >= best.0 {
+            break;
+        }
+        best = next;
+    }
+    let (_, mut a, mut b, mut indices) = best;
+    // A darker second end would mean blue contraction.
+    if a.element_sum() > b.element_sum() {
+        std::mem::swap(&mut a, &mut b);
+        indices = indices.map(|i| 7 - i);
+    }
+    let mut bits = 0x53u128 | (8 << 13);
+    for (i, (x, y)) in a.to_array().into_iter().zip(b.to_array()).enumerate() {
+        bits |= u128::from(u16::from_le_bytes([x as u8, y as u8])) << (17 + i * 16);
+    }
+    let weights = (0..)
+        .zip(indices)
+        .fold(0u128, |w, (i, index)| w | (index as u128) << (3 * i));
+    (bits | weights.reverse_bits()).to_le_bytes()
 }
 
 /// ETC2 individual mode with a per-subblock modifier search and EAC alpha.

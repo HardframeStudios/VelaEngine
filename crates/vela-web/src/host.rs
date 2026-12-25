@@ -1,0 +1,480 @@
+//! The application on its canvas: start, one frame per animation frame, stop.
+use crate::{Gpu, Result, WebError, dom, gpu::AdjustDevice, size::CanvasSize};
+use std::{
+    cell::{Cell, RefCell},
+    rc::{Rc, Weak},
+    time::Duration,
+};
+#[cfg(feature = "devtools")]
+use vela::devtools::Inspector;
+use vela::{
+    gpu::wgpu as w,
+    lighting::LightingPipeline,
+    prelude::{App, Camera, Object},
+    shader::gpu_bridge::{PipelineSet, stalls},
+};
+use wasm_bindgen::{JsCast, closure::Closure};
+use wasm_bindgen_futures::spawn_local;
+use web_sys::HtmlCanvasElement;
+
+#[derive(Clone)]
+pub struct Options {
+    pub power: w::PowerPreference,
+    /// Pixels drawn per CSS pixel at most. Phones offer 3 and more, at the price of the
+    /// frame rate.
+    pub max_pixel_ratio: f32,
+    /// Side of one shadow map of the sun.
+    pub shadow_size: u32,
+    /// The longest step of time one frame may take, whatever the page was doing.
+    pub max_delta: Duration,
+    /// How often to ask for a graphics card, and the pause in between.
+    pub adapter_tries: u32,
+    pub adapter_retry: Duration,
+    /// Change the device request: leave features out, raise limits.
+    pub device: Option<AdjustDevice>,
+    /// Vertical field of view in degrees, near and far distance of the camera that the
+    /// host puts into the scene.
+    pub camera: [f32; 3],
+    /// Show the DevTools panel over the canvas.
+    #[cfg(feature = "devtools")]
+    pub panel: bool,
+    /// Frames the inspector remembers.
+    #[cfg(feature = "devtools")]
+    pub history: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            power: w::PowerPreference::HighPerformance,
+            max_pixel_ratio: 2.,
+            shadow_size: 1024,
+            max_delta: Duration::from_millis(100),
+            adapter_tries: 20,
+            adapter_retry: Duration::from_millis(100),
+            device: None,
+            camera: [60., 0.05, 1000.],
+            #[cfg(feature = "devtools")]
+            panel: true,
+            #[cfg(feature = "devtools")]
+            history: 120,
+        }
+    }
+}
+
+/// One turn of the loop.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Frame {
+    /// Counts from zero.
+    pub index: u64,
+    /// The time of the animation frame, in milliseconds since the page opened.
+    pub time_ms: f64,
+    /// Time since the last frame. Zero while DevTools holds the application.
+    pub delta: Duration,
+    /// The picture in pixels, and how many of them one CSS pixel has.
+    pub size: [u32; 2],
+    pub pixel_ratio: f32,
+}
+
+/// What an application adds to the host. Only [`Self::update`] is required.
+pub trait WebApp: Sized + 'static {
+    /// Advance by `frame.delta`. The systems of `context.app` run next, then the scene is
+    /// drawn. An error stops the loop and goes to [`Self::error`].
+    fn update(&mut self, context: &mut Context, frame: &Frame) -> Result<()>;
+
+    /// Hand to the GPU what does not live in the scene: material tables, an environment,
+    /// settings of `context.lighting`. Called once before the first frame.
+    fn upload(&mut self, context: &mut Context) -> Result<()> {
+        let _ = context;
+        Ok(())
+    }
+
+    /// Pipelines of the application's own passes, compiled together with those of the
+    /// engine before the first frame.
+    fn pipelines(&self, context: &Context) -> PipelineSet {
+        let _ = context;
+        PipelineSet::with_capacity(0)
+    }
+
+    fn draw(&mut self, context: &mut Context, target: &w::TextureView) -> Result<()> {
+        context.draw(target)
+    }
+
+    /// Something went wrong while running. GPU errors do not stop the loop, others do.
+    fn error(&mut self, context: &mut Context, error: &WebError) {
+        let _ = context;
+        error.log();
+    }
+}
+
+/// Milliseconds from [`Host::start`] to each step, and the running numbers.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Stats {
+    /// The device is there.
+    pub device_ms: f64,
+    /// The application is loaded.
+    pub loaded_ms: f64,
+    /// The pipelines of the first frame are compiled.
+    pub compiled_ms: f64,
+    /// The first frame is handed to the GPU.
+    pub drawn_ms: f64,
+    pub frames: u64,
+    /// Pipelines a frame had to stop for. Every one is a visible hitch.
+    pub stalls: u64,
+    /// The last frame: the host and the application on the CPU, and the GPU if it tells.
+    pub cpu_ms: f64,
+    pub gpu_ms: Option<f64>,
+    /// Smoothed time between frames.
+    pub interval_ms: f64,
+}
+
+/// Everything the host made, for the application to use.
+pub struct Context {
+    pub options: Options,
+    pub size: CanvasSize,
+    pub pixel_ratio: f32,
+    pub app: App,
+    /// The camera frames are drawn from.
+    pub camera: Object,
+    pub lighting: LightingPipeline,
+    #[cfg(feature = "devtools")]
+    pub inspector: Inspector,
+    /// Let one frame pass although the inspector holds the application.
+    pub step: bool,
+    pub stats: Stats,
+    /// Last, so that it outlives what was made with it.
+    pub gpu: Gpu,
+}
+
+impl Context {
+    pub fn new(gpu: Gpu, size: CanvasSize, options: Options) -> Self {
+        let mut app = App::new();
+        let [fov, near, far] = options.camera;
+        let camera = app
+            .world
+            .scene
+            .add("camera")
+            .with(Camera::perspective(fov, near, far))
+            .id();
+        Self {
+            lighting: Self::lighting(&gpu, &options),
+            size,
+            pixel_ratio: 1.,
+            app,
+            camera,
+            #[cfg(feature = "devtools")]
+            inspector: Inspector::new(options.history),
+            step: false,
+            stats: Stats::default(),
+            options,
+            gpu,
+        }
+    }
+
+    pub fn lighting(gpu: &Gpu, options: &Options) -> LightingPipeline {
+        let [width, height] = gpu.size();
+        LightingPipeline::new(
+            &gpu.device,
+            &gpu.queue,
+            gpu.format,
+            width,
+            height,
+            options.shadow_size,
+        )
+    }
+
+    /// Bring the picture to the size of the canvas. `false`: there is nothing to draw on.
+    pub fn fit(&mut self) -> Result<bool> {
+        let max_side = self.gpu.device.limits().max_texture_dimension_2d;
+        let (size, ratio) = self.size.pixels(self.options.max_pixel_ratio, max_side)?;
+        if size.contains(&0) {
+            return Ok(false);
+        }
+        self.pixel_ratio = ratio;
+        if size != self.gpu.size() {
+            self.gpu.resize(size);
+        }
+        Ok(true)
+    }
+
+    /// Draw the scene. The default of [`WebApp::draw`].
+    pub fn draw(&mut self, target: &w::TextureView) -> Result<()> {
+        self.lighting.render(
+            &self.gpu.queue,
+            &mut self.app.world.scene,
+            self.camera,
+            target,
+        )?;
+        Ok(())
+    }
+
+    /// Whether the inspector holds the application.
+    pub fn paused(&self) -> bool {
+        #[cfg(feature = "devtools")]
+        return self.inspector.paused && !self.step;
+        #[cfg(not(feature = "devtools"))]
+        false
+    }
+
+    /// Run the systems of the application and move the scene.
+    pub fn advance(&mut self, delta: Duration) -> Result<()> {
+        #[cfg(feature = "devtools")]
+        {
+            let (camera, list, size) = (self.camera, &self.lighting.list, self.gpu.size());
+            self.inspector.update(&mut self.app, delta, |app, probe| {
+                let mut frame = probe.capture(&app.world, camera, list)?;
+                frame.size = Some(size);
+                Ok::<_, WebError>(frame)
+            })?;
+        }
+        #[cfg(not(feature = "devtools"))]
+        self.app.step(delta);
+        Ok(())
+    }
+}
+
+/// The application and its context while they run.
+pub struct State<A> {
+    pub page: A,
+    pub context: Context,
+    pub last_ms: f64,
+    #[cfg(feature = "devtools")]
+    pub panel: Option<crate::panel::Panel>,
+    /// GPU errors already told, so that one that repeats every frame is told once.
+    pub told: Vec<String>,
+}
+
+/// How many different GPU errors are told apart before the rest is left to the console.
+pub const TOLD_ERRORS: usize = 16;
+
+/// Weight of the newest frame in [`Stats::interval_ms`].
+pub const INTERVAL_WEIGHT: f64 = 0.1;
+
+impl<A: WebApp> State<A> {
+    pub fn frame(&mut self, time_ms: f64) -> Result<()> {
+        let started = dom::now();
+        let context = &mut self.context;
+        let since = (time_ms - self.last_ms).max(0.);
+        self.last_ms = time_ms;
+        if !context.fit()? {
+            return Ok(());
+        }
+        let delta = Duration::from_secs_f64(since / 1000.).min(context.options.max_delta);
+        let frame = Frame {
+            index: context.stats.frames,
+            time_ms,
+            delta: if context.paused() {
+                Duration::ZERO
+            } else {
+                delta
+            },
+            size: context.gpu.size(),
+            pixel_ratio: context.pixel_ratio,
+        };
+        self.page.update(context, &frame)?;
+        context.advance(delta)?;
+        context.step = false;
+        let (texture, view) = context.gpu.frame()?;
+        self.page.draw(context, &view)?;
+        context.gpu.queue.present(texture);
+
+        let stats = &mut context.stats;
+        stats.frames += 1;
+        stats.cpu_ms = dom::now() - started;
+        stats.gpu_ms = context.lighting.extractor.telemetry.timings.active_ms;
+        stats.interval_ms = if stats.frames <= 2 {
+            since
+        } else {
+            stats.interval_ms + (since - stats.interval_ms) * INTERVAL_WEIGHT
+        };
+        #[cfg(feature = "devtools")]
+        if let Some(panel) = &mut self.panel {
+            panel.show(context, time_ms);
+        }
+        self.tell_gpu_errors();
+        Ok(())
+    }
+
+    pub fn tell_gpu_errors(&mut self) {
+        for message in self.context.gpu.take_errors() {
+            if self.told.len() == TOLD_ERRORS || self.told.contains(&message) {
+                continue;
+            }
+            self.told.push(message.clone());
+            self.page.error(&mut self.context, &WebError::Gpu(message));
+        }
+    }
+}
+
+/// The callback of `requestAnimationFrame`.
+pub type Tick = Closure<dyn FnMut(f64)>;
+
+/// What the loop and the [`Host`] share.
+pub struct Shared<A> {
+    pub state: RefCell<Option<State<A>>>,
+    pub request: Cell<Option<i32>>,
+    pub tick: RefCell<Option<Tick>>,
+    pub closed: Cell<bool>,
+    pub started_ms: f64,
+    pub stalls_before: u64,
+}
+
+impl<A: WebApp> Shared<A> {
+    /// Ask for the next animation frame.
+    pub fn request(&self) {
+        if self.closed.get() || self.request.get().is_some() {
+            return;
+        }
+        if let (Ok(window), Some(tick)) = (dom::window(), &*self.tick.borrow()) {
+            self.request.set(
+                window
+                    .request_animation_frame(tick.as_ref().unchecked_ref())
+                    .ok(),
+            );
+        }
+    }
+
+    pub fn cancel_request(&self) {
+        if let (Some(request), Ok(window)) = (self.request.take(), dom::window()) {
+            // Throws only without a window.
+            let _ = window.cancel_animation_frame(request);
+        }
+    }
+
+    pub fn tick(&self, time_ms: f64) {
+        self.request.set(None);
+        let mut failed = false;
+        if let Ok(mut state) = self.state.try_borrow_mut()
+            && let Some(state) = &mut *state
+        {
+            if let Err(error) = state.frame(time_ms) {
+                failed = true;
+                state.page.error(&mut state.context, &error);
+            }
+            state.context.stats.stalls = stalls() - self.stalls_before;
+        }
+        if self.closed.get() {
+            // It was stopped from inside the frame.
+            self.state.take();
+        } else if !failed {
+            self.request();
+        }
+    }
+
+    pub fn close(&self) {
+        self.closed.set(true);
+        self.cancel_request();
+        // A running frame holds the state and drops it at its end.
+        let state = self.state.try_borrow_mut().ok().and_then(|mut s| s.take());
+        drop(state);
+    }
+}
+
+/// A running application. Dropping it, or [`Self::stop`], ends the loop and frees what the
+/// application holds in memory and on the GPU. The canvas can then start another one.
+pub struct Host<A: WebApp> {
+    pub shared: Rc<Shared<A>>,
+}
+
+impl<A: WebApp> Host<A> {
+    /// Open WebGPU on `canvas`, run `open`, compile what the first frame needs and draw
+    /// it. Resolves after that frame, so a page can take its splash screen away.
+    ///
+    /// The canvas is drawn at the size CSS gives it.
+    pub async fn start(
+        canvas: HtmlCanvasElement,
+        options: Options,
+        open: impl AsyncFnOnce(&mut Context) -> Result<A>,
+    ) -> Result<Self> {
+        let started_ms = dom::now();
+        let stalls_before = stalls();
+        let size = CanvasSize::observe(&canvas)?;
+        let (pixels, _) = size.pixels(
+            options.max_pixel_ratio,
+            w::Limits::default().max_texture_dimension_2d,
+        )?;
+        let gpu = Gpu::open(&canvas, pixels, &options).await?;
+        let mut context = Context::new(gpu, size, options);
+        context.stats.device_ms = dom::now() - started_ms;
+        let mut page = open(&mut context).await?;
+        context.stats.loaded_ms = dom::now() - started_ms;
+
+        context.fit()?;
+        page.upload(&mut context)?;
+        let mut first = context.lighting.frame_pipelines(&context.app.world.scene);
+        first.items.extend(page.pipelines(&context).items);
+        first.compile().await;
+        context.stats.compiled_ms = dom::now() - started_ms;
+        #[cfg(feature = "devtools")]
+        let panel = if context.options.panel {
+            Some(crate::panel::Panel::new(&canvas)?)
+        } else {
+            None
+        };
+        let rest = context.lighting.pipelines();
+        let mut state = State {
+            page,
+            context,
+            last_ms: dom::now(),
+            #[cfg(feature = "devtools")]
+            panel,
+            told: Vec::with_capacity(TOLD_ERRORS),
+        };
+        state.frame(dom::now())?;
+        state.context.stats.drawn_ms = dom::now() - started_ms;
+
+        let shared = Rc::new(Shared {
+            state: RefCell::new(Some(state)),
+            request: Cell::new(None),
+            tick: RefCell::new(None),
+            closed: Cell::new(false),
+            started_ms,
+            stalls_before,
+        });
+        let loop_of = Rc::downgrade(&shared);
+        let tick = Tick::new(move |time_ms| {
+            if let Some(shared) = loop_of.upgrade() {
+                shared.tick(time_ms);
+            }
+        });
+        shared.tick.replace(Some(tick));
+        shared.request();
+        spawn_local(compile_behind(rest, Rc::downgrade(&shared)));
+        Ok(Self { shared })
+    }
+
+    /// Reach into the running application, for example from a button of the page. Fails
+    /// with [`WebError::Busy`] when called from inside a frame.
+    pub fn with<R>(&self, run: impl FnOnce(&mut A, &mut Context) -> R) -> Result<R> {
+        let mut state = self
+            .shared
+            .state
+            .try_borrow_mut()
+            .map_err(|_| WebError::Busy)?;
+        let state = state.as_mut().ok_or(WebError::Busy)?;
+        Ok(run(&mut state.page, &mut state.context))
+    }
+
+    pub fn stats(&self) -> Result<Stats> {
+        self.with(|_, context| context.stats)
+    }
+
+    pub fn stop(self) {}
+}
+
+impl<A: WebApp> Drop for Host<A> {
+    fn drop(&mut self) {
+        self.shared.close();
+    }
+}
+
+/// Compile the pipelines of every other setting, one at a time and only while the
+/// application runs. Without them the first change of a setting stops the picture.
+pub async fn compile_behind<A>(rest: PipelineSet, shared: Weak<Shared<A>>) {
+    for item in rest.items {
+        if shared.upgrade().is_none_or(|shared| shared.closed.get()) {
+            return;
+        }
+        PipelineSet { items: vec![item] }.compile_each().await;
+    }
+}

@@ -5,14 +5,20 @@ use vela::{asset::*, geometry::Geometry};
 
 #[cfg(feature = "animation")]
 pub mod animation;
+#[cfg(feature = "basis")]
+pub mod basis;
 #[cfg(feature = "hdr")]
 pub mod environment;
 #[cfg(feature = "gltf")]
 pub mod gltf;
 #[cfg(feature = "scene")]
 pub mod gltf_scene;
+#[cfg(feature = "ktx2")]
+pub mod ktx2;
 #[cfg(feature = "baked-light")]
 pub mod light;
+#[cfg(feature = "ktx2")]
+pub mod light_map;
 #[cfg(feature = "png")]
 pub mod map_filter;
 #[cfg(feature = "png")]
@@ -98,6 +104,9 @@ pub struct BakeOptions {
     /// Fail when the source holds data the bake cannot keep, instead of listing it
     /// in [`Bake::warnings`].
     pub strict: bool,
+    /// Turn Y of a standalone normal map around. Vela wants it along +V, glTF along -V;
+    /// maps inside a glTF are always turned.
+    pub flip_normal_y: bool,
     /// Baked light that comes beside the glTF.
     #[cfg(feature = "baked-light")]
     pub light: Option<std::sync::Arc<light::LightInput>>,
@@ -109,8 +118,8 @@ pub struct BakeOptions {
     /// default.
     #[cfg(feature = "baked-light")]
     pub light_metres_per_unit: Option<f32>,
-    /// Largest total size in bytes of the compressed buffer views of a glTF, decoded.
-    /// Checked before any memory is allocated for them.
+    /// Largest total size in bytes of the compressed buffer views of a glTF, or of a KTX2
+    /// texture, decoded. Checked before any memory is allocated for them.
     pub max_decompressed_size: usize,
 }
 
@@ -142,6 +151,7 @@ impl Default for BakeOptions {
             // The value three.js uses for such cameras.
             open_far: 2e6,
             strict: false,
+            flip_normal_y: false,
             #[cfg(feature = "baked-light")]
             light: None,
             #[cfg(feature = "baked-light")]
@@ -235,6 +245,7 @@ impl Bake {
                 )),
                 Profile::Astc => cfg!(feature = "profile-astc"),
                 Profile::Etc2 => cfg!(feature = "profile-etc2"),
+                Profile::Plain => cfg!(feature = "png"),
             },
             "baking profile not enabled: {profile:?}"
         );
@@ -268,7 +279,7 @@ impl Bake {
                 opts,
             )?),
             #[cfg(feature = "png")]
-            "png" | "jpg" | "jpeg" => {
+            "png" | "jpg" | "jpeg" | "ktx2" => {
                 let mut result = Self {
                     profile,
                     ..Self::default()
@@ -348,7 +359,15 @@ impl Bake {
             slot != Slot::Environment,
             "use environment() for HDR cubemaps"
         );
-        let image = image::open(path)?.into_rgba8();
+        #[cfg(feature = "ktx2")]
+        if (path.extension()).is_some_and(|e| e.eq_ignore_ascii_case("ktx2")) {
+            let texture = ktx2::open_slot(slot, &std::fs::read(path)?, opts)?;
+            return self.set_slot_texture(slot, texture);
+        }
+        let mut image = image::open(path)?.into_rgba8();
+        if slot == Slot::Normal && opts.flip_normal_y {
+            map_filter::flip_green(&mut image);
+        }
         // The map goes to every material, so their alpha modes decide together.
         let alpha = self
             .materials
@@ -361,8 +380,7 @@ impl Bake {
             maps::map_kind(slot, alpha, false),
         )
         .unwrap_or_else(|| image.into());
-        let idx = slot as usize;
-        self.textures[idx] = Some(maps::compress_sources(
+        let texture = maps::compress_sources(
             slot,
             &[layer.source(alpha)],
             &maps::CompressOptions {
@@ -374,7 +392,20 @@ impl Bake {
                 compress_bc1: opts.compress_bc1,
             },
             None,
-        )?);
+        )?;
+        self.set_slot_texture(slot, texture)
+    }
+
+    /// Give every material the first layer of `texture`.
+    #[cfg(feature = "png")]
+    pub fn set_slot_texture(&mut self, slot: Slot, texture: TextureData) -> Result<()> {
+        ensure!(
+            texture.header.binding() == slot as usize
+                && texture.header.profile() == Some(self.profile),
+            "texture of another slot or profile"
+        );
+        let idx = slot as usize;
+        self.textures[idx] = Some(texture);
         for tier in 1..4 {
             if let Some(extra) = self.textures.get_mut(idx + tier * 5) {
                 *extra = None;

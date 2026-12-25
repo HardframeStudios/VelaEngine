@@ -94,3 +94,28 @@ fn worker_pool_runs_on_the_caller() {
     assert_eq!(out.len(), 10_007);
     assert!(out.iter().enumerate().all(|(i, v)| *v == i * 3));
 }
+
+#[wasm_bindgen_test]
+fn canvas_sizes() {
+    use vela_web::size::Layout;
+    let css = |width, height| Layout {
+        css: [width, height],
+        device: None,
+    };
+    // The page tells the exact size, or it follows from the ratio.
+    let exact = Layout {
+        css: [401., 267.],
+        device: Some([602., 401.]),
+    };
+    assert_eq!(exact.pixels(1.5, 2., 8192).0, [602, 401]);
+    assert_eq!(css(400., 300.).pixels(1.5, 2., 8192), ([600, 450], 1.5));
+    // A phone offers three pixels per CSS pixel; the option allows two.
+    assert_eq!(css(390., 844.).pixels(3., 2., 8192), ([780, 1688], 2.));
+    // The device's largest texture keeps the shape.
+    assert_eq!(css(4000., 1000.).pixels(2., 2., 2048), ([2048, 512], 0.512));
+    // Nothing to draw on, and a side that rounds to nothing.
+    for nothing in [css(0., 300.), css(400., 0.), css(f64::NAN, 1.)] {
+        assert_eq!(nothing.pixels(1., 2., 8192).0, [0, 0]);
+    }
+    assert_eq!(css(400., 0.2).pixels(1., 2., 8192).0, [400, 1]);
+}

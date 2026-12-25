@@ -1,0 +1,24 @@
+[package]
+name = "vela-web-example"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+description = "A small court in the browser: `cargo run -p vela-web-tests -- serve`"
+
+[lib]
+crate-type = ["cdylib"]
+test = false
+doctest = false
+
+[features]
+default = ["devtools"]
+devtools = ["vela-web/devtools"]
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+vela = { package = "vela-engine", path = "../..", default-features = false, features = ["advanced-lighting", "lighting", "ibl", "profile-bc", "profile-astc"] }
+vela-web = { path = "../../crates/vela-web", default-features = false, features = ["asset"] }
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+
+[lints]
+workspace = true

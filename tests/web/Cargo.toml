@@ -26,6 +26,7 @@ wasm-bindgen-futures = "0.4"
 web-sys = { version = "0.3", features = ["Window", "console"] }
 
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+vela-web = { path = "../../crates/vela-web", default-features = false }
 wasm-bindgen-test = "0.3"
 
 [lints]

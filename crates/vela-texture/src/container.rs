@@ -4,58 +4,68 @@ use crate::{Extent3d, MipLayout, TextureError, TextureLayout, formats::native_fo
 pub use ktx2;
 use ktx2::Reader;
 
+/// Key of the light a full texel stands for, as decimal text.
+pub const LIGHT_RANGE_KEY: &str = "VelaLightRange";
+
 pub struct Ktx2<'a> {
     pub reader: Reader<&'a [u8]>,
     pub layout: TextureLayout,
+}
+
+/// Read the container of a 2D texture or array in any format, with the origin at the top
+/// left and channels in their places. A broken descriptor is an error, not a panic.
+pub fn open(bytes: &[u8]) -> Result<Reader<&[u8]>, TextureError> {
+    // ktx2 0.5 decodes each dimension as NonZeroU8(raw + 1). Reject
+    // 256 before entering its parser, including in later basic blocks.
+    let (header, _) = bytes
+        .split_first_chunk::<{ ktx2::Header::LENGTH }>()
+        .ok_or(TextureError::InvalidSize)?;
+    let index = ktx2::Header::from_bytes(header)
+        .map_err(TextureError::Container)?
+        .index;
+    let mut blocks = bytes
+        .get(index.dfd_byte_offset as usize..)
+        .and_then(|b| b.get(..index.dfd_byte_length as usize))
+        .and_then(|b| b.get(4..))
+        .ok_or(TextureError::InvalidSize)?;
+    while !blocks.is_empty() {
+        let (head, _) = blocks
+            .split_first_chunk::<8>()
+            .ok_or(TextureError::InvalidSize)?;
+        let size = usize::from(u16::from_le_bytes([head[6], head[7]]));
+        if size < 8 || size > blocks.len() {
+            return Err(TextureError::InvalidSize);
+        }
+        if head[..6] == [0, 0, 0, 0, 2, 0]
+            && blocks[..size]
+                .get(12..16)
+                .is_none_or(|dims| dims.contains(&255))
+        {
+            return Err(TextureError::UnsupportedContainer);
+        }
+        blocks = &blocks[size..];
+    }
+    let reader = Reader::new(bytes).map_err(TextureError::Container)?;
+    let h = reader.header();
+    if h.pixel_depth != 0 || h.face_count != 1 {
+        return Err(TextureError::UnsupportedContainer);
+    }
+    for (key, value) in reader.key_value_data() {
+        let value = value.strip_suffix(&[0]).unwrap_or(value);
+        if (key == "KTXorientation" && value != b"rd") || (key == "KTXswizzle" && value != b"rgba")
+        {
+            return Err(TextureError::UnsupportedContainer);
+        }
+    }
+    Ok(reader)
 }
 
 impl<'a> Ktx2<'a> {
     /// Validate the entire level index against the actual GPU block layout
     /// before allocating either a texture or decompression scratch.
     pub fn parse(bytes: &'a [u8]) -> Result<Self, TextureError> {
-        // ktx2 0.5 decodes each dimension as NonZeroU8(raw + 1). Reject
-        // 256 before entering its parser, including in later basic blocks.
-        let (header, _) = bytes
-            .split_first_chunk::<{ ktx2::Header::LENGTH }>()
-            .ok_or(TextureError::InvalidSize)?;
-        let index = ktx2::Header::from_bytes(header)
-            .map_err(TextureError::Container)?
-            .index;
-        let mut blocks = bytes
-            .get(index.dfd_byte_offset as usize..)
-            .and_then(|b| b.get(..index.dfd_byte_length as usize))
-            .and_then(|b| b.get(4..))
-            .ok_or(TextureError::InvalidSize)?;
-        while !blocks.is_empty() {
-            let (head, _) = blocks
-                .split_first_chunk::<8>()
-                .ok_or(TextureError::InvalidSize)?;
-            let size = usize::from(u16::from_le_bytes([head[6], head[7]]));
-            if size < 8 || size > blocks.len() {
-                return Err(TextureError::InvalidSize);
-            }
-            if head[..6] == [0, 0, 0, 0, 2, 0]
-                && blocks[..size]
-                    .get(12..16)
-                    .is_none_or(|dims| dims.contains(&255))
-            {
-                return Err(TextureError::UnsupportedContainer);
-            }
-            blocks = &blocks[size..];
-        }
-        let reader = Reader::new(bytes).map_err(TextureError::Container)?;
+        let reader = open(bytes)?;
         let h = reader.header();
-        if h.pixel_depth != 0 || h.face_count != 1 {
-            return Err(TextureError::UnsupportedContainer);
-        }
-        for (key, value) in reader.key_value_data() {
-            let value = value.strip_suffix(&[0]).unwrap_or(value);
-            if (key == "KTXorientation" && value != b"rd")
-                || (key == "KTXswizzle" && value != b"rgba")
-            {
-                return Err(TextureError::UnsupportedContainer);
-            }
-        }
         let layout = TextureLayout {
             format: native_format(h.format)?,
             size: Extent3d {
@@ -79,6 +89,17 @@ impl<'a> Ktx2<'a> {
             }
         }
         Ok(Self { reader, layout })
+    }
+
+    /// For light stored as a square root: `light = range * texel²`, squared after
+    /// filtering. `None` when the texels are the light itself.
+    pub fn light_range(&self) -> Option<f32> {
+        self.reader
+            .key_value_data()
+            .find(|(key, _)| *key == LIGHT_RANGE_KEY)
+            .and_then(|(_, value)| std::str::from_utf8(value).ok())
+            .and_then(|text| text.trim_end_matches('\0').parse().ok())
+            .filter(|range: &f32| range.is_finite() && *range > 0.)
     }
 
     /// Borrow native bytes directly. For Zstd, bound scratch to the largest

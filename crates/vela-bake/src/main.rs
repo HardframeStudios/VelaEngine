@@ -4,9 +4,10 @@ use vela::asset::{Asset, Profile, Slot};
 use vela_bake::{Bake, BakeEffort, BakeOptions, LightUnits, Warning};
 
 const USAGE: &str = "usage: vela-bake INPUT [OUTPUT.vela|OUTPUT.vanim|OUTPUT.vaud|DIR] [-o|--output PATH] \
-(output format auto-detected from extension: .vela scene/mesh, .vanim animation, .vaud audio) \
-[--profile bc|astc|etc2] [--effort fast|default|slow] \
+(output format auto-detected from extension: .vela scene/mesh, .vanim animation, .vaud audio, .ktx2 one texture) \
+[--profile bc|astc|etc2|plain] [--effort fast|default|slow] \
 [--max-texture-size N] [--max-base N] [--max-normal N] [--max-orm N] [--max-emissive N] \
+[--role color|data|normal|light] [--light-range F] [--flip-y] [--zstd] \
 [--light-units compat|photometric] [--strip-tangents] [--fold-constants] [--preserve-orm-height] [--toksvig F] \
 [--scene-sidecar FILE.json] [--strict] [--dag|--virtualize] [--dag-quality] [--compress-bc1] [--buckets N] [--linear] [--slot base|normal|orm|emissive] \
 [--audio-rate HZ] [--audio-codec i16|qoa|f32|v1] [--audio-channels auto|mono|stereo] \
@@ -42,6 +43,50 @@ fn parse_slot(s: &str) -> Result<Slot> {
         "emissive" => Ok(Slot::Emissive),
         _ => bail!("expected base, normal, orm or emissive"),
     }
+}
+
+#[cfg(feature = "ktx2")]
+pub fn parse_role(s: &str) -> Result<vela_bake::ktx2::TextureRole> {
+    use vela_bake::ktx2::TextureRole;
+    Ok(match s {
+        "color" => TextureRole::Color,
+        "data" => TextureRole::Data,
+        "normal" => TextureRole::Normal,
+        "light" => TextureRole::Light,
+        _ => bail!("expected color, data, normal or light"),
+    })
+}
+
+#[cfg(feature = "ktx2")]
+pub fn bake_texture(
+    input: &std::path::Path,
+    output: &std::path::Path,
+    opts: &vela_bake::ktx2::Ktx2Options,
+    compression: vela_bake::ktx2::LevelCompression,
+) -> Result<()> {
+    let start = Instant::now();
+    let texture =
+        vela_bake::ktx2::open(input, opts).with_context(|| input.display().to_string())?;
+    let bytes = texture.write(compression)?;
+    std::fs::write(output, &bytes)?;
+    let layout = texture.layout;
+    print!(
+        "{}: {:?} {}x{}x{}, {} levels, {} bytes, {} on the GPU, {:.2} ms",
+        output.display(),
+        layout.format,
+        layout.size.width,
+        layout.size.height,
+        layout.size.depth_or_array_layers,
+        layout.mip_count,
+        bytes.len(),
+        texture.bytes.len(),
+        start.elapsed().as_secs_f64() * 1000.
+    );
+    match texture.light_range {
+        Some(range) => println!(", light = {range} * texel^2"),
+        None => println!(),
+    }
+    Ok(())
 }
 
 #[cfg(feature = "audio")]
@@ -138,6 +183,10 @@ pub fn main() -> Result<()> {
     let (mut input, mut output) = (None, None);
     let mut opts = BakeOptions::default();
     let mut benchmark = false;
+    #[cfg(feature = "ktx2")]
+    let mut texture = vela_bake::ktx2::Ktx2Options::default();
+    #[cfg(feature = "ktx2")]
+    let mut compression = vela_bake::ktx2::LevelCompression::None;
     #[cfg(feature = "audio")]
     let mut audio_rate = None;
     #[cfg(feature = "audio")]
@@ -172,7 +221,8 @@ pub fn main() -> Result<()> {
                     "astc" => Profile::Astc,
                     "etc2" => Profile::Etc2,
                     "bc" => Profile::Bc,
-                    _ => bail!("expected bc, astc or etc2"),
+                    "plain" => Profile::Plain,
+                    _ => bail!("expected bc, astc, etc2 or plain"),
                 }
             }
             "--effort" => {
@@ -208,6 +258,13 @@ pub fn main() -> Result<()> {
                 }
             }
             "--linear" => opts.linear = true,
+            "--flip-y" => opts.flip_normal_y = true,
+            #[cfg(feature = "ktx2")]
+            "--role" => texture.role = Some(parse_role(&value()?)?),
+            #[cfg(feature = "ktx2")]
+            "--light-range" => texture.light_range = Some(value()?.parse()?),
+            #[cfg(feature = "ktx2")]
+            "--zstd" => compression = vela_bake::ktx2::LevelCompression::Zstd,
             "--strict" => opts.strict = true,
             "--dag" | "--virtualize" => opts.build_dag = true,
             "--dag-quality" => {
@@ -372,6 +429,15 @@ pub fn main() -> Result<()> {
             .is_some_and(|e| e.eq_ignore_ascii_case("vaud")),
         ".vaud output requires building vela-bake with `--features audio`"
     );
+    if output
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("ktx2"))
+    {
+        #[cfg(feature = "ktx2")]
+        return bake_texture(&input, &output, &texture.with(&opts), compression);
+        #[cfg(not(feature = "ktx2"))]
+        bail!(".ktx2 output requires building vela-bake with `--features ktx2`");
+    }
     ensure!(
         output
             .extension()

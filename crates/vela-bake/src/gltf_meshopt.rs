@@ -1,4 +1,4 @@
-//! `EXT_meshopt_compression`: buffer views whose data is a compressed stream.
+//! `KHR_meshopt_compression` and `EXT_meshopt_compression`: buffer views whose data is a compressed stream.
 //!
 //! Such a view points into a buffer for loaders without the extension. That one is
 //! often a placeholder without any data, so it is not read at all. Every compressed
@@ -9,13 +9,16 @@ use anyhow::{Context, Result, ensure};
 use gltf::json::{self, Index, Root, Value, validation::USize64};
 use std::{borrow::Cow, ops::Range};
 
-pub const NAME: &str = "EXT_meshopt_compression";
+/// The newer one first: a view with both is read by it.
+pub const NAMES: [&str; 2] = ["KHR_meshopt_compression", "EXT_meshopt_compression"];
 /// Decoded views start at multiples of this, enough for every component type.
 pub const ALIGNMENT: usize = 4;
 
 /// A compressed view.
 #[derive(Clone, Debug)]
 pub struct Stream {
+    /// One of [`NAMES`].
+    pub extension: &'static str,
     /// Index of the buffer view.
     pub view: usize,
     pub layout: Layout,
@@ -53,7 +56,12 @@ pub fn text<'a>(value: &'a Value, name: &str) -> Result<Option<&'a str>> {
 
 impl Stream {
     /// Read the extension of a view. The decoded bytes go to `start`.
-    pub fn new(root: &Root, view: usize, extension: &Value, start: usize) -> Result<Self> {
+    pub fn new(
+        root: &Root,
+        view: usize,
+        (name, extension): (&'static str, &Value),
+        start: usize,
+    ) -> Result<Self> {
         let required = |name| field(extension, name)?.with_context(|| format!("missing {name}"));
         let mode = text(extension, "mode")?.context("missing mode")?;
         let filter = text(extension, "filter")?.unwrap_or("NONE");
@@ -63,6 +71,10 @@ impl Stream {
             stride: required("byteStride")?,
             count: required("count")?,
         };
+        ensure!(
+            layout.filter != Filter::Color || name == NAMES[0],
+            "the filter COLOR is not in this extension"
+        );
         let size = layout.size()?;
         let parent = &root.buffer_views[view];
         ensure!(
@@ -82,6 +94,7 @@ impl Stream {
         );
         let end = start.checked_add(size).context("oversized data")?;
         Ok(Self {
+            extension: name,
             view,
             layout,
             buffer,
@@ -99,13 +112,16 @@ impl Streams {
         let mut streams = Vec::new();
         let mut size = 0usize;
         for i in 0..root.buffer_views.len() {
-            let extensions = root.buffer_views[i].extensions.as_mut();
-            let Some(extension) = extensions.and_then(|e| e.others.remove(NAME)) else {
+            let Some(extensions) = &mut root.buffer_views[i].extensions else {
+                continue;
+            };
+            let mut found = NAMES.map(|name| extensions.others.remove(name).map(|e| (name, e)));
+            let Some((name, extension)) = found.iter_mut().find_map(Option::take) else {
                 continue;
             };
             let start = size.next_multiple_of(ALIGNMENT);
-            let stream = Stream::new(root, i, &extension, start)
-                .with_context(|| format!("{NAME} of buffer view {i}"))?;
+            let stream = Stream::new(root, i, (name, &extension), start)
+                .with_context(|| format!("{name} of buffer view {i}"))?;
             size = stream.target.end;
             ensure!(
                 size <= limit,
@@ -128,9 +144,11 @@ impl Streams {
             view.byte_offset = Some(USize64(stream.target.start as u64));
         }
         for (empty, buffer) in empty.iter_mut().zip(&root.buffers) {
-            let extension = buffer.extensions.as_ref().and_then(|e| e.others.get(NAME));
-            let fallback = extension.and_then(|e| e.get("fallback"));
-            *empty = fallback.and_then(Value::as_bool).unwrap_or(false);
+            let Some(extensions) = &buffer.extensions else {
+                continue;
+            };
+            let fallback = |name| extensions.others.get(name)?.get("fallback")?.as_bool();
+            *empty = NAMES.into_iter().filter_map(fallback).any(|f| f);
         }
         // Data that something still reads is no placeholder, whatever its flag says.
         let read = root.buffer_views.iter().map(|v| v.buffer.value());
@@ -165,7 +183,7 @@ impl Streams {
             source
                 .context("truncated buffer")
                 .and_then(|source| decode(s.layout, source, &mut data[s.target.clone()]))
-                .with_context(|| format!("{NAME} of buffer view {}", s.view))?;
+                .with_context(|| format!("{} of buffer view {}", s.extension, s.view))?;
         }
         *buffers.last_mut().context("missing buffer")? = Cow::Owned(data);
         Ok(())

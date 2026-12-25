@@ -53,14 +53,14 @@ if let Some(cm) = asset.color_management() { cm.apply(&mut post.settings); } // 
 
 ## Baked Light (`asset-light`, V6; baker feature `baked-light`)
 
-`asset.light: vela::asset::light::AssetLight { layers, groups, surfaces, streams }`. References are one-based, zero = absent. The asset carries the data to the loader; drawing it is not part of `asset-light`.
+`asset.light: vela::asset::light::AssetLight { layers, groups, surfaces, streams }`. References are one-based, zero = absent. `asset-light` only carries the data; `baked-light` draws it: `asset.attach_light(..)` and `pipe.baked.load_map(..)` in [lighting.md](lighting.md#baked-light-baked-light).
 
 - **Layer** = linear light a white matte surface sends out, `≥ 0`, no `π`. Result: `Σ weight · layer` over at most `MAX_ACTIVE_LAYERS` = 4 places of a `LightGroup`, from at most `MAX_LAYERS` = 256 layers. Bake switchable light as the difference to the rest, never as a second full set.
 - `LightContent::{SUN, SKY, LOCAL}` says what a layer replaces. `group.replaced(&layers)?` → live diffuse light to leave out; it counts layers of weight 0, and fails if two active layers replace different light. Call it again after changing weights.
 - **Surface** of a node: `BakedSurface::Vertices { stream }`, or `Maps { rect, texels_per_metre }` with map position `rect.xy + light_uv · rect.zw`. `Geometry::light_uvs()` is unorm16×2.
 - **Stream** = one geometry + a plane per layer, RGB9E5 per vertex (`pack_rgb9e5`/`unpack_rgb9e5`, error ≤ `max(rgb)/510`). `None` = no light of that layer here. Nodes share the mesh, never copy it for other light.
 - **Maps** are files of their own (`LightMap { file, size, encoding }`): one size, all `Linear` or all `SquareRoot { range }` (`range · texel²`, square after filtering; ranges may differ, multiply the weight by `encoding.range()`).
-- Folding levels (`instantiate_with_lods`) changes objects, not node numbers: look light up by the node of the asset.
+- Folding levels (`instantiate_with_lods`) changes objects, not node numbers: look light up by the node of the asset (`attach_light` does).
 
 ```rust
 use vela_bake::{BakeOptions, gltf::import_with_options, light::*}; // --features baked-light, API only

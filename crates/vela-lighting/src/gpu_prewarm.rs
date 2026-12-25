@@ -12,7 +12,7 @@ use vela_shader::{LazyCompute, LazyPipeline, PipelineSet};
 use wgpu as w;
 
 /// Room for every pipeline of [`LitRenderer`].
-pub const MAX_PIPELINES: usize = 48;
+pub const MAX_PIPELINES: usize = 56;
 
 /// [`make_compute`] at the first use.
 pub fn lazy_compute(
@@ -67,6 +67,8 @@ pub struct FrameNeeds {
     pub cluster_trees: bool,
     /// The scene has geometry that is drawn whole, not by clusters.
     pub whole: bool,
+    /// The scene has masked materials, or geometry that fades between levels of detail.
+    pub cutouts: bool,
 }
 
 impl Default for FrameNeeds {
@@ -82,6 +84,7 @@ impl Default for FrameNeeds {
             clusters: true,
             cluster_trees: true,
             whole: true,
+            cutouts: true,
         }
     }
 }
@@ -206,9 +209,16 @@ impl LitRenderer {
         };
         #[cfg(not(feature = "baked-light"))]
         let (prepass, prepass_virtual) = (&self.prepass_pipeline, &self.culler.prepass_virtual);
-        set.add(prepass);
-        if virtual_draws {
-            set.add(prepass_virtual);
+        for (used, pipelines) in [
+            (needs.whole || !self.supports_gpu_cull, prepass),
+            (virtual_draws, prepass_virtual),
+        ] {
+            if used {
+                set.add(&pipelines.solid);
+            }
+            if used && needs.cutouts {
+                set.add(&pipelines.cutout);
+            }
         }
         if let Some(occlusion) = &self.occlusion {
             set.add(&occlusion.pyramid.pipeline);
@@ -330,8 +340,8 @@ impl LitRenderer {
         !resolve(true).is_built()
             || blend
                 && resolve(false).is_built()
-                && self.prepass_pipeline.is_built()
-                && (self.culler.prepass_virtual.is_built() || !baked.prepass_virtual.is_built())
+                && self.prepass_pipeline.is_built_as(&baked.prepass_pipeline)
+                && (self.culler.prepass_virtual).is_built_as(&baked.prepass_virtual)
     }
 
     /// Every pipeline of the engine's own passes, whatever the settings become.
@@ -373,10 +383,12 @@ impl LitRenderer {
             .add(&self.shadow_masked)
             .add(&self.culler.shadow_virtual);
         #[cfg(feature = "hdr")]
-        set.add(&self.vis_resolve.pipeline)
-            .add(&self.prepass_pipeline)
-            .add(&self.culler.prepass_virtual)
-            .add(&self.resolve_pipeline);
+        {
+            self.prepass_pipeline.add_to(&mut set);
+            self.culler.prepass_virtual.add_to(&mut set);
+            set.add(&self.vis_resolve.pipeline)
+                .add(&self.resolve_pipeline);
+        }
         #[cfg(feature = "hdr-transparency")]
         set.add(&self.blend_pipeline);
         #[cfg(feature = "gtao")]

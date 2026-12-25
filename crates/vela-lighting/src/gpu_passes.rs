@@ -2,11 +2,6 @@
 //! cache compositing, prepass, Forward+ light grid, GTAO + bent normals, contact shadows,
 //! zero-overdraw HDR lighting, and ACES tonemap resolve).
 
-#[cfg(feature = "hdr")]
-use crate::gpu_timers::{
-    SLOT_OCCLUSION_EARLY, SLOT_OCCLUSION_LATE, SLOT_PREPASS, SLOT_PREPASS_LATE, SLOT_PYRAMID,
-    SLOT_TONEMAP,
-};
 #[cfg(feature = "clustered-lights")]
 use crate::{STAGE_CLUSTERED_LIGHTS, gpu_timers::SLOT_LIGHT_GRID};
 #[cfg(feature = "contact-shadows")]
@@ -15,6 +10,14 @@ use crate::{STAGE_CONTACT_SHADOWS, gpu_timers::SLOT_CONTACT};
 use crate::{STAGE_CSM, gpu_timers::SLOT_SHADOWS};
 #[cfg(feature = "gtao")]
 use crate::{STAGE_GTAO, gpu_timers::SLOT_GTAO};
+#[cfg(feature = "hdr")]
+use crate::{
+    gpu_coverage::PrepassPipelines,
+    gpu_timers::{
+        SLOT_OCCLUSION_EARLY, SLOT_OCCLUSION_LATE, SLOT_PREPASS, SLOT_PREPASS_LATE, SLOT_PYRAMID,
+        SLOT_TONEMAP,
+    },
+};
 #[path = "gpu_passes_cull.rs"]
 pub mod passes_cull;
 pub use passes_cull::*;
@@ -635,24 +638,26 @@ impl LitRenderer {
             }),
             ..Default::default()
         });
-        self.begin_prepass(&mut pass);
+        let (whole, _) = self.begin_prepass(&mut pass);
+        pass.set_pipeline(whole.get(!stream.solid));
         draw_mesh_stream(&mut pass, stream);
     }
 
-    /// Set what the prepass draws whole meshes with, and return the pipeline for clusters.
+    /// Bind what the prepass reads, and return its pipelines for whole meshes and for clusters.
     #[cfg(feature = "hdr")]
-    pub fn begin_prepass(&self, pass: &mut w::RenderPass<'_>) -> &LazyRender {
+    pub fn begin_prepass(
+        &self,
+        pass: &mut w::RenderPass<'_>,
+    ) -> (&PrepassPipelines, &PrepassPipelines) {
         pass.set_bind_group(0, &self.prepass_bg, &[]);
         #[cfg(feature = "baked-light")]
         if let Some(baked) = self.baked.get()
             && let Some((group, _)) = baked.prepass()
         {
-            pass.set_pipeline(&baked.prepass_pipeline);
             pass.set_bind_group(3, group, &[]);
-            return &baked.prepass_virtual;
+            return (&baked.prepass_pipeline, &baked.prepass_virtual);
         }
-        pass.set_pipeline(&self.prepass_pipeline);
-        &self.culler.prepass_virtual
+        (&self.prepass_pipeline, &self.culler.prepass_virtual)
     }
 
     #[cfg(feature = "clustered-lights")]

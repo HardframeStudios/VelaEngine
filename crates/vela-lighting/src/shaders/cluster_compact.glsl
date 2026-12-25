@@ -12,7 +12,8 @@ layout(std140, set = 0, binding = 0) uniform CompactParams {
     mat4 clip;
     // xy = target width/height in pixels (or shadow map texels), zw = unused
     vec4 viewport;
-    // x = max_compacted_indices, y = is_late (0 = early, 1 = late)
+    // x = max_compacted_indices, y = is_late (0 = early, 1 = late),
+    // z = 1: triangles that may discard fill the buffer from its end, for a draw of their own
     uvec4 limits;
 } params;
 
@@ -86,6 +87,7 @@ void main() {
 
     uint vis_count_slot = (params.limits.y != 0u) ? 26u : 14u;
     uint draw_idx_slot = (params.limits.y != 0u) ? 20u : 8u;
+    bool cutout = false;
     uint vis_slot = wg_id.y * 65535u + wg_id.x;
     bool in_range = vis_slot < ctrl[vis_count_slot];
     if (tid < 4u) {
@@ -101,11 +103,17 @@ void main() {
     bool active_tri = false;
     if (in_range) {
         vis = vis_clusters[vis_slot];
+        // A material with cutouts, or an instance or cluster between two levels of detail.
+        cutout = params.limits.z != 0u
+            && ((vis.z & 0x20000000u) != 0u || (vis.x >> 26u) != 0u || (vis.w >> 16u) != 0u);
+        if (cutout) {
+            draw_idx_slot = (params.limits.y != 0u) ? 56u : 48u;
+        }
         tri_count = (vis.w & 127u) + 1u;
         double_sided = (vis.z & 0x80000000u) != 0u;
         if (tid < tri_count) {
             active_tri = true;
-            uint pt = cluster_tris[(vis.z & 0x3FFFFFFFu) + tid];
+            uint pt = cluster_tris[(vis.z & 0x1FFFFFFFu) + tid];
             v0 = pt & 511u;
             v1 = (pt >> 9u) & 511u;
             v2 = (pt >> 18u) & 511u;
@@ -216,7 +224,11 @@ void main() {
             : ((word_idx == 1u) ? c0 : 0u);
         uint local_idx = prior + uint(bitCount(w_cur & lower_mask));
         uint dst = wg_base + local_idx * 3u;
-        if (dst + 2u < params.limits.x) {
+        uint capacity = (params.limits.x / 3u) * 3u;
+        if (dst + 2u < capacity) {
+            if (cutout) {
+                dst = capacity - 3u - dst;
+            }
             uint base = vis_slot << 9u;
             compacted_indices[dst] = base | v0;
             compacted_indices[dst + 1u] = base | v1;
@@ -232,6 +244,17 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 void main() {
     uint draw_idx_slot = (params.limits.y != 0u) ? 20u : 8u;
     uint max_idx = (params.limits.x / 3u) * 3u;
-    atomicMin(ctrl[draw_idx_slot], max_idx);
+    if (params.limits.z == 0u) {
+        atomicMin(ctrl[draw_idx_slot], max_idx);
+        return;
+    }
+    // Both kinds share the buffer from its two ends. Where they met, neither is whole.
+    uint cut_idx_slot = (params.limits.y != 0u) ? 56u : 48u;
+    uint solid = min(atomicAdd(ctrl[draw_idx_slot], 0u), max_idx);
+    uint cut = min(atomicAdd(ctrl[cut_idx_slot], 0u), max_idx);
+    atomicExchange(ctrl[draw_idx_slot], min(solid, max_idx - cut));
+    cut = min(cut, max_idx - solid);
+    atomicExchange(ctrl[cut_idx_slot], cut);
+    atomicExchange(ctrl[cut_idx_slot + 2u], max_idx - cut);
 }
 #endif

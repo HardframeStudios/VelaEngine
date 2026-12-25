@@ -405,6 +405,7 @@ pub fn prepare_one_shadow_slot(
             cam: shd_cam,
             pyramid: None,
             record_stats: false,
+            coverage: super::gpu_coverage::Coverage::Cutout,
         },
         gpu::GpuDagJobsRef {
             jobs: &stream.dag_jobs,

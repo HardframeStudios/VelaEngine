@@ -94,6 +94,8 @@ pub mod gpu_baked_blend;
 pub mod gpu_surface;
 
 #[cfg(feature = "gpu")]
+pub mod gpu_coverage;
+#[cfg(feature = "gpu")]
 pub mod gpu_cull;
 
 #[cfg(feature = "gpu")]

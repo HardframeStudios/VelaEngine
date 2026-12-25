@@ -109,7 +109,7 @@ pub struct LitRenderer {
     #[cfg(feature = "hdr")]
     pub prepass_bg: w::BindGroup,
     #[cfg(feature = "hdr")]
-    pub prepass_pipeline: LazyRender,
+    pub prepass_pipeline: crate::gpu_coverage::PrepassPipelines,
     #[cfg(feature = "hdr")]
     pub resolve_uniform: w::Buffer,
     #[cfg(feature = "hdr")]
@@ -395,10 +395,8 @@ impl LitRenderer {
                 bind_group_layouts: &[Some(&bgl), Some(&instances_bgl)],
                 immediate_size: 0,
             });
-            let module = sm.clone();
-            let pipe = LazyPipeline::new(device, move |device| {
-                create_prepass_pipeline(device, &pl, &module)
-            });
+            let pipe =
+                crate::gpu_coverage::PrepassPipelines::new(device, &pl, &sm, Default::default());
             let bg = device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("vela-lighting prepass bg"),
                 layout: &bgl,

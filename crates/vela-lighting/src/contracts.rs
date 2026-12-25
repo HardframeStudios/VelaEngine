@@ -382,7 +382,8 @@ pub fn prepass_contract() -> ShaderContract {
         .vertex_stream(1, 4, VertexStep::Instance, &MESH_ROW_ATTRS)
         .vertex_entry_invariant("prepass_vs")
         .vertex_entry_invariant("prepass_vs_virtual")
-        .fragment_entry("prepass_fs");
+        .fragment_entry("prepass_fs")
+        .fragment_entry("prepass_solid_fs");
     surface_contract(contract, false)
 }
 

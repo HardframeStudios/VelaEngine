@@ -1,9 +1,7 @@
 //! Data layouts, reusable GPU buffers, and virtual-pulling render pipeline builders
 //! for [`crate::gpu_cull::GpuClusterCuller`].
 
-#[cfg(feature = "hdr")]
-use crate::gpu_targets::VIS_FORMAT;
-use crate::{gpu_pyramid::DepthPyramid, gpu_targets::DEPTH_FORMAT};
+use crate::{gpu_coverage::Coverage, gpu_pyramid::DepthPyramid, gpu_targets::DEPTH_FORMAT};
 use glam::Mat4;
 use wgpu as w;
 
@@ -12,8 +10,8 @@ use super::prepare::{
     dispatch_buffer, prepare_group,
 };
 
-pub const CTRL_BYTES: u64 = 48 * 4;
-pub const INST_CTRL_BYTES: u64 = if cfg!(feature = "gpu-driven") { 36 } else { 32 };
+pub const CTRL_BYTES: u64 = 64 * 4;
+pub const INST_CTRL_BYTES: u64 = if cfg!(feature = "gpu-driven") { 44 } else { 32 };
 pub const DRAW_BYTES: u64 = if cfg!(feature = "gpu-driven") { 40 } else { 20 };
 pub const CLUSTER_STATS_BYTES: u64 = 4 * 4;
 pub const DAG_STATS_OFFSET: u64 = 36 * 4;
@@ -76,7 +74,8 @@ pub struct InstCullParams {
 pub struct GpuWholeBatch {
     /// `[first_index, index_count, base_vertex, first_instance]`
     pub draw_base: [u32; 4],
-    /// `[instance_count, prefix_end, material_id, 0]`
+    /// `[instance_count, prefix_end, material_id, cutout]`: 0 or, for a batch that may discard,
+    /// one more than the number of solid batches, which come first.
     pub count_prefix: [u32; 4],
     pub local_center: [f32; 4],
     pub local_half: [f32; 4],
@@ -130,6 +129,8 @@ pub struct GpuWholeStreamRef<'a> {
     pub rows: &'a w::Buffer,
     pub rows_generation: u64,
     pub total_instances: u32,
+    /// How many batches from the first on cover all of their pixels.
+    pub solid_batches: u32,
 }
 
 /// Camera matrices needed for exact 1-RCP Mara-McGuire Hi-Z projection, frustum culling, and DAG LOD.
@@ -227,6 +228,8 @@ pub struct ClusterSlotPrepare<'a> {
     pub cam: CullCamera,
     pub pyramid: Option<&'a DepthPyramid>,
     pub record_stats: bool,
+    /// Split needs the jobs marked, see [`crate::gpu_coverage`].
+    pub coverage: Coverage,
 }
 
 /// Reusable GPU buffers and cached bind groups for one cluster culling channel.
@@ -273,6 +276,7 @@ pub struct ClusterSlotBuffers {
     pub virtual_bg_late: Option<w::BindGroup>,
     pub active_clusters: u32,
     pub active_flat_tris: u32,
+    pub coverage: Coverage,
     pub active_dag_tiles: u32,
     pub active_dag_jobs: u32,
     pub dag_jobs_digest: u64,
@@ -407,6 +411,7 @@ impl ClusterSlotBuffers {
             virtual_bg_late: None,
             active_clusters: 0,
             active_flat_tris: 0,
+            coverage: Coverage::Cutout,
             active_dag_tiles: 0,
             active_dag_jobs: 0,
             dag_jobs_digest: 0,
@@ -418,6 +423,11 @@ impl ClusterSlotBuffers {
     #[inline]
     pub fn has_any(&self) -> bool {
         self.active_clusters > 0 || self.active_dag_tiles > 0
+    }
+
+    /// The flag that has the compaction keep clusters that may discard apart.
+    pub fn split(&self) -> u32 {
+        u32::from(self.coverage == Coverage::Split)
     }
 
     pub fn ensure_dag_capacity(
@@ -685,10 +695,20 @@ pub struct WholeInstSlotBuffers {
     pub bg_early: Option<w::BindGroup>,
     pub bg_late: Option<w::BindGroup>,
     pub active_batches: u32,
+    pub solid_batches: u32,
     pub active_instances: u32,
 }
 
 impl WholeInstSlotBuffers {
+    /// The batches that cover all of their pixels, or those that may discard.
+    pub fn part(&self, cutout: bool) -> std::ops::Range<u32> {
+        if cutout {
+            self.solid_batches..self.active_batches
+        } else {
+            0..self.solid_batches
+        }
+    }
+
     pub fn new(device: &w::Device, layouts: &PrepareLayouts) -> Self {
         let storage = |label, size: u64, extra: w::BufferUsages| {
             device.create_buffer(&w::BufferDescriptor {
@@ -772,6 +792,7 @@ impl WholeInstSlotBuffers {
             bg_early: None,
             bg_late: None,
             active_batches: 0,
+            solid_batches: 0,
             active_instances: 0,
         }
     }
@@ -932,39 +953,6 @@ pub fn create_lit_pipeline_virtual(
             entry_point: Some("fragment"),
             compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
             targets: &[Some(format.into())],
-        }),
-        multiview_mask: None,
-        cache: vela_shader::pipeline_cache!(device),
-    })
-}
-
-#[cfg(feature = "hdr")]
-pub fn create_prepass_pipeline_virtual(
-    device: &w::Device,
-    layout: &w::PipelineLayout,
-    shader: &w::ShaderModule,
-) -> w::RenderPipeline {
-    device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some("vela-lighting prepass virtual"),
-        layout: Some(layout),
-        vertex: w::VertexState {
-            module: shader,
-            entry_point: Some("prepass_vs_virtual"),
-            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            buffers: &[],
-        },
-        primitive: Default::default(),
-        depth_stencil: Some(virtual_depth_state(true, w::CompareFunction::Greater)),
-        multisample: Default::default(),
-        fragment: Some(w::FragmentState {
-            module: shader,
-            entry_point: Some("prepass_fs"),
-            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            targets: &[
-                Some(VIS_FORMAT.into()),
-                #[cfg(feature = "materials")]
-                Some(crate::gpu_targets::SURFACE_FORMAT.into()),
-            ],
         }),
         multiview_mask: None,
         cache: vela_shader::pipeline_cache!(device),

@@ -16,6 +16,8 @@ pub struct LightingMaterials {
     pub group: Option<w::BindGroup>,
     pub bound: Option<(w::Buffer, w::Buffer)>,
     pub stamp: Option<(u32, u64, u64, usize)>,
+    /// Some material is not opaque.
+    pub has_cutouts: bool,
     #[cfg(feature = "hdr-transparency")]
     pub has_blend: bool,
     #[cfg(feature = "hdr-transparency")]
@@ -34,6 +36,7 @@ impl LightingMaterials {
             group: None,
             bound: None,
             stamp: None,
+            has_cutouts: false,
             #[cfg(feature = "hdr-transparency")]
             has_blend: false,
             #[cfg(feature = "hdr-transparency")]
@@ -253,6 +256,8 @@ impl LightingPipeline {
         {
             self.materials.has_blend = table.entries.iter().any(|m| m.alpha.blends());
         }
+        self.materials.has_cutouts =
+            (table.entries.iter()).any(|m| m.alpha != crate::texture::AlphaMode::Opaque);
         self.materials.table = Some(table);
         self.materials.stamp = None;
         self.materials.bound = None;

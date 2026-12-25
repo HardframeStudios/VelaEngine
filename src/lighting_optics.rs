@@ -153,10 +153,7 @@ impl LightingPipeline {
         let visibility = self
             .post
             .as_ref()
-            .filter(|post| {
-                let t = post.settings.temporal;
-                t.taa_enabled() || t.blur_enabled() || t.export_motion()
-            })
+            .filter(|post| post.settings.temporal.tracks_motion())
             .map(|_| &screen.vis_view);
         #[cfg(not(feature = "post"))]
         let visibility = None;
@@ -237,9 +234,10 @@ impl LightingPipeline {
                 height,
             ],
         };
-        let renderer = state
-            .renderer
-            .get_or_insert_with(|| gpu::Renderer::new(device, screen.hdr_texture.size()));
+        let renderer = state.renderer.get_or_insert_with(|| {
+            let pipelines = self.deferred.glass(device).clone();
+            gpu::Renderer::with_pipelines(device, screen.hdr_texture.size(), pipelines)
+        });
         let ts = self
             .renderer
             .timers

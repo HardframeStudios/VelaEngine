@@ -37,7 +37,9 @@ impl LightingPipeline {
             } else {
                 self.renderer.surface_format
             };
-            crate::gpu::CloudRenderer::with_output(&self.renderer.device, format, linear)
+            let device = &self.renderer.device;
+            let pipelines = self.deferred.clouds(device, format, linear).clone();
+            crate::gpu::CloudRenderer::with_pipelines(device, linear, pipelines)
         });
         cloud.encode(
             queue,

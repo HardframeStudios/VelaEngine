@@ -126,6 +126,7 @@ pub struct LightingPipeline {
     pub cloud_active: bool,
     #[cfg(feature = "transmission")]
     pub optics: optics::SceneOptics,
+    pub deferred: prewarm::Deferred,
     /// View-projection of the view of the last `prepare`.
     pub frame_clip: glam::Mat4,
 }
@@ -243,6 +244,7 @@ impl LightingPipeline {
             cloud_active: false,
             #[cfg(feature = "transmission")]
             optics: optics::SceneOptics::default(),
+            deferred: prewarm::Deferred::default(),
             frame_clip: glam::Mat4::IDENTITY,
         }
     }

@@ -9,6 +9,7 @@ use vela::{
     gpu::{self, wgpu as w},
     hud::Hud,
     lighting::{self, LightingPipeline},
+    shader::gpu_bridge::{AnyPipeline, PipelineSet},
 };
 use wasm_bindgen::prelude::*;
 
@@ -85,76 +86,56 @@ pub fn record(device: &w::Device, queue: &w::Queue, recorder: &JsValue) -> Check
         depth_or_array_layers: 1,
     };
 
-    // Lazy already: nothing may be recorded under this name.
-    site("lighting");
+    // Building under the recording only describes a pipeline.
+    let take = |of: &str, set: &PipelineSet| {
+        site(of);
+        set.build();
+    };
+    let one = |of: &str, pipeline: AnyPipeline| {
+        site(of);
+        pipeline.build();
+    };
     let pipe = LightingPipeline::new(device, queue, COLOR, SIZE, SIZE, SIZE);
     let lit = &pipe.renderer.lit_bgl;
-    site("post");
-    drop(vela::post::PostProcessor::new(
-        device,
-        COLOR,
-        Default::default(),
-    ));
-    site("glass");
-    let glass = vela::optics::gpu::Renderer::new(device, size);
-    // Created with the first glass behind a post chain.
-    drop(vela::optics::gpu::pipeline(
-        device,
-        &glass.lenses.layout,
-        &glass.shader,
-        "lens_vs",
-        "lens_motion_fs",
-        Some(w::CompareFunction::Greater),
-    ));
-    site("hud");
+    let post = vela::post::PostProcessor::new(device, COLOR, Default::default());
+    take("post", &post.pipelines.all());
+    take("glass", &vela::optics::gpu::Pipelines::new(device).all());
     let mut hud = Hud::with_depth_format(device, COLOR, Some(depth));
-    site("hud images");
+    take("hud", &hud.pipelines());
     hud.images.ensure_pipelines(device);
-    site("debug lines");
-    drop(DebugDraw::new(device, COLOR, depth, CAPACITY as usize));
+    take("hud images", &hud.pipelines());
+    let lines = DebugDraw::new(device, COLOR, depth, CAPACITY as usize);
+    take("debug lines", &lines.pipelines());
+    let updates = gpu::pool::instances::ScatterPipeline::new(device);
+    one("instance updates", (&updates.pipeline).into());
+    let skinning = gpu::skinning::SkinningPipeline::new(device);
+    one("skinning", (&skinning.pipeline).into());
+    let motion = lighting::motion::deformation::DeformationPipeline::new(device);
+    one("skinning motion", (&motion.pipeline).into());
+    let mips = &pipe.renderer.vis_resolve.mip_pipelines;
+    one("blur mips", (&mips.pipeline).into());
+    one("blur mips", (&mips.pipeline_linear).into());
+    let decals = lighting::HdrDecalsPass::new(device, lit, CAPACITY as usize);
+    one("decals", (&decals.pipeline).into());
+    let water = lighting::HdrWaterPass::new(device, lit);
+    one("water", (&water.pipeline).into());
+    if let Some(patch) = gpu::effects::WaterPatch::new(device, COLOR, [CAPACITY; 2], 1.) {
+        one("water patch", (&patch.stream.pipeline).into());
+    }
+    if let Some(liquid) = gpu::liquid::LiquidPass::new(device, COLOR, size, CAPACITY) {
+        one("liquid", (&liquid.splat.pipeline).into());
+        one("liquid", (&liquid.composite).into());
+    }
+    let liquid = lighting::HdrLiquidResolve::new(device, lit);
+    one("lit liquid", (&liquid.pipeline).into());
+    let crawlers = lighting::CrawlerHdrPass::new(device, lit, CAPACITY as usize);
+    one("crawlers", (&crawlers.pipeline).into());
+    let clouds = gpu::cloud::CloudRenderer::pipelines(device, COLOR, false);
+    take("clouds", &clouds.all());
+    let particles = vela::particles::gpu::Pipeline::new(device, COLOR, Some(depth));
+    take("particles", &particles.pipelines());
+    // The only constructor left that builds at once: its bind groups come from the pipelines.
     site("forward renderer");
     drop(gpu::Renderer::new(device, COLOR, SIZE));
-    site("instance updates");
-    drop(gpu::pool::instances::InstanceScatterState::new(device));
-    site("skinning");
-    drop(gpu::skinning::SkinningPipeline::new(device));
-    site("skinning motion");
-    drop(lighting::motion::deformation::DeformationHistory::pipeline(
-        device,
-    ));
-    site("blur mips");
-    drop(lighting::gpu_mip_blur::MipPass::new(
-        device,
-        &pipe.renderer.screen,
-    ));
-    site("decals");
-    drop(lighting::HdrDecalsPass::new(device, lit, CAPACITY as usize));
-    site("water");
-    drop(lighting::HdrWaterPass::new(device, lit));
-    site("water patch");
-    drop(gpu::effects::WaterPatch::new(
-        device,
-        COLOR,
-        [CAPACITY; 2],
-        1.,
-    ));
-    site("liquid");
-    drop(gpu::liquid::LiquidPass::new(device, COLOR, size, CAPACITY));
-    site("lit liquid");
-    drop(lighting::HdrLiquidResolve::new(device, lit));
-    site("crawlers");
-    drop(lighting::CrawlerHdrPass::new(
-        device,
-        lit,
-        CAPACITY as usize,
-    ));
-    site("clouds");
-    drop(gpu::cloud::CloudRenderer::new(device, COLOR));
-    site("particles");
-    drop(vela::particles::gpu::Pipeline::new(
-        device,
-        COLOR,
-        Some(depth),
-    ));
     Ok(())
 }

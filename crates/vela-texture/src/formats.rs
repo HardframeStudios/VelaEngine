@@ -23,6 +23,11 @@ macro_rules! formats {
                 _ => Err(crate::TextureError::UnsupportedVkFormat(format)),
             }
         }
+
+        #[cfg(feature = "ktx2")]
+        pub const VK_FORMATS: &[(T, ktx2::Format)] = &[
+            $($(#[cfg(feature = $feature)] ($gpu, ktx2::Format::$vk),)+)+
+        ];
     };
 }
 
@@ -62,4 +67,12 @@ formats! {
 #[inline]
 pub fn enabled(format: T) -> bool {
     FORMATS.contains(&format)
+}
+
+/// The other way round from [`native_format`].
+#[cfg(feature = "ktx2")]
+pub fn vk_format(format: T) -> Option<ktx2::Format> {
+    VK_FORMATS
+        .iter()
+        .find_map(|&(gpu, vk)| (gpu == format).then_some(vk))
 }

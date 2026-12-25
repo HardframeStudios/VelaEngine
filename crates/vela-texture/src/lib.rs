@@ -5,6 +5,8 @@ use wgpu_types::TextureDimension;
 pub use wgpu_types::{Extent3d, TextureFormat};
 
 pub mod formats;
+pub mod roles;
+pub use roles::{TextureProfile, TextureRole};
 
 #[cfg(feature = "encode-bc")]
 pub mod encode;
@@ -28,6 +30,10 @@ pub use gpu::{SamplerCache, SamplerConfig, SamplerKey, Texture};
 pub mod container;
 #[cfg(feature = "ktx2")]
 pub use container::Ktx2;
+#[cfg(feature = "ktx2-write")]
+pub mod ktx2_write;
+#[cfg(feature = "ktx2-write")]
+pub use ktx2_write::{LevelCompression, write_ktx2};
 
 /// How a material reads the alpha of its base map.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]

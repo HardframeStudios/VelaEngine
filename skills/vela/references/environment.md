@@ -5,6 +5,10 @@ Features: `ibl` (`hdr`, `vela::lighting::ibl::Probe`). Atmospheric fog/SSR → [
 ## Math & Invariants
 
 - **IBL replaces hemisphere fill (not background pixels):** `set_environment(&queue, Some(&probe))` resets yaw/gain to `0 / 1`; `set_orientation(&queue, yaw_rad, gain)` updates 16 B. Gain `0` keeps probe active (black indirect); pass `None` to restore `HemisphereLight` fill.
+- **Several environments** (sky outside, a room inside): up to `MAX_ENVIRONMENTS = 16` cubes of one size, format and mip count in one array, no further binding. `mesh.with_environment(id)` picks one (default 0) for its diffuse light and reflection: opaque, `Blend`/`Glass`, virtual geometry; a surface seen in SSR keeps its own. No blending between them, no parallax. A place without an environment = hemisphere fill. Decals, crawlers, liquid and water take environment 0.
+  - All at once: `renderer.set_environments(&queue, &[sky, room])?` with `EnvironmentData` from `asset.environment()?` or `gpu_ibl::with_probe(&probe, |data| ..)`.
+  - As files arrive: `renderer.install_environment(Environment::new(&device, layout, places)?)`, then `renderer.environment.write(&queue, id, &data)?` at any time (also over an old one: only its objects change, bind groups stay); `.remove(&queue, id)`; `.set_orientation_of(&queue, id, yaw, gain)` (`write` resets to `0 / 1`). `set_environment` replaces all by one.
+  - `Instance::emission_roughness[3]` = `±(roughness + 2·id)`: read `Instance::roughness()`, in a custom shader `mod(abs(glow.w), 2.0)`.
 - **Equirectangular layout:** `+Y` up, `−Z` center (`u = 0.5`), `+X` at `u = 0.75`. `Probe::bake(&pixels, [w, h], face_size, samples)` requires `w*h` finite RGB, Po2 `face_size <= 2048`, `samples in 1..=65536`. `probe.irradiance_over_pi(n)` returns pre-divided diffuse irradiance (don't divide by `π` again).
 - **Indoor transition:** `gain = outdoor_gain * (1 + t * (indoor_ratio - 1))` (`t in 0..1`) scales the whole view globally (not a local probe volume).
 - **Optional EV100 photometric convention (`1 unit = 1 m`, fixed ref `E_0`, `k = 2^(-E_0) / 1.2`):**

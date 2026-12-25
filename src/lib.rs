@@ -117,6 +117,7 @@ pub mod software;
 pub mod store;
 #[cfg(all(feature = "gpu", feature = "virtual-geometry"))]
 pub mod streaming;
+pub mod surface;
 pub mod three;
 pub mod view;
 pub mod workers;

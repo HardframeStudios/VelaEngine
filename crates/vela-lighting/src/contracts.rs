@@ -132,14 +132,14 @@ pub fn lit_group0_contract_with(
         .texture_2d(0, 15, "half_depth_tex", StageMask::FRAGMENT, false);
     if flags.ibl {
         contract = contract
-            .uniform(0, 19, "probe", StageMask::FRAGMENT, Some(160))
+            .uniform(0, 19, "probes", StageMask::FRAGMENT, Some(2560))
             .with_binding(vela_shader::BindingSpec {
                 group: 0,
                 binding: 18,
                 name: "environment_cube".into(),
                 visibility: StageMask::FRAGMENT,
                 kind: vela_shader::BindingKind::Texture {
-                    dim: vela_shader::TextureDim::Cube,
+                    dim: vela_shader::TextureDim::CubeArray,
                     sample: vela_shader::SampleKind::Float { filterable: true },
                     multisampled: false,
                 },

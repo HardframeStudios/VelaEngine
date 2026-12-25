@@ -235,6 +235,9 @@ pub fn pack_row(mesh: &Mesh, world: Affine3A, visible: bool) -> (Bounds, Instanc
     {
         instance.color_metallic[3] = -mesh.surface_detail.code();
     }
+    if mesh.environment != 0 {
+        instance.set_environment(mesh.environment);
+    }
     if !mesh.cast_contact_shadows {
         instance.emission_roughness[3] = -instance.emission_roughness[3];
     }

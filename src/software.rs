@@ -294,9 +294,8 @@ pub fn shade_hdr(i: &Instance, n: Vec3, v: Vec3, light: Light, visibility: f32) 
     let [r, g, b, metal] = i.color_metallic;
     let metal = metal.max(0.);
     let base = Vec3::new(r, g, b);
-    let [r, g, b, rough] = i.emission_roughness;
-    // The sign carries the contact-shadow flag of the instance table.
-    let rough = rough.abs();
+    let [r, g, b, _] = i.emission_roughness;
+    let rough = i.roughness();
     let emission = Vec3::new(r, g, b);
     let l = light.direction;
     let h = (v + l).normalize_or_zero();

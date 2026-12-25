@@ -203,6 +203,7 @@ pub struct Instance {
     /// Linear RGB and metalness. Negative W encodes `-SurfaceDetail` for
     /// dielectrics; custom shaders should use `max(base.w, 0.0)` for metalness.
     pub color_metallic: [f32; 4],
+    /// Emission, then the roughness with flags of the lighting: read [`Self::roughness`].
     pub emission_roughness: [f32; 4],
 }
 impl Instance {

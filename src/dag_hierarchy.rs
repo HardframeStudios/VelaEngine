@@ -4,6 +4,9 @@
 #[path = "dag_group_simplify.rs"]
 pub mod group_simplify;
 pub use group_simplify::*;
+#[path = "dag_prune.rs"]
+pub mod prune;
+pub use prune::*;
 #[path = "dag_weld.rs"]
 pub mod weld;
 pub use weld::*;

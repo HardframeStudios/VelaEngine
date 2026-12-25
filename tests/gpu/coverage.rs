@@ -76,16 +76,17 @@ fn scene(kinds: &[u32]) -> Result<(Scene, Object)> {
         .at(0., 0., 6.)
         .with(Camera::perspective(50., 0.1, 100.))
         .id();
-    let panel = |cells| {
+    let panel = |cells, width| {
         let panel = Geometry::surface(cells, cells, |u, v| {
-            Vertex::new(Vec3::new(u - 0.5, (v - 0.5) * 3., 0.), Vec3::Z)
+            Vertex::new(Vec3::new((u - 0.5) * width, (v - 0.5) * 3., 0.), Vec3::Z)
         })?;
         let uvs = (panel.vertices().iter())
             .map(|v| [v.position[0] * 3., v.position[1] * 3.])
             .collect();
         panel.with_uvs(uvs)
     };
-    let (fine, coarse) = (panel(24)?, panel(12)?);
+    // The coarse level is narrower, so that a picture tells whether one fades into the other.
+    let (fine, coarse) = (panel(24, 1.)?, panel(12, 0.6)?);
     let tree = fine.clone().virtualized(64)?;
     let colors = [Vec3::X, Vec3::Y, Vec3::new(0.9, 0.7, 0.2), Vec3::Z];
     for (depth, &kind) in kinds.iter().enumerate() {
@@ -96,7 +97,7 @@ fn scene(kinds: &[u32]) -> Result<(Scene, Object)> {
             paint(&fine),
             paint(&fine).with_clusters(32)?,
             paint(&tree),
-            paint(&fine).with_lod(coarse.clone(), 0.02)?,
+            paint(&fine).with_lod(coarse.clone(), 0.05)?,
         ];
         for (column, mesh) in columns.into_iter().enumerate() {
             let shift = depth as f32 * 0.13;
@@ -136,7 +137,8 @@ fn cutouts_and_solid_surfaces_look_as_with_one_shader() -> Result<()> {
         ),
     ] {
         for fade in [0., 0.4] {
-            let mut pictures = Vec::with_capacity(2);
+            let mut pictures = Vec::with_capacity(4);
+            let mut fading = false;
             for apart in [true, false] {
                 let mut pipe =
                     LightingPipeline::new(&device, &queue, FORMAT, SIZE[0], SIZE[1], 256);
@@ -160,6 +162,7 @@ fn cutouts_and_solid_surfaces_look_as_with_one_shader() -> Result<()> {
                     for _ in 0..3 {
                         pipe.render(&queue, &mut scene, camera, &view)?;
                     }
+                    fading |= pipe.list.stats().fading > 0;
                     pictures.push(support::read_pixels(&device, &queue, &target)?);
                 }
                 if apart && pipe.supports_gpu_cull() {
@@ -183,6 +186,10 @@ fn cutouts_and_solid_surfaces_look_as_with_one_shader() -> Result<()> {
                     );
                 }
             }
+            ensure!(
+                fading == (fade > 0.),
+                "{name}, fade {fade}: no whole mesh between two levels"
+            );
             for (i, (a, b)) in pictures[..2].iter().zip(&pictures[2..]).enumerate() {
                 let off = a.iter().zip(b).filter(|(a, b)| a.abs_diff(**b) > 2).count();
                 println!("{name}, fade {fade}, {i}: {off} values differ");

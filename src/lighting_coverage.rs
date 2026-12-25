@@ -4,7 +4,7 @@ use super::{
     gpu_coverage::{CLUSTER_JOB_CUTOUT, Coverage, DAG_JOB_CUTOUT},
 };
 use crate::{
-    gpu::Stream,
+    gpu::{Stream, StreamInput},
     view::{InstanceTable, RenderList, lod::ROW_MASK},
 };
 
@@ -38,7 +38,7 @@ impl RowCoverages<'_> {
         false
     }
 
-    /// Coverage of a row as the view packs it, with the level of detail in its upper bits.
+    /// Coverage of a row of [`StreamInput::rows`], with the level of detail in its upper bits.
     #[inline]
     pub fn of(&self, packed: u32) -> RowCoverage {
         if !self.split {
@@ -63,7 +63,8 @@ impl RowCoverages<'_> {
         alone
     }
 
-    /// Whether every one of `rows` is solid without a look at its material.
+    /// Whether every one of `rows` is solid without a look at its material. They come from
+    /// [`StreamInput::rows`]: those of [`RenderList::rows`] do not tell the level of detail.
     pub fn all_solid(&self, rows: &[u32]) -> bool {
         self.split
             && !self.by_material()
@@ -142,7 +143,7 @@ impl LightingPipeline {
         let prepass = false;
         let mut stream = std::mem::take(&mut self.color);
         let rows = self.row_coverages(view, prepass && settings.split_cutouts);
-        let all_solid = rows.all_solid(view.rows());
+        let all_solid = rows.all_solid(StreamInput::from(view).rows);
         let coverage = rows.mark(&mut stream, lod_fade);
         self.color = stream;
         self.whole_batches.all_solid = all_solid;

@@ -61,12 +61,13 @@ impl WholeBatches {
         let (batches, cutouts) = (&mut self.batches, &mut self.cutouts);
         batches.clear();
         cutouts.clear();
+        // With the levels of detail, which `view.rows()` does not have.
+        let rows = crate::gpu::StreamInput::from(view).rows;
         batches.reserve(if cfg!(feature = "gpu-driven") {
-            view.rows().len()
+            rows.len()
         } else {
             color.draws.len()
         });
-        let rows = view.rows();
         let all_solid = self.all_solid;
         for (d, &(lc, lh)) in color.draws.iter().zip(&color.draw_bounds) {
             let Some(slot) = pool.slot(d.key) else {

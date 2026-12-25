@@ -6,7 +6,7 @@ Crate `vela-web` (`0.1.0`, workspace crate; empty outside `wasm32`) runs Vela on
 [lib]
 crate-type = ["cdylib"]
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-vela = { package = "vela-engine", version = "0.1.13", default-features = false, features = ["advanced-lighting", "lighting", "ibl", "input", "profile-bc", "profile-astc"] }
+vela = { package = "vela-engine", version = "0.1.14", default-features = false, features = ["advanced-lighting", "lighting", "ibl", "input", "profile-bc", "profile-astc"] }
 vela-web = { version = "0.1", default-features = false, features = ["asset"] } # default enables devtools + asset
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"

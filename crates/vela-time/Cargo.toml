@@ -1,6 +1,6 @@
 [package]
 name = "vela-time"
-version = "0.1.1"
+version = "0.1.2"
 edition.workspace = true
 description = "Host-driven simulation time: clock, schedule time scaling, deterministic replay and frame pacing for Vela"
 license-file.workspace = true

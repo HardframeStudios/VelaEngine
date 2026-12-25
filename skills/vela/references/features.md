@@ -1,6 +1,6 @@
 # Features, Prelude & Crate Layout
 
-`vela-engine = { version = "0.1.13", default-features = false, features = [...] }` (lib `vela`). Avoid `git =` on SHA-256 repos.
+`vela-engine = { version = "0.1.14", default-features = false, features = [...] }` (lib `vela`). Avoid `git =` on SHA-256 repos.
 Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `cargo tree -d`.
 `glam 0.34`: `Mat4::perspective_rh` / `look_at_rh` are gone — use `Camera::perspective(fov, n, f).projection_matrix(aspect)?` (reverse-Z) and `vela::glam::camera::rh::view::look_at_mat4`; `f32::lerp`/`move_towards` need `use vela::glam::FloatExt;`.
 

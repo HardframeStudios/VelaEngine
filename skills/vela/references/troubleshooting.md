@@ -6,7 +6,7 @@
 | `Mat4::perspective_rh` / `look_at_rh` / `f32::lerp` missing | Use `Camera::perspective(fov, n, f).projection_matrix(aspect)?`, `vela::glam::camera::rh::view::look_at_mat4`, and `use vela::glam::FloatExt;` (`features.md`). |
 | `Sphere` or `button`/`row` collision | Physics: `vela::physics::Sphere as PhysSphere`; UI kit: `use vela::ui::kit::*;`. |
 | `vela::input::Input` not found | Use `Actions<A>` + `Control` (`input.md`). |
-| `git =` fails (`client sha1; server sha256`) | Use crates.io `vela-engine = "0.1.13"` or local `path`. |
+| `git =` fails (`client sha1; server sha256`) | Use crates.io `vela-engine = "0.1.14"` or local `path`. |
 | `clippy::chunks_exact_to_as_chunks` | Dynamic stride → `chunks_exact(stride)`; const `N` → `as_chunks::<N>()` (`capture.md`). |
 | `FnOnce` not general enough on overlay | Annotate `\|encoder: &mut w::CommandEncoder\|` (`capture.md`). |
 | `is_visible` `false` / `world_matrix` `None` | Call `scene.update_world()` first, or inspect `local_visibility(id)` (`scene.md`). |

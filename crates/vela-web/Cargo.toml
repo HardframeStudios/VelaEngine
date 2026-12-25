@@ -21,7 +21,7 @@ asset = ["vela/asset-cache"]
 # Everything is for the browser: a native build of the workspace compiles an empty crate.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 js-sys = "0.3"
-vela = { package = "vela-engine", path = "../..", version = "0.1.13", default-features = false, features = ["gpu", "hdr", "input"] }
+vela = { package = "vela-engine", path = "../..", version = "0.1.14", default-features = false, features = ["gpu", "hdr", "input"] }
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
 

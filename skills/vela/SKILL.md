@@ -18,7 +18,7 @@ compatibility: Rust 2024; wgpu (desktop native and wasm32 WebGPU)
 
 # Vela Engine
 
-`vela-engine` (`0.1.13`, lib `vela`) → `use vela::prelude::*;` (crates.io `vela` is unrelated; avoid `git =` on SHA-256 repos).
+`vela-engine` (`0.1.14`, lib `vela`) → `use vela::prelude::*;` (crates.io `vela` is unrelated; avoid `git =` on SHA-256 repos).
 Re-exports: `vela::{glam, time}` (base); `bytemuck` (`asset|gpu`), `wgpu` (`gpu`), `winit` (`desktop`, non-wasm/mobile), `font8x8` (`hud`), `devtools::json` (`devtools`). Check gates: `cargo tree -e features -i vela-engine`.
 Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`, `GreaterEqual`), linear RGB (`0xRRGGBB` sRGB→linear), tangent normals `+dP/dv` (`vela-bake` auto-flips glTF G).
 

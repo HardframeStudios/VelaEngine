@@ -37,6 +37,8 @@ mips = []
 encode-bc = ["mips"]
 ktx2 = ["dep:ktx2"]
 zstd = ["ktx2", "dep:ruzstd"]
+# Files in native formats, for the baker.
+ktx2-write = ["ktx2"]
 
 [dependencies]
 wgpu-types = { version = "30.0.2", default-features = false }

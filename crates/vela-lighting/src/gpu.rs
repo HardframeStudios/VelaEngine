@@ -406,8 +406,13 @@ impl LitRenderer {
                 bind_group_layouts: &[Some(&bgl), Some(&instances_bgl)],
                 immediate_size: 0,
             });
-            let pipe =
-                crate::gpu_coverage::PrepassPipelines::new(device, &pl, &sm, &map_wraps, Default::default());
+            let pipe = crate::gpu_coverage::PrepassPipelines::new(
+                device,
+                &pl,
+                &sm,
+                &map_wraps,
+                Default::default(),
+            );
             let bg = device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("vela-lighting prepass bg"),
                 layout: &bgl,

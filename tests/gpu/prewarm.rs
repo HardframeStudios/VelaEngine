@@ -146,8 +146,11 @@ fn check_with(
             ensure!(flat.active_clusters > 0, "{name}: no flat clusters drawn");
             ensure!(flat.active_dag_tiles > 0, "{name}: no cluster tree drawn");
             let hdr = pipe.renderer.active_stages & STAGE_HDR != 0;
+            // The prepass draws nothing of what blends.
+            let blends = (pipe.materials.table.as_ref())
+                .is_some_and(|table| table.entries.iter().all(|m| m.alpha.blends()));
             ensure!(
-                whole.active_batches > 0 || !hdr,
+                whole.active_batches > 0 || !hdr || blends,
                 "{name}: no whole instances drawn"
             );
         }

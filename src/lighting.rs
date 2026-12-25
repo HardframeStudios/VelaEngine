@@ -680,7 +680,8 @@ impl LightingPipeline {
                 && let Some(rows_buf) = &self.color.buffer
             {
                 let mut whole = std::mem::take(&mut self.whole_batches);
-                whole.build(&self.color, &gpu.pool, view, self.row_coverages(view));
+                let rows = self.row_coverages(view, settings.hdr.split_prepass);
+                whole.build(&self.color, &gpu.pool, view, rows);
                 self.whole_batches = whole;
                 let whole = &self.whole_batches;
                 (!whole.batches.is_empty()).then_some(gpu::GpuWholeStreamRef {

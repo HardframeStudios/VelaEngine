@@ -19,6 +19,8 @@ pub enum RowCoverage {
 #[derive(Clone, Copy)]
 pub struct RowCoverages<'a> {
     pub table: &'a InstanceTable,
+    /// [`super::HdrConfig::split_prepass`]: without it everything is a cutout.
+    pub split: bool,
     /// The materials, if one of them is not opaque.
     #[cfg(feature = "advanced-lighting")]
     pub materials: Option<&'a crate::texture::MaterialTable>,
@@ -36,6 +38,9 @@ impl RowCoverages<'_> {
     /// Coverage of a row as the view packs it, with the level of detail in its upper bits.
     #[inline]
     pub fn of(&self, packed: u32) -> RowCoverage {
+        if !self.split {
+            return RowCoverage::Cutout;
+        }
         let alone = if packed & !ROW_MASK == 0 {
             RowCoverage::Solid
         } else {
@@ -57,14 +62,17 @@ impl RowCoverages<'_> {
 
     /// Whether every one of `rows` is solid without a look at its material.
     pub fn all_solid(&self, rows: &[u32]) -> bool {
-        !self.by_material() && rows.iter().fold(0, |all, row| all | row) & !ROW_MASK == 0
+        self.split
+            && !self.by_material()
+            && rows.iter().fold(0, |all, row| all | row) & !ROW_MASK == 0
     }
 }
 
 impl LightingPipeline {
-    pub fn row_coverages<'a>(&'a self, view: &'a RenderList) -> RowCoverages<'a> {
+    pub fn row_coverages<'a>(&'a self, view: &'a RenderList, split: bool) -> RowCoverages<'a> {
         RowCoverages {
             table: &view.table,
+            split,
             #[cfg(feature = "advanced-lighting")]
             materials: (self.materials.table.as_ref()).filter(|_| self.materials.has_cutouts),
         }
@@ -83,12 +91,14 @@ impl LightingPipeline {
         let prepass = settings.hdr.enabled && settings.stage_enabled(super::STAGE_HDR);
         #[cfg(not(feature = "hdr"))]
         let prepass = false;
-        self.whole_batches.all_solid = prepass && self.row_coverages(view).all_solid(view.rows());
+        let split = settings.hdr.split_prepass;
+        self.whole_batches.all_solid =
+            prepass && self.row_coverages(view, split).all_solid(view.rows());
         if !prepass {
             return Coverage::Cutout;
         }
         let mut stream = std::mem::take(&mut self.color);
-        let rows = self.row_coverages(view);
+        let rows = self.row_coverages(view, split);
         let (mut solid, mut cutout) = (false, lod_fade > 0. && !stream.dag_jobs.is_empty());
         let mut left_out = 0;
         stream.cluster_jobs.retain_mut(|job| {

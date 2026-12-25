@@ -144,7 +144,7 @@ impl LightingPipeline {
             clusters,
             cluster_trees,
             whole,
-            cutouts: fading || masked,
+            cutouts: fading || masked || !settings.hdr.split_prepass,
             // Debug views bypass both.
             intermediate: (post || glass) && self.settings.debug_view == super::DebugView::Lit,
             blend,

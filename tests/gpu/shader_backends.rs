@@ -259,6 +259,71 @@ pub fn attempt(
     }
 }
 
+/// Room for the text a backend writes, enough for the longest lighting shaders.
+pub const WRITTEN: usize = 512 * 1024;
+
+/// Translate one entry point of a module without pipeline constants, a line per failure.
+pub fn translate_entry(
+    name: &str,
+    module: &naga::Module,
+    info: &ModuleInfo,
+    entry: &naga::EntryPoint,
+    failures: &mut Vec<String>,
+) {
+    let place = |backend: &str| format!("{name}::{} to {backend}", entry.name);
+    for policy in [BoundsCheckPolicy::Restrict, BoundsCheckPolicy::Unchecked] {
+        attempt(failures, &place(&format!("SPIR-V ({policy:?})")), || {
+            write_spirv(module, info, entry.stage, &entry.name, policy)
+        });
+    }
+    attempt(failures, &place("MSL"), || {
+        let options = back::msl::Options {
+            lang_version: (2, 4),
+            fake_missing_bindings: true,
+            ..Default::default()
+        };
+        let pipeline = back::msl::PipelineOptions {
+            entry_point: Some((entry.stage, entry.name.clone())),
+            ..Default::default()
+        };
+        back::msl::write_string(module, info, &options, &pipeline)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+    attempt(failures, &place("HLSL"), || {
+        let options = back::hlsl::Options {
+            shader_model: back::hlsl::ShaderModel::V6_0,
+            fake_missing_bindings: true,
+            ..Default::default()
+        };
+        let pipeline = back::hlsl::PipelineOptions {
+            entry_point: Some((entry.stage, entry.name.clone())),
+        };
+        let mut out = String::with_capacity(WRITTEN);
+        back::hlsl::Writer::new(&mut out, &options, &pipeline)
+            .write(module, info, None)
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+    attempt(failures, &place("GLSL ES 3.10"), || {
+        let options = back::glsl::Options {
+            version: back::glsl::Version::new_gles(310),
+            ..Default::default()
+        };
+        let pipeline = back::glsl::PipelineOptions {
+            shader_stage: entry.stage,
+            entry_point: entry.name.clone(),
+            multiview: None,
+        };
+        let mut out = String::with_capacity(WRITTEN);
+        let policies = BoundsCheckPolicies::default();
+        back::glsl::Writer::new(&mut out, module, info, &options, &pipeline, policies)
+            .and_then(|mut writer| writer.write())
+            .map(drop)
+            .map_err(|error| error.to_string())
+    });
+}
+
 /// Translate each entry point of `wgsl` as `wgpu` would on Vulkan, Metal, DirectX 12 and GLES.
 /// Returns the number of entry points and one line per failure.
 pub fn translate(name: &str, wgsl: &str) -> (usize, Vec<String>) {
@@ -275,61 +340,32 @@ pub fn translate(name: &str, wgsl: &str) -> (usize, Vec<String>) {
         Err(error) => return (0, vec![format!("{name}: {error}")]),
     };
     let mut failures = Vec::with_capacity(8);
+    // `wgpu` writes the constants of a pipeline into the module before a backend sees it.
+    let switches: &[f64] = if module.overrides.is_empty() {
+        &[0.0]
+    } else {
+        &[0.0, 1.0]
+    };
     for entry in &module.entry_points {
-        let place = |backend: &str| format!("{name}::{} to {backend}", entry.name);
-        for policy in [BoundsCheckPolicy::Restrict, BoundsCheckPolicy::Unchecked] {
-            attempt(
-                &mut failures,
-                &place(&format!("SPIR-V ({policy:?})")),
-                || write_spirv(&module, &info, entry.stage, &entry.name, policy),
-            );
+        for &switch in switches {
+            let name = match switch {
+                0.0 => name.to_owned(),
+                _ => format!("{name} (constants on)"),
+            };
+            let constants = (module.overrides.iter())
+                .filter_map(|(_, constant)| match constant.id {
+                    Some(id) => Some((id.to_string(), switch)),
+                    None => constant.name.clone().map(|name| (name, switch)),
+                })
+                .collect();
+            let stage = Some((entry.stage, entry.name.as_str()));
+            match back::pipeline_constants::process_overrides(&module, &info, stage, &constants) {
+                Ok((module, info)) => {
+                    translate_entry(&name, &module, &info, entry, &mut failures);
+                }
+                Err(error) => failures.push(format!("{name}::{}: {error}", entry.name)),
+            }
         }
-        attempt(&mut failures, &place("MSL"), || {
-            let options = back::msl::Options {
-                lang_version: (2, 4),
-                fake_missing_bindings: true,
-                ..Default::default()
-            };
-            let pipeline = back::msl::PipelineOptions {
-                entry_point: Some((entry.stage, entry.name.clone())),
-                ..Default::default()
-            };
-            back::msl::write_string(&module, &info, &options, &pipeline)
-                .map(drop)
-                .map_err(|error| error.to_string())
-        });
-        attempt(&mut failures, &place("HLSL"), || {
-            let options = back::hlsl::Options {
-                shader_model: back::hlsl::ShaderModel::V6_0,
-                fake_missing_bindings: true,
-                ..Default::default()
-            };
-            let pipeline = back::hlsl::PipelineOptions {
-                entry_point: Some((entry.stage, entry.name.clone())),
-            };
-            let mut out = String::with_capacity(wgsl.len() * 2);
-            back::hlsl::Writer::new(&mut out, &options, &pipeline)
-                .write(&module, &info, None)
-                .map(drop)
-                .map_err(|error| error.to_string())
-        });
-        attempt(&mut failures, &place("GLSL ES 3.10"), || {
-            let options = back::glsl::Options {
-                version: back::glsl::Version::new_gles(310),
-                ..Default::default()
-            };
-            let pipeline = back::glsl::PipelineOptions {
-                shader_stage: entry.stage,
-                entry_point: entry.name.clone(),
-                multiview: None,
-            };
-            let mut out = String::with_capacity(wgsl.len() * 2);
-            let policies = BoundsCheckPolicies::default();
-            back::glsl::Writer::new(&mut out, &module, &info, &options, &pipeline, policies)
-                .and_then(|mut writer| writer.write())
-                .map(drop)
-                .map_err(|error| error.to_string())
-        });
     }
     (module.entry_points.len(), failures)
 }

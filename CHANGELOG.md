@@ -81,7 +81,8 @@ same bytes as before, except with `--profile astc`.
 ### Added
 
 - `baked-light`: light maps and light by vertex in `LightingPipeline`, up to four
-  weighted layers that change without a new buffer, texture or scene. Example
+  weighted layers that change without a new buffer, texture or scene. Virtual geometry
+  loads the light with its pages, and transparent surfaces take it too. Example
   `baked_light`.
 - `vela-bake` reads glTF files with `EXT_meshopt_compression` (new feature `meshopt`, on
   by default, no dependency) and `KHR_mesh_quantization`, also when the buffer for other

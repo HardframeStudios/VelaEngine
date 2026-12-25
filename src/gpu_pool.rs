@@ -846,7 +846,7 @@ impl GeometryPool {
                 let upload_count = self.policy.initial_group_count(dag);
                 for grp in dag.groups.iter().take(upload_count) {
                     need[2] += u64::from(grp.cluster_count);
-                    need[3] += u64::from(grp.vert_word_count);
+                    need[3] += u64::from(self.streamer.light.vertex_words(grp));
                     need[4] += u64::from(grp.tri_count);
                 }
             }

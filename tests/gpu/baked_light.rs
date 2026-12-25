@@ -29,27 +29,27 @@ use vela::{
     three::InstancedMesh,
 };
 
-const SIZE: [u32; 2] = [64, 32];
-const LEFT: [u32; 2] = [16, 16];
-const RIGHT: [u32; 2] = [48, 16];
-const FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
-const DAY: LightContent = LightContent(LightContent::SUN.0 | LightContent::SKY.0);
-const WARM: Vec3 = Vec3::new(3., 1.5, 0.25);
+pub const SIZE: [u32; 2] = [64, 32];
+pub const LEFT: [u32; 2] = [16, 16];
+pub const RIGHT: [u32; 2] = [48, 16];
+pub const FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
+pub const DAY: LightContent = LightContent(LightContent::SUN.0 | LightContent::SKY.0);
+pub const WARM: Vec3 = Vec3::new(3., 1.5, 0.25);
 
-struct Bench {
-    device: w::Device,
-    queue: w::Queue,
-    pipe: LightingPipeline,
-    target: w::TextureView,
-    scene: Scene,
-    camera: Object,
+pub struct Bench {
+    pub device: w::Device,
+    pub queue: w::Queue,
+    pub pipe: LightingPipeline,
+    pub target: w::TextureView,
+    pub scene: Scene,
+    pub camera: Object,
     // Closed last: the device must outlive nothing of the above.
-    _guards: (support::Pipelines, support::Lease),
+    pub _guards: (support::Pipelines, support::Lease),
 }
 
 impl Bench {
     /// An orthographic view of 8 by 4 metres. `None` without a GPU.
-    fn new() -> Result<Option<Self>> {
+    pub fn new() -> Result<Option<Self>> {
         let Some(lease) = support::lease() else {
             return Ok(None);
         };
@@ -77,7 +77,7 @@ impl Bench {
     }
 
     /// A panel in the left (`-2`) or right (`2`) half.
-    fn panel(&mut self, x: f32, geometry: &Geometry, material: Material) -> Object {
+    pub fn panel(&mut self, x: f32, geometry: &Geometry, material: Material) -> Object {
         self.scene
             .add("panel")
             .at(x, 0., 0.)
@@ -85,14 +85,14 @@ impl Bench {
             .id()
     }
 
-    fn environment(&mut self, sky: Vec3) -> Object {
+    pub fn environment(&mut self, sky: Vec3) -> Object {
         self.scene
             .add("sky")
             .with(HemisphereLight::new(sky, sky, 1.))
             .id()
     }
 
-    fn sun(&mut self) -> Object {
+    pub fn sun(&mut self) -> Object {
         self.scene
             .add("sun")
             .at(1., 1., 3.)
@@ -100,7 +100,7 @@ impl Bench {
             .id()
     }
 
-    fn group(&mut self, light: &Arc<AssetLight>, layers: &[(u32, f32)]) -> Result<Object> {
+    pub fn group(&mut self, light: &Arc<AssetLight>, layers: &[(u32, f32)]) -> Result<Object> {
         let active = LightGroup::new(layers).context("too many layers")?;
         let light = Arc::clone(light);
         Ok(self
@@ -110,7 +110,7 @@ impl Bench {
             .id())
     }
 
-    fn weigh(&mut self, group: Object, layer: u32, weight: f32) -> Result<()> {
+    pub fn weigh(&mut self, group: Object, layer: u32, weight: f32) -> Result<()> {
         let group = self.scene.get_mut::<BakedGroup>(group).context("group")?;
         ensure!(
             group.set_weight(layer, weight),
@@ -119,12 +119,12 @@ impl Bench {
         Ok(())
     }
 
-    fn draw(&mut self) -> Result<(), RenderError> {
+    pub fn draw(&mut self) -> Result<(), RenderError> {
         self.pipe
             .render(&self.queue, &mut self.scene, self.camera, &self.target)
     }
 
-    fn at(&self, pixel: [u32; 2]) -> Result<Vec3> {
+    pub fn at(&self, pixel: [u32; 2]) -> Result<Vec3> {
         let texture = &self.pipe.renderer.screen.hdr_texture;
         let texel: [u8; 8] = support::read_texel(&self.device, &self.queue, texture, pixel)?;
         Ok(Vec3::from_array(std::array::from_fn(|i| {
@@ -132,13 +132,13 @@ impl Bench {
         })))
     }
 
-    fn shot(&mut self) -> Result<[Vec3; 2]> {
+    pub fn shot(&mut self) -> Result<[Vec3; 2]> {
         self.draw()?;
         Ok([self.at(LEFT)?, self.at(RIGHT)?])
     }
 
     /// Load one map of `size` whose mips hold the given colours.
-    fn load(
+    pub fn load(
         &mut self,
         light: &Arc<AssetLight>,
         layer: u32,
@@ -161,7 +161,7 @@ impl Bench {
     }
 }
 
-fn layout(size: u32, mip_count: u32) -> TextureLayout {
+pub fn layout(size: u32, mip_count: u32) -> TextureLayout {
     TextureLayout {
         size: w::Extent3d {
             width: size,
@@ -173,7 +173,7 @@ fn layout(size: u32, mip_count: u32) -> TextureLayout {
     }
 }
 
-fn texels(count: u32, color: impl Fn(u32) -> Vec3) -> Vec<u8> {
+pub fn texels(count: u32, color: impl Fn(u32) -> Vec3) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(count as usize * 8);
     for i in 0..count {
         let color = color(i).extend(1.).to_array();
@@ -182,11 +182,11 @@ fn texels(count: u32, color: impl Fn(u32) -> Vec3) -> Vec<u8> {
     bytes
 }
 
-fn near(a: Vec3, b: Vec3) -> bool {
+pub fn near(a: Vec3, b: Vec3) -> bool {
     a.abs_diff_eq(b, 0.004 * b.abs().max_element().max(0.25))
 }
 
-fn matte(color: f32) -> Material {
+pub fn matte(color: f32) -> Material {
     Material {
         color: Vec3::splat(color),
         roughness: 1.,
@@ -195,7 +195,7 @@ fn matte(color: f32) -> Material {
 }
 
 /// 3 by 3 metres with light UVs over all of the square.
-fn quad() -> Result<Geometry> {
+pub fn quad() -> Result<Geometry> {
     let quad = Geometry::plane_geometry(3., 3.)?;
     let mut uvs = Vec::with_capacity(quad.vertices().len());
     uvs.extend(quad.vertices().iter().map(|v| {
@@ -206,7 +206,7 @@ fn quad() -> Result<Geometry> {
 }
 
 /// Layers of even light by vertex, one stream for every entry of `colors`.
-fn by_vertex(content: &[LightContent], vertices: usize, colors: &[&[Vec3]]) -> Arc<AssetLight> {
+pub fn by_vertex(content: &[LightContent], vertices: usize, colors: &[&[Vec3]]) -> Arc<AssetLight> {
     let mut light = AssetLight::default();
     light
         .layers
@@ -226,7 +226,7 @@ fn by_vertex(content: &[LightContent], vertices: usize, colors: &[&[Vec3]]) -> A
     Arc::new(light)
 }
 
-fn by_map(content: &[LightContent], size: u32, encoding: &[LightEncoding]) -> Arc<AssetLight> {
+pub fn by_map(content: &[LightContent], size: u32, encoding: &[LightEncoding]) -> Arc<AssetLight> {
     let mut light = AssetLight::default();
     light
         .layers
@@ -245,11 +245,11 @@ fn by_map(content: &[LightContent], size: u32, encoding: &[LightEncoding]) -> Ar
     Arc::new(light)
 }
 
-fn stream(stream: u32) -> BakedSurface {
+pub fn stream(stream: u32) -> BakedSurface {
     BakedSurface::Vertices { stream }
 }
 
-const WHOLE_MAP: BakedSurface = BakedSurface::Maps {
+pub const WHOLE_MAP: BakedSurface = BakedSurface::Maps {
     rect: [0., 0., 1., 1.],
     texels_per_metre: 1.,
 };
@@ -601,7 +601,7 @@ fn levels_and_instances_have_their_own_light() -> Result<()> {
 }
 
 /// Flat clusters keep the vertices of their mesh and with them the light. Pages of a
-/// cluster tree have others and take the live light.
+/// cluster tree have others, whose light lies behind it.
 #[test]
 fn clusters_of_the_mesh_are_lit() -> Result<()> {
     let Some(mut b) = Bench::new()? else {
@@ -636,9 +636,15 @@ fn clusters_of_the_mesh_are_lit() -> Result<()> {
         b.pipe.extractor.baked.paged_levels == 1,
         "pages not counted"
     );
-    if b.pipe.supports_gpu_cull() {
-        ensure!(near(found, Vec3::Y), "{found}");
-    }
+    ensure!(found.x > 1.8 && found.y < 0.2, "{found}");
+    // Without that light the pages would stay dark or take the live light unasked.
+    let light = by_vertex(&[DAY], grid.vertices().len(), &[&[Vec3::X * 2.]]);
+    let group = b.group(&light, &[(1, 1.)])?;
+    b.scene.insert(object, BakedLight::new(group, stream(1)))?;
+    ensure!(matches!(
+        b.draw(),
+        Err(RenderError::BakedLight(BakedLightError::Geometry(id))) if id == object
+    ));
     Ok(())
 }
 

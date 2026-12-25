@@ -8,7 +8,7 @@ use crate::{
     gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, Slot, w},
     streaming::{
         ResidentGroupAlloc, StreamedAsset, StreamingPolicy, StreamingStats, VirtualSlab,
-        evict_dag_group, upload_dag_group,
+        evict_dag_group, group_light_starts, upload_dag_group,
     },
 };
 use std::sync::Arc;
@@ -308,7 +308,8 @@ impl GeometryPool {
         let mut group_allocs = vec![ResidentGroupAlloc::default(); dag.groups.len()];
         let upload_count = self.policy.initial_group_count(dag);
         for (gid, dst) in group_allocs.iter_mut().enumerate().take(upload_count) {
-            let alloc = upload_dag_group(self, device, queue, dag, res_off as u32, gid)?;
+            let lit = (geometry.key(), &**dag);
+            let alloc = upload_dag_group(self, device, queue, lit, res_off as u32, gid)?;
             self.streamer.resident_bytes = self
                 .streamer
                 .resident_bytes
@@ -337,6 +338,7 @@ impl GeometryPool {
         slot.dag_leaf_tris = dag.leaf_triangles;
 
         // Register in streamer (replacing any stale entry for the same key).
+        self.streamer.light.moves += 1;
         self.streamer.assets.retain(|a| a.key != geometry.key());
         self.streamer.assets.push(StreamedAsset {
             key: geometry.key(),
@@ -345,6 +347,11 @@ impl GeometryPool {
             residency_offset: res_off as u32,
             group_offset: slot.dag_group_offset,
             groups: group_allocs,
+            light_starts: if self.streamer.light.enabled {
+                group_light_starts(dag)
+            } else {
+                Vec::new()
+            },
             changed_frame: self.streamer.frame_counter,
             admitted_frame: None,
             changes: Default::default(),
@@ -509,7 +516,10 @@ impl GeometryPool {
                         if !parents_ready {
                             continue;
                         }
-                        let need_bytes = self.streamer.assets[ai].dag.group_payload_bytes(gid);
+                        let need_bytes = {
+                            let asset = &self.streamer.assets[ai];
+                            self.streamer.light.page_bytes(asset.key, &asset.dag, gid)
+                        };
                         if (strict || uploaded_bytes > 0) && uploaded_bytes + need_bytes > budget {
                             break;
                         }
@@ -553,8 +563,11 @@ impl GeometryPool {
                         }
                         let dag = Arc::clone(&self.streamer.assets[ai].dag);
                         let res_off = self.streamer.assets[ai].residency_offset;
-                        if let Ok(alloc) = upload_dag_group(self, device, queue, &dag, res_off, gid)
+                        let key = self.streamer.assets[ai].key;
+                        let lit = (key, &*dag);
+                        if let Ok(alloc) = upload_dag_group(self, device, queue, lit, res_off, gid)
                         {
+                            self.streamer.light.changed(key, gid);
                             self.streamer.resident_bytes = self
                                 .streamer
                                 .resident_bytes
@@ -616,6 +629,9 @@ impl GeometryPool {
         evict_dag_group(self, queue, res_off, v_gid, &mut alloc);
         self.streamer.assets[v_ai].groups[v_gid] = alloc;
         self.streamer.assets[v_ai].record_change(self.streamer.frame_counter, v_gid, false);
+        self.streamer
+            .light
+            .changed(self.streamer.assets[v_ai].key, v_gid);
         for &p in &parents[..pcnt] {
             if p != INVALID_GROUP {
                 let pr = &mut self.streamer.assets[v_ai].groups[p as usize];

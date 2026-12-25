@@ -288,6 +288,8 @@ impl LightingPipeline {
                 && self.settings.ssr.strength > 0.;
             let _ = self.renderer.prepare_blend_ssr(encoder, copy_hdr);
         }
+        #[cfg(feature = "baked-light")]
+        self.renderer.prepare_baked_blend();
         let (Some(group), Some(rows)) = (&self.materials.group, &self.color.buffer) else {
             return;
         };
@@ -318,6 +320,13 @@ impl LightingPipeline {
             });
             pass.set_pipeline(&self.renderer.blend_pipeline);
             pass.set_bind_group(0, &self.renderer.lit_bg, &[]);
+            #[cfg(feature = "baked-light")]
+            if let Some((pipeline, lit, light)) = self.renderer.baked.get().and_then(|b| b.blend())
+            {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, lit, &[]);
+                pass.set_bind_group(3, light, &[]);
+            }
             pass.set_bind_group(1, group, &[]);
             #[cfg(feature = "ssr")]
             if let Some(ssr_bg) = &self.renderer.blend_ssr_bg {

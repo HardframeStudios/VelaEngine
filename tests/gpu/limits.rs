@@ -89,6 +89,17 @@ fn baked_light_fits_the_guaranteed_limits() -> Result<()> {
     ensure!(resolve.storage_buffers <= most && prepass.storage_buffers <= most);
     ensure!(resolve.sampled_textures == live.sampled_textures + 2);
     ensure!(resolve.sampled_textures <= least.max_sampled_textures_per_shader_stage);
+    #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+    {
+        // Several sizes of material maps go over what is guaranteed without baked light too.
+        let live = passes::blend_ssr_contract().resources();
+        let blend = baked::blend_baked_contract().resources();
+        println!("transparent {live:?}, with baked light {blend:?}");
+        ensure!(blend.storage_buffers <= most && blend.samplers <= live.samplers + 1);
+        ensure!(blend.sampled_textures < live.sampled_textures);
+        #[cfg(not(feature = "texture-buckets"))]
+        ensure!(blend.sampled_textures <= least.max_sampled_textures_per_shader_stage);
+    }
     Ok(())
 }
 

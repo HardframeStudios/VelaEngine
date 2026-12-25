@@ -13,9 +13,10 @@ use crate::{
         },
         lod::LodPlan,
     },
+    dag::ClusterDag,
     geometry::{Geometry, Mesh},
     scene::{Object, Scene, SceneError},
-    store::Column,
+    store::{Column, KeyMap},
     three::InstancedMesh,
     view::InstanceTable,
 };
@@ -84,7 +85,8 @@ pub enum BakedLightError {
     /// [`BakedLight::surfaces`] of this object has the wrong length, or mixes maps and vertices.
     Surfaces(Object),
     /// A stream does not exist or belongs to another geometry, or a mesh lit by map has no
-    /// light UVs.
+    /// light UVs. A mesh drawn from pages needs either for its clusters too, see
+    /// [`Geometry::virtualized_lit`].
     Geometry(Object),
     /// This layer of the group has a weight, but no pipeline was given its map.
     Map { group: Object, layer: u32 },
@@ -123,6 +125,10 @@ pub enum LevelLight {
 pub struct LitLevel {
     /// [`Geometry::key`].
     pub geometry: usize,
+    /// Of the whole mesh. The light of the clusters follows theirs in every plane.
+    pub vertices: usize,
+    /// Drawn from the pages of a cluster hierarchy, unless the surface is transparent.
+    pub paged: bool,
     pub light: LevelLight,
 }
 
@@ -167,7 +173,9 @@ pub struct BakedScene {
     pub groups: Vec<LitGroup>,
     pub records: Vec<LitRecord>,
     pub levels: Vec<LitLevel>,
-    /// Levels drawn from streamed pages. These have other vertices and take the live light.
+    /// [`ClusterDag::light_vertices`] of the geometries seen so far, by [`Geometry::key`].
+    pub cluster_light: KeyMap<usize>,
+    /// How many of [`Self::levels`] are drawn from the pages of a cluster hierarchy.
     pub paged_levels: usize,
     /// Incremented when anything but a weight changes.
     pub version: u64,
@@ -223,6 +231,7 @@ impl BakedScene {
         self.groups.clear();
         self.records.clear();
         self.levels.clear();
+        self.cluster_light.clear();
         self.paged_levels = 0;
         self.error = None;
     }
@@ -329,14 +338,21 @@ impl BakedScene {
                 {
                     texels = texels.max(*texels_per_metre);
                 }
+                let paged = mesh.use_clusters && geometry.dag().is_some();
+                let clusters = geometry.dag().map(|dag| {
+                    let known = self.cluster_light.entry(geometry.key());
+                    *known.or_insert_with(|| dag.light_vertices())
+                });
                 let light = self.groups[group]
-                    .level(geometry, surface)
+                    .level(geometry, (paged, clusters), surface)
                     .ok_or(BakedLightError::Geometry(id))?;
                 self.levels.push(LitLevel {
                     geometry: geometry.key(),
+                    vertices: geometry.vertices().len(),
+                    paged,
                     light,
                 });
-                self.paged_levels += usize::from(mesh.use_clusters && geometry.dag().is_some());
+                self.paged_levels += usize::from(paged);
             }
             let mut kinds = self.levels[start..]
                 .iter()
@@ -363,12 +379,20 @@ impl BakedScene {
 }
 
 impl LitGroup {
-    /// Light of `geometry`, or `None` when it does not belong to it.
-    pub fn level(&self, geometry: &Geometry, surface: &BakedSurface) -> Option<LevelLight> {
+    /// Light of `geometry`, or `None` when it does not belong to it. `paged` geometry needs
+    /// it for its `clusters` as well, which have so many vertices in all.
+    pub fn level(
+        &self,
+        geometry: &Geometry,
+        (paged, clusters): (bool, Option<usize>),
+        surface: &BakedSurface,
+    ) -> Option<LevelLight> {
         let stream = match surface {
             BakedSurface::Maps { rect, .. } => {
                 let light_uvs = geometry.0.attributes.light_uvs.clone()?;
-                return Some(LevelLight::Mapped {
+                // All clusters of a hierarchy have light UVs or none.
+                let lit = |dag: &ClusterDag| dag.clusters.first().is_none_or(|c| c.light_uvs);
+                return (!paged || geometry.dag().is_none_or(lit)).then_some(LevelLight::Mapped {
                     light_uvs,
                     rect: *rect,
                 });
@@ -377,16 +401,17 @@ impl LitGroup {
         };
         let stream = self.light.streams.get((stream as usize).checked_sub(1)?)?;
         let vertices = geometry.vertices().len();
+        // With a hierarchy the light of the cluster vertices follows.
+        let clusters = clusters.map(|clusters| vertices + clusters);
+        let fits = |plane: &Arc<[u32]>| {
+            Some(plane.len()) == clusters || (!paged && plane.len() == vertices)
+        };
         let mut planes = [const { None }; MAX_ACTIVE_LAYERS];
         for (plane, (layer, _)) in planes.iter_mut().zip(self.active.active) {
             let Some(layer) = (layer as usize).checked_sub(1) else {
                 continue;
             };
             plane.clone_from(stream.planes.get(layer)?);
-            // With a hierarchy the light of the cluster vertices follows.
-            let fits = |plane: &Arc<[u32]>| {
-                plane.len() == vertices || (geometry.dag().is_some() && plane.len() > vertices)
-            };
             if !plane.as_ref().is_none_or(fits) {
                 return None;
             }

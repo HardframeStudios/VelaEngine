@@ -862,13 +862,15 @@ pub fn dag_group_refines(
     }
 }
 
-#[cfg(feature = "dag-uv")]
 impl DagCluster {
     /// Words of the page without the UV set of the light maps.
     pub fn attribute_words(&self) -> u32 {
         self.vert_word_count - u32::from(self.light_uvs) * u32::from(self.vert_count)
     }
+}
 
+#[cfg(feature = "dag-uv")]
+impl DagCluster {
     pub fn packed_uvs(&self) -> bool {
         self.quantized && self.attribute_words() == 4 + 4 * u32::from(self.vert_count)
     }

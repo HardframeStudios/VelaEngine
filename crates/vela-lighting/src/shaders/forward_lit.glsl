@@ -82,41 +82,8 @@ layout(std430, set = 1, binding = 0) readonly buffer InstancesBuf {
     Instance instances[];
 };
 #include "material.glsl"
-#ifdef ENTRY_vertex
-layout(location = 0) in vec3 in_p;
-layout(location = 1) in vec3 in_n;
-layout(location = 2) in uint in_row;
-layout(location = 0) out vec3 v_p;
-layout(location = 1) out vec3 v_n;
-layout(location = 2) flat out vec4 v_base;
-layout(location = 3) flat out vec4 v_glow;
-layout(location = 4) out vec3 v_object_p;
-layout(location = 5) flat out uint v_lod;
-
-void main() {
-#ifdef VELA_MATERIALS
-    v_map = map_ids[instance_row(in_row)];
-    v_uv = vec2(0.0);
-    if (v_map != 0u) { v_uv = uvs[gl_VertexIndex]; }
-#endif
-    Instance inst = instances[instance_row(in_row)];
-    vec4 p4 = vec4(in_p, 1.0);
-    vec3 world = vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
-    vec3 x = cross(inst.b.xyz, inst.c.xyz);
-    vec3 y = cross(inst.c.xyz, inst.a.xyz);
-    vec3 z = cross(inst.a.xyz, inst.b.xyz);
-    vec3 n = normalize(vec3(dot(x, in_n), dot(y, in_n), dot(z, in_n))) * sign(dot(x, inst.a.xyz));
-    vec4 base = (frame.flags.z == DEBUG_GEOMETRY_CLUSTERS) ? vec4(1.0, 0.0, 0.0, 0.0) : inst.base;
-    gl_Position = frame.clip * vec4(world, 1.0);
-    v_p = world;
-    v_n = n;
-    v_base = base;
-    v_glow = inst.glow;
-    v_object_p = p4.xyz;
-    v_lod = lod_code(in_row, 0u);
-}
-#endif
-
+#include "baked_light.glsl"
+#include "forward_vertex.glsl"
 #ifdef ENTRY_vertex_virtual
 layout(std430, set = 2, binding = 0) readonly buffer PoolVertsBuf {
     float v_pool_verts[];
@@ -200,8 +167,11 @@ void main() {
 // all of them without a cache), then a layer per cascade of the static cache.
 layout(set = 0, binding = 1) uniform texture2DArray shadow_array;
 layout(set = 0, binding = 2) uniform samplerShadow shadow_sampler;
+#if !(defined(VELA_BAKED) && defined(ENTRY_blend_fs))
+#define SCREEN_OCCLUSION // Of the opaque surface: a transparent one leaves its two textures unbound.
 layout(set = 0, binding = 3) uniform texture2D gtao_tex;
 layout(set = 0, binding = 4) uniform texture2D contact_tex;
+#endif
 layout(set = 0, binding = 5) uniform sampler linear_sampler;
 #ifdef VELA_IBL
 layout(set = 0, binding = 18) uniform textureCube environment_cube;
@@ -633,7 +603,6 @@ float grain_noise(vec3 p) {
     return mix(m.x, m.y, u.z);
 }
 
-#include "baked_light.glsl"
 struct Surface {
     vec3 object_p;
     vec3 p;
@@ -699,12 +668,14 @@ Lighting shade(Surface i, vec4 reflection) {
             csm = evaluate_csm(i.p, n, ng, i.base.w == FOLIAGE, view_depth, cam_dist);
         }
         sun_vis = csm.x;
+#ifdef SCREEN_OCCLUSION
         if (!i.blend && (frame.flags.x & STAGE_CONTACT_SHADOWS) != 0u) {
             // Full-resolution contact visibility maps one-to-one to framebuffer
             // pixels. Do not filter across neighboring silhouettes.
             float contact = texelFetch(contact_tex, ivec2(i.pixel), 0).r;
             sun_vis = min(sun_vis, contact);
         }
+#endif
         if (has_sun) {
             sun_vis *= sun_transmission(i.p);
             // Orthogonal Stage 3 direct split: sun + clustered local lights.
@@ -731,6 +702,7 @@ Lighting shade(Surface i, vec4 reflection) {
     // Orthogonal Stage 4 indirect split: Bent Normal hemisphere + multi-bounce GTAO.
     float gtao_vis = 1.0;
     vec3 indirect_n = n;
+#ifdef SCREEN_OCCLUSION
     if (!i.blend && (frame.flags.x & STAGE_GTAO) != 0u) {
         vec4 ao_sample = textureLod(sampler2D(gtao_tex, linear_sampler), screen_uv, 0.0);
         gtao_vis = ao_sample.a;
@@ -741,6 +713,7 @@ Lighting shade(Surface i, vec4 reflection) {
             }
         }
     }
+#endif
 
     vec3 hemi = mix(frame.ground.rgb, frame.sky.rgb, indirect_n.y * 0.5 + 0.5);
     // The bent normal guides diffuse access to the sky; the reflecting
@@ -878,7 +851,11 @@ layout(location = 0) out vec4 o_color;
 
 void main() {
     vec3 ng = cross(dFdx(v_p), dFdy(v_p));
-    Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false);
+    Surface surface = Surface(v_object_p, v_p, v_n, ng, false, v_base, v_glow, gl_FragCoord.xy, 1.0, false
+#ifdef VELA_BAKED
+        , baked_light(max(dot(frame.view_z_row, vec4(v_p, 1.0)), 0.001))
+#endif
+    );
     float alpha = 1.0;
 #ifdef VELA_MATERIALS
     surface.n = normalize(surface.n);

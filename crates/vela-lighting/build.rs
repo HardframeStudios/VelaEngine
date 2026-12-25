@@ -52,6 +52,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 baked_contracts::vis_resolve_baked_contract(),
                 &baked,
             )?;
+            #[cfg(feature = "hdr-transparency")]
+            compile_as(
+                "forward_lit",
+                baked_contracts::blend_baked_contract(),
+                &baked,
+            )?;
         }
         #[cfg(all(feature = "surface-shader", feature = "glsl"))]
         {

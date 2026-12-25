@@ -38,5 +38,5 @@ pipe.render_captured(&queue, &mut scene, camera, &target, |_| {})?;
 ```
 
 - **`InstanceStream` (`range-streaming`):** `InstanceStream::new(&device, source, page_bytes /* % 4 == 0 */, cap)` → `stream.request(offset, prio)` → `manager.stream_instances(stream, allowance)?` before `update`.
-- **Standalone DAG budget:** `gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` (coarse cut pinned first, `ADMISSION_FRAMES = 8`).
+- **Standalone DAG budget:** `gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` (coarse cut pinned first, `ADMISSION_FRAMES = 8`). Baked light by vertex counts in `max_resident_bytes` and goes with its group → [lighting.md](lighting.md).
 - **Diagnostics:** `stats` (`ResourceStats`), `gpu.pool.streaming_stats()`, `pipe.supports_gpu_cull()`.

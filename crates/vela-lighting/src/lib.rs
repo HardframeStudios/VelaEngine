@@ -88,6 +88,8 @@ pub mod gpu;
 
 #[cfg(feature = "baked-light")]
 pub mod gpu_baked;
+#[cfg(all(feature = "baked-light", feature = "hdr-transparency"))]
+pub mod gpu_baked_blend;
 #[cfg(feature = "surface-shader")]
 pub mod gpu_surface;
 

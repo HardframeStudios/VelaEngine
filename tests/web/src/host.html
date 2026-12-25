@@ -184,11 +184,13 @@ const life = async (open, memory) => {
   const click = () => mouse('mousePressed', 200, 130, { button: 'left', buttons: 1, clickCount: 1 });
   const release = () => mouse('mouseReleased', 200, 130, { button: 'left', clickCount: 1 });
   // Browsers may refuse the lock. The held button looks around then.
-  canvas.requestPointerLock = () => {
+  canvas.requestPointerLock = async () => {
+    await wait(20);
     document.dispatchEvent(new Event('pointerlockerror'));
-    return Promise.reject(new Error('refused by the check'));
+    throw new Error('refused by the check');
   };
   await click();
+  await until('the refusal', () => quiet.length === 1);
   await turn('a turn with the button held', 200);
   await release();
   need(document.activeElement === canvas, 'the click did not focus the canvas');

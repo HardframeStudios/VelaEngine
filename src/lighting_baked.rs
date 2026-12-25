@@ -383,7 +383,11 @@ impl LitGroup {
                 continue;
             };
             plane.clone_from(stream.planes.get(layer)?);
-            if plane.as_ref().is_some_and(|plane| plane.len() != vertices) {
+            // With a hierarchy the light of the cluster vertices follows.
+            let fits = |plane: &Arc<[u32]>| {
+                plane.len() == vertices || (geometry.dag().is_some() && plane.len() > vertices)
+            };
+            if !plane.as_ref().is_none_or(fits) {
                 return None;
             }
         }

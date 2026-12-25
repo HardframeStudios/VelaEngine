@@ -1,9 +1,10 @@
 //! The browser under test.
-use crate::Outcome;
+use crate::{Outcome, devtools::DevTools};
 use std::{
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
@@ -15,6 +16,7 @@ pub const PROFILE_RELEASE: Duration = Duration::from_secs(3);
 pub struct Browser {
     pub process: Child,
     pub profile: PathBuf,
+    pub tools: Arc<DevTools>,
 }
 
 impl Browser {
@@ -28,7 +30,12 @@ impl Browser {
                 "google-chrome".into()
             }
         });
-        let mut command = Command::new(&binary);
+        // Chrome speaks its protocol on descriptors 3 and 4, a shell puts the pipes there.
+        let mut command = Command::new("sh");
+        command
+            .args(["-c", r#"exec "$0" "$@" 3<&0 4>&1 </dev/null >/dev/null"#])
+            .arg(&binary)
+            .arg("--remote-debugging-pipe");
         command.args(["--headless=new", "--no-first-run", "--enable-unsafe-webgpu"]);
         command.args(flags);
         if software {
@@ -49,25 +56,45 @@ impl Browser {
             // A new profile would ask the person at the screen for the keychain.
             command.args(["--use-mock-keychain", "--password-store=basic"]);
         }
-        let process = command
+        let mut process = command
             .arg(format!("--user-data-dir={}", profile.display()))
             .arg(url)
-            .stdout(Stdio::null())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
             .map_err(|error| format!("{} did not start: {error}", binary.to_string_lossy()))?;
-        Ok(Self { process, profile })
+        let pipes = process.stdin.take().zip(process.stdout.take());
+        let tools = pipes
+            .ok_or_else(|| "Chrome has no pipes".into())
+            .and_then(|(input, output)| DevTools::attach(input, output, url));
+        match tools {
+            Ok(tools) => Ok(Self {
+                process,
+                profile,
+                tools: Arc::new(tools),
+            }),
+            Err(error) => {
+                close(&mut process, &profile);
+                Err(error)
+            }
+        }
     }
 }
 
 impl Drop for Browser {
     fn drop(&mut self) {
-        let _ = self.process.kill();
-        let _ = self.process.wait();
-        let deadline = Instant::now() + PROFILE_RELEASE;
-        while self.profile.exists() && Instant::now() < deadline {
-            let _ = fs::remove_dir_all(&self.profile);
-            thread::sleep(Duration::from_millis(50));
-        }
+        close(&mut self.process, &self.profile);
+    }
+}
+
+/// End the browser and take its profile away.
+pub fn close(process: &mut Child, profile: &Path) {
+    let _ = process.kill();
+    let _ = process.wait();
+    let deadline = Instant::now() + PROFILE_RELEASE;
+    while profile.exists() && Instant::now() < deadline {
+        let _ = fs::remove_dir_all(profile);
+        thread::sleep(Duration::from_millis(50));
     }
 }

@@ -17,6 +17,9 @@ pub struct Layout {
     pub device: Option<[f64; 2]>,
 }
 
+/// A canvas that starts and ends inside a pixel can cover one more or one less.
+pub const ROUNDING: f64 = 1.;
+
 impl Layout {
     /// The size to draw at, and the pixels drawn per CSS pixel. At most `max_ratio` of
     /// them, and no side above `max_side`. A hidden or collapsed canvas has size zero.
@@ -26,9 +29,16 @@ impl Layout {
         if !(width > 0. && height > 0.) {
             return ([0; 2], 0.);
         }
+        let expected = self.css.map(|side| side * device_ratio);
+        // The exact size only settles how the browser rounds. While DevTools plays another
+        // screen it stays that of the real one.
         let full = self
             .device
-            .unwrap_or(self.css.map(|side| side * device_ratio));
+            .filter(|exact| {
+                let mut sides = exact.iter().zip(expected);
+                sides.all(|(exact, expected)| (exact - expected).abs() <= ROUNDING)
+            })
+            .unwrap_or(expected);
         let ratio = full[0] / width;
         let largest = full[0].max(full[1]);
         let scale = (f64::from(max_ratio) / ratio)

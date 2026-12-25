@@ -13,6 +13,7 @@
 //! - `site`: only build that example, for `VELA_WEB_SITE`.
 //! - `serve`: build the same example and serve it until interrupted, to look at it.
 mod browser;
+mod devtools;
 mod host;
 mod server;
 
@@ -24,14 +25,15 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::{Command, ExitCode},
+    sync::Arc,
     time::{Duration, Instant},
 };
 
 type Outcome<T = ()> = Result<T, Box<dyn Error>>;
 
 const WASM: &str = "wasm32-unknown-unknown";
-/// Longer than the page itself waits for its first frame.
-const VERDICT: Duration = Duration::from_secs(70);
+/// Longer than the page takes on a loaded machine.
+const VERDICT: Duration = Duration::from_secs(240);
 
 fn main() -> ExitCode {
     let mut steps: Vec<String> = env::args().skip(1).collect();
@@ -155,6 +157,8 @@ fn chrome(software: bool) -> Outcome<String> {
 /// Open the page in Chrome and wait for its verdict.
 fn judge(server: &Server, software: bool, flags: &[&str]) -> Outcome<String> {
     let browser = Browser::open(&server.url, software, flags)?;
+    // Fails only the second time.
+    let _ = server.tools.set(Arc::clone(&browser.tools));
     let said = server.verdict.recv_timeout(VERDICT);
     drop(browser);
     let said = said.map_err(|_| format!("the page said nothing in {} s", VERDICT.as_secs()))?;

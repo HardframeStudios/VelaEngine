@@ -1,10 +1,11 @@
 //! The court itself: what an application on the host has to write.
+use crate::walk::{Walker, walls};
 use std::{f32::consts::TAU, rc::Rc};
 use vela::{
     asset::{Profile, cache::CachedAsset, cache::ResourceCache},
     prelude::*,
 };
-use vela_web::{Context, Frame, Loading, Result, WebApp, WebError, fetch};
+use vela_web::{Context, Event, Frame, Loading, Result, WebApp, WebError, fetch};
 
 /// One round of the camera, in seconds.
 pub const ROUND: f32 = 40.;
@@ -19,7 +20,13 @@ pub struct Court {
     pub loading: Option<Loading<CachedAsset>>,
     /// Objects the last loaded file added, or why it did not load.
     pub outcome: Option<Result<usize>>,
+    /// Of the camera that circles the court until somebody walks.
     pub angle: f32,
+    pub walker: Walker,
+    /// The last thing that went wrong, for the page.
+    pub trouble: Option<WebError>,
+    /// The tab went and came: `true` is here again.
+    pub visits: Vec<bool>,
 }
 
 /// Every file is baked once for each family of compressed textures.
@@ -43,6 +50,7 @@ impl Court {
         scene.add("sun").at(6., 11., 8.).with(sun);
         let sky = HemisphereLight::new(SKY, Vec3::new(0.3, 0.27, 0.24), 0.45);
         scene.add("sky").with(sky);
+        let walker = Walker::new(walls(&court, 0));
         Ok(Self {
             files,
             cache,
@@ -51,6 +59,9 @@ impl Court {
             loading: None,
             outcome: None,
             angle: 0.,
+            walker,
+            trouble: None,
+            visits: Vec::with_capacity(8),
         })
     }
 
@@ -74,6 +85,9 @@ impl Court {
                 mesh.material_id = mesh.material_id.map(|id| id + first);
             }
         }
+        let solid = walls(&asset, self.walker.walls.colliders.len() as u32);
+        self.walker.walls.colliders.extend(solid);
+        self.walker.walls.rebuild();
         self.statue = Some(asset);
         self.upload(context)?;
         Ok(objects.len())
@@ -81,6 +95,19 @@ impl Court {
 }
 
 impl WebApp for Court {
+    fn input(&mut self, _: &mut Context, event: Event) {
+        self.walker.input(event);
+    }
+
+    fn visible(&mut self, _: &mut Context, visible: bool) {
+        self.visits.push(visible);
+    }
+
+    fn error(&mut self, _: &mut Context, error: &WebError) {
+        error.log();
+        self.trouble = Some(error.clone());
+    }
+
     fn upload(&mut self, context: &mut Context) -> Result<()> {
         let (device, queue) = (&context.gpu.device, &context.gpu.queue);
         let mut table = self
@@ -107,9 +134,15 @@ impl WebApp for Court {
             // A file that does not load is no reason to stop: the page says so.
             self.outcome = Some(loaded.and_then(|asset| self.show(context, asset)));
         }
+        self.walker.update(frame.delta.as_secs_f32());
         self.angle = (self.angle + frame.delta.as_secs_f32() * TAU / ROUND) % TAU;
         let (sin, cos) = self.angle.sin_cos();
         let camera = context.app.world.scene.transform_mut(context.camera)?;
+        if self.walker.walking {
+            camera.position = self.walker.eye();
+            camera.rotation = self.walker.looks();
+            return Ok(());
+        }
         camera.position = Vec3::new(sin * 9., 6.5, cos * 9.);
         camera.look_at(Vec3::new(0., 0.6, -1.), Vec3::Y);
         Ok(())

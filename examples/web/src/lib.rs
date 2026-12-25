@@ -6,9 +6,10 @@
 //! before somebody asks for it. The page around the canvas is plain HTML in `index.html`.
 #![cfg(target_arch = "wasm32")]
 pub mod court;
+pub mod walk;
 
 use court::Court;
-use vela_web::{Host, HtmlCanvasElement, Options, dom};
+use vela_web::{Host, HtmlCanvasElement, Options, dom, input::InputOptions};
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen(start)]
@@ -25,7 +26,14 @@ pub struct Page {
 /// Open the court on `canvas`, with the files under `files`.
 #[wasm_bindgen]
 pub async fn open(canvas: HtmlCanvasElement, files: String) -> Result<Page, JsValue> {
-    let host = Host::start(canvas, Options::default(), async move |context| {
+    let options = Options {
+        input: InputOptions {
+            lock_on_click: true,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let host = Host::start(canvas, options, async move |context| {
         Court::open(context, files).await
     });
     Ok(Page { host: host.await? })
@@ -46,7 +54,38 @@ impl Page {
         Ok(outcome.transpose()?)
     }
 
-    /// Milliseconds to the first frame, frames so far, and pipelines that frames waited for.
+    /// Where the visitor's feet are, and where they look: `x, y, z, yaw, pitch`.
+    pub fn visitor(&self) -> Result<Vec<f32>, JsValue> {
+        let at = self.host.with(|court, _| {
+            let ([x, y, z], walker) = (court.walker.body.feet().into(), &court.walker);
+            [x, y, z, walker.yaw, walker.pitch]
+        });
+        Ok(at?.into())
+    }
+
+    /// Whether the mouse belongs to the court. Escape gives it back.
+    pub fn locked(&self) -> Result<bool, JsValue> {
+        Ok(self.host.with(|_, context| context.input.is_locked())?)
+    }
+
+    /// The last trouble while running, once: `lost` while the graphics card is being
+    /// replaced, `gone` if that failed, `gpu`, or what stopped the court.
+    pub fn trouble(&self) -> Result<Option<String>, JsValue> {
+        let trouble = self.host.with(|court, _| court.trouble.take())?;
+        Ok(trouble.map(|error| error.code().into()))
+    }
+
+    /// Every time the tab went (`0`) and came back (`1`).
+    pub fn visits(&self) -> Result<Vec<u8>, JsValue> {
+        let visits = self.host.with(|court, _| {
+            let visits = court.visits.iter();
+            visits.map(|visible| u8::from(*visible)).collect()
+        });
+        Ok(visits?)
+    }
+
+    /// Milliseconds to the first frame, frames so far, pipelines that
+    /// frames waited for, and lost graphics cards that were replaced.
     pub fn stats(&self) -> Result<Vec<f64>, JsValue> {
         let stats = self.host.stats()?;
         Ok([
@@ -56,6 +95,7 @@ impl Page {
             stats.drawn_ms,
             stats.frames as f64,
             stats.stalls as f64,
+            f64::from(stats.restores),
         ]
         .into())
     }

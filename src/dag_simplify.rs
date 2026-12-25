@@ -261,6 +261,8 @@ pub struct SimplifyWorkspace {
     pub uv_targets: Option<[u32; 2]>,
     #[cfg(feature = "dag-uv")]
     pub local_uvs: Vec<[f32; 2]>,
+    #[cfg(feature = "asset-light")]
+    pub lit: super::GroupLight,
     pub surface: SurfaceScratch,
     pub g_to_l_keys: Vec<u32>,
     pub g_to_l_vals: Vec<u32>,

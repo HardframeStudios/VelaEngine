@@ -34,9 +34,7 @@ pub struct Panel {
 
 impl Panel {
     pub fn new(canvas: &HtmlCanvasElement) -> Result<Self> {
-        let document = dom::window()?
-            .document()
-            .ok_or_else(|| WebError::Js("the page has no document".into()))?;
+        let document = dom::document()?;
         let element = |tag: &str, style: &str| -> Result<HtmlElement> {
             let element: HtmlElement = document
                 .create_element(tag)

@@ -378,6 +378,127 @@ fn whole_number_light_uvs_keep_every_bit() -> Result<()> {
     Ok(())
 }
 
+/// Where a cluster vertex of the strip comes from: its place on the map names the corner.
+fn corners_by_uv() -> std::collections::HashMap<u32, usize> {
+    let word = |uv: [f32; 2]| {
+        let [u, v] = uv.map(|x| (x * 65535.).round() as u32);
+        u | v << 16
+    };
+    (light_uvs().into_iter().map(word)).zip(0..).collect()
+}
+
+#[test]
+fn clusters_keep_the_light_of_every_node() -> Result<()> {
+    for color in [false, true] {
+        let look = Look {
+            light_uv: true,
+            color,
+            ..Look::default()
+        };
+        let (glb, positions) = strip(look)?;
+        for layers in [1, 3, 5] {
+            // One more surface takes its light from a map, so the UV set is kept.
+            let mut input = by_vertex(layers);
+            let vertex_lit = bake(&glb, &input)?;
+            by_map(&mut input, 1);
+            let mapped = bake(&glb, &input)?;
+            assert!(vertex_lit.geometries[0].light_uvs().is_none());
+            for mut bake in [vertex_lit, mapped] {
+                bake.build_dag = true;
+                let mut file = Vec::new();
+                bake.write(&mut file)?;
+                assert_eq!(file[4..8], LIGHT_VERSION.to_le_bytes());
+                let asset = Asset::read(&file)?;
+                compare(&asset, &input, &positions).or_else(|error| {
+                    // Without maps the second node has light by vertex.
+                    let plain = bake.light.streams.len() == 2;
+                    if plain {
+                        compare(&asset, &by_vertex(layers), &positions)
+                    } else {
+                        Err(error)
+                    }
+                })?;
+                let g = &asset.geometries[0];
+                let dag = g.dag().context("hierarchy")?;
+                let vertices = g.vertices().len();
+                for stream in &asset.light.streams {
+                    for plane in stream.planes.iter().flatten() {
+                        assert_eq!(plane.len(), vertices + dag.light_vertices());
+                    }
+                }
+                let leaves = (0..dag.clusters.len())
+                    .filter(|&c| dag.clusters[c].generating_group == vela::dag::INVALID_GROUP);
+                let sources = corners_by_uv();
+                for cluster in leaves {
+                    let Some(uvs) = dag.cluster_light_uvs(cluster) else {
+                        assert!(g.light_uvs().is_none());
+                        continue;
+                    };
+                    let start = vertices + dag.light_start(cluster);
+                    for (v, uv) in uvs.iter().enumerate() {
+                        let corner = sources[uv];
+                        let SourceSurface::Vertices(wanted) = &input.surfaces[&(0, 0)].light else {
+                            anyhow::bail!("light by vertex");
+                        };
+                        for (plane, wanted) in asset.light.streams[0].planes.iter().zip(wanted) {
+                            let value = plane.as_ref().context("plane")?[start + v];
+                            let wanted = wanted.as_ref().context("source")?[corner];
+                            assert_eq!(unpack_rgb9e5(value), unpack_rgb9e5(wanted));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_hierarchy_the_geometry_came_with_brings_its_light() -> Result<()> {
+    let (glb, _) = strip(Look::default())?;
+    let mut built = bake(&glb, &by_vertex(3))?;
+    built.build_dag = true;
+    let mut wanted = Vec::new();
+    built.write(&mut wanted)?;
+    let mut ready = bake(&glb, &by_vertex(3))?;
+    let planes = planes_of(&ready, 1)
+        .into_iter()
+        .map(<[u32]>::to_vec)
+        .collect::<Vec<_>>();
+    let slices: Vec<_> = planes.iter().map(Vec::as_slice).collect();
+    let (geometry, clusters) = ready.geometries[0].virtualized_lit(built.dag_config(), &slices)?;
+    ready.geometries[0] = geometry;
+    let mut all = planes.iter().zip(&clusters);
+    for stream in &mut ready.light.streams {
+        for plane in stream.planes.iter_mut().flatten() {
+            let (base, clusters) = all.next().context("plane")?;
+            *plane = [base.as_slice(), clusters].concat().into();
+        }
+    }
+    let mut file = Vec::new();
+    ready.write(&mut file)?;
+    // The file stores its vertices in another order, the clusters and their light are the same.
+    let [a, b] = [Asset::read(&file)?, Asset::read(&wanted)?];
+    let [ga, gb] = [&a, &b].map(|asset| &asset.geometries[0]);
+    let (da, db) = (
+        ga.dag().context("hierarchy")?,
+        gb.dag().context("hierarchy")?,
+    );
+    assert_eq!(
+        (&da.vert_words, &da.local_tris),
+        (&db.vert_words, &db.local_tris)
+    );
+    for (a, b) in a.light.streams.iter().zip(&b.light.streams) {
+        for (a, b) in a.planes.iter().flatten().zip(b.planes.iter().flatten()) {
+            assert_eq!(a[ga.vertices().len()..], b[gb.vertices().len()..]);
+        }
+    }
+    // Light for the vertices alone is too short.
+    ready.light = bake(&glb, &by_vertex(3))?.light;
+    assert!(ready.write(&mut file).is_err());
+    Ok(())
+}
+
 #[test]
 fn full_sun_and_sky_replace_the_live_light_together() -> Result<(), AssetError> {
     let mut layers: Vec<_> = (0..4).map(layer).collect();

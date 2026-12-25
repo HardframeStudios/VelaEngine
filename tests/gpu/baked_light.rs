@@ -612,7 +612,9 @@ fn clusters_of_the_mesh_are_lit() -> Result<()> {
     })?;
     // `surface` may wind either way: clusters are culled by their cone.
     let mesh = Mesh::new(grid.clustered(32)?, matte(1.));
-    let paged = Mesh::new(grid.virtualized(64)?, matte(1.));
+    let pages = grid.virtualized(64)?;
+    let values = grid.vertices().len() + pages.dag().map_or(0, |dag| dag.light_vertices());
+    let paged = Mesh::new(pages, matte(1.));
     let light = by_vertex(&[DAY], grid.vertices().len(), &[&[Vec3::X * 2.]]);
     let group = b.group(&light, &[(1, 1.)])?;
     b.environment(Vec3::Y);
@@ -624,6 +626,10 @@ fn clusters_of_the_mesh_are_lit() -> Result<()> {
         ensure!(clusters.active_clusters > 0, "drawn as a whole");
     }
     ensure!(found.x > 1.8 && found.y < 0.2, "{found}");
+    // A baked file holds the light of the pages behind that of the vertices.
+    let light = by_vertex(&[DAY], values, &[&[Vec3::X * 2.]]);
+    let group = b.group(&light, &[(1, 1.)])?;
+    b.scene.insert(object, BakedLight::new(group, stream(1)))?;
     b.scene.insert(object, paged)?;
     let [found, _] = b.shot()?;
     ensure!(

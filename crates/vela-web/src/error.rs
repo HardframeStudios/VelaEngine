@@ -35,6 +35,10 @@ pub enum WebError {
     },
     /// The browser rejected a GPU command. The picture may be wrong from here on.
     Gpu(String),
+    /// The device is gone. The host is opening another one.
+    Lost(String),
+    /// The host gave up on that: nothing is drawn any more.
+    Gone(String),
     Render(String),
     Js(String),
     /// Anything the application itself reports.
@@ -65,6 +69,8 @@ impl WebError {
             #[cfg(feature = "asset")]
             Self::Asset { .. } => "asset",
             Self::Gpu(_) => "gpu",
+            Self::Lost(_) => "lost",
+            Self::Gone(_) => "gone",
             Self::Render(_) => "render",
             Self::Js(_) => "js",
             Self::App(_) => "app",
@@ -111,6 +117,8 @@ impl std::fmt::Display for WebError {
             #[cfg(feature = "asset")]
             Self::Asset { url, error } => write!(f, "{url}: {error}"),
             Self::Gpu(why) => write!(f, "WebGPU: {why}"),
+            Self::Gone(why) => write!(f, "the graphics card did not come back: {why}"),
+            Self::Lost(why) => write!(f, "the graphics card was lost: {why}"),
             Self::Render(why) => write!(f, "cannot draw: {why}"),
             Self::Js(why) | Self::App(why) => f.write_str(why),
             Self::Busy => f.write_str("the host is in the middle of a frame or is not running"),

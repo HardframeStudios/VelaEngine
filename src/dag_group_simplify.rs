@@ -3,8 +3,9 @@
 
 use super::super::{
     Quadric, SheetTally, SimplifyWorkspace, can_collapse_topological_scaled, collect_edges,
-    collect_wedge_ring, find_rep, queue_collapse, refit_normals_fem,
+    collect_wedge_ring, queue_collapse, refit_normals_fem,
 };
+use super::prune_disconnected_components;
 use crate::{
     clusters::MAX_GPU_CLUSTER_TRIANGLES,
     dag::{DagBuildConfig, DyadicLattice, MAX_CLUSTER_VERTICES, MeshletRaw, spatial_meshlets},
@@ -16,6 +17,8 @@ use glam::Vec3;
 pub struct GroupSimplifyOut {
     #[cfg(feature = "dag-uv")]
     pub uvs: Vec<[f32; 2]>,
+    #[cfg(feature = "asset-light")]
+    pub light: super::LightValues,
     pub vertices: Vec<Vertex>,
     pub clusters: Vec<MeshletRaw>,
     pub local_error: f32,
@@ -25,6 +28,8 @@ pub struct GroupSimplifyOut {
 pub struct GroupSimplifyCtx<'a> {
     #[cfg(feature = "dag-uv")]
     pub uvs: Option<&'a [[f32; 2]]>,
+    #[cfg(feature = "asset-light")]
+    pub light: Option<(&'a super::LightValues, &'a super::LightSource<'a>)>,
     pub vertices: &'a [Vertex],
     pub pos_remap: &'a [u32],
     pub locked_canon: &'a [bool],
@@ -84,178 +89,6 @@ pub fn count_live_vertices_ws(ws: &mut SimplifyWorkspace) -> usize {
         }
     }
     count
-}
-
-/// Prune smallest unlocked disconnected components (e.g. individual foliage leaf cards) when
-/// manifold edge collapses alone cannot reach `target_tris`, pricing each pruned component with
-/// a feature-size floor; bidirectional sampling then charges the distance to surviving geometry.
-pub fn prune_disconnected_components(
-    ws: &mut SimplifyWorkspace,
-    target_tris: usize,
-    alive_count: &mut usize,
-    max_err: &mut f32,
-) {
-    let n_canon = ws.canon_head.len();
-    if n_canon == 0 || *alive_count <= target_tris {
-        return;
-    }
-    ws.comp_parent.clear();
-    ws.comp_parent.reserve(n_canon);
-    for c in 0..n_canon {
-        ws.comp_parent.push(c as u32);
-    }
-    for (ti, &alive) in ws.tri_alive.iter().enumerate() {
-        if !alive {
-            continue;
-        }
-        let t = ws.tris[ti];
-        let c0 = ws.local_canon[t[0] as usize];
-        let c1 = ws.local_canon[t[1] as usize];
-        let c2 = ws.local_canon[t[2] as usize];
-        let r0 = find_rep(&mut ws.comp_parent, c0);
-        let r1 = find_rep(&mut ws.comp_parent, c1);
-        if r0 != r1 {
-            ws.comp_parent[r1 as usize] = r0;
-        }
-        let r2 = find_rep(&mut ws.comp_parent, c2);
-        if r0 != r2 {
-            ws.comp_parent[r2 as usize] = r0;
-        }
-    }
-
-    ws.comp_id.clear();
-    ws.comp_id.resize(n_canon, u32::MAX);
-    ws.comp_tri_count.clear();
-    ws.comp_area.clear();
-    ws.comp_locked.clear();
-    ws.comp_min.clear();
-    ws.comp_max.clear();
-
-    for (ti, &alive) in ws.tri_alive.iter().enumerate() {
-        if !alive {
-            continue;
-        }
-        let t = ws.tris[ti];
-        let root = find_rep(&mut ws.comp_parent, ws.local_canon[t[0] as usize]) as usize;
-        let cid = if ws.comp_id[root] != u32::MAX {
-            ws.comp_id[root] as usize
-        } else {
-            let id = ws.comp_tri_count.len();
-            ws.comp_id[root] = id as u32;
-            ws.comp_tri_count.push(0);
-            ws.comp_area.push(0.0);
-            ws.comp_locked.push(false);
-            ws.comp_min.push(Vec3::INFINITY);
-            ws.comp_max.push(Vec3::NEG_INFINITY);
-            id
-        };
-        let p0 = ws.local_pos[t[0] as usize];
-        let p1 = ws.local_pos[t[1] as usize];
-        let p2 = ws.local_pos[t[2] as usize];
-        let area = 0.5 * (p1 - p0).cross(p2 - p0).length();
-        ws.comp_tri_count[cid] = ws.comp_tri_count[cid].saturating_add(1);
-        ws.comp_area[cid] += area;
-        ws.comp_min[cid] = ws.comp_min[cid].min(p0).min(p1).min(p2);
-        ws.comp_max[cid] = ws.comp_max[cid].max(p0).max(p1).max(p2);
-        if ws.local_locked[t[0] as usize]
-            || ws.local_locked[t[1] as usize]
-            || ws.local_locked[t[2] as usize]
-        {
-            ws.comp_locked[cid] = true;
-        }
-    }
-
-    let num_comps = ws.comp_tri_count.len();
-    if num_comps < 2 {
-        return;
-    }
-
-    ws.comp_cent.clear();
-    ws.comp_rad.clear();
-    ws.comp_pinned.clear();
-    ws.comp_ranked.clear();
-    ws.comp_cent.reserve(num_comps);
-    ws.comp_rad.reserve(num_comps);
-    ws.comp_pinned.reserve(num_comps);
-    ws.comp_ranked.reserve(num_comps);
-
-    let mut largest_cid = 0usize;
-    let mut largest_area = -1.0_f32;
-    let mut largest_tris = 0u32;
-    for c in 0..num_comps {
-        let cent = (ws.comp_min[c] + ws.comp_max[c]) * 0.5;
-        let rad = (ws.comp_max[c] - ws.comp_min[c]).length() * 0.5;
-        ws.comp_cent.push(cent);
-        ws.comp_rad.push(rad);
-        let a = ws.comp_area[c];
-        let tc = ws.comp_tri_count[c];
-        if a > largest_area || (a == largest_area && tc > largest_tris) {
-            largest_area = a;
-            largest_tris = tc;
-            largest_cid = c;
-        }
-    }
-
-    for c in 0..num_comps {
-        let pinned = ws.comp_locked[c] || c == largest_cid;
-        ws.comp_pinned.push(pinned);
-        if !pinned {
-            ws.comp_ranked.push((ws.comp_area[c], c as u32));
-        }
-    }
-    if ws.comp_ranked.is_empty() {
-        return;
-    }
-    ws.comp_ranked
-        .sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-
-    // Reuse `comp_locked` as `killed` flag (all unlocked ranked components start `false`).
-    for &(_, cid_u) in &ws.comp_ranked {
-        ws.comp_locked[cid_u as usize] = false;
-    }
-    for c in 0..num_comps {
-        if ws.comp_pinned[c] {
-            ws.comp_locked[c] = false;
-        }
-    }
-    let mut any_killed = false;
-    for i in 0..ws.comp_ranked.len() {
-        if *alive_count <= target_tris {
-            break;
-        }
-        let cid = ws.comp_ranked[i].1 as usize;
-        let tc = ws.comp_tri_count[cid] as usize;
-        if *alive_count <= tc {
-            break;
-        }
-        ws.comp_locked[cid] = true;
-        *alive_count = alive_count.saturating_sub(tc);
-        any_killed = true;
-    }
-    if !any_killed {
-        return;
-    }
-
-    // Price each pruned disconnected component by its scale-invariant surface feature radius
-    // (`0.5 * sqrt(area)` capped by `comp_rad`), naturally ordering needles < blades < twigs < branches.
-    for c in 0..num_comps {
-        if !ws.comp_locked[c] {
-            continue;
-        }
-        let feature_err = (ws.comp_area[c].max(0.0).sqrt() * 0.5).min(ws.comp_rad[c]);
-        *max_err = max_err.max(feature_err);
-    }
-
-    for ti in 0..ws.tri_alive.len() {
-        if !ws.tri_alive[ti] {
-            continue;
-        }
-        let root = find_rep(&mut ws.comp_parent, ws.local_canon[ws.tris[ti][0] as usize]) as usize;
-        let cid = ws.comp_id[root] as usize;
-        if ws.comp_locked[cid] {
-            ws.tri_alive[ti] = false;
-        }
-    }
 }
 
 /// Update `ws.tri_fn[ti]` from the current vertex positions when the triangle remains non-degenerate.
@@ -492,6 +325,10 @@ pub fn simplify_one_group(
     {
         ws.uv_targets = None;
     }
+    #[cfg(feature = "asset-light")]
+    let mut lit = ctx
+        .light
+        .map(|(level, _)| super::GroupLight::take(ws, level));
     let cap = (in_tris * 4).next_power_of_two().max(64);
     let mask = cap - 1;
     ws.g_to_l_keys.clear();
@@ -521,7 +358,7 @@ pub fn simplify_one_group(
     let mut sheet = SheetTally::default();
     // Map unique group vertices into coupled canonical seam-wedge rings (split when normal dot <= 0.95).
     for c in group_clusters {
-        for &t in &c.tris {
+        for (_face, &t) in (0u32..).zip(&c.tris) {
             let mut lt = [0u32; 3];
             for k in 0..3 {
                 let gi = t[k];
@@ -545,6 +382,11 @@ pub fn simplify_one_group(
                                     .uvs
                                     .zip(local_uvs.as_ref())
                                     .is_none_or(|(src, local)| src[gi as usize] == local[cur]);
+                            #[cfg(feature = "asset-light")]
+                            let same = same
+                                && ctx.light.zip(lit.as_ref()).is_none_or(|((src, _), l)| {
+                                    src.of(gi as usize) == l.local.of(cur)
+                                });
                             if same {
                                 found = Some(cur as u32);
                                 break;
@@ -566,6 +408,10 @@ pub fn simplify_one_group(
                         #[cfg(feature = "dag-uv")]
                         if let Some((src, local)) = ctx.uvs.zip(local_uvs.as_mut()) {
                             local.push(src[gi as usize]);
+                        }
+                        #[cfg(feature = "asset-light")]
+                        if let Some(((src, _), l)) = ctx.light.zip(lit.as_mut()) {
+                            l.local.push(src, gi as usize);
                         }
                         ws.local_locked.push(ws.local_locked[head]);
                         ws.local_open.push(ws.local_open[head]);
@@ -603,6 +449,10 @@ pub fn simplify_one_group(
                         if let Some((src, local)) = ctx.uvs.zip(local_uvs.as_mut()) {
                             local.push(src[gi as usize]);
                         }
+                        #[cfg(feature = "asset-light")]
+                        if let Some(((src, _), l)) = ctx.light.zip(lit.as_mut()) {
+                            l.local.push(src, gi as usize);
+                        }
                         // Even a forced target cannot override a cross-group constraint.
                         ws.local_locked.push(ctx.locked_canon[cv as usize]);
                         ws.local_open.push(ctx.open_canon[cv as usize]);
@@ -636,6 +486,10 @@ pub fn simplify_one_group(
             ws.tris.push(lt);
             ws.orig_tris.push(lt);
             ws.tri_alive.push(true);
+            #[cfg(feature = "asset-light")]
+            if let Some(l) = &mut lit {
+                l.board(&c.samples, _face);
+            }
             let p0 = ws.local_pos[lt[0] as usize];
             let p1 = ws.local_pos[lt[1] as usize];
             let p2 = ws.local_pos[lt[2] as usize];
@@ -746,6 +600,11 @@ pub fn simplify_one_group(
         queue_collapse(ws, ei, ctx.lattice, None);
     }
 
+    #[cfg(feature = "asset-light")]
+    if let Some(l) = &mut lit {
+        l.unprice(ws);
+    }
+
     let max_t = (ctx.cfg.max_triangles as usize).clamp(1, MAX_GPU_CLUSTER_TRIANGLES);
     let max_v = (ctx.cfg.max_vertices as usize).clamp(3, MAX_CLUSTER_VERTICES);
     let mut alive_count = ws.tris.len();
@@ -760,6 +619,10 @@ pub fn simplify_one_group(
             retried = true;
             for ei in 0..ws.edges.len() {
                 queue_collapse(ws, ei, ctx.lattice, Some(min_area2));
+            }
+            #[cfg(feature = "asset-light")]
+            if let Some(l) = &mut lit {
+                l.unprice(ws);
             }
             continue;
         };
@@ -780,11 +643,24 @@ pub fn simplify_one_group(
             continue;
         }
 
+        #[cfg(feature = "asset-light")]
+        if let Some(((_, source), l)) = ctx.light.zip(lit.as_mut()) {
+            let Some(error) = l.plan(ws, source, [u, v], p_opt) else {
+                continue;
+            };
+            if !l.settle(ws, best_ei_u, error) {
+                continue;
+            }
+        }
         #[cfg(feature = "dag-uv")]
         if let Some(uvs) = &mut local_uvs
             && !super::collapse_uv(ws, uvs, u, v, p_opt)
         {
             continue;
+        }
+        #[cfg(feature = "asset-light")]
+        if let Some(l) = &mut lit {
+            ws.uv_targets = l.commit();
         }
         max_err = max_err.max(err);
         execute_collapse(
@@ -860,6 +736,10 @@ pub fn simplify_one_group(
             let ei_u = ws.dirty_edges[di];
             let ei = ei_u as usize;
             queue_collapse(ws, ei, ctx.lattice, retried.then_some(min_area2));
+            #[cfg(feature = "asset-light")]
+            if let Some(l) = &mut lit {
+                l.requeue(ws, ei_u);
+            }
         }
     }
 
@@ -905,6 +785,14 @@ pub fn simplify_one_group(
     ws.compact_map.resize(nv, u32::MAX);
     #[cfg(feature = "dag-uv")]
     let mut uvs = Vec::with_capacity(local_uvs.as_ref().map_or(0, Vec::len));
+    #[cfg(feature = "asset-light")]
+    let mut light = ctx.light.map_or_else(Default::default, |(level, _)| {
+        level.like(Vec::with_capacity(nv * level.stride()))
+    });
+    #[cfg(feature = "asset-light")]
+    if let Some(l) = &mut lit {
+        l.written.clear();
+    }
     ws.out_verts.clear();
     ws.out_tris.clear();
     for (ti, &alive) in ws.tri_alive.iter().enumerate() {
@@ -924,12 +812,20 @@ pub fn simplify_one_group(
                 if let Some(local) = &local_uvs {
                     uvs.push(local[lv]);
                 }
+                #[cfg(feature = "asset-light")]
+                if let Some(l) = &lit {
+                    light.push(&l.local, lv);
+                }
                 let p = ws.local_pos[lv];
                 ws.out_verts
                     .push(Vertex::new(p, ws.local_nrm[lv].normalize_or(Vec3::Y)));
                 id
             };
             nt[k] = ci;
+        }
+        #[cfg(feature = "asset-light")]
+        if let Some(l) = &mut lit {
+            l.written.push(ti as u32);
         }
         ws.out_tris.push(nt);
     }
@@ -949,6 +845,11 @@ pub fn simplify_one_group(
         max_v,
     );
 
+    #[cfg(feature = "asset-light")]
+    if let Some(l) = &lit {
+        l.leave(&mut out_clusters);
+    }
+
     // A group containing only one repeated face has no reducible topology.
     let terminal = in_tris > 1 && ws.orig_tris.len() == 1;
     if terminal || out_clusters.is_empty() || out_clusters.len() > group_clusters.len() {
@@ -958,6 +859,8 @@ pub fn simplify_one_group(
         out_clusters.clear();
         #[cfg(feature = "dag-uv")]
         uvs.clear();
+        #[cfg(feature = "asset-light")]
+        light.values.clear();
         ws.out_verts.clear();
         ws.g_to_l_keys.fill(u32::MAX);
         for &c in group_clusters {
@@ -974,6 +877,10 @@ pub fn simplify_one_group(
                     if let Some(src) = ctx.uvs {
                         uvs.push(src[*index as usize]);
                     }
+                    #[cfg(feature = "asset-light")]
+                    if let Some((src, _)) = ctx.light {
+                        light.push(src, *index as usize);
+                    }
                     ws.out_verts.push(ctx.vertices[*index as usize]);
                 }
                 *index = ws.g_to_l_vals[h];
@@ -986,11 +893,17 @@ pub fn simplify_one_group(
     if let Some(local) = local_uvs {
         ws.local_uvs = local;
     }
+    #[cfg(feature = "asset-light")]
+    if let Some(l) = lit {
+        ws.lit = l;
+    }
     let mut vertices = Vec::with_capacity(ws.out_verts.len());
     vertices.extend_from_slice(&ws.out_verts);
     GroupSimplifyOut {
         #[cfg(feature = "dag-uv")]
         uvs,
+        #[cfg(feature = "asset-light")]
+        light,
         vertices,
         clusters: out_clusters,
         local_error: max_err,

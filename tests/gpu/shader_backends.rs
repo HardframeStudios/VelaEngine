@@ -141,7 +141,8 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 16] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 17] = [
+    ("hud", cfg!(feature = "hud")),
     ("hud_image", cfg!(feature = "hud-images")),
     ("debug_lines", cfg!(feature = "debug-draw")),
     ("mip_blur", cfg!(feature = "mip-blur")),

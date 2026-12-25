@@ -215,7 +215,8 @@ pub fn render_scene_64(
 #[test]
 fn engine_contracts_validate_compiled_wgsl() -> TestResult {
     let root = shader::all_root_contracts();
-    let total = 5
+    let total = 4
+        + usize::from(cfg!(feature = "hud"))
         + usize::from(cfg!(feature = "particle-sprites"))
         + usize::from(cfg!(feature = "gpu-water"))
         + usize::from(cfg!(feature = "gpu-liquid"))
@@ -254,15 +255,11 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             "instance_scatter" => Cow::Borrowed(gpu::pool::INSTANCE_SCATTER_SHADER),
             "cloud_compute" => Cow::Borrowed(gpu::CLOUD_COMPUTE_SHADER),
             "cloud_render" => Cow::Borrowed(gpu::CLOUD_RENDER_SHADER),
+            #[cfg(feature = "hud")]
             "hud" => {
-                #[cfg(not(feature = "hud"))]
-                continue;
-                #[cfg(feature = "hud")]
-                {
-                    let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("src/shaders/hud.glsl");
-                    shader::compile_glsl_file(p, contract.clone())?.wgsl
-                }
+                let p =
+                    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/shaders/hud.glsl");
+                shader::compile_glsl_file(p, contract.clone())?.wgsl
             }
             other => return Err(format!("unexpected root contract `{other}`").into()),
         };
@@ -270,7 +267,7 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
         assert_clean_wgsl(&contract.name, &wgsl);
         checked += 1;
     }
-    assert_eq!(checked, total - usize::from(!cfg!(feature = "hud")));
+    assert_eq!(checked, total);
 
     #[cfg(feature = "lighting")]
     {

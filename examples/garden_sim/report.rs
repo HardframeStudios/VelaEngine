@@ -642,6 +642,21 @@ pub fn render_markdown(root: &Value) -> String {
                 opt_f(packing.get("packed_streams_ms"), 4)
             );
         }
+        if let Some(orm) = section.get("orm_512_p50_us") {
+            let _ = writeln!(
+                out,
+                "\nORM packing (512x512, p50): iterator {} us, `pack_orm` {} us.",
+                opt_f(orm.get("iterator"), 2),
+                opt_f(orm.get("pack_orm"), 2)
+            );
+        }
+        if let Some(ms) = section.get("ibl_64_128_p50_ms") {
+            let _ = writeln!(
+                out,
+                "\nIBL bake (64 px, 128 samples, p50): {} ms.",
+                opt_f(Some(ms), 3)
+            );
+        }
     }
     for (key, label) in [
         ("animation", "Animation"),
@@ -820,6 +835,19 @@ pub fn render_markdown(root: &Value) -> String {
             opt_f(ns.get(0), 2),
             opt_f(ns.get(1), 2),
             opt_f(ns.get(2), 2)
+        );
+    }
+    if let Some(r) = root
+        .get("gameplay")
+        .filter(|r| r.get("sensor_ns").is_some())
+    {
+        let _ = writeln!(
+            out,
+            "\nMedian ns: cell of a point in an offset grid {} SIMD, {} scalar. Motion input to direction {}. Trigger sensor update {}.",
+            opt_f(r.get("offset_cell_ns"), 2),
+            opt_f(r.get("offset_scalar_ns"), 2),
+            opt_f(r.get("direction_ns"), 2),
+            opt_f(r.get("sensor_ns"), 2)
         );
     }
     if let Some(r) = rest.remove("luna") {

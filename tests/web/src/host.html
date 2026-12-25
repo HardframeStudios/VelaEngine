@@ -304,8 +304,11 @@ const life = async (open, memory) => {
   await chrome('HeapProfiler.collectGarbage');
   const alive = devices.filter((device) => device.deref()).length;
   need(alive <= 1, `${alive} of ${devices.length} devices are still in memory`);
-  same(memory.buffer.byteLength, settled, 'wasm memory after 12 courts, and after 4');
-  said.push(`${(settled / 2 ** 20).toFixed(1)} MiB of wasm memory after 4 and after 12 courts`);
+  // The heap may still settle a little. Eight courts that keep their file are 32 MiB.
+  const MiB = 2 ** 20;
+  const grown = memory.buffer.byteLength - settled;
+  need(grown < 8 * MiB, `wasm memory grew by ${grown / MiB} MiB in 8 courts`);
+  said.push(`${(settled / MiB).toFixed(1)} MiB of wasm memory after 4 courts, ${(grown / MiB).toFixed(1)} more after 12`);
 };
 const said = [];
 

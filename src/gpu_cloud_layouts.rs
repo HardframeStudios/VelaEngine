@@ -296,7 +296,7 @@ pub fn cloud_pipelines(
         })
     };
 
-    let pipelines = CloudPipelines {
+    CloudPipelines {
         comp_bgl,
         rend_bgl,
         reset_pipe,
@@ -307,9 +307,7 @@ pub fn cloud_pipelines(
         macro_pipe,
         micro_pipe,
         orbital_pipe,
-    };
-    pipelines.all().ahead();
-    pipelines
+    }
 }
 
 pub fn buf_entry(

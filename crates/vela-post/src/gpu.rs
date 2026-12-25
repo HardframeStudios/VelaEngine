@@ -41,12 +41,16 @@ pub struct PostProcessor {
 
 impl PostProcessor {
     pub fn new(device: &w::Device, format: w::TextureFormat, settings: PostSettings) -> Self {
+        Self::with_pipelines(Pipelines::new(device, format), settings)
+    }
+
+    pub fn with_pipelines(pipelines: Pipelines, settings: PostSettings) -> Self {
         Self {
             settings,
             #[cfg(feature = "dynamic-resolution")]
             resolution: Default::default(),
             post_query: None,
-            pipelines: Pipelines::new(device, format),
+            pipelines,
             targets: None,
             previous: None,
             meter_valid: false,

@@ -138,9 +138,11 @@ impl CloudRenderer {
     /// The lighting HDR target also carries visibility when post is enabled.
     pub fn with_output(device: &w::Device, format: w::TextureFormat, linear_output: bool) -> Self {
         let pipelines = Self::pipelines(device, format, linear_output);
+        pipelines.all().ahead();
         Self::with_pipelines(device, linear_output, pipelines)
     }
 
+    /// The passes, described and not built.
     pub fn pipelines(
         device: &w::Device,
         format: w::TextureFormat,

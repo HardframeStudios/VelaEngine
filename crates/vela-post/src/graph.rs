@@ -54,7 +54,15 @@ pub struct Pipelines {
 }
 
 impl Pipelines {
+    /// Every pass is built when this returns, except in a browser.
     pub fn new(device: &w::Device, output: w::TextureFormat) -> Self {
+        let pipelines = Self::deferred(device, output);
+        pipelines.all().ahead();
+        pipelines
+    }
+
+    /// Each pass is built when first drawn with, or compiled before that.
+    pub fn deferred(device: &w::Device, output: w::TextureFormat) -> Self {
         let contract = post_contract();
         let layout = contract.create_bind_group_layout(device, 0, Some("post inputs"));
         let meter_layout = contract.create_bind_group_layout(device, 1, Some("post meter output"));
@@ -86,7 +94,7 @@ impl Pipelines {
         let bloom = bloom_format(device);
         let pass =
             |entry, format| deferred_fullscreen(device, &render_layout, &shader, entry, format);
-        let pipelines = Self {
+        Self {
             device: device.clone(),
             layout,
             meter_layout,
@@ -121,9 +129,7 @@ impl Pipelines {
             expand: pass("expand_fs", bloom),
             composite: pass("composite_fs", output),
             render_layout,
-        };
-        pipelines.all().ahead();
-        pipelines
+        }
     }
 
     /// Every pass, whatever the settings become.

@@ -18,12 +18,16 @@ impl LightingPipeline {
             if self.cloud.as_ref().is_some_and(|c| c.linear_output) {
                 std::mem::swap(&mut self.cloud, &mut self.alternate_cloud);
             }
+            let warm = |format, linear| {
+                let pipelines = self.deferred.clouds(device, format, linear).clone();
+                pipelines.all().build();
+                CloudRenderer::with_pipelines(device, linear, pipelines)
+            };
             self.cloud
-                .get_or_insert_with(|| CloudRenderer::new(device, r.surface_format));
+                .get_or_insert_with(|| warm(r.surface_format, false));
             #[cfg(feature = "hdr")]
-            self.alternate_cloud.get_or_insert_with(|| {
-                CloudRenderer::with_output(device, wgpu::TextureFormat::Rgba16Float, true)
-            });
+            self.alternate_cloud
+                .get_or_insert_with(|| warm(wgpu::TextureFormat::Rgba16Float, true));
         }
         #[cfg(not(feature = "clouds"))]
         let _ = clouds;

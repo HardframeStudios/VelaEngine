@@ -20,8 +20,9 @@ pub struct Browser {
 }
 
 impl Browser {
-    /// `flags` come on top of what every check needs.
-    pub fn open(url: &str, software: bool, flags: &[&str]) -> Outcome<Self> {
+    /// `flags` come on top of what every check needs. `cold` hides what the graphics driver
+    /// remembers of earlier runs, where that is possible: NVIDIA on Linux.
+    pub fn open(url: &str, software: bool, cold: bool, flags: &[&str]) -> Outcome<Self> {
         let profile = env::temp_dir().join(format!("vela-web-check-{}", std::process::id()));
         let binary = env::var_os("CHROME").unwrap_or_else(|| {
             if cfg!(target_os = "macos") {
@@ -55,6 +56,9 @@ impl Browser {
         if cfg!(target_os = "macos") {
             // A new profile would ask the person at the screen for the keychain.
             command.args(["--use-mock-keychain", "--password-store=basic"]);
+        }
+        if cold {
+            command.env("__GL_SHADER_DISK_CACHE", "0");
         }
         let mut process = command
             .arg(format!("--user-data-dir={}", profile.display()))

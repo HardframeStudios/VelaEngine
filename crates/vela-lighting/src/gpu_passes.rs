@@ -640,6 +640,7 @@ impl LitRenderer {
     }
 
     /// Set what the prepass draws whole meshes with, and return the pipeline for clusters.
+    #[cfg(feature = "hdr")]
     pub fn begin_prepass(&self, pass: &mut w::RenderPass<'_>) -> &LazyRender {
         pass.set_bind_group(0, &self.prepass_bg, &[]);
         #[cfg(feature = "baked-light")]

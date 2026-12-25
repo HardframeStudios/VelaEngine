@@ -1,5 +1,6 @@
 //! Fixed-capacity GPU emitters. Compute updates the instance stream in place;
 //! one uniform upload per emitter and no readback, sorting or CPU simulation.
+use vela_shader::{LazyCompute, LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/particles.wgsl"));
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -13,10 +14,18 @@ pub enum ParticleBlendMode {
 }
 
 pub struct Pipeline {
-    pub compute: w::ComputePipeline,
-    pub draw: w::RenderPipeline,
+    pub compute: LazyCompute,
+    pub draw: LazyRender,
+    pub compute_layout: w::BindGroupLayout,
+    pub draw_layout: w::BindGroupLayout,
 }
 impl Pipeline {
+    pub fn pipelines(&self) -> PipelineSet {
+        let mut set = PipelineSet::with_capacity(2);
+        set.add(&self.compute).add(&self.draw);
+        set
+    }
+
     /// Additive billboards, optionally depth-tested against reverse-Z opaque geometry.
     pub fn new(
         device: &w::Device,
@@ -37,14 +46,34 @@ impl Pipeline {
             label: Some("particles"),
             source: w::ShaderSource::Wgsl(SHADER.into()),
         });
-        let compute = device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label: Some("particle simulation"),
-            layout: None,
-            module: &module,
-            entry_point: Some("simulate"),
-            compilation_options: Default::default(),
-            cache: vela_shader::pipeline_cache!(device),
-        });
+        // Drawing reads the particles as vertices and binds the frame alone.
+        let bindings = crate::contract::particles().bind_group_layout_entries(0);
+        let layouts = |entries| {
+            let group = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+                label: Some("particles"),
+                entries,
+            });
+            let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+                label: Some("particles"),
+                bind_group_layouts: &[Some(&group)],
+                immediate_size: 0,
+            });
+            (group, layout)
+        };
+        let (compute_layout, compute_pass) = layouts(&bindings);
+        let (draw_layout, draw_pass) = layouts(&bindings[..1]);
+        let simulation = module.clone();
+        let compute = LazyPipeline::new(device, move |device| {
+            device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some("particle simulation"),
+                layout: Some(&compute_pass),
+                module: &simulation,
+                entry_point: Some("simulate"),
+                compilation_options: Default::default(),
+                cache: vela_shader::pipeline_cache!(device),
+            })
+        })
+        .ahead();
         let (blend, entry_point, write_mask) = match mode {
             ParticleBlendMode::Additive => (
                 w::BlendState {
@@ -68,45 +97,53 @@ impl Pipeline {
                 w::ColorWrites::COLOR,
             ),
         };
-        let draw = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("particle billboards"),
-            layout: None,
-            vertex: w::VertexState {
-                module: &module,
-                entry_point: Some("billboard"),
-                compilation_options: Default::default(),
-                buffers: &[Some(w::VertexBufferLayout {
-                    array_stride: 32,
-                    step_mode: w::VertexStepMode::Instance,
-                    attributes: &w::vertex_attr_array![0=>Float32x4],
-                })],
-            },
-            fragment: Some(w::FragmentState {
-                module: &module,
-                entry_point: Some(entry_point),
-                compilation_options: Default::default(),
-                targets: &[Some(w::ColorTargetState {
+        let draw = LazyPipeline::new(device, move |device| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("particle billboards"),
+                layout: Some(&draw_pass),
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("billboard"),
+                    compilation_options: Default::default(),
+                    buffers: &[Some(w::VertexBufferLayout {
+                        array_stride: 32,
+                        step_mode: w::VertexStepMode::Instance,
+                        attributes: &w::vertex_attr_array![0=>Float32x4],
+                    })],
+                },
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some(entry_point),
+                    compilation_options: Default::default(),
+                    targets: &[Some(w::ColorTargetState {
+                        format,
+                        blend: Some(blend),
+                        write_mask,
+                    })],
+                }),
+                primitive: w::PrimitiveState {
+                    topology: w::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                multisample: Default::default(),
+                depth_stencil: depth.map(|format| w::DepthStencilState {
                     format,
-                    blend: Some(blend),
-                    write_mask,
-                })],
-            }),
-            primitive: w::PrimitiveState {
-                topology: w::PrimitiveTopology::TriangleStrip,
-                ..Default::default()
-            },
-            multisample: Default::default(),
-            depth_stencil: depth.map(|format| w::DepthStencilState {
-                format,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(w::CompareFunction::GreaterEqual),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            cache: vela_shader::pipeline_cache!(device),
-            multiview_mask: None,
-        });
-        Self { compute, draw }
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(w::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                cache: vela_shader::pipeline_cache!(device),
+                multiview_mask: None,
+            })
+        })
+        .ahead();
+        Self {
+            compute,
+            draw,
+            compute_layout,
+            draw_layout,
+        }
     }
 }
 #[derive(Clone, Copy, Debug)]
@@ -169,15 +206,15 @@ impl Particles {
                 resource: states.as_entire_binding(),
             },
         ];
-        let group = |layout, n| {
+        let group = |layout: &w::BindGroupLayout, n| {
             device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("particles"),
-                layout: &layout,
+                layout,
                 entries: &entries[..n],
             })
         };
-        let update_group = group(pipeline.compute.get_bind_group_layout(0), 2);
-        let draw_group = group(pipeline.draw.get_bind_group_layout(0), 1);
+        let update_group = group(&pipeline.compute_layout, 2);
+        let draw_group = group(&pipeline.draw_layout, 1);
         Some(Self {
             count,
             states,

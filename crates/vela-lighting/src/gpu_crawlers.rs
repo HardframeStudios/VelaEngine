@@ -8,6 +8,7 @@ use crate::{
     gpu_targets::{DEPTH_FORMAT, HDR_FORMAT, ScreenTargets, VIS_FORMAT},
 };
 use bytemuck::{Pod, Zeroable};
+use vela_shader::{LazyPipeline, LazyRender};
 use wgpu as w;
 
 pub const CRAWLERS_HDR_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/crawlers_hdr.wgsl"));
@@ -189,7 +190,7 @@ pub fn crawler_tube_indices(bead_count: u32) -> Vec<u16> {
 /// Reusable linear-HDR crawler render pass for `LightingPipeline` `effects` hooks.
 pub struct CrawlerHdrPass {
     pub bgl: w::BindGroupLayout,
-    pub pipeline: w::RenderPipeline,
+    pub pipeline: LazyRender,
     pub uniform: w::Buffer,
     pub spines: w::Buffer,
     pub chunks: w::Buffer,
@@ -265,48 +266,51 @@ impl CrawlerHdrPass {
                 CRAWLERS_HDR_SHADER,
             )
         };
-        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("vela-lighting crawlers_hdr pipeline"),
-            layout: Some(&layout),
-            vertex: w::VertexState {
-                module: &module,
-                entry_point: Some("skin_hdr_vs"),
-                buffers: &[],
-                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            },
-            fragment: Some(w::FragmentState {
-                module: &module,
-                entry_point: Some("skin_hdr_fs"),
-                targets: &[
-                    Some(w::ColorTargetState {
-                        format: HDR_FORMAT,
-                        blend: None,
-                        write_mask: w::ColorWrites::ALL,
-                    }),
-                    Some(w::ColorTargetState {
-                        format: VIS_FORMAT,
-                        blend: None,
-                        write_mask: w::ColorWrites::ALL,
-                    }),
-                ],
-                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            }),
-            primitive: w::PrimitiveState {
-                topology: w::PrimitiveTopology::TriangleList,
-                cull_mode: Some(w::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(w::DepthStencilState {
-                format: DEPTH_FORMAT,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(w::CompareFunction::Greater),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            multisample: w::MultisampleState::default(),
-            multiview_mask: None,
-            cache: vela_shader::pipeline_cache!(device),
-        });
+        let pipeline = LazyPipeline::slow(device, move |device| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("vela-lighting crawlers_hdr pipeline"),
+                layout: Some(&layout),
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("skin_hdr_vs"),
+                    buffers: &[],
+                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
+                },
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some("skin_hdr_fs"),
+                    targets: &[
+                        Some(w::ColorTargetState {
+                            format: HDR_FORMAT,
+                            blend: None,
+                            write_mask: w::ColorWrites::ALL,
+                        }),
+                        Some(w::ColorTargetState {
+                            format: VIS_FORMAT,
+                            blend: None,
+                            write_mask: w::ColorWrites::ALL,
+                        }),
+                    ],
+                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
+                }),
+                primitive: w::PrimitiveState {
+                    topology: w::PrimitiveTopology::TriangleList,
+                    cull_mode: Some(w::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: Some(w::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(w::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: w::MultisampleState::default(),
+                multiview_mask: None,
+                cache: vela_shader::pipeline_cache!(device),
+            })
+        })
+        .ahead();
         let uniform = device.create_buffer(&w::BufferDescriptor {
             label: Some("vela-lighting crawlers_hdr uniform"),
             size: size_of::<CrawlerHdrUniform>() as u64,

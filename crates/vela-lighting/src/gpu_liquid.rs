@@ -5,6 +5,7 @@ use crate::gpu_targets::{HDR_FORMAT, ScreenTargets};
 use bytemuck::{Pod, Zeroable};
 use glam::Mat4;
 use std::mem::size_of;
+use vela_shader::{LazyPipeline, LazyRender};
 use wgpu as w;
 
 pub const LIQUID_HDR_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/liquid_hdr.wgsl"));
@@ -73,7 +74,7 @@ pub struct LiquidCameraSlot {
 
 pub struct HdrLiquidResolve {
     pub bgl: w::BindGroupLayout,
-    pub pipeline: w::RenderPipeline,
+    pub pipeline: LazyRender,
     pub uniform: w::Buffer,
     pub slots: [Option<LiquidCameraSlot>; 2],
     pub next_slot: usize,
@@ -139,32 +140,35 @@ impl HdrLiquidResolve {
                 LIQUID_HDR_SHADER,
             )
         };
-        let pipeline = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("vela-lighting liquid_hdr pipeline"),
-            layout: Some(&layout),
-            vertex: w::VertexState {
-                module: &module,
-                entry_point: Some("liquid_hdr_vs"),
-                buffers: &[],
-                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            },
-            fragment: Some(w::FragmentState {
-                module: &module,
-                entry_point: Some("liquid_hdr_fs"),
-                targets: &[Some(w::ColorTargetState {
-                    format: HDR_FORMAT,
-                    blend: None,
-                    // Preserve `hdr_view` alpha intact for `mip-blur`!
-                    write_mask: w::ColorWrites::COLOR,
-                })],
-                compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: vela_shader::pipeline_cache!(device),
-        });
+        let pipeline = LazyPipeline::slow(device, move |device| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("vela-lighting liquid_hdr pipeline"),
+                layout: Some(&layout),
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("liquid_hdr_vs"),
+                    buffers: &[],
+                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
+                },
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some("liquid_hdr_fs"),
+                    targets: &[Some(w::ColorTargetState {
+                        format: HDR_FORMAT,
+                        blend: None,
+                        // Preserve `hdr_view` alpha intact for `mip-blur`!
+                        write_mask: w::ColorWrites::COLOR,
+                    })],
+                    compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: vela_shader::pipeline_cache!(device),
+            })
+        })
+        .ahead();
         let uniform = device.create_buffer(&w::BufferDescriptor {
             label: Some("vela-lighting liquid_hdr uniform"),
             size: size_of::<LiquidHdrUniform>() as u64,

@@ -4,7 +4,10 @@
 //! capsules, oriented bounding boxes, spheres, joint cones, coordinate axes, and contact normals
 //! with zero steady-state heap allocations and `ColorWrites::COLOR` so HDR alpha stays untouched.
 
-use crate::gpu::wgpu as w;
+use crate::{
+    gpu::wgpu as w,
+    shader::gpu_bridge::{LazyPipeline, LazyRender, PipelineSet},
+};
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat3, Mat4, Vec3};
 
@@ -25,9 +28,9 @@ pub struct DebugDraw {
     pub bgl: w::BindGroupLayout,
     pub uniform: w::Buffer,
     pub bg: w::BindGroup,
-    pub depth_pipeline: w::RenderPipeline,
-    pub xray_pipeline: w::RenderPipeline,
-    pub xray_no_depth_pipeline: w::RenderPipeline,
+    pub depth_pipeline: LazyRender,
+    pub xray_pipeline: LazyRender,
+    pub xray_no_depth_pipeline: LazyRender,
     pub vertex_buffer: w::Buffer,
     pub vertex_capacity: usize,
     /// Depth-tested line vertices (pairs of endpoints).
@@ -90,52 +93,43 @@ impl DebugDraw {
                 DEBUG_LINES_SHADER,
             )
         };
-        let attrs = [
-            w::VertexAttribute {
-                format: w::VertexFormat::Float32x4,
-                offset: 0,
-                shader_location: 0,
-            },
-            w::VertexAttribute {
-                format: w::VertexFormat::Float32x4,
-                offset: 16,
-                shader_location: 1,
-            },
-        ];
-        let vbuf_layout = w::VertexBufferLayout {
-            array_stride: size_of::<DebugLineVertex>() as u64,
-            step_mode: w::VertexStepMode::Vertex,
-            attributes: &attrs,
-        };
-        let make_pipeline = |label: &str, depth_stencil: Option<w::DepthStencilState>| {
-            device.create_render_pipeline(&w::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&layout),
-                vertex: w::VertexState {
-                    module: &module,
-                    entry_point: Some("vs"),
-                    buffers: &[Some(vbuf_layout.clone())],
-                    compilation_options: crate::shader::FAST_PIPELINE_OPTIONS,
-                },
-                fragment: Some(w::FragmentState {
-                    module: &module,
-                    entry_point: Some("fs"),
-                    targets: &[Some(w::ColorTargetState {
-                        format: color_format,
-                        blend: Some(w::BlendState::ALPHA_BLENDING),
-                        write_mask: w::ColorWrites::COLOR,
-                    })],
-                    compilation_options: crate::shader::FAST_PIPELINE_OPTIONS,
-                }),
-                primitive: w::PrimitiveState {
-                    topology: w::PrimitiveTopology::LineList,
-                    ..Default::default()
-                },
-                depth_stencil,
-                multisample: w::MultisampleState::default(),
-                multiview_mask: None,
-                cache: vela_shader::pipeline_cache!(device),
+        let make_pipeline = |label: &'static str, depth_stencil: Option<w::DepthStencilState>| {
+            let (module, layout) = (module.clone(), layout.clone());
+            LazyPipeline::new(device, move |device| {
+                device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                    label: Some(label),
+                    layout: Some(&layout),
+                    vertex: w::VertexState {
+                        module: &module,
+                        entry_point: Some("vs"),
+                        buffers: &[Some(w::VertexBufferLayout {
+                            array_stride: size_of::<DebugLineVertex>() as u64,
+                            step_mode: w::VertexStepMode::Vertex,
+                            attributes: &w::vertex_attr_array![0 => Float32x4, 1 => Float32x4],
+                        })],
+                        compilation_options: crate::shader::FAST_PIPELINE_OPTIONS,
+                    },
+                    fragment: Some(w::FragmentState {
+                        module: &module,
+                        entry_point: Some("fs"),
+                        targets: &[Some(w::ColorTargetState {
+                            format: color_format,
+                            blend: Some(w::BlendState::ALPHA_BLENDING),
+                            write_mask: w::ColorWrites::COLOR,
+                        })],
+                        compilation_options: crate::shader::FAST_PIPELINE_OPTIONS,
+                    }),
+                    primitive: w::PrimitiveState {
+                        topology: w::PrimitiveTopology::LineList,
+                        ..Default::default()
+                    },
+                    depth_stencil: depth_stencil.clone(),
+                    multisample: w::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: vela_shader::pipeline_cache!(device),
+                })
             })
+            .ahead()
         };
         let depth_pipeline = make_pipeline(
             "vela debug_lines depth",
@@ -174,6 +168,14 @@ impl DebugDraw {
             uploaded_depth: 0,
             uploaded_xray: 0,
         }
+    }
+
+    pub fn pipelines(&self) -> PipelineSet {
+        let mut set = PipelineSet::with_capacity(3);
+        set.add(&self.depth_pipeline)
+            .add(&self.xray_pipeline)
+            .add(&self.xray_no_depth_pipeline);
+        set
     }
 
     pub fn create_vertex_buffer(device: &w::Device, vertex_capacity: usize) -> w::Buffer {

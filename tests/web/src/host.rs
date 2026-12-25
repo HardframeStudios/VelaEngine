@@ -19,7 +19,7 @@ pub fn site() -> Outcome<PathBuf> {
         return Ok(built.into());
     }
     let site = target().join("web-host");
-    build_page("vela-web-example", &site)?;
+    build_page("vela-web-example", &[], &site)?;
     let mut bake = Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()));
     bake.current_dir(package().join("../.."))
         .args(["build", "-j", "6", "-p", "vela-bake"])
@@ -48,7 +48,7 @@ pub fn check(software: bool) -> Outcome<String> {
         dir,
         shots: Some(shots.clone()),
     })?;
-    let seen = judge(&server, software, &[PIXEL_RATIO])?;
+    let seen = judge(&server, software, false, &[PIXEL_RATIO])?;
     Ok(format!("{seen}. Pictures: {}", shots.display()))
 }
 

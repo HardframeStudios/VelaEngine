@@ -3,16 +3,24 @@
 use crate::{
     gpu::{SharedGpuScene, Stream, lock_scene, skinning::NEXT_DISPATCH},
     lighting::gpu::LitRenderer,
+    shader::gpu_bridge::{LazyPipeline, LazyRender},
 };
-use std::sync::atomic::Ordering;
+use std::sync::{OnceLock, atomic::Ordering};
 use wgpu as w;
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/deformation.wgsl"));
 
+/// The pass that draws the motion of deformed meshes, and the layout of its inputs.
+#[derive(Clone)]
+pub struct DeformationPipeline {
+    pub layout: w::BindGroupLayout,
+    pub pipeline: LazyRender,
+}
+
 #[derive(Default)]
 pub struct DeformationHistory {
     pub next: u64,
-    pub pipeline: Option<w::RenderPipeline>,
+    pub pipeline: OnceLock<DeformationPipeline>,
     pub resources: Option<Resources>,
 }
 pub struct Resources {
@@ -21,56 +29,75 @@ pub struct Resources {
     pub group: w::BindGroup,
     pub target: w::TextureView,
 }
-impl DeformationHistory {
-    pub fn pipeline(device: &w::Device) -> w::RenderPipeline {
-        let module = device.create_shader_module(w::ShaderModuleDescriptor {
-            label: Some("deformation reprojection"),
-            source: w::ShaderSource::Wgsl(SHADER.into()),
+impl DeformationPipeline {
+    pub fn new(device: &w::Device) -> Self {
+        let label = Some("deformation reprojection");
+        let layout = crate::shader_contracts::deformation_contract()
+            .create_bind_group_layout(device, 0, label);
+        let pass = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label,
+            bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
         });
-        device.create_render_pipeline(&w::RenderPipelineDescriptor {
-            label: Some("deformation reprojection"),
-            layout: None,
-            vertex: w::VertexState {
-                module: &module,
-                entry_point: Some("deformation_vs"),
-                compilation_options: Default::default(),
-                buffers: &[
-                    Some(w::VertexBufferLayout {
-                        array_stride: 24,
-                        step_mode: w::VertexStepMode::Vertex,
-                        attributes: &w::vertex_attr_array![0=>Float32x3],
-                    }),
-                    Some(w::VertexBufferLayout {
-                        array_stride: 16,
-                        step_mode: w::VertexStepMode::Vertex,
-                        attributes: &w::vertex_attr_array![1=>Float32x4],
-                    }),
-                    Some(w::VertexBufferLayout {
-                        array_stride: 4,
-                        step_mode: w::VertexStepMode::Instance,
-                        attributes: &crate::gpu::ROW_ATTRIBUTES,
-                    }),
-                ],
-            },
-            primitive: Default::default(),
-            multisample: Default::default(),
-            depth_stencil: Some(w::DepthStencilState {
-                format: crate::gpu::DEPTH_FORMAT,
-                depth_write_enabled: Some(false),
-                depth_compare: Some(w::CompareFunction::Equal),
-                stencil: Default::default(),
-                bias: Default::default(),
-            }),
-            fragment: Some(w::FragmentState {
-                module: &module,
-                entry_point: Some("deformation_fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(w::TextureFormat::Rgba16Float.into())],
-            }),
-            multiview_mask: None,
-            cache: vela_shader::pipeline_cache!(device),
-        })
+        let pipeline = LazyPipeline::new(device, move |device| {
+            let module = device.create_shader_module(w::ShaderModuleDescriptor {
+                label,
+                source: w::ShaderSource::Wgsl(SHADER.into()),
+            });
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label,
+                layout: Some(&pass),
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("deformation_vs"),
+                    compilation_options: Default::default(),
+                    buffers: &[
+                        Some(w::VertexBufferLayout {
+                            array_stride: 24,
+                            step_mode: w::VertexStepMode::Vertex,
+                            attributes: &w::vertex_attr_array![0=>Float32x3],
+                        }),
+                        Some(w::VertexBufferLayout {
+                            array_stride: 16,
+                            step_mode: w::VertexStepMode::Vertex,
+                            attributes: &w::vertex_attr_array![1=>Float32x4],
+                        }),
+                        Some(w::VertexBufferLayout {
+                            array_stride: 4,
+                            step_mode: w::VertexStepMode::Instance,
+                            attributes: &crate::gpu::ROW_ATTRIBUTES,
+                        }),
+                    ],
+                },
+                primitive: Default::default(),
+                multisample: Default::default(),
+                depth_stencil: Some(w::DepthStencilState {
+                    format: crate::gpu::DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(w::CompareFunction::Equal),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some("deformation_fs"),
+                    compilation_options: Default::default(),
+                    targets: &[Some(w::TextureFormat::Rgba16Float.into())],
+                }),
+                multiview_mask: None,
+                cache: vela_shader::pipeline_cache!(device),
+            })
+        });
+        Self { layout, pipeline }
     }
+}
+
+impl DeformationHistory {
+    pub fn pipeline(&self, device: &w::Device) -> &DeformationPipeline {
+        self.pipeline
+            .get_or_init(|| DeformationPipeline::new(device))
+    }
+
     pub fn encode(
         &mut self,
         renderer: &LitRenderer,
@@ -103,7 +130,9 @@ impl DeformationHistory {
         draws.peek()?;
         let device = &renderer.device;
         let screen = &renderer.screen;
-        let pipeline = self.pipeline.get_or_insert_with(|| Self::pipeline(device));
+        let reprojection = self
+            .pipeline
+            .get_or_init(|| DeformationPipeline::new(device));
         let instances = &gpu.instances.buffer;
         if self
             .resources
@@ -117,7 +146,7 @@ impl DeformationHistory {
             instances: instances.clone(),
             group: device.create_bind_group(&w::BindGroupDescriptor {
                 label: Some("deformation inputs"),
-                layout: &pipeline.get_bind_group_layout(0),
+                layout: &reprojection.layout,
                 entries: &[
                     w::BindGroupEntry {
                         binding: 0,
@@ -158,7 +187,7 @@ impl DeformationHistory {
             }),
             ..Default::default()
         });
-        pass.set_pipeline(pipeline);
+        pass.set_pipeline(&reprojection.pipeline);
         pass.set_bind_group(0, &resources.group, &[]);
         pass.set_vertex_buffer(2, rows.slice(..));
         pass.set_index_buffer(pool.indices.slice(..), w::IndexFormat::Uint32);

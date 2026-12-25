@@ -2,6 +2,7 @@
 #[cfg(feature = "caustics")]
 use crate::photons::Photon;
 use crate::{GpuLens, contracts};
+use vela_shader::{LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
 
 #[repr(C)]
@@ -39,9 +40,9 @@ pub struct Stream {
     pub group: Option<w::BindGroup>,
 }
 impl Stream {
-    pub fn new(device: &w::Device, contract: vela_shader::ShaderContract) -> Self {
+    pub fn new(device: &w::Device, layout: &w::BindGroupLayout) -> Self {
         Self {
-            layout: contract.create_bind_group_layout(device, 0, Some("optical stream")),
+            layout: layout.clone(),
             data: Self::allocate(device, 256),
             group: None,
         }
@@ -66,23 +67,81 @@ impl Stream {
     }
 }
 
+/// The passes of [`Renderer`], built when first drawn with. They depend on no size, so an
+/// application can have them compiled before there is a frame.
+#[derive(Clone)]
+pub struct Pipelines {
+    pub lens_layout: w::BindGroupLayout,
+    /// Glass.
+    pub surface: LazyRender,
+    /// Glass that also writes its identity for temporal reprojection.
+    #[cfg(feature = "motion")]
+    pub motion_surface: LazyRender,
+    pub sky: LazyRender,
+    #[cfg(feature = "caustics")]
+    pub photon_layout: w::BindGroupLayout,
+    #[cfg(feature = "caustics")]
+    pub splat: LazyRender,
+}
+
+impl Pipelines {
+    pub fn new(device: &w::Device) -> Self {
+        let lens_layout =
+            contracts::optics().create_bind_group_layout(device, 0, Some("optical stream"));
+        let shader =
+            device.create_shader_module(w::include_wgsl!(concat!(env!("OUT_DIR"), "/optics.wgsl")));
+        let lens = |vs, fs, compare| {
+            let (layout, shader) = (lens_layout.clone(), shader.clone());
+            LazyPipeline::new(device, move |device| {
+                pipeline(device, &layout, &shader, vs, fs, Some(compare))
+            })
+        };
+        #[cfg(feature = "caustics")]
+        let photon_layout =
+            contracts::photons().create_bind_group_layout(device, 0, Some("optical stream"));
+        Self {
+            surface: lens("lens_vs", "lens_fs", w::CompareFunction::Greater),
+            #[cfg(feature = "motion")]
+            motion_surface: lens("lens_vs", "lens_motion_fs", w::CompareFunction::Greater),
+            sky: lens("sky_vs", "sky_fs", w::CompareFunction::Equal),
+            #[cfg(feature = "caustics")]
+            splat: {
+                let layout = photon_layout.clone();
+                LazyPipeline::new(device, move |device| {
+                    let module = device.create_shader_module(w::include_wgsl!(concat!(
+                        env!("OUT_DIR"),
+                        "/photons.wgsl"
+                    )));
+                    pipeline(device, &layout, &module, "photon_vs", "photon_fs", None)
+                })
+            },
+            #[cfg(feature = "caustics")]
+            photon_layout,
+            lens_layout,
+        }
+    }
+
+    pub fn all(&self) -> PipelineSet {
+        let mut set = PipelineSet::with_capacity(4);
+        set.add(&self.surface).add(&self.sky);
+        #[cfg(feature = "motion")]
+        set.add(&self.motion_surface);
+        #[cfg(feature = "caustics")]
+        set.add(&self.splat);
+        set
+    }
+}
+
 pub struct Renderer {
     pub frame: w::Buffer,
     pub lenses: Stream,
-    pub surface: w::RenderPipeline,
-    #[cfg(feature = "motion")]
-    pub motion_surface: Option<w::RenderPipeline>,
-    #[cfg(feature = "motion")]
-    pub shader: w::ShaderModule,
-    pub sky: w::RenderPipeline,
+    pub pipelines: Pipelines,
     pub snapshot: w::TextureView,
     pub panorama: Option<w::TextureView>,
     pub fallback: w::TextureView,
     pub sampler: w::Sampler,
     #[cfg(feature = "caustics")]
     pub photons: Stream,
-    #[cfg(feature = "caustics")]
-    pub splat: w::RenderPipeline,
     #[cfg(feature = "caustics")]
     pub depth: Option<w::TextureView>,
 }
@@ -240,11 +299,10 @@ pub fn draw_targets_timed(
 
 impl Renderer {
     pub fn new(device: &w::Device, size: w::Extent3d) -> Self {
-        let lenses = Stream::new(device, contracts::optics());
-        let shader =
-            device.create_shader_module(w::include_wgsl!(concat!(env!("OUT_DIR"), "/optics.wgsl")));
-        #[cfg(feature = "caustics")]
-        let photons = Stream::new(device, contracts::photons());
+        Self::with_pipelines(device, size, Pipelines::new(device))
+    }
+
+    pub fn with_pipelines(device: &w::Device, size: w::Extent3d, pipelines: Pipelines) -> Self {
         Self {
             frame: device.create_buffer(&w::BufferDescriptor {
                 label: Some("optics frame"),
@@ -252,27 +310,10 @@ impl Renderer {
                 usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             }),
-            surface: pipeline(
-                device,
-                &lenses.layout,
-                &shader,
-                "lens_vs",
-                "lens_fs",
-                Some(w::CompareFunction::Greater),
-            ),
-            sky: pipeline(
-                device,
-                &lenses.layout,
-                &shader,
-                "sky_vs",
-                "sky_fs",
-                Some(w::CompareFunction::Equal),
-            ),
-            #[cfg(feature = "motion")]
-            motion_surface: None,
-            #[cfg(feature = "motion")]
-            shader,
-            lenses,
+            lenses: Stream::new(device, &pipelines.lens_layout),
+            #[cfg(feature = "caustics")]
+            photons: Stream::new(device, &pipelines.photon_layout),
+            pipelines,
             snapshot: image(device, size),
             fallback: image(device, w::Extent3d::default()),
             panorama: None,
@@ -282,23 +323,6 @@ impl Renderer {
                 mipmap_filter: w::MipmapFilterMode::Linear,
                 ..Default::default()
             }),
-            #[cfg(feature = "caustics")]
-            splat: {
-                let module = device.create_shader_module(w::include_wgsl!(concat!(
-                    env!("OUT_DIR"),
-                    "/photons.wgsl"
-                )));
-                pipeline(
-                    device,
-                    &photons.layout,
-                    &module,
-                    "photon_vs",
-                    "photon_fs",
-                    None,
-                )
-            },
-            #[cfg(feature = "caustics")]
-            photons,
             #[cfg(feature = "caustics")]
             depth: None,
         }
@@ -385,7 +409,14 @@ impl Renderer {
                 1,
             );
         } else if input.panorama.is_some() {
-            draw(encoder, input.color, Some(input.depth), &self.sky, group, 1);
+            draw(
+                encoder,
+                input.color,
+                Some(input.depth),
+                &self.pipelines.sky,
+                group,
+                1,
+            );
         }
         #[cfg(feature = "caustics")]
         if !input.photons.is_empty() {
@@ -410,7 +441,7 @@ impl Renderer {
                 encoder,
                 input.color,
                 None,
-                &self.splat,
+                &self.pipelines.splat,
                 group,
                 input.photons.len() as u32,
             );
@@ -437,21 +468,12 @@ impl Renderer {
             }
             #[cfg(feature = "motion")]
             let surface = if visibility.is_some() {
-                self.motion_surface.get_or_insert_with(|| {
-                    pipeline(
-                        device,
-                        &self.lenses.layout,
-                        &self.shader,
-                        "lens_vs",
-                        "lens_motion_fs",
-                        Some(w::CompareFunction::Greater),
-                    )
-                }) as &w::RenderPipeline
+                &self.pipelines.motion_surface
             } else {
-                &self.surface
+                &self.pipelines.surface
             };
             #[cfg(not(feature = "motion"))]
-            let surface = &self.surface;
+            let surface = &self.pipelines.surface;
             #[cfg(not(feature = "motion"))]
             assert!(
                 visibility.is_none(),

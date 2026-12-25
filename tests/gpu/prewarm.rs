@@ -110,6 +110,16 @@ fn check_scene(
     lit: bool,
     setup: impl Fn(&mut LightingPipeline, &w::Queue) -> Result<()>,
 ) -> Result<()> {
+    check_with(name, lit, setup, |_| Ok(()))
+}
+
+/// [`check_scene`] of a scene that `fill` adds to.
+fn check_with(
+    name: &str,
+    lit: bool,
+    setup: impl Fn(&mut LightingPipeline, &w::Queue) -> Result<()>,
+    fill: impl Fn(&mut Scene) -> Result<()>,
+) -> Result<()> {
     let Some(lease) = support::lease() else {
         return Ok(());
     };
@@ -117,6 +127,7 @@ fn check_scene(
     let shot = |pipe: &mut LightingPipeline, ahead: bool| -> Result<_> {
         setup(pipe, &queue)?;
         let (mut scene, camera) = scene(lit)?;
+        fill(&mut scene)?;
         let target = support::target(&device, FORMAT, [SIZE; 2]);
         let view = target.create_view(&Default::default());
         if ahead {
@@ -125,6 +136,8 @@ fn check_scene(
         let (left, stalls) = (pipe.pipelines().pending(), gpu_bridge::stalls());
         for _ in 0..3 {
             pipe.render(&queue, &mut scene, camera, &view)?;
+            // Motion blur has a pass of its own once something moves.
+            scene.transform_mut(camera)?.position.x += 0.05;
         }
         let built = gpu_bridge::stalls() - stalls;
         let culler = &pipe.renderer.culler;
@@ -276,4 +289,157 @@ fn blended_frame_is_ready() -> Result<()> {
         pipe.set_materials(MaterialTable::new(white, [glass]))?;
         Ok(())
     })
+}
+
+/// A post chain that builds nothing itself.
+#[cfg(feature = "post")]
+fn post(pipe: &mut LightingPipeline, settings: vela::post::PostSettings) {
+    use vela::post::{PostProcessor, graph::Pipelines};
+    let pipelines = Pipelines::deferred(&pipe.renderer.device, FORMAT);
+    pipe.post = Some(PostProcessor::with_pipelines(pipelines, settings));
+}
+
+#[cfg(feature = "post")]
+#[test]
+fn photographic_post_is_ready() -> Result<()> {
+    check("photographic post", |pipe, _| {
+        post(pipe, vela::post::PostSettings::default());
+        Ok(())
+    })
+}
+
+#[cfg(feature = "post")]
+#[test]
+fn single_level_of_bloom_is_ready() -> Result<()> {
+    check("one level of bloom", |pipe, _| {
+        let mut settings = vela::post::PostSettings::linear();
+        settings.bloom.strength = 0.1;
+        settings.bloom.levels = 1;
+        post(pipe, settings);
+        Ok(())
+    })
+}
+
+#[cfg(feature = "post")]
+#[test]
+fn motion_blur_is_ready() -> Result<()> {
+    check("motion blur", |pipe, _| {
+        post(pipe, vela::post::PostSettings::bodycam());
+        Ok(())
+    })
+}
+
+#[cfg(feature = "motion-vectors")]
+fn exported_motion(feedback: f32) -> Result<()> {
+    check("exported motion", |pipe, _| {
+        let mut settings = vela::post::PostSettings::linear();
+        settings.temporal.motion_vectors = true;
+        settings.temporal.feedback = feedback;
+        post(pipe, settings);
+        Ok(())
+    })
+}
+
+#[cfg(feature = "motion-vectors")]
+#[test]
+fn exported_motion_is_ready() -> Result<()> {
+    exported_motion(0.)
+}
+
+#[cfg(feature = "motion-vectors")]
+#[test]
+fn exported_motion_with_taa_is_ready() -> Result<()> {
+    exported_motion(0.9)
+}
+
+#[cfg(feature = "transmission")]
+fn glass(name: &str, roughness: f32, setup: impl Fn(&mut LightingPipeline)) -> Result<()> {
+    let setup = |pipe: &mut LightingPipeline, _: &w::Queue| {
+        setup(pipe);
+        Ok(())
+    };
+    check_with(name, false, setup, |scene| {
+        let glass = vela::optics::Dielectric {
+            roughness,
+            #[cfg(feature = "caustics")]
+            focus: 1.,
+            ..Default::default()
+        };
+        scene.add("lens").at(0., 0., 2.).with(glass);
+        Ok(())
+    })
+}
+
+#[cfg(feature = "transmission")]
+#[test]
+fn glass_is_ready() -> Result<()> {
+    glass("glass", 0., |_| {})
+}
+
+#[cfg(feature = "transmission")]
+#[test]
+fn rough_glass_is_ready() -> Result<()> {
+    glass("rough glass", 0.5, |_| {})
+}
+
+#[cfg(feature = "transmission")]
+#[test]
+fn glass_under_a_panorama_is_ready() -> Result<()> {
+    glass("panorama", 0., |pipe| {
+        let device = &pipe.renderer.device;
+        let sky = device.create_texture(&w::TextureDescriptor {
+            label: Some("panorama"),
+            size: w::Extent3d {
+                width: 4,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: w::TextureDimension::D2,
+            format: w::TextureFormat::Rgba16Float,
+            usage: w::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        pipe.optics.panorama = Some(sky.create_view(&Default::default()));
+    })
+}
+
+#[cfg(feature = "caustics")]
+#[test]
+fn caustics_are_ready() -> Result<()> {
+    glass("caustics", 0., |pipe| {
+        pipe.optics.receiver = Some(vela::optics::photons::Receiver {
+            y: -1.5,
+            ..Default::default()
+        });
+    })
+}
+
+#[cfg(all(feature = "transmission", feature = "post"))]
+#[test]
+fn glass_behind_a_post_chain_is_ready() -> Result<()> {
+    glass("glass and post", 0.5, |pipe| {
+        post(pipe, vela::post::PostSettings::default());
+    })
+}
+
+#[cfg(feature = "clouds")]
+#[test]
+fn clouds_are_ready() -> Result<()> {
+    use vela::cloud::{CloudSphere, SphereCloud};
+    let fill = |scene: &mut Scene| {
+        let ball = CloudSphere::new(Vec3::ZERO, 0.9, Material::default());
+        let cloud = SphereCloud::from_spheres(vec![ball]);
+        scene.add("cloud").at(0., 0., 2.).with(cloud);
+        Ok(())
+    };
+    // Half of the passes differ in the linear target of a post chain, and this is the one.
+    let setup = |pipe: &mut LightingPipeline, _: &w::Queue| {
+        #[cfg(feature = "post")]
+        post(pipe, vela::post::PostSettings::linear());
+        let _ = pipe;
+        Ok(())
+    };
+    check_with("clouds", false, setup, fill)
 }

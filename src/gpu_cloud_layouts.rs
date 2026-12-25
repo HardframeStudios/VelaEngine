@@ -3,20 +3,39 @@
 use crate::{
     cloud::{CloudInstance, Sphere},
     gpu::{DEPTH_FORMAT, wgpu as w},
-    shader::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module},
+    shader::{
+        FAST_PIPELINE_OPTIONS, create_trusted_shader_module,
+        gpu_bridge::{LazyCompute, LazyPipeline, LazyRender, PipelineSet},
+    },
 };
 
+#[derive(Clone)]
 pub struct CloudPipelines {
     pub comp_bgl: w::BindGroupLayout,
     pub rend_bgl: w::BindGroupLayout,
-    pub reset_pipe: w::ComputePipeline,
-    pub reset_batch_pipe: w::ComputePipeline,
-    pub classify_pipe: w::ComputePipeline,
-    pub prepare_pipe: w::ComputePipeline,
-    pub expand_pipe: w::ComputePipeline,
-    pub macro_pipe: w::RenderPipeline,
-    pub micro_pipe: w::RenderPipeline,
-    pub orbital_pipe: w::RenderPipeline,
+    pub reset_pipe: LazyCompute,
+    pub reset_batch_pipe: LazyCompute,
+    pub classify_pipe: LazyCompute,
+    pub prepare_pipe: LazyCompute,
+    pub expand_pipe: LazyCompute,
+    pub macro_pipe: LazyRender,
+    pub micro_pipe: LazyRender,
+    pub orbital_pipe: LazyRender,
+}
+
+impl CloudPipelines {
+    pub fn all(&self) -> PipelineSet {
+        let mut set = PipelineSet::with_capacity(8);
+        set.add(&self.reset_pipe)
+            .add(&self.reset_batch_pipe)
+            .add(&self.classify_pipe)
+            .add(&self.prepare_pipe)
+            .add(&self.expand_pipe)
+            .add(&self.macro_pipe)
+            .add(&self.micro_pipe)
+            .add(&self.orbital_pipe);
+        set
+    }
 }
 
 pub fn create_cloud_pipelines(
@@ -96,14 +115,17 @@ pub fn cloud_pipelines(
         bind_group_layouts: &[Some(&comp_bgl)],
         immediate_size: 0,
     });
-    let mk_comp = |label, entry| {
-        device.create_compute_pipeline(&w::ComputePipelineDescriptor {
-            label: Some(label),
-            layout: Some(&comp_pl),
-            module: &comp_mod,
-            entry_point: Some(entry),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            cache: vela_shader::pipeline_cache!(device),
+    let mk_comp = |label: &'static str, entry: &'static str| {
+        let (layout, module) = (comp_pl.clone(), comp_mod.clone());
+        LazyPipeline::new(device, move |device| {
+            device.create_compute_pipeline(&w::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&layout),
+                module: &module,
+                entry_point: Some(entry),
+                compilation_options: FAST_PIPELINE_OPTIONS,
+                cache: vela_shader::pipeline_cache!(device),
+            })
         })
     };
     let reset_pipe = mk_comp("vela cloud reset", "reset_frame");
@@ -143,121 +165,136 @@ pub fn cloud_pipelines(
         immediate_size: 0,
     });
 
-    let macro_pipe = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some("vela cloud macro"),
-        layout: Some(&rend_pl),
-        vertex: w::VertexState {
-            module: &rend_mod,
-            entry_point: Some("macro_vs"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            buffers: &[],
-        },
-        fragment: Some(w::FragmentState {
-            module: &rend_mod,
-            entry_point: Some(if motion {
-                "macro_motion_fs"
-            } else {
-                "macro_fs"
-            }),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            targets: &opaque[..count],
-        }),
-        primitive: w::PrimitiveState {
-            topology: w::PrimitiveTopology::TriangleStrip,
-            ..Default::default()
-        },
-        depth_stencil: Some(w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(w::CompareFunction::Greater),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: vela_shader::pipeline_cache!(device),
-    });
-
-    let micro_pipe = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some("vela cloud micro"),
-        layout: Some(&rend_pl),
-        vertex: w::VertexState {
-            module: &rend_mod,
-            entry_point: Some("micro_vs"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            buffers: &[],
-        },
-        fragment: Some(w::FragmentState {
-            module: &rend_mod,
-            entry_point: Some(if motion {
-                "micro_motion_fs"
-            } else {
-                "micro_fs"
-            }),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            targets: &opaque[..count],
-        }),
-        primitive: Default::default(),
-        depth_stencil: Some(w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(w::CompareFunction::Greater),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: vela_shader::pipeline_cache!(device),
-    });
-
-    let orbital_pipe = device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some("vela cloud orbital"),
-        layout: Some(&rend_pl),
-        vertex: w::VertexState {
-            module: &rend_mod,
-            entry_point: Some("orbital_vs"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            buffers: &[],
-        },
-        fragment: Some(w::FragmentState {
-            module: &rend_mod,
-            entry_point: Some("orbital_fs"),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            targets: &[
-                Some(w::ColorTargetState {
-                    format,
-                    blend: Some(w::BlendState {
-                        color: w::BlendComponent {
-                            src_factor: w::BlendFactor::One,
-                            dst_factor: w::BlendFactor::One,
-                            operation: w::BlendOperation::Add,
-                        },
-                        alpha: w::BlendComponent::OVER,
+    let macro_pipe = {
+        let (layout, module, opaque) = (rend_pl.clone(), rend_mod.clone(), opaque.clone());
+        LazyPipeline::new(device, move |device| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("vela cloud macro"),
+                layout: Some(&layout),
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("macro_vs"),
+                    compilation_options: FAST_PIPELINE_OPTIONS,
+                    buffers: &[],
+                },
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some(if motion {
+                        "macro_motion_fs"
+                    } else {
+                        "macro_fs"
                     }),
-                    write_mask: w::ColorWrites::ALL,
-                }), // Orbital glows do not write depth. Keep the underlying motion.
-                motion.then_some(w::ColorTargetState {
-                    format: w::TextureFormat::Rg32Uint,
-                    blend: None,
-                    write_mask: w::ColorWrites::empty(),
+                    compilation_options: FAST_PIPELINE_OPTIONS,
+                    targets: &opaque[..count],
                 }),
-            ][..count],
-        }),
-        primitive: w::PrimitiveState {
-            topology: w::PrimitiveTopology::TriangleStrip,
-            ..Default::default()
-        },
-        depth_stencil: Some(w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(false),
-            depth_compare: Some(w::CompareFunction::GreaterEqual),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        multiview_mask: None,
-        cache: vela_shader::pipeline_cache!(device),
-    });
+                primitive: w::PrimitiveState {
+                    topology: w::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: Some(w::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(w::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: vela_shader::pipeline_cache!(device),
+            })
+        })
+    };
+
+    let micro_pipe = {
+        let (layout, module, opaque) = (rend_pl.clone(), rend_mod.clone(), opaque.clone());
+        LazyPipeline::new(device, move |device| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("vela cloud micro"),
+                layout: Some(&layout),
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("micro_vs"),
+                    compilation_options: FAST_PIPELINE_OPTIONS,
+                    buffers: &[],
+                },
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some(if motion {
+                        "micro_motion_fs"
+                    } else {
+                        "micro_fs"
+                    }),
+                    compilation_options: FAST_PIPELINE_OPTIONS,
+                    targets: &opaque[..count],
+                }),
+                primitive: Default::default(),
+                depth_stencil: Some(w::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(true),
+                    depth_compare: Some(w::CompareFunction::Greater),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: vela_shader::pipeline_cache!(device),
+            })
+        })
+    };
+
+    let orbital_pipe = {
+        let (layout, module) = (rend_pl.clone(), rend_mod.clone());
+        LazyPipeline::new(device, move |device| {
+            device.create_render_pipeline(&w::RenderPipelineDescriptor {
+                label: Some("vela cloud orbital"),
+                layout: Some(&layout),
+                vertex: w::VertexState {
+                    module: &module,
+                    entry_point: Some("orbital_vs"),
+                    compilation_options: FAST_PIPELINE_OPTIONS,
+                    buffers: &[],
+                },
+                fragment: Some(w::FragmentState {
+                    module: &module,
+                    entry_point: Some("orbital_fs"),
+                    compilation_options: FAST_PIPELINE_OPTIONS,
+                    targets: &[
+                        Some(w::ColorTargetState {
+                            format,
+                            blend: Some(w::BlendState {
+                                color: w::BlendComponent {
+                                    src_factor: w::BlendFactor::One,
+                                    dst_factor: w::BlendFactor::One,
+                                    operation: w::BlendOperation::Add,
+                                },
+                                alpha: w::BlendComponent::OVER,
+                            }),
+                            write_mask: w::ColorWrites::ALL,
+                        }), // Orbital glows do not write depth. Keep the underlying motion.
+                        motion.then_some(w::ColorTargetState {
+                            format: w::TextureFormat::Rg32Uint,
+                            blend: None,
+                            write_mask: w::ColorWrites::empty(),
+                        }),
+                    ][..count],
+                }),
+                primitive: w::PrimitiveState {
+                    topology: w::PrimitiveTopology::TriangleStrip,
+                    ..Default::default()
+                },
+                depth_stencil: Some(w::DepthStencilState {
+                    format: DEPTH_FORMAT,
+                    depth_write_enabled: Some(false),
+                    depth_compare: Some(w::CompareFunction::GreaterEqual),
+                    stencil: Default::default(),
+                    bias: Default::default(),
+                }),
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: vela_shader::pipeline_cache!(device),
+            })
+        })
+    };
 
     CloudPipelines {
         comp_bgl,

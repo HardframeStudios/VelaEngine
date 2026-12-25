@@ -60,6 +60,11 @@ impl Temporal {
         self.shutter_degrees > 0. && self.max_radius_px >= 0.4 && self.max_taps >= 3
     }
 
+    /// Whether some pass needs to know how each pixel moved.
+    pub fn tracks_motion(self) -> bool {
+        self.taa_enabled() || self.blur_enabled() || self.export_motion()
+    }
+
     pub fn export_motion(self) -> bool {
         #[cfg(feature = "motion-vectors")]
         {

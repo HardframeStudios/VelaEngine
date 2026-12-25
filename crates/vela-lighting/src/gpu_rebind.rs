@@ -125,10 +125,10 @@ impl LitRenderer {
         if let Some(baked) = self.baked.get_mut() {
             baked.blend.lit_group = None;
         }
-        let [gtao_v, contact_v] = self.screen_occlusion_views();
 
         #[cfg(feature = "hdr")]
         {
+            let [gtao_v, contact_v] = self.screen_occlusion_views();
             #[cfg(feature = "mip-blur")]
             let view = if self.vis_resolve.mips.is_some() {
                 &self.screen.hdr_pyramid_view
@@ -273,7 +273,11 @@ impl LitRenderer {
                     if let Some(mips) = &mut self.vis_resolve.mips {
                         mips.rebind(&self.device, &self.screen);
                     } else {
-                        self.vis_resolve.mips = Some(MipPass::new(&self.device, &self.screen));
+                        self.vis_resolve.mips = Some(MipPass::new(
+                            &self.device,
+                            &self.screen,
+                            self.vis_resolve.mip_pipelines.clone(),
+                        ));
                     }
                     dirty = true;
                 }

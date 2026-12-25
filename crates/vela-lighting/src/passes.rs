@@ -79,6 +79,8 @@ pub fn all_pass_contracts() -> Vec<ShaderContract> {
                 contract,
                 crate::baked_contracts::prepass_baked_contract(),
                 crate::baked_contracts::vis_resolve_baked_contract(),
+                #[cfg(feature = "hdr-transparency")]
+                crate::baked_contracts::blend_baked_contract(),
             ]),
             _ => passes.push(contract),
         }

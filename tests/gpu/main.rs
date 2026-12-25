@@ -2,6 +2,7 @@
 pub mod advanced_lighting;
 pub mod animation_gpu;
 pub mod baked_light;
+pub mod baked_virtual;
 #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
 pub mod capture;
 pub mod dag_residency;

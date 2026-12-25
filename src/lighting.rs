@@ -383,6 +383,9 @@ impl LightingPipeline {
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
         gpu.pool.release_dead();
+        #[cfg(feature = "baked-light")]
+        self.baked
+            .prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked)?;
         gpu.pool.tick_streaming(&device, queue);
         gpu.instances
             .upload_scattered(&device, queue, &view.table)?;

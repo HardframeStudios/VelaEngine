@@ -202,6 +202,10 @@ impl LitRenderer {
         #[cfg(feature = "baked-light")]
         if needs.baked {
             let baked = self.baked_light();
+            #[cfg(feature = "hdr-transparency")]
+            if needs.blend {
+                set.add(&baked.blend.pipeline);
+            }
             set.add(&baked.prepass_pipeline);
             if self.supports_gpu_cull {
                 set.add(&baked.prepass_virtual);

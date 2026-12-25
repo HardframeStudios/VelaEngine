@@ -76,6 +76,9 @@ layout(std430, set = 2, binding = 1) readonly buffer ClusterVertsBuf {
 layout(std430, set = 2, binding = 2) readonly buffer VisClustersBuf {
     uvec4 v_vis_clusters[];
 };
+#ifdef VELA_BAKED
+#include "baked_page.glsl"
+#endif
 
 layout(location = 0) out vec3 v_p;
 layout(location = 1) out vec3 v_n;
@@ -128,10 +131,10 @@ void main() {
     v_vis_meta = base_meta | contact_bit;
     v_lod = lod_code(vis.x, vis.w);
 #ifdef VELA_BAKED
-    // The vertices of a streamed page are not those of the mesh the light was baked for.
-    v_baked = vec3(0.0, 0.0, UNLIT);
     if ((vis.y & 0xC0000000u) == 0u) {
         v_baked = baked_vertex(instance_row(vis.x), v_cluster_verts[vis.y + local_v]);
+    } else {
+        v_baked = baked_page_vertex(instance_row(vis.x), vis.y & 0x3FFFFFFFu, local_v);
     }
 #endif
 }

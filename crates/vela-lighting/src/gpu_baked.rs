@@ -1,5 +1,5 @@
 //! Baked light on the GPU: its own prepass and resolve pipelines, one screen target and
-//! bind group 3.
+//! bind group 3. Transparent surfaces have a pipeline of their own, see `gpu_baked_blend.rs`.
 //!
 //! [`crate::gpu::LitRenderer`] draws with them only in a frame that sees a lit surface, see
 //! [`BakedState::active`]. Any other frame uses the pipelines, targets and bindings it always
@@ -12,11 +12,15 @@
 //! - one word for each instance row: where its record starts, zero without baked light;
 //! - groups of [`GROUP`] words: number of places | replaced light `<< 8`, four weights, four
 //!   layers of the map array, the weights of those with the range of their encoding;
-//! - records of [`LEVEL`] words: group, number of levels | [`MAPPED`], texels per metre, the
-//!   rectangle in the map. Then as many words for each level: first vertex in the pool,
-//!   number of vertices, and five more. By vertex: the start of the plane of each place or
+//! - records of [`LEVEL`] words: group, number of whole levels | of those in pages
+//!   `<<` [`PAGED_SHIFT`] | [`MAPPED`], texels per metre, the rectangle in the map. Then as
+//!   many words for each level, those in pages last: first vertex in the pool, number of
+//!   vertices, and five more. By vertex: the start of the plane of each place or
 //!   [`NO_LIGHT`]. By map: the start of the light UVs, then offset and scale into the
-//!   rectangle of the record.
+//!   rectangle of the record. A level in pages has its first group in the pool, its number of
+//!   groups and, by vertex, the start of its table; its light UVs lie in the pages;
+//! - tables of the levels in pages: for every group of clusters the start of its light in each
+//!   place, or [`NO_LIGHT`].
 use crate::{
     BakedLightSettings,
     baked_contracts::{BAKED_GROUP, prepass_baked_contract, vis_resolve_baked_contract},
@@ -41,6 +45,8 @@ pub const HEADER: usize = 4;
 pub const GROUP: usize = 13;
 /// Words of a record before its levels, and of each level.
 pub const LEVEL: usize = 7;
+/// Where a record counts its levels in pages. Each count has 15 bits.
+pub const PAGED_SHIFT: u32 = 15;
 /// Bit of a record whose light comes from maps.
 pub const MAPPED: u32 = 1 << 31;
 /// A pixel, or a plane of a level, without baked light.
@@ -73,6 +79,8 @@ pub struct BakedState {
     pub target: Option<(u64, w::TextureView)>,
     /// Group 3 of the prepass and of the resolve.
     pub groups: Option<(w::BindGroup, w::BindGroup)>,
+    #[cfg(feature = "hdr-transparency")]
+    pub blend: crate::gpu_baked_blend::BakedBlend,
     /// Whether the frame sees a lit surface. Set by [`LitRenderer::set_baked_frame`].
     pub active: bool,
 }
@@ -185,6 +193,8 @@ impl BakedState {
             inputs: None,
             target: None,
             groups: None,
+            #[cfg(feature = "hdr-transparency")]
+            blend: crate::gpu_baked_blend::BakedBlend::new(renderer),
             active: false,
         }
     }
@@ -194,6 +204,8 @@ impl BakedState {
             .add(&self.prepass_virtual)
             .add(&self.resolve_pipeline)
             .add(&self.filtered_pipeline);
+        #[cfg(feature = "hdr-transparency")]
+        set.add(&self.blend.pipeline);
     }
 
     /// Bind `inputs` and the target of `screen`. Nothing is created while both stay the same.
@@ -253,6 +265,10 @@ impl BakedState {
             ],
         });
         self.groups = Some((prepass, resolve));
+        #[cfg(feature = "hdr-transparency")]
+        {
+            self.blend.group = None;
+        }
         self.inputs = Some(inputs.clone());
     }
 

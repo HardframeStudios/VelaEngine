@@ -9,6 +9,70 @@ impl LitRenderer {
         self.rebuild_bind_groups();
     }
 
+    /// Ambient occlusion and contact shadows of the opaque surfaces on the screen.
+    pub fn screen_occlusion_views(&self) -> [&w::TextureView; 2] {
+        #[cfg(feature = "gtao")]
+        let gtao_v = if self.gtao_spatial_filter {
+            &self.screen.gtao_filtered_view
+        } else {
+            &self.screen.gtao_raw_view
+        };
+        #[cfg(not(feature = "gtao"))]
+        let gtao_v = &self.fallback.gtao_view;
+
+        #[cfg(feature = "contact-shadows")]
+        let contact_v = &self.screen.contact_view;
+        #[cfg(not(feature = "contact-shadows"))]
+        let contact_v = &self.fallback.white_view;
+        [gtao_v, contact_v]
+    }
+
+    /// What group 0 of every lit pass binds now.
+    pub fn lit_bind_inputs(&self) -> LitBindInputs<'_> {
+        let [gtao_v, contact_v] = self.screen_occlusion_views();
+        #[cfg(feature = "clustered-lights")]
+        let (lb, hb, ib) = (&self.lights_buffer, &self.cell_headers, &self.cell_indices);
+        #[cfg(not(feature = "clustered-lights"))]
+        let (lb, hb, ib) = (
+            &self.fallback.dummy_lights,
+            &self.fallback.dummy_headers,
+            &self.fallback.dummy_indices,
+        );
+
+        LitBindInputs {
+            device: &self.device,
+            layout: &self.lit_bgl,
+            uniform: &self.lit_uniform,
+            shadow_array: &self.shadow_targets.array_view,
+            shadow_sampler: &self.shadow_sampler,
+            gtao_view: gtao_v,
+            contact_view: contact_v,
+            #[cfg(feature = "ibl")]
+            environment: &self.environment,
+            #[cfg(feature = "local-shadows")]
+            local_shadows: &self.local_shadows,
+            #[cfg(feature = "spot-cookies")]
+            spot_cookies: self
+                .spot_cookies
+                .as_ref()
+                .unwrap_or(&self.fallback.white_array_view),
+            linear_sampler: &self.linear_sampler,
+            lights: lb,
+            headers: hb,
+            indices: ib,
+            fog_uniform: &self.volumetric.fog_ubo,
+            lfv_instances: &self.volumetric.lfv_instances,
+            lfv_tiles: &self.volumetric.lfv_tiles,
+            froxel_lut: self.volumetric.froxel_lut_view(),
+            god_rays_view: self.volumetric.god_rays_view(),
+            half_depth_view: self
+                .occlusion
+                .as_ref()
+                .and_then(|o| o.pyramid.levels.first())
+                .unwrap_or_else(|| self.volumetric.half_depth_view()),
+        }
+    }
+
     pub fn rebuild_bind_groups(&mut self) {
         #[cfg(feature = "gtao")]
         {
@@ -56,61 +120,12 @@ impl LitRenderer {
             );
         }
 
-        #[cfg(feature = "gtao")]
-        let gtao_v = if self.gtao_spatial_filter {
-            &self.screen.gtao_filtered_view
-        } else {
-            &self.screen.gtao_raw_view
-        };
-        #[cfg(not(feature = "gtao"))]
-        let gtao_v = &self.fallback.gtao_view;
-
-        #[cfg(feature = "contact-shadows")]
-        let contact_v = &self.screen.contact_view;
-        #[cfg(not(feature = "contact-shadows"))]
-        let contact_v = &self.fallback.white_view;
-
-        #[cfg(feature = "clustered-lights")]
-        let (lb, hb, ib) = (&self.lights_buffer, &self.cell_headers, &self.cell_indices);
-        #[cfg(not(feature = "clustered-lights"))]
-        let (lb, hb, ib) = (
-            &self.fallback.dummy_lights,
-            &self.fallback.dummy_headers,
-            &self.fallback.dummy_indices,
-        );
-
-        self.lit_bg = build_lit_bg(LitBindInputs {
-            device: &self.device,
-            layout: &self.lit_bgl,
-            uniform: &self.lit_uniform,
-            shadow_array: &self.shadow_targets.array_view,
-            shadow_sampler: &self.shadow_sampler,
-            gtao_view: gtao_v,
-            contact_view: contact_v,
-            #[cfg(feature = "ibl")]
-            environment: &self.environment,
-            #[cfg(feature = "local-shadows")]
-            local_shadows: &self.local_shadows,
-            #[cfg(feature = "spot-cookies")]
-            spot_cookies: self
-                .spot_cookies
-                .as_ref()
-                .unwrap_or(&self.fallback.white_array_view),
-            linear_sampler: &self.linear_sampler,
-            lights: lb,
-            headers: hb,
-            indices: ib,
-            fog_uniform: &self.volumetric.fog_ubo,
-            lfv_instances: &self.volumetric.lfv_instances,
-            lfv_tiles: &self.volumetric.lfv_tiles,
-            froxel_lut: self.volumetric.froxel_lut_view(),
-            god_rays_view: self.volumetric.god_rays_view(),
-            half_depth_view: self
-                .occlusion
-                .as_ref()
-                .and_then(|o| o.pyramid.levels.first())
-                .unwrap_or_else(|| self.volumetric.half_depth_view()),
-        });
+        self.lit_bg = build_lit_bg(self.lit_bind_inputs());
+        #[cfg(all(feature = "baked-light", feature = "hdr-transparency"))]
+        if let Some(baked) = self.baked.get_mut() {
+            baked.blend.lit_group = None;
+        }
+        let [gtao_v, contact_v] = self.screen_occlusion_views();
 
         #[cfg(feature = "hdr")]
         {

@@ -181,7 +181,11 @@ pub fn document_with_options<'a>(
 /// undo them, so nothing behind them has to know.
 pub fn is_unpacked(extension: &str) -> bool {
     extension == "KHR_mesh_quantization"
-        || (cfg!(feature = "meshopt") && extension == "EXT_meshopt_compression")
+        || (cfg!(feature = "meshopt")
+            && matches!(
+                extension,
+                "KHR_meshopt_compression" | "EXT_meshopt_compression"
+            ))
 }
 
 pub fn supported(extension: &str) -> bool {

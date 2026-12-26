@@ -5,7 +5,12 @@
 //! language says, so a source with one of the three is written out again with those, after macros
 //! and `#if`. Any other source goes to the front end as it is.
 
-use crate::{error::ShaderError, glsl::glsl_tokens, ir_remap::collect_calls};
+use crate::{
+    error::ShaderError,
+    glsl::glsl_tokens,
+    glsl_arrays::{may_declare_arrays, rewrite_arrays},
+    ir_remap::collect_calls,
+};
 use naga::{
     Block, Expression, FastHashMap, Function, Handle, Module, Statement, TypeInner,
     front::glsl::{Frontend, Options, ParseErrors},
@@ -17,7 +22,7 @@ use std::{
     ops::Range,
 };
 
-/// The front end behind [`rewrite_effects`]. Reads each source once if there is nothing to rewrite.
+/// The front end behind [`rewrite_arrays`] and [`rewrite_effects`]. Reads each source once if there is nothing to rewrite.
 pub struct EffectsFrontend {
     pub frontend: Frontend,
     pub forms: Forms,
@@ -40,13 +45,27 @@ impl EffectsFrontend {
         options: &Options,
         source: &'a str,
     ) -> Result<Cow<'a, str>, ShaderError> {
-        let parsed = self.frontend.parse(options, source);
+        let arranged = if self.forms.arrays {
+            rewrite_arrays(source, &options.defines)?
+        } else {
+            None
+        };
+        let arranged = arranged.map_or(Cow::Borrowed(source), Cow::Owned);
+        let parsed = self.frontend.parse(options, &arranged);
+        if parsed.is_err() && matches!(arranged, Cow::Owned(_)) {
+            // An error in the source as written has places that its author knows.
+            let as_written = self.frontend.parse(options, source);
+            if as_written.is_err() {
+                self.parsed = Some(as_written);
+                return Ok(Cow::Borrowed(source));
+            }
+        }
         let rewritten = match &parsed {
-            Ok(module) => rewrite_effects(module, source, &options.defines, &self.forms)?,
+            Ok(module) => rewrite_effects(module, &arranged, &options.defines, &self.forms)?,
             Err(_) => None,
         };
         self.parsed = rewritten.is_none().then_some(parsed);
-        Ok(rewritten.map_or(Cow::Borrowed(source), Cow::Owned))
+        Ok(rewritten.map_or(arranged, Cow::Owned))
     }
 
     /// Parse what [`Self::prepare`] returned last.
@@ -84,6 +103,8 @@ pub struct Forms {
     pub certain: bool,
     /// Names on the right of `&&` and `||` and in indices. Those of functions that write matter.
     pub names: HashSet<String>,
+    /// The source may declare arrays that [`rewrite_arrays`] has to write in another way.
+    pub arrays: bool,
 }
 
 impl Forms {
@@ -92,7 +113,9 @@ impl Forms {
         let mut forms = Self {
             certain: holds_word(&text, "do") && holds_word(&text, "continue"),
             names: HashSet::with_capacity(64),
+            arrays: false,
         };
+        let mut macros = Vec::with_capacity(16);
         let starts = ["&&", "||", "["];
         let mut code = String::with_capacity(text.len());
         for line in text.lines() {
@@ -106,8 +129,10 @@ impl Forms {
                 forms.certain |= line.ends_with('\\');
                 forms.certain |= starts.iter().any(|start| directive.contains(start));
                 forms.add(directive);
+                macros.push(directive);
             }
         }
+        forms.arrays = may_declare_arrays(&code, &macros);
         for start in starts {
             for (i, _) in code.match_indices(start) {
                 forms.add(operand(&code[i + start.len()..]));
@@ -127,6 +152,7 @@ impl Forms {
 }
 
 /// What the functions of a module do besides returning a value.
+#[derive(Default)]
 pub struct Calls {
     /// Functions that write anything but their own variables.
     pub writing: HashSet<String>,

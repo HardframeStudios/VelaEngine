@@ -5,7 +5,9 @@
 //! language says, so a source with one of the three is written out again with those, after macros
 //! and `#if`. Any other source goes to the front end as it is.
 
-use crate::{error::ShaderError, glsl::glsl_tokens, ir_remap::collect_calls};
+use crate::{
+    error::ShaderError, glsl::glsl_tokens, glsl_arrays::may_declare_arrays, ir_remap::collect_calls,
+};
 use naga::{Block, Expression, FastHashMap, Function, Handle, Module, Statement, TypeInner};
 use pp_rs::token::{Punct, Token, TokenValue};
 use std::{
@@ -30,13 +32,7 @@ pub fn rewrite_effects(
         return Ok(None);
     }
     let words = glsl_tokens(source, defines).map(|token| word(&token));
-    let mut text = Text {
-        words: words.collect(),
-        partner: Vec::new(),
-        calls,
-        indices: 0,
-        loops: 0,
-    };
+    let mut text = Text::new(words.collect(), calls);
     let rewritten = text.name_indices()? | text.write_loops_as_for() | text.write_logic_as_choice();
     Ok(rewritten.then(|| text.finish()))
 }
@@ -48,6 +44,9 @@ pub struct Forms {
     pub certain: bool,
     /// Names on the right of `&&` and `||` and in indices. Those of functions that write matter.
     pub names: HashSet<String>,
+    /// The source may declare arrays that [`rewrite_arrays`](crate::glsl_arrays::rewrite_arrays)
+    /// has to write in another way.
+    pub arrays: bool,
 }
 
 impl Forms {
@@ -56,7 +55,9 @@ impl Forms {
         let mut forms = Self {
             certain: holds_word(&text, "do") && holds_word(&text, "continue"),
             names: HashSet::with_capacity(64),
+            arrays: false,
         };
+        let mut macros = Vec::with_capacity(16);
         let starts = ["&&", "||", "["];
         let mut code = String::with_capacity(text.len());
         for line in text.lines() {
@@ -70,8 +71,10 @@ impl Forms {
                 forms.certain |= line.ends_with('\\');
                 forms.certain |= starts.iter().any(|start| directive.contains(start));
                 forms.add(directive);
+                macros.push(directive);
             }
         }
+        forms.arrays = may_declare_arrays(&code, &macros);
         for start in starts {
             for (i, _) in code.match_indices(start) {
                 forms.add(operand(&code[i + start.len()..]));
@@ -91,6 +94,7 @@ impl Forms {
 }
 
 /// What the functions of a module do besides returning a value.
+#[derive(Default)]
 pub struct Calls {
     /// Functions that write anything but their own variables.
     pub writing: HashSet<String>,
@@ -194,6 +198,16 @@ pub struct Text {
 }
 
 impl Text {
+    pub fn new(words: Vec<String>, calls: Calls) -> Self {
+        Self {
+            partner: Vec::with_capacity(words.len()),
+            words,
+            calls,
+            indices: 0,
+            loops: 0,
+        }
+    }
+
     pub fn is(&self, at: usize, word: &str) -> bool {
         self.words.get(at).is_some_and(|w| w == word)
     }

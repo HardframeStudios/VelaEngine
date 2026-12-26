@@ -4,6 +4,7 @@
 use crate::{
     contract::{CompiledShader, ShaderContract, Stage},
     error::ShaderError,
+    glsl_arrays::rewrite_arrays,
     glsl_effects::{Forms, rewrite_effects},
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_calls::lower_partial_pointer_arguments,
@@ -418,6 +419,14 @@ pub fn glsl_tokens<'a>(
     source: &'a str,
     defines: &naga::FastHashMap<String, String>,
 ) -> impl Iterator<Item = pp_rs::token::Token> + 'a {
+    glsl_token_results(source, defines).map_while(Result::ok)
+}
+
+/// Tokens of any source, after macros and `#if`.
+pub fn glsl_token_results<'a>(
+    source: &'a str,
+    defines: &naga::FastHashMap<String, String>,
+) -> pp_rs::pp::Preprocessor<'a> {
     let mut tokens = pp_rs::pp::Preprocessor::new(source);
     for (name, value) in defines {
         // A definition with an error has already failed in the front end.
@@ -425,7 +434,7 @@ pub fn glsl_tokens<'a>(
             break;
         }
     }
-    tokens.map_while(Result::ok)
+    tokens
 }
 
 /// Compile an already-preprocessed GLSL source for every entry point declared in `contract`,
@@ -474,12 +483,25 @@ pub fn compile_preprocessed(
                     },
                 })
         };
-        let mut module = parse(&source)?;
-        let rewritten = rewrite_effects(&module, &source, &opts.defines, &forms)?;
+        let arranged = if forms.arrays {
+            rewrite_arrays(&source, &opts.defines)?
+        } else {
+            None
+        };
+        let mut module = match &arranged {
+            None => parse(&source)?,
+            Some(arranged) => match parse(arranged) {
+                Ok(module) => module,
+                // An error in the source as written has places that its author knows.
+                Err(error) => return Err(parse(&source).err().unwrap_or(error)),
+            },
+        };
+        let source = arranged.as_deref().unwrap_or(&source);
+        let rewritten = rewrite_effects(&module, source, &opts.defines, &forms)?;
         if let Some(rewritten) = &rewritten {
             module = parse(rewritten)?;
         }
-        let source = rewritten.as_deref().unwrap_or(&source);
+        let source = rewritten.as_deref().unwrap_or(source);
 
         if module.entry_points.is_empty() {
             return Err(ShaderError::ContractMismatch(format!(

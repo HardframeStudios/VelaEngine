@@ -7,7 +7,7 @@ use crate::{
     tsl,
     tsl_ops::{
         Bool, Float, Mat4Node, Uint, Vec3Node, Vec4Node, float, if_, select, uint, vec2, vec3,
-        vec3_splat, vec4_xyz, wgsl_call,
+        vec3_splat, vec4_xyz, wgsl_call_pure,
     },
 };
 
@@ -350,7 +350,7 @@ impl NodeMaterial {
                 let gain = one + f0 * (float(1.) / white - 1.);
                 let spec = ((f0 * (white - bias) + vec3_splat(bias)) * gain).min(one);
                 let diffuse = albedo * (one - spec);
-                let vis: Float = wgsl_call("_scene_visibility", &[world_p.0, n.0, nl.0]);
+                let vis: Float = wgsl_call_pure("_scene_visibility", &[world_p.0, n.0, nl.0]);
                 let radiance: Vec4Node = frame.field("radiance");
                 let direct = (diffuse / float(std::f32::consts::PI) + f * gain * (d * smith))
                     * radiance.rgb()
@@ -372,7 +372,7 @@ impl NodeMaterial {
                 let hemi_spec = ground.rgb().mix(sky.rgb(), weight);
                 let ambient = hemi_diff * diffuse + hemi_spec * spec;
                 let mapped: Vec3Node =
-                    wgsl_call("_scene_tonemap", &[(emissive + ambient + direct).0]);
+                    wgsl_call_pure("_scene_tonemap", &[(emissive + ambient + direct).0]);
                 let out_color = vec4_xyz(mapped, float(1.0));
                 b.output_location(0, "color", tsl::TslType::Vec4F, out_color.0, false);
             });

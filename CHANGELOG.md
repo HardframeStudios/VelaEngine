@@ -110,6 +110,11 @@ same bytes as before, except with `--profile astc`.
   `Environment::none(&device)` is the empty one.
 - TSL `while_` takes the condition as a closure and reads it again before every pass, storage
   and helpers included: `while_(v.get().lt(n), body)` is now `while_(|| v.get().lt(n), body)`.
+- TSL `wgsl_call` runs exactly once, where it is written, and `Var::get` returns the value of
+  that moment. Calls of a helper without side effects merge only if you change
+  `wgsl_call("f", &args)` to `wgsl_call_pure("f", &args)`.
+- TSL `loop_range` reads its bound once: with `loop_range(start, n.get(), body)` an assignment
+  to `n` in the body changed the number of passes and no longer does. Use `while_` for that.
 
 ### Fixed
 

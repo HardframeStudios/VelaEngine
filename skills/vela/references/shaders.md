@@ -13,7 +13,8 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 
 - **Author custom GPU shaders in GLSL `#version 450` (or TSL) via `ShaderContract`, not raw WGSL.** `LightingPipeline` allows one opaque function (`surface-shader`), not arbitrary per-mesh shaders — use `render_captured_with_effects` or `gpu::Renderer::with_glsl` for full custom passes.
 - **Naga strictness:** cast `uint i = uint(gl_VertexIndex);` + `1u`/`2u` before bitwise ops (mixed `int`/`uint` fails validation); use `gl_VertexIndex`/`gl_InstanceIndex` (not `ID`); lowercase `inversesqrt`, `clamp(x, 0.0, 1.0)` (no `saturate`); avoid identifiers `near`, `far`, `packed`.
-- **TSL loops:** `while_(|| cond, || body)` evaluates the closure before every pass, storage reads included.
+- **TSL evaluation order:** `Var::get`, `load`, `atomic_*` and `wgsl_call` happen once, where they are called; later writes do not change the value. Use `wgsl_call_pure` for helpers without side effects (equal calls merge, unused ones vanish).
+- **TSL loops:** `loop_range` reads its bound once. `while_(|| cond, || body)` evaluates the closure before every pass; a value read before the loop stays constant in it.
 - **Depth binding rule:** `.depth_texture_2d` rewrites to `Depth` (pair with `.comparison_sampler` + `texture(sampler2DShadow(t, s), vec3(uv, ref))`, rewritten to `textureSampleCompareLevel` at LOD `0`). For raw `texelFetch(depth_tex, px, 0).r` use `.texture_2d(..., false)`; for uint buffers use `utexture2D` + `.utexture_2d(...)`.
 - **Unit-test runtime shaders:** `compile_glsl_str` is unchecked by `cargo check`; add a `#[test]` calling `compile_glsl_str` for every runtime shader.
 - **Shadow hazard & dynamic offsets:** do not bind a depth target as sampled in the pass writing it; pass one offset per dynamic binding in ascending binding order (including `0`).

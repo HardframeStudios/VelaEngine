@@ -5,7 +5,10 @@ use crate::{
     error::ShaderError,
     tsl::{NodeId, NodeOp, Stmt, TslArena, TslEntry, TslType},
 };
-use std::{collections::HashMap, fmt::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
 /// Emit a complete, tree-shaken, CSE-hoisted WGSL module from `arena` for `contract`.
 pub fn emit_program_wgsl(
@@ -60,6 +63,8 @@ pub struct EntryAnalysis {
     pub hoisted_names: HashMap<NodeId, String>,
     pub var_names: HashMap<u32, String>,
     pub after_load: HashMap<u32, Vec<NodeId>>,
+    /// Snapshots that share the name of the variable they read and need no declaration.
+    pub aliases: HashSet<u32>,
 }
 
 impl EntryAnalysis {
@@ -138,13 +143,23 @@ impl EntryAnalysis {
             }
             placement.push((pure, latest, depth, work));
         }
-        Ok(Self {
+        let mut analysis = Self {
             uses,
             hoisted,
             hoisted_names,
             var_names,
             after_load,
-        })
+            aliases: HashSet::new(),
+        };
+        // Programs without `Var::get` have no such node and skip the flow analysis.
+        if arena
+            .nodes
+            .iter()
+            .any(|node| !node.pure && matches!(node.op, NodeOp::ReadVar(_)))
+        {
+            analysis.drop_redundant_copies(arena, entry);
+        }
+        Ok(analysis)
     }
 }
 
@@ -337,6 +352,12 @@ pub fn emit_stmts(
     out: &mut String,
 ) {
     for stmt in stmts {
+        if let Stmt::DeclVar { var_id, .. } = stmt
+            && analysis.aliases.contains(var_id)
+        {
+            emit_bindings(arena, analysis, *var_id, indent, out);
+            continue;
+        }
         push_indent(out, indent);
         match stmt {
             Stmt::DeclVar {
@@ -346,14 +367,7 @@ pub fn emit_stmts(
                 let _ = write!(out, "var {vname}: {} = ", ty.wgsl());
                 emit_expr(arena, analysis, *init, out);
                 out.push_str(";\n");
-                if let Some(bindings) = analysis.after_load.get(var_id) {
-                    for &id in bindings {
-                        push_indent(out, indent);
-                        let _ = write!(out, "let {} = ", analysis.hoisted_names[&id]);
-                        emit_expr_inline(arena, analysis, id, out);
-                        out.push_str(";\n");
-                    }
-                }
+                emit_bindings(arena, analysis, *var_id, indent, out);
             }
             Stmt::AssignVar { var_id, value } => {
                 let vname = analysis.var_names.get(var_id).map_or("_v", String::as_str);
@@ -421,6 +435,7 @@ pub fn emit_stmts(
                 let _ = write!(out, "; {vname} < ");
                 emit_expr(arena, analysis, *end, out);
                 let _ = writeln!(out, "; {vname} = {vname} + {step}) {{");
+                emit_bindings(arena, analysis, *iter_var, indent + 1, out);
                 emit_stmts(arena, analysis, body, indent + 1, out);
                 push_indent(out, indent);
                 out.push_str("}\n");
@@ -457,6 +472,22 @@ pub fn emit_stmts(
                 out.push_str(";\n");
             }
         }
+    }
+}
+
+/// Emit the shared expressions that depend on `var_id` right after its declaration.
+pub fn emit_bindings(
+    arena: &TslArena,
+    analysis: &EntryAnalysis,
+    var_id: u32,
+    indent: usize,
+    out: &mut String,
+) {
+    for &id in analysis.after_load.get(&var_id).into_iter().flatten() {
+        push_indent(out, indent);
+        let _ = write!(out, "let {} = ", analysis.hoisted_names[&id]);
+        emit_expr_inline(arena, analysis, id, out);
+        out.push_str(";\n");
     }
 }
 

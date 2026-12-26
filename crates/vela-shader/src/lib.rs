@@ -45,6 +45,7 @@ pub mod pipeline_web;
 pub mod reflect;
 pub mod tsl;
 pub mod tsl_ctrl;
+pub mod tsl_flow;
 pub mod tsl_ops;
 pub mod tsl_wgsl;
 #[cfg(feature = "wgpu")]

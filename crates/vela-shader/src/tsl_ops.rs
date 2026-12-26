@@ -3,6 +3,7 @@
 //! mutable `Var<T>`, resource accessors, textures, and compute atomics.
 
 use crate::tsl::{BinOp, NodeId, NodeOp, Stmt, TslType, UnaryOp, with_arena};
+use crate::tsl_ctrl::snapshot_named;
 pub use crate::tsl_ctrl::{
     ElseBuilder, break_, continue_, discard, if_, loop_range, return_void, storage_barrier, while_,
     workgroup_barrier,
@@ -99,10 +100,13 @@ pub struct Var<T: TslValue> {
 }
 
 impl<T: TslValue> Var<T> {
+    /// The value the variable has here. Later assignments do not change it.
     #[inline]
     pub fn get(self) -> T {
-        let id = with_arena(|a| a.intern(T::TY, NodeOp::ReadVar(self.var_id), false));
-        T::from_id(id)
+        snapshot_named(
+            "get",
+            with_arena(|a| a.intern(T::TY, NodeOp::ReadVar(self.var_id), false)),
+        )
     }
 
     #[inline]
@@ -166,8 +170,28 @@ pub fn call_pure<R: TslValue>(name: &'static str, args: &[NodeId]) -> R {
 }
 
 /// Invoke a raw WGSL helper function registered via [`crate::tsl::TslProgram::wgsl_decl`] (`wgslFn`).
+/// It runs exactly once, here, so the helper may read and write storage and private variables.
 #[inline]
 pub fn wgsl_call<R: TslValue>(name: impl Into<Cow<'static, str>>, args: &[NodeId]) -> R {
+    snapshot_named(
+        "call",
+        with_arena(|a| {
+            a.intern(
+                R::TY,
+                NodeOp::Call {
+                    name: name.into(),
+                    args: args.to_vec(),
+                },
+                false,
+            )
+        }),
+    )
+}
+
+/// [`wgsl_call`] for a helper whose result depends only on its arguments and read-only bindings.
+/// Equal calls merge, an unused one disappears, and the call may move within the entry point.
+#[inline]
+pub fn wgsl_call_pure<R: TslValue>(name: impl Into<Cow<'static, str>>, args: &[NodeId]) -> R {
     let id = with_arena(|a| {
         a.intern(
             R::TY,

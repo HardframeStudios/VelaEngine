@@ -82,6 +82,7 @@ pass.set_bind_group(0, &group, &[u32::try_from(index * stride)?]); // 1 offset p
 - **Binding-free parallax & finite-window GGX helpers:**
   - Include or splice `vela::shader::PARALLAX_GLSL` (`#include "parallax.glsl"` via `vela_shader` built-in headers) for `height_ray_span`, `height_ray_depth`, `height_ray_march` (returns `vec3(hit_uv, depth)`), and `height_ray_shadow` taking any `(texture2D, sampler, vec4 channel, uv, dFdx(uv), dFdy(uv), ...)`.
   - `lighting.glsl` (re-exported via `common.glsl` and mirrored on CPU under feature `software` as `vela::lighting::software::{ggx_cdf, ggx_interval}`) provides cancellation-free `ggx_interval(center, half_width, alpha)` matching `specular_sky_weight`.
+- **Pipeline constants:** a `constant_id` needs the same type and default value in every entry of a GLSL source (compile error otherwise).
 - **Fullscreen procedural material preview (no scene bindings):** pass `&[vela::lighting::shader_include_dir()]` to `preprocess_str_with_includes` / `preprocess_file_with_includes` and `#include "common.glsl"` to reuse `brdf_energy`, `eval_pbr_split`, `ao_multibounce`, `ggx_interval`, and `tonemap`:
 
 ```glsl

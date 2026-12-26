@@ -390,7 +390,11 @@ impl LightingPipeline {
         #[cfg(feature = "baked-light")]
         self.baked
             .prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked)?;
-        gpu.pool.tick_streaming(&device, queue);
+        #[cfg(feature = "shadow-cache")]
+        let cached = shadows::cached_shadow_cuts(&self.static_streams, &extracted.shadow_cache);
+        #[cfg(not(feature = "shadow-cache"))]
+        let cached = [];
+        gpu.pool.tick_streaming_with(&device, queue, &cached);
         gpu.instances
             .upload_scattered(&device, queue, &view.table)?;
         self.uploaded_bytes = gpu.instances.uploaded_bytes;

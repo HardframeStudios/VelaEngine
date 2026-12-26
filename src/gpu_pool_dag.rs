@@ -7,7 +7,7 @@ use crate::{
     geometry::Geometry,
     gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, Slot, w},
     streaming::{
-        ResidentGroupAlloc, StreamedAsset, StreamingPolicy, StreamingStats, VirtualSlab,
+        CachedCut, ResidentGroupAlloc, StreamedAsset, StreamingPolicy, StreamingStats, VirtualSlab,
         evict_dag_group, group_light_starts, upload_dag_group,
     },
 };
@@ -508,6 +508,16 @@ impl GeometryPool {
     /// Process completed async GPU residency readback, admit top-down parent-first groups
     /// within `upload_bytes_per_frame`, and evict coldest leaf groups above `max_resident_bytes`.
     pub fn tick_streaming(&mut self, device: &w::Device, queue: &w::Queue) {
+        self.tick_streaming_with(device, queue, &[]);
+    }
+
+    /// [`Self::tick_streaming`], keeping the pages of `cached` views as if they were asked for.
+    pub fn tick_streaming_with(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        cached: &[CachedCut<'_>],
+    ) {
         self.streamer.frame_counter = self.streamer.frame_counter.wrapping_add(1);
         self.streamer.frame_stamp = (self.streamer.frame_stamp % 32767) + 1;
 
@@ -632,7 +642,7 @@ impl GeometryPool {
                         };
                         if missing > 0 {
                             if !ranked {
-                                self.streamer.rank_leaves();
+                                self.streamer.rank_leaves_with(cached);
                                 ranked = true;
                             }
                             if !self.streamer.plan_evictions(

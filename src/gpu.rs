@@ -231,6 +231,8 @@ pub struct Stream {
     /// Minimum object-space refinement threshold per orthographic DAG run.
     /// Retained with the rendered cut, not the next frame's caster transforms.
     pub dag_min_errors: Vec<(usize, f32)>,
+    /// [`crate::streaming::VirtualStreamer::frame_counter`] when the cut was resolved.
+    pub resolved_frame: u64,
     pub total_dag_tiles: u32,
     pub total_dag_groups: u32,
     pub max_dag_cut_clusters: u32,
@@ -414,6 +416,10 @@ impl Stream {
         self.multi_draw = device
             .features()
             .contains(w::Features::INDIRECT_FIRST_INSTANCE);
+        #[cfg(feature = "virtual-geometry")]
+        {
+            self.resolved_frame = pool.streamer.frame_counter;
+        }
         #[cfg(feature = "virtual-geometry")]
         if self.multi_draw && !self.clustered_instances.is_empty() {
             self.cluster_jobs.reserve(self.clustered_instances.len());

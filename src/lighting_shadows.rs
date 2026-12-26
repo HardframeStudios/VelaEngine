@@ -451,6 +451,22 @@ pub fn prepare_one_shadow_slot(
     );
 }
 
+/// The cuts in the static layers that are reused as they are.
+#[cfg(feature = "shadow-cache")]
+pub fn cached_shadow_cuts<'a>(
+    streams: &'a [Stream; csm::MAX_CASCADES],
+    cache: &vela_lighting::cache::ShadowCache,
+) -> [crate::streaming::CachedCut<'a>; csm::MAX_CASCADES] {
+    use crate::streaming::CachedCut;
+    std::array::from_fn(|i| match cache.entries[i].static_valid {
+        true => CachedCut {
+            since: streams[i].resolved_frame,
+            min_errors: &streams[i].dag_min_errors,
+        },
+        false => CachedCut::default(),
+    })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ShadowPageState {
     Stable,

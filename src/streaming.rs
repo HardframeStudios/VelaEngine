@@ -176,6 +176,25 @@ impl StreamedAsset {
     }
 }
 
+/// A view that was drawn once and stays on screen, such as a cached shadow cascade. It asks for
+/// no pages while it is reused, yet losing one of them draws it again.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CachedCut<'a> {
+    /// [`VirtualStreamer::frame_counter`] when it was drawn.
+    pub since: u64,
+    /// `(geometry key, object-space error)`: it shows no change below that error.
+    pub min_errors: &'a [(usize, f32)],
+}
+
+impl CachedCut<'_> {
+    pub fn min_error(&self, key: usize) -> Option<f32> {
+        self.min_errors
+            .iter()
+            .filter_map(|&(k, error)| (k == key).then_some(error))
+            .reduce(f32::min)
+    }
+}
+
 /// Overflow virtual slab allocated when resident virtual pages exceed one `max_slab_bytes` buffer.
 pub struct VirtualSlab {
     pub clusters: w::Buffer,
@@ -285,11 +304,22 @@ impl VirtualStreamer {
         (1 << 63) | (u64::from(u16::MAX - depth) << 32) | u64::from(priority)
     }
 
+    /// [`Self::rank_leaves_with`] when no view is cached.
+    pub fn rank_leaves(&mut self) {
+        self.rank_leaves_with(&[]);
+    }
+
     /// Build once on first pressure. Newly uploaded groups cannot themselves
     /// be evicted until a later readback, even if the frame has budget left.
-    pub fn rank_leaves(&mut self) {
-        self.evict_scratch.clear();
+    ///
+    /// A page of a cached view counts as visible although that view no longer asks for it.
+    /// Otherwise a camera that wants more than fits evicts it, the view is drawn again, asks
+    /// for the page, and so on for as long as the camera rests.
+    pub fn rank_leaves_with(&mut self, cached: &[CachedCut<'_>]) {
+        let mut ranked = std::mem::take(&mut self.evict_scratch);
+        ranked.clear();
         for (ai, asset) in self.assets.iter().enumerate() {
+            let cut = |c: &CachedCut<'_>| Some((c.since, c.min_error(asset.key)?));
             for (gid, alloc) in asset
                 .groups
                 .iter()
@@ -302,18 +332,28 @@ impl VirtualStreamer {
                 {
                     continue;
                 }
-                let score = if self.frame_counter.wrapping_sub(alloc.last_used_frame) <= 1 {
-                    let depth = asset.dag.max_lod - asset.dag.groups[gid].lod_level;
+                let group = &asset.dag.groups[gid];
+                let hot = self.frame_counter.wrapping_sub(alloc.last_used_frame) <= 1;
+                // The same scale as the demand of the shader: 64 at the threshold.
+                let priority = cached
+                    .iter()
+                    .filter_map(cut)
+                    .filter(|&(since, error)| {
+                        alloc.last_used_frame >= since && group.error >= error
+                    })
+                    .map(|(_, error)| (group.error / error * 64.).min(65535.) as u32)
+                    .chain(hot.then_some(u32::from(alloc.priority)))
+                    .max();
+                let score = priority.map_or(alloc.last_used_frame, |priority| {
+                    let depth = asset.dag.max_lod - group.lod_level;
                     // Require a 25% improvement to displace visible detail.
-                    let priority = u32::from(alloc.priority);
                     Self::retention_score(depth, priority + priority / 4)
-                } else {
-                    alloc.last_used_frame
-                };
-                self.evict_scratch.push((score, ai, gid));
+                });
+                ranked.push((score, ai, gid));
             }
         }
-        self.evict_scratch.sort_unstable_by(|a, b| b.cmp(a));
+        ranked.sort_unstable_by(|a, b| b.cmp(a));
+        self.evict_scratch = ranked;
     }
 
     /// Reserve enough eligible bytes before evicting anything. An oversize

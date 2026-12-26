@@ -43,6 +43,13 @@ impl SlabGrowth<'_> {
         Ok(limit)
     }
 
+    /// Refuse `count` elements that would not fit even if they filled every hole.
+    pub fn check(&self, device: &w::Device, count: u64) -> Result<(), BufferTooLarge> {
+        let holes: u64 = self.free.ranges.iter().map(|&[_, len]| len).sum();
+        self.limit_for(device, *self.len - holes + count)?;
+        Ok(())
+    }
+
     pub fn alloc(
         self,
         device: &w::Device,
@@ -308,6 +315,11 @@ impl GeometryPool {
         let tile_vec4s = dag.tiles.len() as u64 * u64::from(GPU_DAG_TILE_VEC4S);
         let group_vec4s = dag.groups.len() as u64 * u64::from(GPU_DAG_GROUP_VEC4S);
         let total_vec4s = tile_vec4s + group_vec4s;
+        // A caller may try again every frame: do not upload or grow anything in vain.
+        let [clusters, verts, tris] = self.initial_payload(dag);
+        self.cluster_slab().check(device, clusters)?;
+        self.cluster_vert_slab().check(device, verts)?;
+        self.cluster_tri_slab().check(device, tris)?;
         let hier_off = self.alloc_dag_vec4s(device, queue, total_vec4s)?;
         let residency = dag.groups.len() as u64;
         let res_off = self
@@ -386,7 +398,7 @@ impl GeometryPool {
                         .saturating_add(alloc.payload_bytes);
                     group_allocs[gid] = alloc;
                 }
-                // Keep nothing: the caller may try again every frame.
+                // The holes add up but are too small. Keep nothing.
                 Err(error) => {
                     for (gid, alloc) in group_allocs.iter_mut().enumerate().take(gid) {
                         self.streamer.resident_bytes = self

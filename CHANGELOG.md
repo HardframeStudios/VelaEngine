@@ -127,6 +127,8 @@ same bytes as before, except with `--profile astc`.
   Trying again every frame used to fill them until no other one fitted.
 - `GeometryPool::write_base` and `write_base_from` give back what they took when a mesh does not
   fit as a whole.
+- A hierarchy too large for the buffers is refused before any of it is uploaded, and the buffers
+  no longer grow for it. `BufferTooLarge::required` is then the size of all of it.
 - `vela-bake` replaces its output in one step. An engine that has the old file open keeps
   reading it whole.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The

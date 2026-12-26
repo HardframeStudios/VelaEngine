@@ -28,6 +28,7 @@ pub mod prewarm;
 pub mod prewarm_scene;
 pub mod renderer;
 pub mod shader_backends;
+pub mod shader_layouts;
 pub mod shaders;
 pub mod shadow_projection;
 pub mod shadow_settle;

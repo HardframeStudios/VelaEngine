@@ -125,6 +125,8 @@ same bytes as before, except with `--profile astc`.
   other meshes every frame.
 - A cluster hierarchy that does not fit into the buffers of the device gives back what it took.
   Trying again every frame used to fill them until no other one fitted.
+- `GeometryPool::write_base` and `write_base_from` give back what they took when a mesh does not
+  fit as a whole.
 - `vela-bake` replaces its output in one step. An engine that has the old file open keeps
   reading it whole.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The

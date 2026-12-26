@@ -465,6 +465,14 @@ impl GeometryPool {
         None
     }
 
+    /// Give back the vertices and indices of a mesh that did not fit as a whole.
+    pub fn free_base(&mut self, offsets: [u64; 2], lens: [u64; 2]) {
+        self.free_vertices.free(offsets[0], lens[0]);
+        self.free_vertices.trim_tail(&mut self.vertex_len);
+        self.free_indices.free(offsets[1], lens[1]);
+        self.free_indices.trim_tail(&mut self.index_len);
+    }
+
     /// Growing for a newly visible mesh LOD must not reset unrelated streamed
     /// cuts to their roots. Keep offsets (including flat cluster references)
     /// intact. Fall back to compaction if only packing can fit the new data.
@@ -679,7 +687,25 @@ impl GeometryPool {
         .ok_or(BufferTooLarge {
             required: (self.index_len + i_len) * 4,
             limit,
-        })?;
+        })
+        .inspect_err(|_| self.free_base([base_vertex, 0], [v_len, 0]))?;
+        #[cfg(feature = "virtual-geometry")]
+        let flat = g
+            .clusters()
+            .filter(|c| c.dag.is_none() && !c.gpu_clusters.is_empty());
+        #[cfg(feature = "virtual-geometry")]
+        let payload = flat.map_or([0; 3], |c| {
+            [
+                c.gpu_clusters.len(),
+                c.local_verts.len(),
+                c.local_tris.len(),
+            ]
+            .map(|n| n as u64)
+        });
+        #[cfg(feature = "virtual-geometry")]
+        let [co, cvo, cto] = self
+            .alloc_payload(device, queue, payload)
+            .inspect_err(|_| self.free_base([base_vertex, first_index], [v_len, i_len]))?;
 
         if let Some((encoder, old, offset)) = pose {
             encoder.copy_buffer_to_buffer(
@@ -712,17 +738,8 @@ impl GeometryPool {
         let (mut c_off, mut c_cnt, mut cv_off, mut cv_cnt, mut ct_off, mut ct_cnt) =
             (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
         #[cfg(feature = "virtual-geometry")]
-        if let Some(clusters) = g.clusters()
-            && clusters.dag.is_none()
-            && !clusters.gpu_clusters.is_empty()
-        {
-            let cn = clusters.gpu_clusters.len() as u64;
-            let cvn = clusters.local_verts.len() as u64;
-            let ctn = clusters.local_tris.len() as u64;
-            let co = self.alloc_cluster_range(device, queue, cn)?;
-            let cvo = self.alloc_cluster_vert_range(device, queue, cvn)?;
-            let cto = self.alloc_cluster_tri_range(device, queue, ctn)?;
-
+        if let Some(clusters) = flat {
+            let [cn, cvn, ctn] = payload;
             self.scratch_meta.clear();
             self.scratch_meta.reserve(clusters.gpu_clusters.len());
             for desc in &clusters.gpu_clusters {
@@ -843,11 +860,8 @@ impl GeometryPool {
             if slot.dag_group_count > 0
                 && let Some(dag) = g.dag()
             {
-                let upload_count = self.policy.initial_group_count(dag);
-                for grp in dag.groups.iter().take(upload_count) {
-                    need[2] += u64::from(grp.cluster_count);
-                    need[3] += u64::from(self.streamer.light.vertex_words(grp));
-                    need[4] += u64::from(grp.tri_count);
+                for (need, len) in need[2..].iter_mut().zip(self.initial_payload(dag)) {
+                    *need += len;
                 }
             }
             live.push((g, slot.clone()));

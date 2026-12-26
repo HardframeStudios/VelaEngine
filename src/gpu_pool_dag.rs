@@ -31,6 +31,18 @@ pub struct SlabGrowth<'a> {
 }
 
 impl SlabGrowth<'_> {
+    /// The most elements one binding can hold, or an error if `need` is more.
+    pub fn limit_for(&self, device: &w::Device, need: u64) -> Result<u64, BufferTooLarge> {
+        let limit = (GeometryPool::storage_limit(device) / self.stride).min(self.max_elems);
+        if need > limit {
+            return Err(BufferTooLarge {
+                required: need * self.stride,
+                limit: limit * self.stride,
+            });
+        }
+        Ok(limit)
+    }
+
     pub fn alloc(
         self,
         device: &w::Device,
@@ -41,13 +53,7 @@ impl SlabGrowth<'_> {
             return Ok(off);
         }
         let need = *self.len + count;
-        let limit = (GeometryPool::storage_limit(device) / self.stride).min(self.max_elems);
-        if need > limit {
-            return Err(BufferTooLarge {
-                required: need * self.stride,
-                limit: limit * self.stride,
-            });
-        }
+        let limit = self.limit_for(device, need)?;
         if need > *self.capacity {
             let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
             let old = std::mem::replace(
@@ -76,13 +82,8 @@ impl SlabGrowth<'_> {
 }
 
 impl GeometryPool {
-    /// Allocate `count` elements in `clusters` (reusing `free_clusters` holes first).
-    pub fn alloc_cluster_range(
-        &mut self,
-        device: &w::Device,
-        queue: &w::Queue,
-        count: u64,
-    ) -> Result<u64, BufferTooLarge> {
+    /// How [`Self::clusters`] is allocated.
+    pub fn cluster_slab(&mut self) -> SlabGrowth<'_> {
         SlabGrowth {
             label: "vela clusters",
             stride: size_of::<GpuClusterMeta>() as u64,
@@ -93,16 +94,10 @@ impl GeometryPool {
             capacity: &mut self.cluster_capacity,
             generation: &mut self.generation,
         }
-        .alloc(device, queue, count)
     }
 
-    /// Allocate `count` `u32` words in `cluster_verts` (reusing `free_cluster_verts` holes first).
-    pub fn alloc_cluster_vert_range(
-        &mut self,
-        device: &w::Device,
-        queue: &w::Queue,
-        count: u64,
-    ) -> Result<u64, BufferTooLarge> {
+    /// How the `u32` words of [`Self::cluster_verts`] are allocated.
+    pub fn cluster_vert_slab(&mut self) -> SlabGrowth<'_> {
         SlabGrowth {
             label: "vela cluster verts",
             stride: 4,
@@ -113,16 +108,10 @@ impl GeometryPool {
             capacity: &mut self.cluster_vert_capacity,
             generation: &mut self.generation,
         }
-        .alloc(device, queue, count)
     }
 
-    /// Allocate `count` `u32` words in `cluster_tris` (reusing `free_cluster_tris` holes first).
-    pub fn alloc_cluster_tri_range(
-        &mut self,
-        device: &w::Device,
-        queue: &w::Queue,
-        count: u64,
-    ) -> Result<u64, BufferTooLarge> {
+    /// How the `u32` words of [`Self::cluster_tris`] are allocated.
+    pub fn cluster_tri_slab(&mut self) -> SlabGrowth<'_> {
         SlabGrowth {
             label: "vela cluster tris",
             stride: 4,
@@ -134,7 +123,84 @@ impl GeometryPool {
             capacity: &mut self.cluster_tri_capacity,
             generation: &mut self.generation,
         }
-        .alloc(device, queue, count)
+    }
+
+    /// Allocate `count` elements in `clusters` (reusing `free_clusters` holes first).
+    pub fn alloc_cluster_range(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        count: u64,
+    ) -> Result<u64, BufferTooLarge> {
+        self.cluster_slab().alloc(device, queue, count)
+    }
+
+    /// Allocate `count` `u32` words in `cluster_verts` (reusing `free_cluster_verts` holes first).
+    pub fn alloc_cluster_vert_range(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        count: u64,
+    ) -> Result<u64, BufferTooLarge> {
+        self.cluster_vert_slab().alloc(device, queue, count)
+    }
+
+    /// Allocate `count` `u32` words in `cluster_tris` (reusing `free_cluster_tris` holes first).
+    pub fn alloc_cluster_tri_range(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        count: u64,
+    ) -> Result<u64, BufferTooLarge> {
+        self.cluster_tri_slab().alloc(device, queue, count)
+    }
+
+    /// Allocate `[clusters, vertex words, triangles]`, all of them or none.
+    pub fn alloc_payload(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        [clusters, verts, tris]: [u64; 3],
+    ) -> Result<[u64; 3], BufferTooLarge> {
+        let c = self.alloc_cluster_range(device, queue, clusters)?;
+        let v = self
+            .alloc_cluster_vert_range(device, queue, verts)
+            .inspect_err(|_| self.free_payload([c, 0, 0], [clusters, 0, 0]))?;
+        let t = self
+            .alloc_cluster_tri_range(device, queue, tris)
+            .inspect_err(|_| self.free_payload([c, v, 0], [clusters, verts, 0]))?;
+        Ok([c, v, t])
+    }
+
+    /// Give back what [`Self::alloc_payload`] took.
+    pub fn free_payload(&mut self, offsets: [u64; 3], lens: [u64; 3]) {
+        self.free_clusters.free(offsets[0], lens[0]);
+        self.free_clusters.trim_tail(&mut self.cluster_len);
+        self.free_cluster_verts.free(offsets[1], lens[1]);
+        self.free_cluster_verts
+            .trim_tail(&mut self.cluster_vert_len);
+        self.free_cluster_tris.free(offsets[2], lens[2]);
+        self.free_cluster_tris.trim_tail(&mut self.cluster_tri_len);
+    }
+
+    /// `[clusters, vertex words, triangles]` of the groups that a DAG starts with.
+    pub fn initial_payload(&self, dag: &ClusterDag) -> [u64; 3] {
+        let count = self.policy.initial_group_count(dag);
+        dag.groups.iter().take(count).fold([0; 3], |[c, v, t], g| {
+            [
+                c + u64::from(g.cluster_count),
+                v + u64::from(self.streamer.light.vertex_words(g)),
+                t + u64::from(g.tri_count),
+            ]
+        })
+    }
+
+    /// Give back the hierarchy and the residency words of a DAG.
+    pub fn free_dag_metadata(&mut self, offsets: [u64; 2], lens: [u64; 2]) {
+        self.free_dag_vec4s.free(offsets[0], lens[0]);
+        self.free_dag_vec4s.trim_tail(&mut self.dag_vec4_len);
+        self.free_residency.free(offsets[1], lens[1]);
+        self.free_residency.trim_tail(&mut self.residency_len);
     }
 
     /// Allocate `vec4_count` `vec4u` slots in `dag_hierarchy` (reusing holes).
@@ -246,7 +312,7 @@ impl GeometryPool {
         let residency = dag.groups.len() as u64;
         let res_off = self
             .alloc_residency(device, queue, residency)
-            .inspect_err(|_| self.free_dag_vec4s.free(hier_off, total_vec4s))?;
+            .inspect_err(|_| self.free_dag_metadata([hier_off, 0], [total_vec4s, 0]))?;
 
         let mut packed = Vec::with_capacity(total_vec4s as usize);
         for t in &dag.tiles {
@@ -329,8 +395,7 @@ impl GeometryPool {
                             .saturating_sub(alloc.payload_bytes);
                         evict_dag_group(self, queue, res_off as u32, gid, alloc);
                     }
-                    self.free_residency.free(res_off, residency);
-                    self.free_dag_vec4s.free(hier_off, total_vec4s);
+                    self.free_dag_metadata([hier_off, res_off], [total_vec4s, residency]);
                     return Err(error);
                 }
             }

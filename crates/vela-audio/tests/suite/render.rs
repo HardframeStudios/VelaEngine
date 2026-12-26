@@ -21,6 +21,54 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 #[test]
+fn shortening_to_one_frame_preserves_the_next_sample_and_stops_there() {
+    let mut mix = Mixer::new(48000, 1);
+    mix.voices
+        .push(Voice::new(Clip::mono(48000, &[1.; 64])).repeat());
+    let mut out = [[0.; 2]; 4];
+    let before = CALLS.get();
+    mix.voices[0].begin_fade_out(128);
+    mix.render(&mut out[..1]);
+    mix.voices[0].begin_fade_out(1);
+    mix.render(&mut out[1..]);
+    assert_eq!(before, CALLS.get());
+    assert_eq!(out, [[1.; 2], [127. / 128.; 2], [0.; 2], [0.; 2]]);
+    let v = &mut mix.voices[0];
+    assert_eq!(v.cursor, 2.);
+    assert!(!v.playing);
+    v.restart();
+    v.begin_fade_out(17);
+    v.begin_fade_out(0);
+    mix.render(&mut out);
+    assert_eq!(out, [[0.; 2]; 4]);
+    assert_eq!(mix.voices[0].cursor, 0.);
+}
+
+#[test]
+fn repeated_stop_cuts_preserve_the_envelope_across_chunks_and_sends() {
+    let mut mix = Mixer::new(48000, 1);
+    let mut voice = Voice::new(Clip::mono(48000, &[1.; 1024]));
+    voice.send = vela_audio::SendGain::new(0.5, 0.25);
+    voice.begin_fade_out(512);
+    mix.voices.push(voice);
+    mix.render(&mut [[0.; 2]; 32]);
+    mix.voices[0].begin_fade_out(384);
+    mix.render(&mut [[0.; 2]; 64]);
+    mix.voices[0].begin_fade_out(300);
+    mix.voices[0].begin_fade_out(301);
+    let mut dry = [[0.; 2]; 307];
+    let mut wet = dry;
+    mix.render_with_sends(&mut dry, &mut wet);
+    for (i, (d, w)) in dry.into_iter().zip(wet).enumerate() {
+        let gain = (480. / 512.) * (320. / 384.) * (300_usize.saturating_sub(i) as f32 / 300.);
+        assert!((d[0] - gain * 0.5).abs() < f32::EPSILON);
+        assert_eq!(w, d.map(|s| s * 0.5));
+    }
+    assert_eq!(mix.voices[0].cursor, 396.);
+    assert!(!mix.voices[0].playing);
+}
+
+#[test]
 fn render_neither_allocates_nor_frees() {
     let mut mix = Mixer::new(48000, 4);
     let clip = Clip::mono(48000, &[0.1; 133]);

@@ -52,6 +52,43 @@ fn commands_recycle_only_after_ack_and_ignore_old_handles() -> Result<(), AudioE
 }
 
 #[test]
+fn virtual_stop_keeps_time_until_the_exact_boundary_and_recycles_the_slot() -> Result<(), AudioError>
+{
+    let clip = Clip::mono(128, &[1.; 256]);
+    let (mut control, mut renderer) = AudioRenderer::channel(128, [clip], 1, 1, 8);
+    let settings = Playback {
+        looping: true,
+        send: SendGain::new(1., 0.5),
+        ..Default::default()
+    };
+    let h = control.play(0, settings)?;
+    control.stop_fade(h, 1.)?;
+    renderer.mixer.budget = Some(VoiceBudget::new(0));
+    let mut dry = [[0.; 2]; 32];
+    let mut wet = dry;
+    renderer.render_with_sends(&mut dry, &mut wet);
+    assert_eq!(dry, [[0.; 2]; 32]);
+    control.stop_fade(h, 0.5)?;
+    renderer.render(&mut dry);
+    renderer.mixer.budget = Some(VoiceBudget::new(1));
+    renderer.render_with_sends(&mut dry[..1], &mut wet[..1]);
+    assert_eq!(dry[0], [0.375; 2]);
+    assert_eq!(wet[0], [0.1875; 2]);
+    control.stop_fade(h, 2. / 128.)?;
+    renderer.mixer.budget = Some(VoiceBudget::new(0));
+    renderer.render(&mut dry);
+    assert_eq!(renderer.mixer.voices[h.slot].cursor, 67.);
+    assert!(renderer.voice(h).is_none());
+    let next = control.play(0, settings)?;
+    assert_eq!(next.slot, h.slot);
+    renderer.mixer.budget = Some(VoiceBudget::new(1));
+    control.stop_fade(next, 1.)?;
+    renderer.render(&mut dry[..1]);
+    assert_eq!(dry[0], [1.; 2]);
+    Ok(())
+}
+
+#[test]
 fn budget_picks_priority_then_gain_and_virtual_time_keeps_running() -> Result<(), AudioError> {
     let clips = [
         Clip::mono(8, &[1., 2., 3., 4., 5.]),

@@ -22,6 +22,7 @@ pub mod archive;
 pub mod decode;
 #[cfg(feature = "efx")]
 pub mod efx;
+pub mod fade;
 #[cfg(feature = "hrtf")]
 pub mod hrtf;
 #[cfg(feature = "occlusion")]
@@ -229,8 +230,9 @@ pub struct Voice {
     pub send: SendGain,
     /// Remaining frames in an active click-free stop fade (`0` = no fade active).
     pub fade_out_left: u32,
-    /// Total frames of the active stop fade.
+    /// Duration and first gain of the current linear stop segment.
     pub fade_out_total: u32,
+    pub fade_out_start: f32,
     pub looping: bool,
     pub playing: bool,
     /// Last target gain and source frames per second (pitch and Doppler).
@@ -263,6 +265,7 @@ impl Voice {
             send: SendGain::default(),
             fade_out_left: 0,
             fade_out_total: 0,
+            fade_out_start: 1.,
             looping: false,
             playing: true,
             previous: None,
@@ -287,31 +290,10 @@ impl Voice {
     }
     pub fn restart(&mut self) {
         self.seek(0.);
-        self.fade_out_left = 0;
-        self.fade_out_total = 0;
+        self.clear_fade();
         self.playing = true;
     }
 
-    /// Begin a smooth linear declick fade-out over `frames` output frames; `0` stops immediately.
-    pub fn begin_fade_out(&mut self, frames: u32) {
-        if frames == 0 {
-            self.finish();
-        } else if self.fade_out_left == 0 {
-            self.fade_out_total = frames;
-            self.fade_out_left = frames;
-        } else if frames < self.fade_out_left && self.fade_out_total > 0 {
-            // Keep left / total, the current gain. Rounding up never raises it.
-            let total = u64::from(frames) * u64::from(self.fade_out_total);
-            self.fade_out_total = total.div_ceil(u64::from(self.fade_out_left)) as u32;
-            self.fade_out_left = frames;
-        }
-    }
-    /// Stop now and drop any fade. The owner may recycle the slot.
-    pub fn finish(&mut self) {
-        self.fade_out_left = 0;
-        self.fade_out_total = 0;
-        self.playing = false;
-    }
     /// Jump to a fractional source frame without changing the play/pause state.
     /// Unlike editing `cursor`, even a seek to the same frame clears FIR tails.
     pub fn seek(&mut self, frame: f64) {
@@ -433,31 +415,11 @@ impl Voice {
     }
     #[inline]
     pub fn mix_prepared(&mut self, output: &mut [Frame], bus: &Bus, params: MixParams) {
-        if self.fade_out_left > 0 {
-            let mut scratch = [[0.0f32; 2]; 256];
-            let mut off = 0usize;
-            while off < output.len() && self.playing {
-                let n = (output.len() - off).min(scratch.len());
-                let sub = &mut scratch[..n];
-                sub.fill([0.0; 2]);
-                self.mix_prepared_raw(sub, bus, params);
-                let inv_total = (self.fade_out_total.max(1) as f32).recip();
-                for (dst, src) in output[off..off + n].iter_mut().zip(sub.iter()) {
-                    let g = self.fade_out_left as f32 * inv_total;
-                    dst[0] += src[0] * g;
-                    dst[1] += src[1] * g;
-                    self.fade_out_left = self.fade_out_left.saturating_sub(1);
-                    if self.fade_out_left == 0 {
-                        self.fade_out_total = 0;
-                        self.playing = false;
-                        break;
-                    }
-                }
-                off += n;
-            }
-            return;
+        if self.fade_out_left == 0 {
+            self.mix_prepared_raw(output, bus, params);
+        } else {
+            self.mix_fading(output, bus, params);
         }
-        self.mix_prepared_raw(output, bus, params);
     }
 
     #[inline]

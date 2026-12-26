@@ -220,6 +220,11 @@ impl Voice {
         if period == 0. || frames == 0 {
             return;
         }
+        let frames = if self.fade_out_left == 0 {
+            frames
+        } else {
+            frames.min(self.fade_out_left as usize)
+        };
         #[cfg(feature = "occlusion")]
         self.obstruction.skip(frames);
         #[cfg(feature = "hrtf")]
@@ -276,14 +281,7 @@ impl Voice {
         self.phase_ticks = phase;
         self.cursor = phase / rate;
         self.rendered_cursor = self.cursor;
-        if self.fade_out_left > 0 {
-            let n = u32::try_from(frames).unwrap_or(u32::MAX);
-            self.fade_out_left = self.fade_out_left.saturating_sub(n);
-            if self.fade_out_left == 0 {
-                self.fade_out_total = 0;
-                self.playing = false;
-            }
-        }
+        self.advance_fade(frames as u32);
     }
 }
 

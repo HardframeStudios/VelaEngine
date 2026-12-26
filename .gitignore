@@ -1,4 +1,5 @@
 /target/
+.vela-benchmark.lock
 /*.ppm
 *.png
 .agents/

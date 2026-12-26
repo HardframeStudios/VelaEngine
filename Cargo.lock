@@ -2621,6 +2621,7 @@ dependencies = [
  "vela-ui",
  "vela-water",
  "wgpu",
+ "winapi-util",
  "winit",
 ]
 

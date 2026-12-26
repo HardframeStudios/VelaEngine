@@ -4,7 +4,6 @@
 
 use anyhow::{Context, Result};
 use std::{
-    collections::BTreeMap,
     fmt::Write,
     fs,
     path::Path,
@@ -17,12 +16,15 @@ use vela::{
     simd,
 };
 
+pub mod report_fields;
 pub mod report_file;
+pub mod report_pair;
 pub mod report_sections;
+pub use report_fields::*;
 pub use report_file::*;
 pub use report_sections::*;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct RunMeta {
     pub date: String,
     pub commit_full: String,
@@ -223,18 +225,11 @@ pub fn resolve_compare_path(path: &str) -> Result<String> {
         .with_context(|| format!("no .json benchmark files in {path}"))
 }
 
-pub fn opt_f(v: Option<&Value>, d: usize) -> String {
-    match v.and_then(Value::as_f64) {
-        Some(x) => format!("{x:.d$}"),
-        None => "--".into(),
-    }
-}
-
-pub fn sum_opt(gpu: &Value, keys: &[&str]) -> Option<f64> {
+pub fn sum_opt(gpu: &Field<'_>, keys: &[&str]) -> Option<f64> {
     let mut any = false;
     let mut sum = 0.0;
     for &k in keys {
-        if let Some(v) = gpu.get(k).and_then(Value::as_f64) {
+        if let Some(v) = gpu.get(k).and_then(|v| v.read(Value::as_f64)) {
             any = true;
             sum += v;
         }
@@ -242,8 +237,9 @@ pub fn sum_opt(gpu: &Value, keys: &[&str]) -> Option<f64> {
     any.then_some(sum)
 }
 
-pub fn render_garden_md(out: &mut String, garden: &Value) {
-    if let Some(stages) = garden.get("stages").and_then(Value::as_array)
+pub fn render_garden_md(out: &mut String, garden: &Field<'_>) {
+    let empty = Field::Object(Default::default());
+    if let Some(stages) = garden.get("stages").and_then(Field::as_array)
         && !stages.is_empty()
     {
         let _ = writeln!(out, "\n## Garden Lighting Stage Sweep\n");
@@ -256,11 +252,11 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         );
         for r in stages {
-            let gpu = r.get("gpu_ms_p50").unwrap_or(&Value::Null);
+            let gpu = r.get("gpu_ms_p50").unwrap_or(&empty);
             let _ = writeln!(
                 out,
                 "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-                r.get("label").and_then(Value::as_str).unwrap_or("--"),
+                r.text("label", "--"),
                 opt_f(r.get("cpu_ms_p50"), 3),
                 opt_f(r.get("frame_ms_p50"), 3),
                 opt_f(r.get("frame_ms_p95"), 3),
@@ -277,7 +273,7 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
             );
         }
     }
-    if let Some(ab) = garden.get("ab_features").and_then(Value::as_array)
+    if let Some(ab) = garden.get("ab_features").and_then(Field::as_array)
         && !ab.is_empty()
     {
         let _ = writeln!(out, "\n### Garden A/B Feature Matrix\n");
@@ -290,13 +286,16 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
             "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
         );
         for r in ab {
-            let gpu = r.get("gpu_ms_p50").unwrap_or(&Value::Null);
+            let gpu = r.get("gpu_ms_p50").unwrap_or(&empty);
             let pre = sum_opt(gpu, &["prepass", "prepass_late"]);
             let oc = sum_opt(gpu, &["occlusion_early", "pyramid", "occlusion_late"]);
-            let occ = r.get("occlusion_stats").unwrap_or(&Value::Null);
-            let cand = occ.get("candidates").and_then(Value::as_u64).unwrap_or(0);
-            let skip = occ.get("skipped").and_then(Value::as_u64).unwrap_or(0);
-            let skipped = if cand > 0 {
+            let occ = r.get("occlusion_stats").unwrap_or(&empty);
+            let skipped = if let Some(cand) = occ
+                .get("candidates")
+                .and_then(|v| v.read(|n| n.as_u64().filter(|&n| n > 0)))
+            {
+                let skip = occ.count("skipped");
+
                 format!("{skip}/{cand}")
             } else {
                 "--".into()
@@ -304,8 +303,8 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
             let _ = writeln!(
                 out,
                 "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-                r.get("label").and_then(Value::as_str).unwrap_or("--"),
-                r.get("uploaded_bytes").and_then(Value::as_u64).unwrap_or(0),
+                r.text("label", "--"),
+                r.count("uploaded_bytes"),
                 opt_f(r.get("cpu_ms_p50"), 3),
                 opt_f(r.get("frame_ms_p50"), 3),
                 opt_f(r.get("frame_ms_p95"), 3),
@@ -320,15 +319,15 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
             );
         }
     }
-    if let Some(m) = garden.get("micro").filter(|v| v.is_object()) {
-        let lvl = m
-            .get("simd_level")
-            .and_then(Value::as_str)
-            .unwrap_or("SIMD");
+    if let Some(m) = garden
+        .get("micro")
+        .filter(|v| matches!(v, Field::Object(_)))
+    {
+        let lvl = m.text("simd_level", "SIMD");
         let _ = writeln!(
             out,
             "\n### Garden CPU & SIMD Micro-benchmarks ({} meshes, {lvl})\n",
-            m.get("mesh_count").and_then(Value::as_u64).unwrap_or(0)
+            m.count("mesh_count")
         );
         let _ = writeln!(out, "| Operation | Scalar | Active ({lvl}) | Speedup |");
         let _ = writeln!(out, "| --- | ---: | ---: | ---: |");
@@ -364,12 +363,15 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
             opt_f(m.get("scene_get_mut_ns"), 2),
         );
     }
-    if let Some(sh) = garden.get("shaders").filter(|v| v.is_object()) {
+    if let Some(sh) = garden
+        .get("shaders")
+        .filter(|v| matches!(v, Field::Object(_)))
+    {
         let _ = writeln!(
             out,
             "\n### Garden Shader Pipeline Benchmark (GLSL #version 450 vs TSL Arena -> Common Contract -> WGSL -> wgpu)\n"
         );
-        if let Some(c) = sh.get("compiler").filter(|v| v.is_object()) {
+        if let Some(c) = sh.get("compiler").filter(|v| matches!(v, Field::Object(_))) {
             let _ = write!(
                 out,
                 "| Compiler Stage | Median (us) | Notes |\n| --- | ---: | --- |\n\
@@ -384,14 +386,11 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
                 opt_f(c.get("all_contracts_validate_us"), 1),
             );
         }
-        if let Some(rows) = sh.get("gpu_ab").and_then(Value::as_array)
+        if let Some(rows) = sh.get("gpu_ab").and_then(Field::as_array)
             && !rows.is_empty()
         {
-            let meshes = sh.get("mesh_count").and_then(Value::as_u64).unwrap_or(0);
-            let vis = sh
-                .get("visible_meshes")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+            let meshes = sh.count("mesh_count");
+            let vis = sh.count("visible_meshes");
             let _ = writeln!(
                 out,
                 "\n| Pipeline ({meshes} meshes, {vis} visible) | Compile (us) | WGSL (B) | CPU p50 (ms) | Frm p50 (ms) | Frm p95 (ms) | GPU p50 (ms) | Wall FPS |\n\
@@ -401,9 +400,9 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
                 let _ = writeln!(
                     out,
                     "| {} | {} | {} | {} | {} | {} | {} | {} |",
-                    r.get("label").and_then(Value::as_str).unwrap_or("--"),
+                    r.text("label", "--"),
                     opt_f(r.get("compile_us"), 1),
-                    r.get("wgsl_bytes").and_then(Value::as_u64).unwrap_or(0),
+                    r.count("wgsl_bytes"),
                     opt_f(r.get("cpu_ms_p50"), 3),
                     opt_f(r.get("frame_ms_p50"), 3),
                     opt_f(r.get("frame_ms_p95"), 3),
@@ -412,7 +411,7 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
                 );
             }
         }
-        if let Some(p) = sh.get("parity").filter(|v| v.is_object()) {
+        if let Some(p) = sh.get("parity").filter(|v| matches!(v, Field::Object(_))) {
             let _ = writeln!(
                 out,
                 "\nVisual parity (GLSL #450 vs TSL `NodeMaterial`): **PSNR {} dB**, mean channel diff **{} / 255**.",
@@ -423,24 +422,19 @@ pub fn render_garden_md(out: &mut String, garden: &Value) {
     }
 }
 
-pub fn render_terrain_md(out: &mut String, title: &str, section: &Value) {
-    let Some(modes) = section.get("modes").and_then(Value::as_array) else {
+pub fn render_terrain_md(out: &mut String, title: &str, section: &Field<'_>) {
+    let empty = Field::Object(Default::default());
+    let Some(modes) = section.get("modes").and_then(Field::as_array) else {
         return;
     };
     if modes.is_empty() {
         return;
     }
-    let tris = section
-        .get("triangles")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let clusters = section.get("clusters").and_then(Value::as_u64).unwrap_or(0);
+    let tris = section.count("triangles");
+    let clusters = section.count("clusters");
     let _ = writeln!(out, "\n## {title} ({tris} tris, {clusters} clusters)\n");
-    if let Some(build_ms) = section.get("build_ms").and_then(Value::as_f64) {
-        let groups = section
-            .get("dag_groups")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
+    if let Some(build_ms) = section.get("build_ms").and_then(|v| v.read(Value::as_f64)) {
+        let groups = section.count("dag_groups");
         let _ = writeln!(
             out,
             "Cluster build, DAG included: **{build_ms:.0} ms** ({groups} groups).\n"
@@ -455,15 +449,18 @@ pub fn render_terrain_md(out: &mut String, title: &str, section: &Value) {
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
     );
     for r in modes {
-        let gpu = r.get("gpu_ms_p50").unwrap_or(&Value::Null);
+        let gpu = r.get("gpu_ms_p50").unwrap_or(&empty);
         let pre = sum_opt(gpu, &["prepass", "prepass_late"]);
         let oc = sum_opt(gpu, &["occlusion_early", "pyramid", "occlusion_late"]);
-        let occ = r.get("occlusion_stats").unwrap_or(&Value::Null);
-        let cand = occ.get("candidates").and_then(Value::as_u64).unwrap_or(0);
-        let skip = occ.get("skipped").and_then(Value::as_u64).unwrap_or(0);
-        let early = occ.get("early_drawn").and_then(Value::as_u64).unwrap_or(0);
-        let late = occ.get("late_drawn").and_then(Value::as_u64).unwrap_or(0);
-        let skipped = if cand > 0 {
+        let occ = r.get("occlusion_stats").unwrap_or(&empty);
+        let skipped = if let Some(cand) = occ
+            .get("candidates")
+            .and_then(|v| v.read(|n| n.as_u64().filter(|&n| n > 0)))
+        {
+            let skip = occ.count("skipped");
+            let early = occ.count("early_drawn");
+            let late = occ.count("late_drawn");
+
             format!("{skip}/{cand} (e{early} l{late})")
         } else {
             "--".into()
@@ -471,15 +468,11 @@ pub fn render_terrain_md(out: &mut String, title: &str, section: &Value) {
         let _ = writeln!(
             out,
             "| {} | {} | {}/{} | {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-            r.get("label").and_then(Value::as_str).unwrap_or("--"),
-            r.get("in_frustum_tris")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            r.get("clusters_visible")
-                .and_then(Value::as_u64)
-                .unwrap_or(0),
-            r.get("clusters_total").and_then(Value::as_u64).unwrap_or(0),
-            r.get("ranges").and_then(Value::as_u64).unwrap_or(0),
+            r.text("label", "--"),
+            r.count("in_frustum_tris"),
+            r.count("clusters_visible"),
+            r.count("clusters_total"),
+            r.count("ranges"),
             skipped,
             opt_f(r.get("cpu_ms_p50"), 3),
             opt_f(r.get("frame_ms_p50"), 3),
@@ -491,7 +484,7 @@ pub fn render_terrain_md(out: &mut String, title: &str, section: &Value) {
             opt_f(gpu.get("total"), 2),
         );
     }
-    if let Some(micro) = section.get("cluster_micro").and_then(Value::as_array)
+    if let Some(micro) = section.get("cluster_micro").and_then(Field::as_array)
         && !micro.is_empty()
     {
         let _ = writeln!(out, "\n### Cluster CPU & SIMD Micro-benchmarks\n");
@@ -504,7 +497,7 @@ pub fn render_terrain_md(out: &mut String, title: &str, section: &Value) {
             let _ = writeln!(
                 out,
                 "| {} | {} | {} | {}x | {} |",
-                m.get("clusters").and_then(Value::as_u64).unwrap_or(0),
+                m.count("clusters"),
                 opt_f(m.get("transform_scalar_ms"), 3),
                 opt_f(m.get("transform_active_ms"), 3),
                 opt_f(m.get("transform_speedup"), 2),
@@ -516,52 +509,31 @@ pub fn render_terrain_md(out: &mut String, title: &str, section: &Value) {
 
 pub fn render_markdown(root: &Value) -> String {
     let mut out = String::with_capacity(4096);
-    // A section leaves this list when it is drawn; what stays is printed as plain fields.
-    let mut rest: BTreeMap<&str, &Value> = root
-        .as_object()
-        .into_iter()
-        .flatten()
-        .map(|(key, section)| (key.as_str(), section))
-        .collect();
-    rest.remove("metadata");
-    let meta = root.get("metadata").unwrap_or(&Value::Null);
-    let hw = meta.get("hardware").unwrap_or(&Value::Null);
-    let date = meta
-        .get("date")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let commit = meta
-        .get("commit_short")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let commit_full = meta
-        .get("commit")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let dirty = meta.get("dirty").and_then(Value::as_bool).unwrap_or(false);
-    let adapter = hw
-        .get("adapter")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let backend = hw
-        .get("backend")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
-    let cpu = hw.get("cpu").and_then(Value::as_str).unwrap_or("unknown");
-    let cores = hw.get("cores").and_then(Value::as_u64).unwrap_or(0);
-    let arch = hw.get("arch").and_then(Value::as_str).unwrap_or("unknown");
-    let os = hw.get("os").and_then(Value::as_str).unwrap_or("unknown");
-    let simd = hw.get("simd").and_then(Value::as_str).unwrap_or("unknown");
-    let resolution = |section: &Value| {
-        section
-            .get("resolution")
-            .or_else(|| hw.get("resolution"))
-            .and_then(Value::as_array)
-            .and_then(|a| Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?)))
-            .unwrap_or((1280, 720))
+    let fields = Field::new(root);
+    let empty = Field::Object(Default::default());
+    let meta = fields.get("metadata").unwrap_or(&empty);
+    let hw = meta.get("hardware").unwrap_or(&empty);
+    let date = meta.text("date", "unknown");
+    let commit = meta.text("commit_short", "unknown");
+    let commit_full = meta.text("commit", "unknown");
+    let dirty = meta
+        .get("dirty")
+        .and_then(|v| v.read(Value::as_bool))
+        .unwrap_or(false);
+    let adapter = hw.text("adapter", "unknown");
+    let backend = hw.text("backend", "unknown");
+    let cpu = hw.text("cpu", "unknown");
+    let cores = hw.count("cores");
+    let arch = hw.text("arch", "unknown");
+    let os = hw.text("os", "unknown");
+    let simd = hw.text("simd", "unknown");
+    // Inspecting sizes to choose a heading does not render any workload's resolution.
+    let size = |section: &Value| {
+        let a = section.get("resolution")?.as_array()?;
+        Some((a.first()?.as_u64()?, a.get(1)?.as_u64()?))
     };
-
-    let res = resolution(hw);
+    let res = size(&root["metadata"]["hardware"]).unwrap_or((1280, 720));
+    let resolution = |section: &Field<'_>| section.resolution().unwrap_or(res);
     let _ = writeln!(out, "# Vela Benchmark Results ({date} · `{commit}`)\n");
     let _ = writeln!(out, "| Field | Value |");
     let _ = writeln!(out, "| --- | --- |");
@@ -576,10 +548,11 @@ pub fn render_markdown(root: &Value) -> String {
     let _ = writeln!(out, "| SIMD Kernel | `{simd}` |");
     if root
         .as_object()
-        .is_some_and(|sections| sections.values().any(|v| resolution(v) != res))
+        .is_some_and(|sections| sections.values().any(|v| size(v).is_some_and(|s| s != res)))
     {
         let _ = writeln!(out, "| Resolution | Per workload (headless offscreen) |");
     } else {
+        hw.resolution();
         let _ = writeln!(
             out,
             "| Resolution | `{}x{}` headless offscreen |",
@@ -587,21 +560,22 @@ pub fn render_markdown(root: &Value) -> String {
         );
     }
 
-    if let Some(rows) = root["shaders"]["rows"].as_array() {
-        let section = &root["shaders"];
-        rest.remove("shaders");
+    render_section(&mut out, &fields, "shaders", |out, section| {
+        let Some(rows) = section.get("rows").and_then(Field::as_array) else {
+            return;
+        };
         let _ = writeln!(
             out,
             "\n## Shader gallery ({} frames, {})\n",
-            section["frames"],
-            section["timing"].as_str().unwrap_or("unknown")
+            section.count("frames"),
+            section.text("timing", "unknown")
         );
         let _ = writeln!(out, "| Pipeline | p50 ms | p95 ms |\n| --- | ---: | ---: |");
         for row in rows {
             let _ = writeln!(
                 out,
                 "| {} | {} | {} |",
-                row["pipeline"].as_str().unwrap_or("unknown"),
+                row.text("pipeline", "unknown"),
                 opt_f(row.get("p50_ms"), 4),
                 opt_f(row.get("p95_ms"), 4)
             );
@@ -610,7 +584,7 @@ pub fn render_markdown(root: &Value) -> String {
             let _ = writeln!(
                 out,
                 "\nCPU packing ({} vertices, p50): scalar interleaved {} ms, packed streams {} ms.",
-                packing["count"],
+                packing.count("count"),
                 opt_f(packing.get("scalar_interleaved_ms"), 4),
                 opt_f(packing.get("packed_streams_ms"), 4)
             );
@@ -630,45 +604,46 @@ pub fn render_markdown(root: &Value) -> String {
                 opt_f(Some(ms), 3)
             );
         }
-    }
+    });
     for (key, label) in [
         ("animation", "Animation"),
         ("animation_taa", "Animation + lit TAA"),
     ] {
-        let Some(animation) = rest.remove(key) else {
-            continue;
-        };
-        let (width, height) = resolution(animation);
-        let _ = writeln!(
-            out,
-            "\n## {label} ({} joints, {} vertices, {width}x{height})\n",
-            animation["joints"], animation["vertices"]
-        );
-        let _ = writeln!(out, "| CPU workload | ns / update |\n| --- | ---: |");
-        for (label, key) in [
-            ("Full pose + palette", "full_ns"),
-            ("Quarter rate + palette", "lod_ns"),
-            ("Culled clock", "hidden_ns"),
-        ] {
-            let _ = writeln!(out, "| {label} | {} |", opt_f(animation.get(key), 2));
-        }
-        let _ = writeln!(
-            out,
-            "\nGPU skinning + render (wall, {} frames): {} ms/frame",
-            animation["frames"],
-            opt_f(animation.get("wall_ms"), 3)
-        );
+        render_section(&mut out, &fields, key, |out, animation| {
+            let (width, height) = resolution(animation);
+            let _ = writeln!(
+                out,
+                "\n## {label} ({} joints, {} vertices, {width}x{height})\n",
+                animation.count("joints"),
+                animation.count("vertices")
+            );
+            let _ = writeln!(out, "| CPU workload | ns / update |\n| --- | ---: |");
+            for (label, key) in [
+                ("Full pose + palette", "full_ns"),
+                ("Quarter rate + palette", "lod_ns"),
+                ("Culled clock", "hidden_ns"),
+            ] {
+                let _ = writeln!(out, "| {label} | {} |", opt_f(animation.get(key), 2));
+            }
+            let _ = writeln!(
+                out,
+                "\nGPU skinning + render (wall, {} frames): {} ms/frame",
+                animation.count("frames"),
+                opt_f(animation.get("wall_ms"), 3)
+            );
+        });
     }
-    if let Some(r) = rest.remove("pelagia") {
+    render_section(&mut out, &fields, "pelagia", |out, r| {
         let (width, height) = resolution(r);
+        let mode = r.text("mode", "basin");
         let _ = writeln!(
             out,
             "\n## Pelagia — {} ({width}x{height})\n\n{} frames, {} live particles at end. One fixed tick per frame, including GPU completion for full frames.\n\n| Workload | Mean (ms) | p95 (ms) |\n| --- | ---: | ---: |",
-            r["mode"].as_str().unwrap_or("basin"),
-            r["frames"],
-            r["particles"]
+            mode,
+            r.count("frames"),
+            r.count("particles")
         );
-        let drift = r["mode"] == "DRIFT";
+        let drift = mode == "DRIFT";
         let waves = if drift {
             "Radial free surface"
         } else {
@@ -682,8 +657,8 @@ pub fn render_markdown(root: &Value) -> String {
             let _ = writeln!(
                 out,
                 "| {label} | {} | {} |",
-                opt_f(r[key].get("mean"), 4),
-                opt_f(r[key].get("p95"), 4)
+                opt_f(r.get(key).unwrap_or(&empty).get("mean"), 4),
+                opt_f(r.get(key).unwrap_or(&empty).get("p95"), 4)
             );
         }
         if drift {
@@ -691,15 +666,18 @@ pub fn render_markdown(root: &Value) -> String {
                 let _ = writeln!(
                     out,
                     "\n{} detonations, {} missile misses, {} ejected parcels, {} peak liquid parcels.",
-                    b["impacts"], b["misses"], b["ejected"], b["peak_parcels"]
+                    b.count("impacts"),
+                    b.count("misses"),
+                    b.count("ejected"),
+                    b.count("peak_parcels")
                 );
             }
             if let Some(d) = r.get("dispersal") {
                 let _ = writeln!(
                     out,
                     "\n{} core hits, {} bulk water parcels, {} J/kg primary expansion.",
-                    d["core_hits"],
-                    d["bulk_parcels"],
+                    d.count("core_hits"),
+                    d.count("bulk_parcels"),
                     opt_f(d.get("primary_j_kg"), 3)
                 );
             }
@@ -707,77 +685,80 @@ pub fn render_markdown(root: &Value) -> String {
                 let _ = writeln!(
                     out,
                     "\n{} core hits, {} pieces, {} J/kg coupled energy.",
-                    f["core_hits"],
-                    f["pieces"],
+                    f.count("core_hits"),
+                    f.count("pieces"),
                     opt_f(f.get("energy_j_kg"), 3)
                 );
             }
-            let body = &r["asteroid"];
+            let body = r.get("asteroid").unwrap_or(&empty);
             let _ = writeln!(
                 out,
                 "\n{} surface nodes, {} hits, {} misses, {} liquid parcels merged. Full frame includes surface reconstruction.",
-                body["nodes"], body["hits"], body["misses"], body["merged"]
+                body.count("nodes"),
+                body.count("hits"),
+                body.count("misses"),
+                body.count("merged")
             );
         }
-    }
-    if let Some(r) = rest.remove("worms") {
+    });
+    render_section(&mut out, &fields, "worms", |out, r| {
         let (width, height) = resolution(r);
         let _ = writeln!(
             out,
             "\n## Worms — containment ({width}x{height})\n\n{} worms, {} beads, {} frames. One fixed tick per frame; full frame waits for GPU completion. {} candidate pairs/tick (mean).\n\n| Workload | Mean | p95 |\n| --- | ---: | ---: |\n| Simulation | {} ms | {} ms |\n| Full frame | {} ms | {} ms |",
-            r["worms"],
-            r["beads"],
-            r["frames"],
+            r.count("worms"),
+            r.count("beads"),
+            r.count("frames"),
             opt_f(r.get("pairs"), 0),
             opt_f(r.get("simulation_ms"), 3),
             opt_f(r.get("simulation_p95_ms"), 3),
             opt_f(r.get("wall_ms"), 3),
             opt_f(r.get("wall_p95_ms"), 3)
         );
-    }
-    if let Some(r) = rest.remove("swarm") {
+    });
+    render_section(&mut out, &fields, "swarm", |out, r| {
         let (width, height) = resolution(r);
         let _ = writeln!(
             out,
             "\n## Elytra — planetary swarm ({width}x{height})\n\n{} beetles, {} navigation cells, {} frames, up to {} CPU workers. One fixed tick per frame. Wall samples include GPU completion.\n\n| Workload | Mean | p95 |\n| --- | ---: | ---: |\n| Simulation | {} ms | {} ms |\n| Full frame | {} ms | {} ms |\n\n{} million agent updates/s (simulation only). {} pickups, {} deliveries, {} pursuit decisions and {} route-field rebuilds.",
-            r["agents"],
-            r["cells"],
-            r["frames"],
-            r["workers"],
+            r.count("agents"),
+            r.count("cells"),
+            r.count("frames"),
+            r.count("workers"),
             opt_f(r.get("ai_ms"), 3),
             opt_f(r.get("ai_p95_ms"), 3),
             opt_f(r.get("wall_ms"), 3),
             opt_f(r.get("wall_p95_ms"), 3),
             opt_f(r.get("million_updates_s"), 2),
-            r["pickups"],
-            r["deliveries"],
-            r["pursuits"],
-            r["rebuilds"]
+            r.count("pickups"),
+            r.count("deliveries"),
+            r.count("pursuits"),
+            r.count("rebuilds")
         );
-    }
-    if let Some(r) = rest.remove("studio") {
+    });
+    render_section(&mut out, &fields, "studio", |out, r| {
         let (width, height) = resolution(r);
         let _ = writeln!(
             out,
             "\n## UI studio ({width}x{height})\n\n{} nodes, {} controls, {} quads in the final draw. Build, input and HUD encoding including landscape (last {} frames): {} us mean, {} us p95. End to end: {} ms/frame over {} frames.",
-            r["nodes"],
-            r["controls"],
-            r["quads"],
-            r["samples"],
+            r.count("nodes"),
+            r.count("controls"),
+            r.count("quads"),
+            r.count("samples"),
             opt_f(r.get("mean_us"), 2),
             opt_f(r.get("p95_us"), 2),
             opt_f(r.get("wall_ms"), 3),
-            r["frames"]
+            r.count("frames")
         );
-    }
-    if let Some(r) = rest.remove("gameplay") {
+    });
+    render_section(&mut out, &fields, "gameplay", |out, r| {
         let (width, height) = resolution(r);
         let _ = writeln!(
             out,
             "\n## Gameplay ({width}x{height})\n\nA* route ({} expanded): {} ns. Nearest of {} targets: {} ns SIMD, {} ns scalar.",
-            r["expanded"],
+            r.count("expanded"),
             opt_f(r.get("route_ns"), 2),
-            r["targets"],
+            r.count("targets"),
             opt_f(r.get("nearest_ns"), 2),
             opt_f(r.get("scalar_ns"), 2)
         );
@@ -791,47 +772,44 @@ pub fn render_markdown(root: &Value) -> String {
                 opt_f(r.get("tap_ns_large"), 2)
             );
         }
-    }
-    if let Some(r) = root.pointer("/gameplay/spawn") {
-        let _ = writeln!(
-            out,
-            "\nExtraction of {} objects (median): {} us turning the camera, {} us when one also dies and one is born.",
-            r["objects"],
-            opt_f(r.get("camera_us"), 1),
-            opt_f(r.get("pair_us"), 1)
-        );
-    }
-    if let Some(ns) = root.pointer("/gameplay/label_ns") {
-        let _ = writeln!(
-            out,
-            "\nUI label measurement (median ns): {} short, {} 256-byte, {} multiline.",
-            opt_f(ns.get(0), 2),
-            opt_f(ns.get(1), 2),
-            opt_f(ns.get(2), 2)
-        );
-    }
-    if let Some(r) = root
-        .get("gameplay")
-        .filter(|r| r.get("sensor_ns").is_some())
-    {
-        let _ = writeln!(
-            out,
-            "\nMedian ns: cell of a point in an offset grid {} SIMD, {} scalar. Motion input to direction {}. Trigger sensor update {}.",
-            opt_f(r.get("offset_cell_ns"), 2),
-            opt_f(r.get("offset_scalar_ns"), 2),
-            opt_f(r.get("direction_ns"), 2),
-            opt_f(r.get("sensor_ns"), 2)
-        );
-    }
-    if let Some(r) = rest.remove("luna") {
+        if let Some(r) = r.get("spawn") {
+            let _ = writeln!(
+                out,
+                "\nExtraction of {} objects (median): {} us turning the camera, {} us when one also dies and one is born.",
+                r.count("objects"),
+                opt_f(r.get("camera_us"), 1),
+                opt_f(r.get("pair_us"), 1)
+            );
+        }
+        if let Some(ns) = r.get("label_ns").and_then(Field::as_array) {
+            let _ = writeln!(
+                out,
+                "\nUI label measurement (median ns): {} short, {} 256-byte, {} multiline.",
+                opt_f(ns.first(), 2),
+                opt_f(ns.get(1), 2),
+                opt_f(ns.get(2), 2)
+            );
+        }
+        if r.get("sensor_ns").is_some() {
+            let _ = writeln!(
+                out,
+                "\nMedian ns: cell of a point in an offset grid {} SIMD, {} scalar. Motion input to direction {}. Trigger sensor update {}.",
+                opt_f(r.get("offset_cell_ns"), 2),
+                opt_f(r.get("offset_scalar_ns"), 2),
+                opt_f(r.get("direction_ns"), 2),
+                opt_f(r.get("sensor_ns"), 2)
+            );
+        }
+    });
+    render_section(&mut out, &fields, "luna", |out, r| {
         let (width, height) = resolution(r);
         let _ = writeln!(
             out,
             "\n## Luna — Soviet lunar EVA ({width}x{height})\n\n{} frames, {} GPU particles: {} ms/frame. Spatial queries against {} boxes.\n",
-            r["frames"],
-            r["particles"],
+            r.count("frames"),
+            r.count("particles"),
             opt_f(r.get("wall_ms"), 3),
-            r["colliders"]
+            r.count("colliders")
         );
         let _ = writeln!(out, "| Workload | ns / query |\n| --- | ---: |");
         for (label, key) in [
@@ -846,21 +824,21 @@ pub fn render_markdown(root: &Value) -> String {
         ] {
             let _ = writeln!(out, "| {label} | {} |", opt_f(r.get(key), 2));
         }
-    }
-    if let Some(o) = rest.remove("optics") {
+    });
+    render_section(&mut out, &fields, "optics", |out, o| {
         let _ = writeln!(
             out,
             "## Optics — spectral orrery\n\n{} lenses, {} photons. Mean frame time (ms): {} without optics, {} with optics. Photon generation (µs): {} scalar, {} four lanes, {} widest lanes.\n",
-            o["lenses"],
-            o["photons"],
+            o.count("lenses"),
+            o.count("photons"),
             opt_f(o.get("baseline_ms"), 3),
             opt_f(o.get("optics_ms"), 3),
             opt_f(o.get("scalar_us"), 2),
             opt_f(o.get("simd_us"), 2),
             opt_f(o.get("wide_us"), 2)
         );
-    }
-    render_section(&mut out, &mut rest, "garden", render_garden_md);
+    });
+    render_section(&mut out, &fields, "garden", render_garden_md);
     for (key, title) in [
         ("terrain_shadows", "Terrain Clusters (With Shadows)"),
         (
@@ -868,25 +846,25 @@ pub fn render_markdown(root: &Value) -> String {
             "Terrain Clusters (No Shadows / Main View)",
         ),
     ] {
-        render_section(&mut out, &mut rest, key, |out, section| {
+        render_section(&mut out, &fields, key, |out, section| {
             render_terrain_md(out, title, section)
         });
     }
-    render_section(&mut out, &mut rest, "volumetrics", render_volumetrics_md);
-    render_section(&mut out, &mut rest, "post", render_post_md);
-    if let Some(r) = rest.remove("baked_light") {
+    render_section(&mut out, &fields, "volumetrics", render_volumetrics_md);
+    render_section(&mut out, &fields, "post", render_post_md);
+    render_section(&mut out, &fields, "baked_light", |out, r| {
         render_pair_md(
-            &mut out,
+            out,
             "Baked light",
             r,
             resolution(r),
             ("Bake", "bake_ms"),
             [("Live", "live"), ("Baked", "baked")],
         );
-    }
-    if let Some(r) = rest.remove("surface_shader") {
+    });
+    render_section(&mut out, &fields, "surface_shader", |out, r| {
         render_pair_md(
-            &mut out,
+            out,
             "Surface shader",
             r,
             resolution(r),
@@ -896,9 +874,21 @@ pub fn render_markdown(root: &Value) -> String {
                 ("Surface function", "function"),
             ],
         );
-    }
-    for (key, section) in rest {
-        render_any_md(&mut out, key, section);
+    });
+    if let Field::Object(sections) = &fields {
+        for (key, section) in sections {
+            let path = field_path("", key);
+            let mut rows = String::with_capacity(256);
+            section.render_remaining(&mut rows, &path);
+            if !rows.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "\n## {}\n\n| Field | Value |\n| --- | ---: |",
+                    code(&path)
+                );
+                out.push_str(&rows);
+            }
+        }
     }
     out
 }
@@ -911,16 +901,13 @@ pub fn save_merged(
     key: &str,
     payload: &Value,
 ) -> Result<()> {
-    let _lock = lock_directory(path)?;
-    let mut root = read_record(path)?;
-    root["metadata"] = meta.to_json();
-    root[key] = payload.clone();
-    let text = serde_json::to_string_pretty(&root)? + "\n";
-    replace_file(path, &text)?;
-    if let Some(page) = page {
-        replace_file(page, &render_markdown(&root))?;
-    }
-    Ok(())
+    publish(path, page, |record| {
+        let mut root = read_record(record)?;
+        root["metadata"] = meta.to_json();
+        root[key] = payload.clone();
+        let text = serde_json::to_string_pretty(&root)? + "\n";
+        Ok((text, page.map(|_| render_markdown(&root))))
+    })
 }
 
 pub fn save_section(req: SaveRequest<'_>) -> Result<()> {

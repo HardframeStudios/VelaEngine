@@ -181,13 +181,12 @@ pub fn run(save: bool) -> Result<()> {
             .iter()
             .map(|&(name, n, p50, p95)| json!({"name":name,"count":n,"p50_ns":p50,"p95_ns":p95}))
             .collect::<Vec<_>>();
-        std::fs::write(
-            format!("{stem}.json"),
-            serde_json::to_vec_pretty(
-                &json!({"cpu":cpu,"date":date,"commit":commit,"rate":48000,"block":256,"runs":301,"audio":rows}),
-            )?,
+        let text = serde_json::to_string_pretty(
+            &json!({"cpu":cpu,"date":date,"commit":commit,"rate":48000,"block":256,"runs":301,"audio":rows}),
         )?;
-        std::fs::write(format!("{stem}.md"), md)?;
+        report::publish(&format!("{stem}.json"), Some(&format!("{stem}.md")), |_| {
+            Ok((text, Some(md)))
+        })?;
     }
     Ok(())
 }

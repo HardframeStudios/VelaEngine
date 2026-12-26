@@ -295,35 +295,20 @@ pub fn measure(
     view: &w::TextureView,
     frames: u32,
 ) -> Result<vela::devtools::Value> {
-    const TURNS: u32 = 8;
-    const WARMUP: u32 = 12;
-    let mut samples: [[Vec<f64>; 3]; 2] = Default::default();
-    for turn in 0..2 * TURNS {
-        let function = turn % 2 == 1;
-        demo.show_function(function);
-        for frame in 0..WARMUP + frames / TURNS {
+    let [plain, function] = report::report_pair::measure_pair(
+        demo,
+        frames,
+        |demo, enabled| {
+            demo.show_function(enabled);
+            Ok(())
+        },
+        |demo| {
             demo.draw(view, Duration::from_millis(16))?;
             demo.device.poll(w::PollType::wait_indefinitely())?;
             let t = demo.pipe.renderer.poll_timings();
-            if frame >= WARMUP {
-                let of = &mut samples[usize::from(function)];
-                for (list, ms) in of
-                    .iter_mut()
-                    .zip([t.prepass_ms, t.lighting_ms, t.total_ms()])
-                {
-                    list.extend(ms);
-                }
-            }
-        }
-    }
-    let mut medians = samples.iter_mut().map(|mode| {
-        let [prepass, lighting, total] = mode.each_mut().map(|list| {
-            list.sort_unstable_by(f64::total_cmp);
-            list.get(list.len() / 2).copied()
-        });
-        json!({ "prepass_ms": prepass, "lighting_ms": lighting, "gpu_ms": total })
-    });
-    let (plain, function) = (medians.next(), medians.next());
+            Ok([t.prepass_ms, t.lighting_ms, t.total_ms()])
+        },
+    )?;
     Ok(json!({
         "frames": frames, "resolution": SIZE, "compile_ms": demo.compile_ms,
         "plain": plain, "function": function,

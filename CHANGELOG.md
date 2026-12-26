@@ -131,6 +131,8 @@ same bytes as before, except with `--profile astc`.
   no longer grow for it. `BufferTooLarge::required` is then the size of all of it.
 - When there is no room to put baked light into the pages of a hierarchy, every frame says so
   until there is. Only the first one did, and the light never came.
+- Clouds stay whole after a frame that was refused for its size or number of clouds. Most of
+  them could vanish until the next change of size.
 - `vela-bake` replaces its output in one step. An engine that has the old file open keeps
   reading it whole.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The

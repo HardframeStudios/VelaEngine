@@ -494,18 +494,16 @@ pub fn upgrade_glsl_atomics(
         }
     }
 
-    for (gv_h, target) in targets {
-        let gv_space = module.global_variables[gv_h].space;
-        if !matches!(
-            gv_space,
-            AddressSpace::Storage { .. } | AddressSpace::WorkGroup
-        ) {
+    // The writer prints structs in the order they enter `module.types`. Walk the arena, not the
+    // map: its order changes from run to run, and the WGSL would change with it.
+    for (gv_h, gv) in module.global_variables.iter_mut() {
+        let Some(target) = targets.get(&gv_h) else {
             continue;
+        };
+        let in_ssbo_wrapper = matches!(gv.space, AddressSpace::Storage { .. });
+        if in_ssbo_wrapper || gv.space == AddressSpace::WorkGroup {
+            gv.ty = upgrade_type_to_atomic(gv.ty, target, in_ssbo_wrapper, &mut module.types);
         }
-        let in_ssbo_wrapper = matches!(gv_space, AddressSpace::Storage { .. });
-        let old_ty = module.global_variables[gv_h].ty;
-        let new_ty = upgrade_type_to_atomic(old_ty, &target, in_ssbo_wrapper, &mut module.types);
-        module.global_variables[gv_h].ty = new_ty;
     }
 
     Ok(())

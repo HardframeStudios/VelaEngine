@@ -111,6 +111,12 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Single-sided meshes with clusters or a DAG are drawn, and cast their shadow, under a transform
+  that mirrors them (a negative scale on one or three axes), and stay in view of a camera that
+  does. Rows of `InstanceTable::double_sided` now also hold `MIRRORED`. A geometry pool takes
+  at most 2^28 cluster triangles (1 GiB) and reports `BufferTooLarge` above.
+- Triangle colliders of a mirrored mesh face outwards: a sphere no longer falls through such a
+  floor in `PlanePatchCache`. The picked normal in DevTools points outwards too.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

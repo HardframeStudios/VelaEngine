@@ -300,11 +300,9 @@ impl Voice {
             self.fade_out_total = frames;
             self.fade_out_left = frames;
         } else if frames < self.fade_out_left && self.fade_out_total > 0 {
-            let ratio = f64::from(self.fade_out_total) / f64::from(self.fade_out_left);
-            self.fade_out_total = (f64::from(frames) * ratio)
-                .round()
-                .clamp(f64::from(frames), f64::from(u32::MAX))
-                as u32;
+            // Keep left / total, the current gain. Rounding up never raises it.
+            let total = u64::from(frames) * u64::from(self.fade_out_total);
+            self.fade_out_total = total.div_ceil(u64::from(self.fade_out_left)) as u32;
             self.fade_out_left = frames;
         }
     }

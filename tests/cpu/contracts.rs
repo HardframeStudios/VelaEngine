@@ -970,3 +970,21 @@ fn shared_shader_headers_resolve_from_vela_shader() -> anyhow::Result<()> {
     assert!(lighting.source.contains("vec3 tonemap("));
     Ok(())
 }
+
+/// Every `HashMap` has a seed of its own, so one that decides the order of the WGSL shows up
+/// between compilations of one process: here each has an even chance to differ from the first.
+#[cfg(all(feature = "glsl", feature = "lighting"))]
+#[test]
+fn glsl_compiles_to_the_same_wgsl_every_time() -> anyhow::Result<()> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("crates/vela-lighting/src/shaders/instance_cull.glsl");
+    let compile = || {
+        let contract = vela::lighting::contracts::instance_cull_contract();
+        vela::shader::compile_glsl_file(&path, contract)
+    };
+    let first = compile()?.wgsl;
+    for _ in 0..16 {
+        assert!(compile()?.wgsl == first, "the WGSL changed between runs");
+    }
+    Ok(())
+}

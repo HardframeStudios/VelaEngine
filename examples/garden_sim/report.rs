@@ -25,6 +25,15 @@ pub use report_file::*;
 pub use report_sections::*;
 
 #[derive(Clone, Debug, Default)]
+pub struct SourceMeta {
+    pub date: String,
+    pub commit_full: String,
+    pub commit_short: String,
+    pub commit_tag: String,
+    pub dirty: bool,
+}
+
+#[derive(Clone, Debug, Default)]
 pub struct RunMeta {
     pub date: String,
     pub commit_full: String,
@@ -149,7 +158,7 @@ pub fn probe_cpu() -> String {
     std::env::consts::ARCH.to_string()
 }
 
-pub fn probe_meta(info: &w::AdapterInfo, resolution: [u32; 2]) -> RunMeta {
+pub fn probe_source() -> SourceMeta {
     let date = cmd_stdout("date", &["+%Y-%m-%d"]).unwrap_or_else(utc_date_fallback);
     let commit_full = cmd_stdout("git", &["rev-parse", "HEAD"]).unwrap_or_else(|| "unknown".into());
     let commit_short =
@@ -175,6 +184,17 @@ pub fn probe_meta(info: &w::AdapterInfo, resolution: [u32; 2]) -> RunMeta {
     } else {
         commit_short.clone()
     };
+    SourceMeta {
+        date,
+        commit_full,
+        commit_short,
+        commit_tag,
+        dirty,
+    }
+}
+
+pub fn probe_meta(info: &w::AdapterInfo, resolution: [u32; 2]) -> RunMeta {
+    let source = probe_source();
     let backend = format!("{:?}", info.backend);
     let device_type = format!("{:?}", info.device_type);
     let driver = if info.driver_info.is_empty() {
@@ -185,11 +205,11 @@ pub fn probe_meta(info: &w::AdapterInfo, resolution: [u32; 2]) -> RunMeta {
     let arch = std::env::consts::ARCH.to_string();
     let hardware_slug = slugify(&format!("{}-{}-{}", info.name, backend, arch));
     RunMeta {
-        date,
-        commit_full,
-        commit_short,
-        commit_tag,
-        dirty,
+        date: source.date,
+        commit_full: source.commit_full,
+        commit_short: source.commit_short,
+        commit_tag: source.commit_tag,
+        dirty: source.dirty,
         adapter: info.name.clone(),
         backend,
         device_type,

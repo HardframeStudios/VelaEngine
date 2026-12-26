@@ -131,6 +131,8 @@ same bytes as before, except with `--profile astc`.
   defined later, and two default values of one `constant_id` are an error.
 - A GLSL `buffer` block in `std140` whose struct member is not a multiple of 16 bytes is an error:
   it read other bytes than GLSL says. Declare it `std430`, or pad the struct.
+- `textureLod` of a shadow sampler with a level other than the constant 0 is an error: WGSL
+  compares depth at level 0 only, and the level was dropped.
 - An atomic function in GLSL makes atomic only the member it is applied to, not the whole
   buffer, so a counter in front of an array works without `storage_atomic`.
 

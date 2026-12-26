@@ -7,6 +7,7 @@ use crate::{
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_calls::lower_partial_pointer_arguments,
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
+    ir_shadow::reject_shadow_levels,
     ir_std140::reject_misplaced_std140,
 };
 use std::{
@@ -489,6 +490,7 @@ pub fn compile_preprocessed(
             }
         }
 
+        reject_shadow_levels(&module, &source, &opts.defines)?;
         lower_glsl_atomic_stubs(&mut module)?;
         upgrade_glsl_atomics(&mut module, &contract)?;
         lower_partial_pointer_arguments(&mut module);

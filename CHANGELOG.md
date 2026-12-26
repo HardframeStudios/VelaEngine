@@ -108,6 +108,8 @@ same bytes as before, except with `--profile astc`.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
+- TSL `while_` takes the condition as a closure and reads it again before every pass, storage
+  and helpers included: `while_(v.get().lt(n), body)` is now `while_(|| v.get().lt(n), body)`.
 
 ### Fixed
 

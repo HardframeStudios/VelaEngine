@@ -239,7 +239,8 @@ pub fn collect_stmt_roots(
                 mark(*end);
                 collect_stmt_roots(body, mark, var_names);
             }
-            Stmt::While { cond, body } => {
+            Stmt::While { header, cond, body } => {
+                collect_stmt_roots(header, mark, var_names);
                 mark(*cond);
                 collect_stmt_roots(body, mark, var_names);
             }
@@ -424,10 +425,22 @@ pub fn emit_stmts(
                 push_indent(out, indent);
                 out.push_str("}\n");
             }
-            Stmt::While { cond, body } => {
-                out.push_str("while (");
-                emit_expr(arena, analysis, *cond, out);
-                out.push_str(") {\n");
+            Stmt::While { header, cond, body } => {
+                let start = out.len();
+                out.push_str("loop {\n");
+                let empty = out.len();
+                emit_stmts(arena, analysis, header, indent + 1, out);
+                if out.len() == empty {
+                    out.truncate(start);
+                    out.push_str("while (");
+                    emit_expr(arena, analysis, *cond, out);
+                    out.push_str(") {\n");
+                } else {
+                    push_indent(out, indent + 1);
+                    out.push_str("if (!");
+                    emit_expr(arena, analysis, *cond, out);
+                    out.push_str(") { break; }\n");
+                }
                 emit_stmts(arena, analysis, body, indent + 1, out);
                 push_indent(out, indent);
                 out.push_str("}\n");

@@ -277,8 +277,9 @@ pub enum Stmt {
         end: NodeId,
         body: Vec<Stmt>,
     },
-    /// `while cond { body }`.
+    /// `while cond { body }`. `header` holds the reads of `cond` and runs before every test.
     While {
+        header: Vec<Stmt>,
         cond: NodeId,
         body: Vec<Stmt>,
     },

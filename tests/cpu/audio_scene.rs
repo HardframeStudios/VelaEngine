@@ -259,6 +259,78 @@ fn sync_occluded_prioritizes_uncached_oneshots_and_preserves_state_on_queue_full
     }
 }
 
+/// Behind a door that has just closed, every source goes quiet within a bounded number of
+/// calls, although a source with a radius needs five rays at once and all of them stay stale.
+#[cfg(feature = "audio-occlusion")]
+#[test]
+fn every_ray_budget_reaches_every_source_of_any_radius() -> anyhow::Result<()> {
+    use vela::physics::{Aabb, Collider, Shape, SpatialWorld};
+    use vela::prelude::{AudioListener, AudioSource, Occlusion};
+    let open = SpatialWorld::new(vec![]);
+    let closed = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(1.07, 0., 0.),
+            half: Vec3::new(0.11, 3.3, 9.7),
+        }),
+    )]);
+    // Bit `i % 5` set: source `i` has a radius.
+    for (budget, count, wide) in (1..=6).flat_map(|budget| {
+        [1, 4, 7, 10].into_iter().flat_map(move |count| {
+            [0b00000, 0b11111, 0b01010, 0b10000].map(move |wide| (budget, count, wide))
+        })
+    }) {
+        let case = format!("ray_budget {budget}, {count} sources, wide {wide:05b}");
+        let clip = Clip::mono(48_000, &[0.37; 64]);
+        let (mut control, mut renderer) = AudioRenderer::channel(48_000, [clip], 16, 16, 64);
+        let mut scene = Scene::new();
+        scene.add("listener").with(AudioListener::default());
+        for i in 0..count {
+            let looping = Playback {
+                looping: true,
+                ..Default::default()
+            };
+            let handle = control.play(0, looping)?;
+            scene
+                .add(format!("source {i}"))
+                .at(2.13, 0., i as f32 * 0.29)
+                .with(AudioSource::new(handle))
+                .with(Occlusion {
+                    radius: if wide >> (i % 5) & 1 == 1 { 0.37 } else { 0. },
+                    ..Default::default()
+                });
+        }
+        scene.update_world();
+        let mut audio = AudioScene::new(control);
+        audio.occlusion_cache.enabled = true;
+        audio.occlusion_cache.ray_budget = budget;
+        let most = if wide == 0 { budget } else { budget.max(5) };
+        let mut out = [[0.; 2]; 32];
+        for world in [&open, &closed] {
+            for _ in 0..2 * count {
+                audio.bump_obstruction_epoch();
+                audio.sync_occluded(&scene, world)?;
+                let stats = audio.occlusion_stats;
+                assert!(
+                    (1..=most).contains(&stats.rays_cast),
+                    "{case}: {} rays in one call",
+                    stats.rays_cast
+                );
+                renderer.render(&mut out);
+            }
+            let expected = if std::ptr::eq(world, &open) { 1. } else { 0.25 };
+            let gains: Vec<_> = audio
+                .bindings
+                .iter()
+                .filter(|b| b.handle.is_some())
+                .map(|b| b.cached_occlusion.map(|c| c.3))
+                .collect();
+            assert_eq!(gains, vec![Some(expected); count], "{case}");
+        }
+    }
+    Ok(())
+}
+
 /// A paused loop keeps its slot until its object is removed, then gives it back.
 #[test]
 fn removing_a_paused_loop_returns_its_slot() -> anyhow::Result<()> {

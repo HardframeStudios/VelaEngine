@@ -39,7 +39,9 @@ pub struct OcclusionCacheConfig {
     pub enabled: bool,
     /// Position movement tolerance in metres before invalidating a cached transmission value.
     pub position_epsilon: f32,
-    /// Maximum occlusion raycasts allowed per `sync_occluded` call (`usize::MAX` = unlimited).
+    /// Occlusion raycasts per `sync_occluded` call (`usize::MAX` = unlimited, 0 = none).
+    /// A source is checked whole, with 5 rays when its [`Occlusion::radius`] is positive, and
+    /// each call checks at least one: a budget of 1 to 4 may spend 5 rays on that source.
     pub ray_budget: usize,
     /// Attenuation threshold below which distant sources skip occlusion rays (`0.0` disables culling).
     pub cull_gain_threshold: f32,
@@ -64,7 +66,10 @@ impl Default for OcclusionCacheConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OcclusionStats {
     pub cache_hits: usize,
+    /// At most `ray_budget`, or 5 when a single source needed more than a smaller budget.
     pub rays_cast: usize,
+    /// Sources left for later calls. New sources go first, then the one that has waited since
+    /// the last call: none waits forever unless new sources take its rays on every call.
     pub deferred: usize,
 }
 
@@ -173,15 +178,12 @@ impl AudioScene {
         let cull_thresh = cfg.cull_gain_threshold.max(0.);
         let max_gain = cfg.max_source_gain.max(0.);
         let mut stats = OcclusionStats::default();
-        let mut evaluated_cached = 0usize;
+        let mut first_waiting = None;
         let start = self.occlusion_cursor;
-        let source_count = scene
-            .components
-            .get::<AudioSource>()
-            .map_or(0, |col| col.values.len());
+        let obstructions = scene.components.get::<Occlusion>();
         let res = self.extract_ordered(scene, start, true, |binding, object, origin, emitter| {
             let position = emitter.position;
-            let Some(obstruction) = scene.get::<Occlusion>(object) else {
+            let Some(obstruction) = obstructions.and_then(|column| column.get(object)) else {
                 binding.cached_occlusion = None;
                 return 1.;
             };
@@ -212,12 +214,14 @@ impl AudioScene {
             } else {
                 1
             };
-            if stats.rays_cast.saturating_add(need_rays) > cfg.ray_budget {
+            // One source cannot be split between calls, so the first goes even past the budget.
+            let started = stats.rays_cast > 0 || cfg.ray_budget == 0;
+            if started && stats.rays_cast.saturating_add(need_rays) > cfg.ray_budget {
                 stats.deferred += 1;
-                return binding.cached_occlusion.map_or(1., |c| c.3);
-            }
-            if binding.cached_occlusion.is_some() {
-                evaluated_cached += 1;
+                return binding.cached_occlusion.map_or(1., |c| {
+                    first_waiting.get_or_insert(object);
+                    c.3
+                });
             }
             let blocked = |ray: Vec3| {
                 let length = ray.length();
@@ -250,10 +254,16 @@ impl AudioScene {
             binding.cached_occlusion = Some((origin, position, epoch, gain));
             gain
         });
+        // Resume at the first source that waited. Stepping by the number checked would jump over
+        // a wide source that cheaper ones behind it overtook. `QueueFull` comes after the checks,
+        // so it must not hold the turn either.
+        if let Some(object) = first_waiting
+            && let Some(sources) = scene.components.get::<AudioSource>()
+            && let Some(row) = sources.index(object)
+        {
+            self.occlusion_cursor = row;
+        }
         if res.is_ok() {
-            if source_count > 0 && (stats.deferred > 0 || evaluated_cached > 0) {
-                self.occlusion_cursor = (start + evaluated_cached.max(1)) % source_count;
-            }
             self.occlusion_stats = stats;
         }
         res

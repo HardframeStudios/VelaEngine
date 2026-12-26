@@ -111,6 +111,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- An `OcclusionCacheConfig::ray_budget` of 1 to 4 never checked a source with a radius, and
+  under any limited budget a source could wait forever when cheaper ones overtook it or the
+  command queue was full on every call. Each call now checks at least one source, with up to
+  5 rays, and the next one resumes at the first that waited.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

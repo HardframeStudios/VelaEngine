@@ -123,6 +123,8 @@ same bytes as before, except with `--profile astc`.
   other meshes every frame.
 - A cluster hierarchy that does not fit into the buffers of the device gives back what it took.
   Trying again every frame used to fill them until no other one fitted.
+- `vela-bake` replaces its output in one step. An engine that has the old file open keeps
+  reading it whole.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

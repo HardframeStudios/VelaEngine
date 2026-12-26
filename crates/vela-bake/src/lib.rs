@@ -28,6 +28,7 @@ pub mod mesh;
 pub mod meshopt;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
 pub mod mobile;
+pub mod output;
 pub mod warning;
 #[cfg(feature = "gltf")]
 pub mod weld;

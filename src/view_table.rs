@@ -103,7 +103,8 @@ pub struct InstanceTable {
     pub hz: Vec<f32>,
     /// `Instance::new(world, material)` of every row, ready to copy.
     pub instances: Vec<Instance>,
-    /// Per-row double-sided flag (`1` = two-sided default, `0` = single-sided backface cone culling).
+    /// Per-row sides: `1` = two-sided (default), `0` = single-sided with backface culling,
+    /// [`MIRRORED`] = single-sided under a transform that turns the winding over.
     pub double_sided: Vec<u8>,
     /// Index into `kinds` of every row: its geometry, levels, layers and flags.
     pub kind: Vec<u32>,
@@ -208,13 +209,27 @@ impl Rows<'_> {
             [cx[i], cy[i], cz[i]] = bounds.center.to_array();
             [hx[i], hy[i], hz[i]] = bounds.half_size.to_array();
             *instance = packed;
-            double_sided[i] = u8::from(mesh.double_sided);
+            double_sided[i] = sides(mesh, world);
             kind[i] = kinds.intern(mesh);
             lod_scale[i] = stretch(world.matrix3);
             any_clustered |= mesh.use_clusters && mesh.geometry.has_clusters();
             any_lod |= mesh.has_lod();
         }
         (any_clustered, any_lod)
+    }
+}
+/// A single-sided row whose world matrix mirrors it: its front faces wind the other way.
+pub const MIRRORED: u8 = 2;
+
+/// Value of [`InstanceTable::double_sided`] for a mesh under `world`.
+#[inline]
+pub fn sides(mesh: &Mesh, world: Affine3A) -> u8 {
+    if mesh.double_sided {
+        1
+    } else if world.matrix3.determinant() < 0. {
+        MIRRORED
+    } else {
+        0
     }
 }
 /// World box and instance of one mesh. The box is exactly
@@ -253,7 +268,7 @@ impl InstanceTable {
     /// True when `row` is two-sided (default `true` for unknown rows).
     #[inline]
     pub fn is_double_sided(&self, row: u32) -> bool {
-        self.double_sided.get(row as usize).copied().unwrap_or(1) != 0
+        !matches!(self.double_sided.get(row as usize), Some(&(0 | MIRRORED)))
     }
     pub fn boxes(&self) -> Boxes<'_> {
         Boxes {
@@ -456,7 +471,6 @@ impl InstanceTable {
                     .get(slot)
                     .copied()
                     .unwrap_or(Affine3A::IDENTITY);
-                let ds = u8::from(im.mesh.double_sided);
                 let kind = self.kinds.intern(&im.mesh);
                 any_clustered |= im.mesh.use_clusters && im.mesh.geometry.has_clusters();
                 any_lod |= im.mesh.has_lod();
@@ -474,7 +488,7 @@ impl InstanceTable {
                     [self.hx[cursor], self.hy[cursor], self.hz[cursor]] =
                         bounds.half_size.to_array();
                     self.instances[cursor] = packed;
-                    self.double_sided[cursor] = ds;
+                    self.double_sided[cursor] = sides(&im.mesh, world);
                     self.kind[cursor] = kind;
                     self.lod_scale[cursor] = stretch(world.matrix3);
                     self.instanced_meta.push((id, im_row));
@@ -572,7 +586,7 @@ impl InstanceTable {
         [self.cx[row], self.cy[row], self.cz[row]] = bounds.center.to_array();
         [self.hx[row], self.hy[row], self.hz[row]] = bounds.half_size.to_array();
         self.instances[row] = packed;
-        self.double_sided[row] = u8::from(mesh.double_sided);
+        self.double_sided[row] = sides(mesh, world);
         self.lod_scale[row] = stretch(world.matrix3);
         self.any_clustered |= mesh.use_clusters && mesh.geometry.has_clusters();
         self.any_lod |= mesh.has_lod();

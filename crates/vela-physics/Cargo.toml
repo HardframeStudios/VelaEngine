@@ -10,6 +10,10 @@ repository.workspace = true
 # Tests live in tests/. Without this every `cargo test` compiles the crate twice.
 test = false
 
+[[test]]
+name = "queries"
+required-features = ["spatial"]
+
 [features]
 default = []
 simd = []

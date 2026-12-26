@@ -2707,6 +2707,7 @@ version = "0.1.6"
 dependencies = [
  "js-sys",
  "naga",
+ "pp-rs",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wgpu",

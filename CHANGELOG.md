@@ -129,6 +129,8 @@ same bytes as before, except with `--profile astc`.
   All of them read by the layout of the first entry, without an error. The order of entries no
   longer decides whether a shader compiles, functions may be declared by a prototype and
   defined later, and two default values of one `constant_id` are an error.
+- A GLSL `buffer` block in `std140` whose struct member is not a multiple of 16 bytes is an error:
+  it read other bytes than GLSL says. Declare it `std430`, or pad the struct.
 - An atomic function in GLSL makes atomic only the member it is applied to, not the whole
   buffer, so a counter in front of an array works without `storage_atomic`.
 

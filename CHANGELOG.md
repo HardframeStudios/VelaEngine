@@ -144,6 +144,8 @@ same bytes as before, except with `--profile astc`.
   the other way round to match has to change. `float a[2], b;` no longer makes `b` an array.
 - An atomic function in GLSL makes atomic only the member it is applied to, not the whole
   buffer, so a counter in front of an array works without `storage_atomic`.
+- A `shared` struct with an atomic member compiles in GLSL, and so do copies of a struct or an
+  array with an atomic inside, one member at a time. As the argument of a function it is an error.
 
 ### Added
 

@@ -641,6 +641,17 @@ impl GeometryPool {
         self.streamer.resident_bytes = self.streamer.resident_bytes.saturating_sub(freed_bytes);
     }
 
+    /// Resident payload that [`Self::trim_resident_bytes`] never evicts: the initial cuts.
+    pub fn pinned_bytes(&self) -> u64 {
+        self.streamer
+            .assets
+            .iter()
+            .flat_map(|a| a.groups.iter().take(a.dag.pinned_group_count()))
+            .filter(|g| g.resident)
+            .map(|g| g.payload_bytes)
+            .sum()
+    }
+
     /// Trim all assets in one LRU pass. A parent enters the heap only when
     /// its final resident child leaves, preserving DAG dependencies and the
     /// same (oldest, finest, asset, group) order as single-page eviction.

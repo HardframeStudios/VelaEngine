@@ -97,7 +97,7 @@ impl ResidencyManager {
     }
 
     /// Make room for `bytes` more geometry that takes `upload` bytes of the frame. False
-    /// means retry next frame.
+    /// means retry next frame. Evicts no detail for geometry that would not fit without it.
     pub fn reserve_geometry(
         &mut self,
         pool: &mut GeometryPool,
@@ -114,12 +114,15 @@ impl ResidencyManager {
         if upload > self.remaining_upload() {
             return Ok(false);
         }
-        self.trim_geometry(pool, self.flat_bytes + bytes);
         let limit = self.budget.geometry_bytes;
-        let required = self.stats.geometry_bytes + bytes;
-        if required > limit {
-            return Err(BufferTooLarge { required, limit });
+        let fixed = self.flat_bytes + bytes;
+        if fixed + pool.streamer.resident_bytes > limit {
+            let required = fixed + pool.pinned_bytes();
+            if required > limit {
+                return Err(BufferTooLarge { required, limit });
+            }
         }
+        self.trim_geometry(pool, fixed);
         Ok(true)
     }
 

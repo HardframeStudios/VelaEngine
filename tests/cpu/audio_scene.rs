@@ -258,3 +258,30 @@ fn sync_occluded_prioritizes_uncached_oneshots_and_preserves_state_on_queue_full
         );
     }
 }
+
+/// A paused loop keeps its slot until its object is removed, then gives it back.
+#[test]
+fn removing_a_paused_loop_returns_its_slot() -> anyhow::Result<()> {
+    let clip = Clip::mono(48_000, &[0.37; 7919]);
+    let (control, mut renderer) = AudioRenderer::channel(48_000, [clip], 1, 1, 8);
+    let mut audio = AudioScene::new(control);
+    let mut scene = Scene::new();
+    let looping = Playback {
+        looping: true,
+        ..Default::default()
+    };
+    let h = audio.control.play(0, looping)?;
+    let id = scene.add("beacon").with(AudioSource::new(h)).id();
+    scene.update_world();
+    audio.sync(&scene)?;
+    audio.control.send(AudioCommand::Pitch(h, 0.))?;
+    let mut out = [[0.; 2]; 479];
+    renderer.render(&mut out);
+    audio.control.collect();
+    assert!(audio.control.contains(h), "a pause alone ended the voice");
+    scene.remove(id)?;
+    audio.sync(&scene)?;
+    renderer.render(&mut out);
+    audio.control.play(0, looping)?;
+    Ok(())
+}

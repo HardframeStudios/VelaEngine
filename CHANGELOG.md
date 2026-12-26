@@ -117,6 +117,7 @@ same bytes as before, except with `--profile astc`.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
+- GPU particles of `ParticleBlendMode::AlphaLit` fade out in place of turning black.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.

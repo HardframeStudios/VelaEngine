@@ -74,7 +74,7 @@ impl Pipeline {
             })
         })
         .ahead();
-        let (blend, entry_point, write_mask) = match mode {
+        let (blend, vertex, fragment, write_mask) = match mode {
             ParticleBlendMode::Additive => (
                 w::BlendState {
                     color: w::BlendComponent {
@@ -88,11 +88,13 @@ impl Pipeline {
                         operation: w::BlendOperation::Add,
                     },
                 },
+                "billboard",
                 "spark",
                 w::ColorWrites::ALL,
             ),
             ParticleBlendMode::AlphaLit => (
                 w::BlendState::ALPHA_BLENDING,
+                "billboard_lit",
                 "alpha_lit",
                 w::ColorWrites::COLOR,
             ),
@@ -103,7 +105,7 @@ impl Pipeline {
                 layout: Some(&draw_pass),
                 vertex: w::VertexState {
                     module: &module,
-                    entry_point: Some("billboard"),
+                    entry_point: Some(vertex),
                     compilation_options: Default::default(),
                     buffers: &[Some(w::VertexBufferLayout {
                         array_stride: 32,
@@ -113,7 +115,7 @@ impl Pipeline {
                 },
                 fragment: Some(w::FragmentState {
                     module: &module,
-                    entry_point: Some(entry_point),
+                    entry_point: Some(fragment),
                     compilation_options: Default::default(),
                     targets: &[Some(w::ColorTargetState {
                         format,

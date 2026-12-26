@@ -17,7 +17,9 @@ use vela::{
     simd,
 };
 
+pub mod report_file;
 pub mod report_sections;
+pub use report_file::*;
 pub use report_sections::*;
 
 #[derive(Clone, Debug)]
@@ -219,35 +221,6 @@ pub fn resolve_compare_path(path: &str) -> Result<String> {
     files
         .pop()
         .with_context(|| format!("no .json benchmark files in {path}"))
-}
-
-pub fn write_merged_json(path: &str, meta: &RunMeta, key: &str, payload: &Value) -> Result<Value> {
-    let mut root = if path != "-" && Path::new(path).exists() {
-        let text = fs::read_to_string(path).with_context(|| format!("read {path}"))?;
-        serde_json::from_str::<Value>(&text)
-            .ok()
-            .filter(Value::is_object)
-            .unwrap_or_else(|| json!({}))
-    } else {
-        json!({})
-    };
-    if let Some(obj) = root.as_object_mut() {
-        obj.insert("metadata".into(), meta.to_json());
-        obj.insert(key.into(), payload.clone());
-    }
-    let out = serde_json::to_string_pretty(&root)?;
-    if path == "-" {
-        println!("{out}");
-    } else {
-        if let Some(parent) = Path::new(path).parent()
-            && !parent.as_os_str().is_empty()
-        {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create directory {}", parent.display()))?;
-        }
-        fs::write(path, format!("{out}\n")).with_context(|| format!("write {path}"))?;
-    }
-    Ok(root)
 }
 
 pub fn opt_f(v: Option<&Value>, d: usize) -> String {
@@ -930,27 +903,48 @@ pub fn render_markdown(root: &Value) -> String {
     out
 }
 
+/// Puts one section into the record at `path`, and the page next to it when `page` is named.
+pub fn save_merged(
+    path: &str,
+    page: Option<&str>,
+    meta: &RunMeta,
+    key: &str,
+    payload: &Value,
+) -> Result<()> {
+    let _lock = lock_directory(path)?;
+    let mut root = read_record(path)?;
+    root["metadata"] = meta.to_json();
+    root[key] = payload.clone();
+    let text = serde_json::to_string_pretty(&root)? + "\n";
+    replace_file(path, &text)?;
+    if let Some(page) = page {
+        replace_file(page, &render_markdown(&root))?;
+    }
+    Ok(())
+}
+
 pub fn save_section(req: SaveRequest<'_>) -> Result<()> {
     let meta = probe_meta(req.info, req.resolution);
     if req.save_auto {
         let stem = meta.default_stem();
-        let json_path = format!("{stem}.json");
-        let md_path = format!("{stem}.md");
-        let merged = write_merged_json(&json_path, &meta, req.key, &req.payload)?;
-        fs::write(&md_path, render_markdown(&merged))
-            .with_context(|| format!("write {md_path}"))?;
+        let (json_path, md_path) = (format!("{stem}.json"), format!("{stem}.md"));
+        save_merged(&json_path, Some(&md_path), &meta, req.key, &req.payload)?;
         println!("\nSaved {} results to {json_path} and {md_path}", req.key);
     }
-    if let Some(path) = req.explicit_path {
-        let merged = write_merged_json(path, &meta, req.key, &req.payload)?;
-        if path != "-" {
-            println!("\nSaved {} JSON to {path}", req.key);
-            if path.ends_with(".json") && Path::new(path).starts_with("benchmarks") {
-                let md_path = path.trim_end_matches(".json").to_string() + ".md";
-                fs::write(&md_path, render_markdown(&merged))
-                    .with_context(|| format!("write {md_path}"))?;
-            }
+    match req.explicit_path {
+        Some("-") => {
+            let root = json!({"metadata": meta.to_json(), req.key: req.payload});
+            println!("{}", serde_json::to_string_pretty(&root)?);
         }
+        Some(path) => {
+            let page = path
+                .strip_suffix(".json")
+                .filter(|_| Path::new(path).starts_with("benchmarks"))
+                .map(|stem| format!("{stem}.md"));
+            save_merged(path, page.as_deref(), &meta, req.key, &req.payload)?;
+            println!("\nSaved {} JSON to {path}", req.key);
+        }
+        None => {}
     }
     Ok(())
 }

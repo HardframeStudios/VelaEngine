@@ -124,6 +124,8 @@ same bytes as before, except with `--profile astc`.
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
+- Liquid beside the camera costs no fragments: a kernel next to the eye plane covered the whole
+  screen, also when it was out of sight.
 - Node matrices with a zero axis are imported.
 
 ### Added

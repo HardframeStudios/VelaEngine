@@ -135,6 +135,8 @@ same bytes as before, except with `--profile astc`.
   them could vanish until the next change of size.
 - With a small `max_resident_bytes` detail came and went every few frames under a camera at rest,
   and cached shadows were drawn again each time. Pages in a cached shadow now count as wanted.
+- Streamed detail follows the camera when a buffer has reached the limit of the device. It used
+  to stay where it was loaded first. Pages leave only if the new one then fits in one piece.
 - `vela-bake` replaces its output in one step. An engine that has the old file open keeps
   reading it whole.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The

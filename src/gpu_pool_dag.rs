@@ -5,10 +5,10 @@
 use crate::{
     dag::{ClusterDag, INVALID_GROUP},
     geometry::Geometry,
-    gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, Slot, w},
+    gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, RangeFreeList, Slot, w},
     streaming::{
-        CachedCut, ResidentGroupAlloc, StreamedAsset, StreamingPolicy, StreamingStats, VirtualSlab,
-        evict_dag_group, group_light_starts, upload_dag_group,
+        CachedCut, PageRequest, ResidentGroupAlloc, StreamedAsset, StreamingPolicy, StreamingStats,
+        VirtualSlab, VirtualStreamer, evict_dag_group, group_light_starts, upload_dag_group,
     },
 };
 use std::sync::Arc;
@@ -488,6 +488,7 @@ impl GeometryPool {
     }
 
     pub fn refresh_streaming_stats(&mut self, uploaded: u64, evicted: u32, requested: u32) {
+        let refused = self.streamer.latest_stats.refused_groups_frame;
         let mut res_g = 0u32;
         let mut tot_g = 0u32;
         for a in &self.streamer.assets {
@@ -501,6 +502,7 @@ impl GeometryPool {
             uploaded_bytes_frame: uploaded,
             evicted_groups_frame: evicted,
             requested_groups_frame: requested,
+            refused_groups_frame: refused,
             slab_count: 1 + self.streamer.overflow_slabs.len() as u32,
         };
     }
@@ -520,6 +522,7 @@ impl GeometryPool {
     ) {
         self.streamer.frame_counter = self.streamer.frame_counter.wrapping_add(1);
         self.streamer.frame_stamp = (self.streamer.frame_stamp % 32767) + 1;
+        self.streamer.latest_stats.refused_groups_frame = 0;
 
         let StreamingPolicy::Budgeted {
             upload_bytes_per_frame,
@@ -582,7 +585,11 @@ impl GeometryPool {
 
                 let strict = self.uses_strict_budget();
                 let budget = upload_bytes_per_frame.max(u64::from(!strict));
+                let limits = self.payload_limits(device);
                 let mut ranked = false;
+                let mut refused_count = 0;
+                // The last request that found no room, as (score, need, missing bytes).
+                let mut refused: Option<(u64, [u64; 3], u64)> = None;
                 for &(_, inverse_priority, ai, req_gid) in &reqs {
                     if uploaded_bytes >= budget {
                         break;
@@ -606,6 +613,7 @@ impl GeometryPool {
                     }
                     // Sort chain coarse-to-fine (lower gid = coarser!).
                     chain.sort_unstable();
+                    let mut no_room = false;
 
                     for &gid in &chain {
                         if self.streamer.assets[ai].groups[gid].resident {
@@ -622,50 +630,62 @@ impl GeometryPool {
                         if !parents_ready {
                             continue;
                         }
-                        let need_bytes = {
+                        let (need_bytes, need) = {
                             let asset = &self.streamer.assets[ai];
-                            self.streamer.light.page_bytes(asset.key, &asset.dag, gid)
+                            let light = &self.streamer.light;
+                            let g = &asset.dag.groups[gid];
+                            (
+                                light.page_bytes(asset.key, &asset.dag, gid),
+                                [g.cluster_count.into(), light.vertex_words(g), g.tri_count]
+                                    .map(u64::from),
+                            )
                         };
                         if (strict || uploaded_bytes > 0) && uploaded_bytes + need_bytes > budget {
                             break;
                         }
 
-                        let group = &self.streamer.assets[ai].dag.groups[gid];
-                        let gid_parents = group.parents;
-                        let gid_pcnt = group.parent_count as usize;
-                        let depth = self.streamer.assets[ai].dag.max_lod - group.lod_level;
                         let missing = if max_resident_bytes == 0 {
                             0
                         } else {
                             (self.streamer.resident_bytes + need_bytes)
                                 .saturating_sub(max_resident_bytes)
                         };
-                        if missing > 0 {
-                            if !ranked {
+                        if missing > 0 || !self.payload_fits(limits, need) {
+                            let group = self.streamer.assets[ai].dag.groups[gid];
+                            let depth = self.streamer.assets[ai].dag.max_lod - group.lod_level;
+                            let score = VirtualStreamer::retention_score(
+                                depth,
+                                u32::from(u16::MAX - inverse_priority),
+                            );
+                            // Less wanted and no smaller than one refused before.
+                            let hopeless = refused.is_some_and(|(s, n, m)| {
+                                score <= s
+                                    && missing >= m
+                                    && need.iter().zip(n).all(|(a, b)| *a >= b)
+                            });
+                            if !hopeless && !ranked {
                                 self.streamer.rank_leaves_with(cached);
                                 ranked = true;
                             }
-                            if !self.streamer.plan_evictions(
+                            let request = PageRequest {
+                                need,
                                 missing,
-                                ai,
-                                &gid_parents[..gid_pcnt],
-                                depth,
-                                u16::MAX - inverse_priority,
-                            ) {
+                                asset: ai,
+                                parents: &group.parents[..group.parent_count as usize],
+                                score,
+                            };
+                            // Keep drawing the parent if nothing less wanted makes room.
+                            let Some(evicted) = (!hopeless)
+                                .then(|| self.make_room(queue, limits, request))
+                                .flatten()
+                            else {
+                                if !hopeless {
+                                    refused = Some((score, need, missing));
+                                }
+                                no_room = true;
                                 continue;
-                            }
-                        }
-                        while let Some((v_ai, v_gid)) = self.streamer.victims.pop() {
-                            self.evict_leaf(queue, v_ai, v_gid);
-                            evicted_count += 1;
-                        }
-
-                        // Pinned roots and ancestors can leave no legal victim.
-                        // Keep drawing the parent instead of overrunning the cap.
-                        if max_resident_bytes > 0
-                            && self.streamer.resident_bytes + need_bytes > max_resident_bytes
-                        {
-                            continue;
+                            };
+                            evicted_count += evicted;
                         }
                         let dag = Arc::clone(&self.streamer.assets[ai].dag);
                         let res_off = self.streamer.assets[ai].residency_offset;
@@ -703,13 +723,72 @@ impl GeometryPool {
                             }
                         }
                     }
+                    refused_count += u32::from(no_room);
                 }
+                self.streamer.latest_stats.refused_groups_frame = refused_count;
                 self.streamer.ancestor_chain = chain;
                 self.streamer.ancestor_stack = stack;
                 self.streamer.req_scratch = reqs;
             }
         }
         self.refresh_streaming_stats(uploaded_bytes, evicted_count, requested_count);
+    }
+
+    /// The most clusters, vertex words and triangles that the device lets the buffers hold.
+    pub fn payload_limits(&self, device: &w::Device) -> [u64; 3] {
+        let bytes = Self::storage_limit(device);
+        [
+            bytes / Self::CLUSTER_BYTES,
+            (bytes / 4).min(Self::MAX_CLUSTER_VERT_WORDS),
+            (bytes / 4).min(1 << 31),
+        ]
+    }
+
+    /// Whether [`Self::alloc_payload`] finds room, growing the buffers up to `limits` if needed.
+    pub fn payload_fits(&self, limits: [u64; 3], need: [u64; 3]) -> bool {
+        self.payload_slabs()
+            .into_iter()
+            .zip(limits.into_iter().zip(need))
+            .all(|((free, len), (limit, n))| {
+                len + n <= limit || n == 0 || free.ranges.iter().any(|r| r[1] >= n)
+            })
+    }
+
+    /// Holes and cursors of clusters, vertex words and triangles.
+    pub fn payload_slabs(&self) -> [(&RangeFreeList, u64); 3] {
+        [
+            (&self.free_clusters, self.cluster_len),
+            (&self.free_cluster_verts, self.cluster_vert_len),
+            (&self.free_cluster_tris, self.cluster_tri_len),
+        ]
+    }
+
+    /// Evict the leaves of the last ranking that a request may displace, if that is enough for it.
+    /// Returns how many left, or `None` and leaves all of them alone.
+    pub fn make_room(
+        &mut self,
+        queue: &w::Queue,
+        limits: [u64; 3],
+        mut request: PageRequest<'_>,
+    ) -> Option<u32> {
+        let mut room = std::mem::take(&mut self.streamer.room_scratch);
+        if self.payload_fits(limits, request.need) {
+            // Only the budget is in the way: any leaves will do.
+            request.need = [0; 3];
+        } else {
+            for ((room, (free, len)), limit) in
+                room.iter_mut().zip(self.payload_slabs()).zip(limits)
+            {
+                room.copy_from(free, len, limit);
+            }
+        }
+        let found = self.streamer.plan_room(request, &mut room);
+        self.streamer.room_scratch = room;
+        let count = self.streamer.victims.len() as u32;
+        while let Some((ai, gid)) = self.streamer.victims.pop() {
+            self.evict_leaf(queue, ai, gid);
+        }
+        found.then_some(count)
     }
 
     /// Release a resident non-root leaf, updating its parents and shadow dependencies.

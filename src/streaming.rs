@@ -15,6 +15,9 @@ use std::sync::{
 #[path = "streaming_light.rs"]
 pub mod light;
 pub use light::{PAGE_LIGHT_WORDS, PageLight, group_light_starts, light_page};
+#[path = "streaming_room.rs"]
+pub mod room;
+pub use room::{PageRequest, SlabRoom};
 
 /// Controls how [`crate::dag::ClusterDag`] groups are uploaded and evicted in [`GeometryPool`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +52,9 @@ pub struct StreamingStats {
     pub uploaded_bytes_frame: u64,
     pub evicted_groups_frame: u32,
     pub requested_groups_frame: u32,
+    /// Requested groups that found no room, neither free nor held by less wanted ones. Their
+    /// parents are drawn instead. A steady value means that the budget or a buffer is too small.
+    pub refused_groups_frame: u32,
     pub slab_count: u32,
 }
 
@@ -258,6 +264,8 @@ pub struct VirtualStreamer {
     pub ancestor_stack: Vec<usize>,
     /// Reused zero words for newly registered DAGs.
     pub clean_scratch: Vec<u32>,
+    /// Copies of the free lists for [`Self::plan_room`].
+    pub room_scratch: [SlabRoom; 3],
     pub light: PageLight,
 }
 
@@ -284,6 +292,7 @@ impl VirtualStreamer {
             ancestor_chain: Vec::with_capacity(32),
             ancestor_stack: Vec::with_capacity(32),
             clean_scratch: Vec::with_capacity(256),
+            room_scratch: Default::default(),
             light: PageLight::default(),
         }
     }
@@ -326,10 +335,7 @@ impl VirtualStreamer {
                 .enumerate()
                 .skip(asset.dag.pinned_group_count())
             {
-                if !alloc.resident
-                    || alloc.active_child_refs != 0
-                    || alloc.priority == 0 && alloc.last_used_frame == self.frame_counter
-                {
+                if !self.is_evictable(alloc) {
                     continue;
                 }
                 let group = &asset.dag.groups[gid];
@@ -357,45 +363,23 @@ impl VirtualStreamer {
     }
 
     /// Reserve enough eligible bytes before evicting anything. An oversize
-    /// request must not degrade the current cut. Recheck child counts:
-    /// a leaf in the snapshot may have gained children earlier in this tick.
+    /// request must not degrade the current cut. [`Self::plan_room`] also minds the buffers.
     pub fn plan_evictions(
         &mut self,
-        mut missing: u64,
+        missing: u64,
         asset: usize,
         parents: &[u32],
         depth: u16,
         priority: u16,
     ) -> bool {
-        self.victims.clear();
-        let limit = Self::retention_score(depth, u32::from(priority));
-        let protected = |ai, gid: usize| ai == asset && parents.contains(&(gid as u32));
-        let mut start = self.evict_scratch.len();
-        for &(score, ai, gid) in self.evict_scratch.iter().rev() {
-            if score >= limit {
-                break;
-            }
-            start -= 1;
-            let leaf = &self.assets[ai].groups[gid];
-            if leaf.active_child_refs == 0 && !protected(ai, gid) {
-                missing = missing.saturating_sub(leaf.payload_bytes);
-                if missing == 0 {
-                    break;
-                }
-            }
-        }
-        if missing > 0 {
-            return false;
-        }
-        for (_, ai, gid) in self
-            .evict_scratch
-            .extract_if(start.., |&mut (_, ai, gid)| !protected(ai, gid))
-        {
-            if self.assets[ai].groups[gid].active_child_refs == 0 {
-                self.victims.push((ai, gid));
-            }
-        }
-        true
+        let request = PageRequest {
+            need: [0; 3],
+            missing,
+            asset,
+            parents,
+            score: Self::retention_score(depth, u32::from(priority)),
+        };
+        self.plan_room(request, &mut Default::default())
     }
 
     /// Record async GPU -> CPU copy of just the demand plane (`4 B/group`).

@@ -118,6 +118,8 @@ same bytes as before, except with `--profile astc`.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
 - GPU particles of `ParticleBlendMode::AlphaLit` fade out in place of turning black.
+- Dead GPU particles are not rasterized, and an emitter that is off costs no compute and no draw
+  once its last particle is gone (`Particles::all_dead`). `Particles` has a new field, `idle`.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.

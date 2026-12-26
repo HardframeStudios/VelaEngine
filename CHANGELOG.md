@@ -133,6 +133,8 @@ same bytes as before, except with `--profile astc`.
   it read other bytes than GLSL says. Declare it `std430`, or pad the struct.
 - `textureLod` of a shadow sampler with a level other than the constant 0 is an error: WGSL
   compares depth at level 0 only, and the level was dropped.
+- An `Instance` written by hand that names an environment past the last one no longer makes the
+  shader read outside of the block of environments.
 - In GLSL the right side of `&&` and `||` no longer runs its calls, atomics and `k++` when the
   left side decides. `continue` in a `do … while` goes to the condition instead of past it, and
   `d[k++] += 3`, `atomicAdd(d[k++], v)` and an `out` argument `d[k++]` evaluate the index once.

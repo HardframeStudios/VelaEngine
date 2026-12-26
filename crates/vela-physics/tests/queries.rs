@@ -83,7 +83,8 @@ fn gravity_alone_cannot_launch_a_resting_elastic_sphere() {
     }
     sim.bodies[0].velocity = Vec3::NEG_Y * 3.;
     sim.step(&world, Vec3::NEG_Y * 19.6, 1. / 30., 0);
-    assert!((sim.bodies[0].velocity.y - 3.).abs() < 1e-5);
+    // It leaves at 3 and gravity slows it for the rest of the tick.
+    assert!((sim.bodies[0].velocity.y - (3. - 19.6 / 30.)).abs() < 1e-5);
     assert!(sim.bodies[0].sphere.center.y > rest.y);
 }
 

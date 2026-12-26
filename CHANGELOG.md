@@ -137,6 +137,8 @@ same bytes as before, except with `--profile astc`.
   and cached shadows were drawn again each time. Pages in a cached shadow now count as wanted.
 - Streamed detail follows the camera when a buffer has reached the limit of the device. It used
   to stay where it was loaded first. Pages leave only if the new one then fits in one piece.
+- A hierarchy that arrives while streamed detail fills the buffers takes the place of some of it.
+  Before, every frame was refused.
 - `vela-bake` replaces its output in one step. An engine that has the old file open keeps
   reading it whole.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The

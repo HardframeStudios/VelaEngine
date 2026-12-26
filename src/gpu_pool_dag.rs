@@ -316,7 +316,23 @@ impl GeometryPool {
         let group_vec4s = dag.groups.len() as u64 * u64::from(GPU_DAG_GROUP_VEC4S);
         let total_vec4s = tile_vec4s + group_vec4s;
         // A caller may try again every frame: do not upload or grow anything in vain.
-        let [clusters, verts, tris] = self.initial_payload(dag);
+        let need = self.initial_payload(dag);
+        let limits = self.payload_limits(device);
+        let mut made_room = 0;
+        if matches!(self.policy, StreamingPolicy::Budgeted { .. })
+            && !self.payload_fits(limits, need)
+        {
+            // Without its first cut the mesh stops the whole frame. That outranks any detail.
+            self.streamer.rank_leaves();
+            let request = PageRequest {
+                need,
+                asset: usize::MAX,
+                score: u64::MAX,
+                ..Default::default()
+            };
+            made_room = self.make_room(queue, limits, request).unwrap_or(0);
+        }
+        let [clusters, verts, tris] = need;
         self.cluster_slab().check(device, clusters)?;
         self.cluster_vert_slab().check(device, verts)?;
         self.cluster_tri_slab().check(device, tris)?;
@@ -461,7 +477,7 @@ impl GeometryPool {
         // Its fallback root outranks every refinement. Only a set of pinned
         // roots larger than the cap can exceed the requested payload budget.
         let stats = self.streamer.latest_stats;
-        let mut evicted = stats.evicted_groups_frame;
+        let mut evicted = stats.evicted_groups_frame + made_room;
         if let StreamingPolicy::Budgeted {
             max_resident_bytes, ..
         } = self.policy

@@ -4,6 +4,7 @@
 use crate::{
     contract::{CompiledShader, ShaderContract, Stage},
     error::ShaderError,
+    glsl_effects::EffectsFrontend,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_calls::lower_partial_pointer_arguments,
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
@@ -410,6 +411,21 @@ pub fn compile_glsl_str(
     compile_preprocessed(pp, contract)
 }
 
+/// Tokens of a source that the front end has accepted, after macros and `#if`.
+pub fn glsl_tokens<'a>(
+    source: &'a str,
+    defines: &naga::FastHashMap<String, String>,
+) -> impl Iterator<Item = pp_rs::token::Token> + 'a {
+    let mut tokens = pp_rs::pp::Preprocessor::new(source);
+    for (name, value) in defines {
+        // A definition with an error has already failed in the front end.
+        if tokens.add_define(name, value).is_err() {
+            break;
+        }
+    }
+    tokens.map_while(Result::ok)
+}
+
 /// Compile an already-preprocessed GLSL source for every entry point declared in `contract`,
 /// upgrade GLSL atomics, copy partial `inout` arguments through temporaries, normalize depth
 /// comparison & invariant position, link into one
@@ -426,7 +442,7 @@ pub fn compile_preprocessed(
     }
 
     let source = inject_glsl_atomic_stubs(&pp.source);
-    let mut frontend = naga::front::glsl::Frontend::default();
+    let mut frontend = EffectsFrontend::new(&source);
     let mut parsed = Vec::with_capacity(contract.entry_points.len());
 
     for ep_spec in &contract.entry_points {
@@ -438,22 +454,21 @@ pub fn compile_preprocessed(
         for (k, v) in defines {
             opts.defines.insert(k, v);
         }
+        let source = frontend.prepare(&opts, &source)?;
 
-        let mut module =
-            frontend
-                .parse(&opts, &source)
-                .map_err(|errors| ShaderError::GlslParse {
-                    entry: ep_spec.name.to_string(),
-                    errors: if pp.included_files.is_empty() {
-                        errors.emit_to_string(&source)
-                    } else {
-                        format!(
-                            "expanded from {:?}:\n{}",
-                            pp.included_files,
-                            errors.emit_to_string(&source)
-                        )
-                    },
-                })?;
+        let refused = |errors: naga::front::glsl::ParseErrors| ShaderError::GlslParse {
+            entry: ep_spec.name.to_string(),
+            errors: if pp.included_files.is_empty() {
+                errors.emit_to_string(&source)
+            } else {
+                format!(
+                    "expanded from {:?}:\n{}",
+                    pp.included_files,
+                    errors.emit_to_string(&source)
+                )
+            },
+        };
+        let mut module = frontend.parse(&opts, &source).map_err(refused)?;
 
         if module.entry_points.is_empty() {
             return Err(ShaderError::ContractMismatch(format!(

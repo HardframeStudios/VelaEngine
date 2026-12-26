@@ -500,6 +500,32 @@ pub fn append_global_expressions(
     Ok(())
 }
 
+/// Collect the functions that `block` calls, in order and with repeats.
+pub fn collect_calls(block: &Block, out: &mut Vec<Handle<Function>>) {
+    for statement in block {
+        match statement {
+            Statement::Call { function, .. } => out.push(*function),
+            Statement::Block(b) => collect_calls(b, out),
+            Statement::If { accept, reject, .. } => {
+                collect_calls(accept, out);
+                collect_calls(reject, out);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    collect_calls(&case.body, out);
+                }
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                collect_calls(body, out);
+                collect_calls(continuing, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Remap `types`, `overrides`, `constants`, `global_expressions`, and `global_variables` from `src`
 /// into `dst`, deduplicating bindings by `ResourceBinding` and workgroup vars by `(name, ty)`.
 pub fn merge_module_declarations(

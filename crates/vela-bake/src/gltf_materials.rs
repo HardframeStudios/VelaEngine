@@ -556,6 +556,19 @@ pub fn import_selected_with_options(
             normal_variances = output;
         }
     }
+    for header in bake.textures.iter().flatten().map(|t| t.header) {
+        if header.layers > crate::PORTABLE_LAYERS {
+            bake.warnings.push(Warning::new(
+                WarningKind::Material,
+                format!("texture array {}", header.binding()),
+                format!(
+                    "{} maps, but a device may take only {} in one array and then shows none of them",
+                    header.layers,
+                    crate::PORTABLE_LAYERS
+                ),
+            ));
+        }
+    }
     Ok(bake)
 }
 

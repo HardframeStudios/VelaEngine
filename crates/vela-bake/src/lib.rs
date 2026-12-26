@@ -35,6 +35,11 @@ pub mod weld;
 
 pub use warning::{Warning, WarningKind};
 
+/// Layers of one texture array that every WebGPU device takes.
+pub const PORTABLE_LAYERS: u32 = 256;
+/// The most that `vela::gpu::device_limits` asks a device for.
+pub const MAX_LAYERS: u32 = 2048;
+
 /// Compression effort level for BC/mobile encoders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BakeEffort {
@@ -512,6 +517,14 @@ impl Bake {
             cfg!(target_endian = "little"),
             "VELA v1 requires little-endian storage"
         );
+        for header in self.textures.iter().flatten().map(|t| t.header) {
+            ensure!(
+                header.layers <= MAX_LAYERS,
+                "texture array {} has {} layers, the engine loads at most {MAX_LAYERS}",
+                header.binding(),
+                header.layers
+            );
+        }
         let has_dag = self.build_dag || self.geometries.iter().any(|g| g.dag().is_some());
         let mut version = if self.textures.iter().flatten().any(|t| t.header.slot >= 256) {
             PROFILE_VERSION

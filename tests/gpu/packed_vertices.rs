@@ -170,6 +170,7 @@ fn native_fetch_preserves_unsigned_positions_signed_normals_and_half_uvs() -> an
     }
     queue.submit([encoder.finish()]);
     let pixel = support::read_texel::<4>(&device, &queue, &target, [0, 1])?;
-    assert_eq!(pixel, [255, 128, 64, 255]);
+    // 0.5 * 255 = 127.5, and Vulkan allows either of the two nearest integers.
+    assert!(matches!(pixel, [255, 127 | 128, 64, 255]), "{pixel:?}");
     Ok(())
 }

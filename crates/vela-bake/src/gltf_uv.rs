@@ -3,7 +3,7 @@ use anyhow::{Context, Error, Result, ensure};
 use gltf::{
     Material,
     json::{Value, deserialize, extensions::texture::TextureTransform},
-    texture::{Info, Texture, WrappingMode},
+    texture::{Info, MagFilter, Texture, WrappingMode},
 };
 use vela::glam::Affine2;
 use vela_texture::Wrap;
@@ -65,6 +65,14 @@ pub fn wraps(texture: &Texture<'_>) -> [Wrap; 2] {
     })
 }
 
+/// Whether the sampler of a texture asks for hard texels up close.
+///
+/// Only `magFilter` counts. Some exporters write a nearest `minFilter` next to a linear
+/// `magFilter` by default, and the mip chain replaces it for the better.
+pub fn magnifies_nearest(texture: &Texture<'_>) -> bool {
+    texture.sampler().mag_filter() == Some(MagFilter::Nearest)
+}
+
 /// Texture maps of a glTF material, the most visible first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(usize)]
@@ -110,27 +118,28 @@ pub struct MaterialMaps {
     pub wrap: [Wrap; 2],
     /// Kept maps whose own sampler goes on in another way, by [`MapKind`].
     pub rewrapped: [bool; 5],
+    /// Kept maps that ask for [hard texels](magnifies_nearest), by [`MapKind`].
+    pub nearest: [bool; 5],
 }
 impl MaterialMaps {
     pub fn new(m: &Material<'_>) -> Result<Self> {
         let pbr = m.pbr_metallic_roughness();
         let extension = "KHR_texture_transform";
+        let map = |texture: Texture<'_>, uv: MaterialUv| {
+            let image = texture.source().index();
+            (image, uv, wraps(&texture), magnifies_nearest(&texture))
+        };
         let info = |t: Option<Info<'_>>| {
-            t.map(|t| {
-                let texture = t.texture();
-                Ok::<_, Error>((texture.source().index(), info_mapping(&t)?, wraps(&texture)))
-            })
-            .transpose()
+            t.map(|t| Ok::<_, Error>(map(t.texture(), info_mapping(&t)?)))
+                .transpose()
         };
         let normal = m.normal_texture().map(|t| {
             let uv = raw_mapping(t.tex_coord(), t.extension_value(extension))?;
-            let texture = t.texture();
-            Ok::<_, Error>((texture.source().index(), uv, wraps(&texture)))
+            Ok::<_, Error>(map(t.texture(), uv))
         });
         let occlusion = m.occlusion_texture().map(|t| {
             let uv = raw_mapping(t.tex_coord(), t.extension_value(extension))?;
-            let texture = t.texture();
-            Ok::<_, Error>((texture.source().index(), uv, wraps(&texture)))
+            Ok::<_, Error>(map(t.texture(), uv))
         });
         let maps = [
             info(pbr.base_color_texture())?,
@@ -146,7 +155,7 @@ impl MaterialMaps {
             .filter(visible)
             .chain([MapKind::Emissive])
             .find_map(|kind| maps[kind as usize]);
-        let Some((_, uv, wrap)) = first else {
+        let Some((_, uv, wrap, _)) = first else {
             return Ok(Self::default());
         };
         let images = |fits: bool| {
@@ -158,6 +167,7 @@ impl MaterialMaps {
             dropped: images(false),
             wrap,
             rewrapped: maps.map(|map| map.is_some_and(|m| m.1 == uv && m.2 != wrap)),
+            nearest: maps.map(|map| map.is_some_and(|m| m.1 == uv && m.3)),
         })
     }
 }

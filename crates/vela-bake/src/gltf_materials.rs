@@ -187,6 +187,26 @@ pub fn rewrapped_maps(m: &gltf::Material<'_>, maps: &MaterialMaps) -> Option<War
     })
 }
 
+/// Name the maps that ask for hard texels: the bake keeps no filter, and materials are
+/// drawn with linear ones unless the application sets another sampler for all of them.
+pub fn smoothed_maps(m: &gltf::Material<'_>, maps: &MaterialMaps) -> Option<Warning> {
+    let names: Vec<_> = MapKind::ALL
+        .into_iter()
+        .filter(|&kind| maps.nearest[kind as usize])
+        .map(MapKind::name)
+        .collect();
+    (!names.is_empty()).then(|| {
+        Warning::new(
+            WarningKind::Material,
+            place(m),
+            format!(
+                "the NEAREST magFilter of its samplers is not kept, set it on the material table: {}",
+                names.join(", ")
+            ),
+        )
+    })
+}
+
 pub fn import_selected_with_options(
     doc: &Document,
     buffers: &[Cow<'_, [u8]>],
@@ -258,6 +278,7 @@ pub fn import_selected_with_options(
         })?;
         bake.warnings.extend(warning);
         bake.warnings.extend(rewrapped_maps(&m, &sources));
+        bake.warnings.extend(smoothed_maps(&m, &sources));
         bake.materials.push(surface);
         bake.material_names.push(m.name().map_or_else(
             || format!("material_{}", bake.materials.len()),

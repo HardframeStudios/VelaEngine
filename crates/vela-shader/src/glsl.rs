@@ -4,6 +4,7 @@
 use crate::{
     contract::{CompiledShader, ShaderContract, Stage},
     error::ShaderError,
+    glsl_effects::{Forms, rewrite_effects},
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_calls::lower_partial_pointer_arguments,
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
@@ -443,6 +444,7 @@ pub fn compile_preprocessed(
     }
 
     let source = inject_glsl_atomic_stubs(&pp.source);
+    let forms = Forms::new(&source);
     let mut frontend = naga::front::glsl::Frontend::default();
     let mut parsed = Vec::with_capacity(contract.entry_points.len());
 
@@ -456,21 +458,28 @@ pub fn compile_preprocessed(
             opts.defines.insert(k, v);
         }
 
-        let mut module =
+        let mut parse = |source: &str| {
             frontend
-                .parse(&opts, &source)
+                .parse(&opts, source)
                 .map_err(|errors| ShaderError::GlslParse {
                     entry: ep_spec.name.to_string(),
                     errors: if pp.included_files.is_empty() {
-                        errors.emit_to_string(&source)
+                        errors.emit_to_string(source)
                     } else {
                         format!(
                             "expanded from {:?}:\n{}",
                             pp.included_files,
-                            errors.emit_to_string(&source)
+                            errors.emit_to_string(source)
                         )
                     },
-                })?;
+                })
+        };
+        let mut module = parse(&source)?;
+        let rewritten = rewrite_effects(&module, &source, &opts.defines, &forms)?;
+        if let Some(rewritten) = &rewritten {
+            module = parse(rewritten)?;
+        }
+        let source = rewritten.as_deref().unwrap_or(&source);
 
         if module.entry_points.is_empty() {
             return Err(ShaderError::ContractMismatch(format!(
@@ -490,12 +499,12 @@ pub fn compile_preprocessed(
             }
         }
 
-        reject_shadow_levels(&module, &source, &opts.defines)?;
+        reject_shadow_levels(&module, source, &opts.defines)?;
         lower_glsl_atomic_stubs(&mut module)?;
         upgrade_glsl_atomics(&mut module, &contract)?;
         lower_partial_pointer_arguments(&mut module);
         normalize_glsl_ir(&mut module, ep_spec, &contract)?;
-        reject_misplaced_std140(&module, &source, &opts.defines)?;
+        reject_misplaced_std140(&module, source, &opts.defines)?;
         parsed.push((ep_spec, module));
     }
 

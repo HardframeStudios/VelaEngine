@@ -133,6 +133,10 @@ same bytes as before, except with `--profile astc`.
   it read other bytes than GLSL says. Declare it `std430`, or pad the struct.
 - `textureLod` of a shadow sampler with a level other than the constant 0 is an error: WGSL
   compares depth at level 0 only, and the level was dropped.
+- In GLSL the right side of `&&` and `||` no longer runs its calls, atomics and `k++` when the
+  left side decides. `continue` in a `do … while` goes to the condition instead of past it, and
+  `d[k++] += 3`, `atomicAdd(d[k++], v)` and an `out` argument `d[k++]` evaluate the index once.
+  Where a call cannot be put right, as `f(k, d[k++])`, it is an error that names the call.
 - An atomic function in GLSL makes atomic only the member it is applied to, not the whole
   buffer, so a counter in front of an array works without `storage_atomic`.
 

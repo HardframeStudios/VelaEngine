@@ -295,9 +295,7 @@ impl Voice {
     /// Begin a smooth linear declick fade-out over `frames` output frames; `0` stops immediately.
     pub fn begin_fade_out(&mut self, frames: u32) {
         if frames == 0 {
-            self.fade_out_left = 0;
-            self.fade_out_total = 0;
-            self.playing = false;
+            self.finish();
         } else if self.fade_out_left == 0 {
             self.fade_out_total = frames;
             self.fade_out_left = frames;
@@ -309,6 +307,12 @@ impl Voice {
                 as u32;
             self.fade_out_left = frames;
         }
+    }
+    /// Stop now and drop any fade. The owner may recycle the slot.
+    pub fn finish(&mut self) {
+        self.fade_out_left = 0;
+        self.fade_out_total = 0;
+        self.playing = false;
     }
     /// Jump to a fractional source frame without changing the play/pause state.
     /// Unlike editing `cursor`, even a seek to the same frame clears FIR tails.
@@ -341,11 +345,24 @@ impl Voice {
             self.mix_prepared(output, bus, params);
         }
     }
+    /// Resolve the controls for one block; `None` leaves the voice out of it.
+    /// An invalid control (zero pitch, a non-finite gain or position) only pauses a voice:
+    /// it keeps its slot and goes on once the control is valid again. A voice that is already
+    /// stopping ends here instead, because nothing would advance its fade to the end.
     #[inline]
     pub fn prepare(&mut self, bus: &Bus) -> Option<MixParams> {
         if !self.playing || bus.rate == 0 {
             return None;
         }
+        let params = self.resolve(bus);
+        if params.is_none() && self.fade_out_left > 0 {
+            self.finish();
+        }
+        params
+    }
+    /// The controls alone, without the stop rule: render through [`Voice::prepare`].
+    #[inline]
+    pub fn resolve(&mut self, bus: &Bus) -> Option<MixParams> {
         let rate = f64::from(bus.rate);
         if self.clip.frame_count() == 0 || self.clip.rate == 0 {
             self.playing = false;

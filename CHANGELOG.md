@@ -125,6 +125,10 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- Entries of one GLSL shader that declare different blocks at one binding read their own block.
+  All of them read by the layout of the first entry, without an error. The order of entries no
+  longer decides whether a shader compiles, functions may be declared by a prototype and
+  defined later, and two default values of one `constant_id` are an error.
 - An atomic function in GLSL makes atomic only the member it is applied to, not the whole
   buffer, so a counter in front of an array works without `storage_atomic`.
 

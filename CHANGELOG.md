@@ -33,6 +33,9 @@ same bytes as before, except with `--profile astc`.
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
+- `ResidencyManager::stream_instances` returns `Ok`, no longer `Err`, when a page cannot be
+  read. Check `ResourceStats::failed`, which counts such pages now, and
+  `InstanceStream::failed`, which names them.
 - `prepare_view`, `prepare_geometry` and `prepare_meshes` still return `BufferTooLarge` for
   geometry that cannot fit the budget, but only after they prepared everything else.
   `ResidencyManager::rejected` names all of it, and `ResourceStats::failed` counts it.
@@ -114,7 +117,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
-- One mesh above the budget stopped the meshes and textures after it from loading.
+- One mesh above the budget stopped the meshes and textures after it from loading, and one
+  unreadable instance page hid all the others.
 - Geometry that cannot fit into `geometry_bytes` no longer evicts the streamed detail of
   other meshes every frame.
 - A cluster hierarchy that does not fit into the buffers of the device gives back what it took.

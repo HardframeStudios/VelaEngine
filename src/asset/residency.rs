@@ -51,8 +51,8 @@ impl ResourceBudget {
 #[derive(Default, Clone, Copy, Debug)]
 pub struct ResourceStats {
     pub created: usize,
-    /// Requested this frame and skipped: images ([`Entry::error`]) and geometry
-    /// ([`ResidencyManager::rejected`]).
+    /// Requested this frame and skipped: images ([`Entry::error`]), geometry
+    /// ([`ResidencyManager::rejected`]) and instance pages (`InstanceStream::failed`).
     pub failed: usize,
     pub geometry_bytes: u64,
     /// Includes partially uploaded allocations and old versions during replacement.

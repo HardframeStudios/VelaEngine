@@ -10,9 +10,10 @@ use crate::{
 };
 use glam::{Mat4, Vec3, Vec4};
 use std::num::NonZeroU32;
+pub use vela_lighting::cluster::MAX_LOCAL_SHADOWS;
 use vela_lighting::{
     STAGE_CLUSTERED_LIGHTS,
-    cluster::{GpuLocalLight, MAX_LOCAL_SHADOWS},
+    cluster::GpuLocalLight,
     gpu::ShadowViewUniform,
     gpu_local_shadows::{GpuLocalShadowSlot, GpuLocalShadowsUniform},
 };

@@ -25,7 +25,10 @@ void main() {
     if(index>=3u) uv = -uv;
     vec4 center = frame.clip*vec4(p.point.xyz,1.0);
     vec4 trail = frame.clip*vec4(p.motion.xyz*p.motion.w,0.0);
-    vec2 velocity = (trail.xy - center.xy*trail.w/max(center.w,0.0001))/frame.scale.xy;
+    // The streak reaches back to where the exposure began, or to the near plane on the way there.
+    float begin = min((center.w-center.z)/max(trail.w-trail.z,0.000001),1.0);
+    float begin_w = max(center.w-begin*trail.w,0.0001);
+    vec2 velocity = (trail.xy*center.w-center.xy*trail.w)*begin/(begin_w*frame.scale.xy);
     float len = length(velocity);
     vec2 axis = len > 0.00001 ? velocity/max(len,0.00001) : vec2(1,0);
     vec2 delta = p.point.w*(uv.x*axis + uv.y*vec2(-axis.y,axis.x));

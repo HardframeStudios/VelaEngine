@@ -86,6 +86,8 @@ sim.constraints.push(Distance { a: 0, b: 1, length: 2. });
 sim.step(&space, Vec3::NEG_Y * 19.6, dt, 4);
 ```
 
+- **Jump height (`Character`):** `jump_speed² / (2 * gravity)` at any `dt`.
+
 - **Fracture (`fracture`):** `Voronoi::new(sites, cuts).fracture(aabb, &cuts /* &[Vec4] */, &sites /* &[Vec3] */, |face| ...) -> bool` (extra planes `n.dot(p) <= w`; copy face in callback; outward winding; vol = `Σ a·(b×c)/6`, first moment = `Σ (a·(b×c)/6)*(a+b+c)/4`).
 
 ## Stairs, Voxel Cache & Unbounded Spatial Hash

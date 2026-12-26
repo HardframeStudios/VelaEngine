@@ -108,6 +108,10 @@ same bytes as before, except with `--profile astc`.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
+- `Character` jumps as high as `jump_speed² / (2 * gravity)` says, at any tick length: 2 %
+  higher than before at 144 Hz, 6 % at 60 Hz and 11 % at 30 Hz. To keep the height a game was
+  tuned for at a tick of `dt`, set `jump_speed` to `sqrt(jump_speed * (jump_speed - gravity * dt))`.
+  `last_landing_speed` is the speed at the touch, not at the end of that tick.
 
 ### Fixed
 

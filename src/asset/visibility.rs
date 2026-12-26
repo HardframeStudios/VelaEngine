@@ -101,6 +101,10 @@ impl ResidencyManager {
     }
     /// Admit this view's selected geometry and request its material mips. Call
     /// between begin_frame and update. Retry on false before submitting the list.
+    ///
+    /// # Errors
+    /// The first geometry that no later frame can admit, after preparing the rest of the
+    /// view. All of them are in [`Self::rejected`].
     pub fn prepare_view(
         &mut self,
         pool: &mut crate::gpu::GeometryPool,
@@ -120,17 +124,25 @@ impl ResidencyManager {
             !gpu || b.clustered as usize != b.instances.len() || b.geometry.dag().is_none()
         });
         let mut indexed = indexed.map(|b| &b.geometry).peekable();
-        let mut ready = indexed.peek().is_none() || self.prepare_meshes(pool, indexed)?;
-        if ready && gpu {
+        let mut result = if indexed.peek().is_none() {
+            Ok(true)
+        } else {
+            self.prepare_meshes(pool, indexed)
+        };
+        if gpu && result != Ok(false) {
             for batch in view.batches().iter().filter(|b| b.clustered != 0) {
-                if !self.prepare_dag(pool, &batch.geometry)? {
-                    ready = false;
-                    break;
+                match self.prepare_dag(pool, &batch.geometry) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        result = result.and(Ok(false));
+                        break;
+                    }
+                    Err(error) => result = result.and(Err(error)),
                 }
             }
         }
         self.request_view(asset, view, height);
-        Ok(ready)
+        result
     }
     /// Admit the hierarchy and initial cut atomically, before refinements or
     /// textures spend the frame allowance. Already resident cuts are free.
@@ -155,29 +167,19 @@ impl ResidencyManager {
         let bytes = metadata + payload;
         // Each page publishes its address after the initial residency clear.
         let upload = bytes + groups as u64 * 4;
-        let limit = self.budget.upload_bytes_per_frame;
-        if upload > limit {
-            return Err(BufferTooLarge {
-                required: upload,
-                limit,
-            });
+        let admitted = self.reserve_geometry(pool, bytes, upload).and_then(|room| {
+            if room {
+                pool.ensure(&self.device, &self.queue, geometry)?;
+                self.flat_bytes += metadata;
+                self.stats.geometry_uploaded += upload;
+                self.stats.geometry_bytes += bytes;
+            }
+            Ok(room)
+        });
+        if let Err(error) = admitted {
+            self.reject(geometry.key(), error);
         }
-        if upload > self.remaining_upload() {
-            return Ok(false);
-        }
-        self.trim_geometry(pool, self.flat_bytes + bytes);
-        let required = self.stats.geometry_bytes + bytes;
-        if required > self.budget.geometry_bytes {
-            return Err(BufferTooLarge {
-                required,
-                limit: self.budget.geometry_bytes,
-            });
-        }
-        pool.ensure(&self.device, &self.queue, geometry)?;
-        self.flat_bytes += metadata;
-        self.stats.geometry_uploaded += upload;
-        self.stats.geometry_bytes = required;
-        Ok(true)
+        admitted
     }
 
     /// For a view using this asset's material table. Multiple cameras may

@@ -6,7 +6,7 @@ Features: `asset-cache` (`ResourceCache`/`CachedAsset`/`SharedImage`), `async-as
 
 - Keep `AssetHandle` alive while using the asset (dropping all handles cancels work and releases CPU cache). `loader.invalidate(path)` reloads changed files; `ResourceCache::prune()` drops dead entries.
 - `ResourceBudget.texture_bytes` must include `manager.display_bytes` or `update()` returns `TextureError::InvalidSize`.
-- Do not draw when `prepare_view` returns `Ok(false)` (budget deferred): call `queue.submit([])` and retry next frame. A single mesh exceeding `upload_bytes_per_frame`/`geometry_bytes` returns `Err(BufferTooLarge { required, limit })`.
+- Do not draw when `prepare_view` returns `Ok(false)` (budget deferred): call `queue.submit([])` and retry next frame. `Err(BufferTooLarge { required, limit })` means a mesh cannot fit into `upload_bytes_per_frame`, or into `geometry_bytes` beside what is loaded; the rest of the view is still prepared. `manager.rejected` lists each as `(Geometry::key(), error)`: raise the budget or stop drawing them.
 - Drop the `gpu::lock_scene` guard **before** `set_materials` or `render_captured`. Rebind materials/environment only when `manager.generation` changes.
 
 ## Setup & Frame Loop

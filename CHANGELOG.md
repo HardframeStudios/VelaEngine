@@ -33,6 +33,9 @@ same bytes as before, except with `--profile astc`.
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
+- `prepare_view`, `prepare_geometry` and `prepare_meshes` still return `BufferTooLarge` for
+  geometry that cannot fit the budget, but only after they prepared everything else.
+  `ResidencyManager::rejected` names all of it, and `ResourceStats::failed` counts it.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a
@@ -111,6 +114,7 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- One mesh above the budget stopped the meshes and textures after it from loading.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

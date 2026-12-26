@@ -82,7 +82,7 @@ impl std::fmt::Display for BufferTooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} bytes exceed GPU buffer limit {}",
+            "{} bytes exceed the limit of {}",
             self.required, self.limit
         )
     }

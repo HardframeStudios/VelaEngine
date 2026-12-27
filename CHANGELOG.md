@@ -11,6 +11,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- A light map that differs from the loaded ones in size, format, mips or encoding is refused with
+  `LightMapError::Array`, which names both, and no longer with `LightMapError::Layout`.
 - The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.
   `terrain` holds 64 MiB less.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
@@ -186,6 +188,14 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `lighting::ahead::SceneAhead` and `LightingPipeline::prepare_ahead`: bring the next scene to
+  the GPU in portions while another one is drawn, geometry with all its levels, light by vertex
+  and light UVs. What is prepared keeps its place while the `SceneAhead` lives, and what does
+  not fit is an error that says how much is needed. Parts can move from scene to scene and an
+  `AssetLight` can be replaced: only what is new is sent. `reserve_ahead` makes room once.
+- `BakedLighting::reserve_exact`, `release_dead` and `follow_light`: the buffer of the light at
+  its known size, giving up light nobody has any longer, and keeping the light maps when their
+  asset is replaced. `baked_light --rooms` changes between two scenes and shows the frame times.
 - `GeometryPool::reserve_exact`: `reserve` without rounding up to a power of two, for a scene
   that does not grow.
 - `vela_shader::Retired`: a list that destroys what was put into it once no command encoder

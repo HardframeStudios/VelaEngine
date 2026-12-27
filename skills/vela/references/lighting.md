@@ -86,6 +86,18 @@ scene.get_mut::<BakedGroup>(group).ok_or("group")?.set_weight(1, 0.4);
 - Levels of one mesh must be all-map or all-vertex (`None` = live light). `gpu::Renderer` and `Canvas` ignore baked light.
 - **Virtual geometry:** build with `virtualized_lit` (baked `.vela` files include it) and attach normally. Per-vertex light pages load/evict per group (`max_resident_bytes` counts `4 B * light_verts * active_planes + 12 B/cluster`; weight-0 layers still consume memory). Inspect `pipe.extractor.baked.paged_levels` and `pipe.baked.page_writes`.
 - **`AlphaMode::{Blend, Glass}`** (`hdr-transparency`) draw the source mesh with baked light (with or without `ssr`), no screen AO/contact shadows, and keep the full mesh + light resident.
+- **Next scene without a hitch:** prepare it while the old one is drawn (`examples/baked_light --rooms`):
+  ```rust
+  let mut ahead = SceneAhead::new(&next)?; // lighting::ahead; geometry + LODs always, light with `baked-light`
+  pipe.reserve_ahead(&queue, &mut ahead)?; // optional: buffers grow once, now
+  // Each frame, not between `prepare` and `encode`:
+  let progress = pipe.prepare_ahead(&queue, &mut ahead, 1 << 20)?; // whole meshes and planes, ~bytes per frame
+  if progress.is_done() { scene = next; drop(ahead); } // earlier is allowed: that frame sends the rest
+  ```
+  - A living `SceneAhead` pins its light and maps; dropping it (scene abandoned) frees them. `Err(BufferTooLarge)` names bytes needed; nothing prepared is lost.
+  - Moving a `Mesh` + its light `Arc`s to another scene sends nothing. After changing the prepared scene or its `AssetLight`: `ahead.follow(&next)?`, then `prepare_ahead` again; keep the `Arc`s of unchanged planes. Maps of a replaced asset: `pipe.baked.follow_light(&old, &new)`.
+  - Light maps: call `load_map` for the next scene yourself, one per frame, and raise `map_places` to hold both scenes. All scenes share one array: another size/format is `LightMapError::Array { loaded, given }`.
+  - Known sizes: `pipe.baked.reserve_exact(&device, &queue, bytes)`. Never edit `planes.held`: `pipe.baked.release_dead()`.
 - **Cost & precompile:** zero binding overhead until a baked surface enters view (`pipe.baked.{visible, rebuilds, group_writes, planes.written_bytes}`). Attach the first `BakedLight` before `frame_pipelines(&scene)` so baked-light pipelines compile in place of live-light ones.
 
 ## Offscreen Linear-HDR Camera (PiP Scopes / Monitors)

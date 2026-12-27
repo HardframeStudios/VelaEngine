@@ -972,6 +972,9 @@ impl LightingPipeline {
 }
 
 #[cfg(feature = "gpu")]
+#[path = "lighting_ahead.rs"]
+pub mod ahead;
+#[cfg(feature = "gpu")]
 #[path = "lighting_prewarm.rs"]
 pub mod prewarm;
 #[cfg(feature = "gpu")]

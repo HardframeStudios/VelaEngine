@@ -769,7 +769,7 @@ fn mistakes_have_names() -> Result<()> {
     ensure!(matches!(e, Err(LightMapError::Layout)), "{e:?}");
     b.load(&maps, 1, 4, &[Vec3::ONE])?;
     let e = refused(&mut b, 2, 4, &[Vec3::ONE; 2]);
-    ensure!(matches!(e, Err(LightMapError::Layout)), "{e:?}");
+    ensure!(matches!(e, Err(LightMapError::Array { .. })), "{e:?}");
     b.scene.insert(panel, one(unloaded, WHOLE_MAP))?;
     b.draw()?;
     let e = refused(&mut b, 2, 4, &[Vec3::ONE]);

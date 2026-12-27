@@ -268,9 +268,12 @@ impl LitRenderer {
 
     pub fn ensure_targets(&mut self, inputs: &FrameInputs<'_>) {
         let mut dirty = false;
-        // The caller can install it at any time.
-        if let Some(occlusion) = self.occlusion.as_mut().filter(|_| self.retired.is_on()) {
-            occlusion.pyramid.retired = self.retired.clone();
+        // The caller can install both at any time.
+        if self.retired.is_on() {
+            self.screen.retired = self.retired.clone();
+            if let Some(occlusion) = &mut self.occlusion {
+                occlusion.pyramid.retired = self.retired.clone();
+            }
         }
         let w = inputs.width.max(1);
         let h = inputs.height.max(1);

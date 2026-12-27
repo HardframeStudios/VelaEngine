@@ -57,6 +57,13 @@ same bytes as before, except with `--profile astc`.
   without `pipe.materials.fit_clusters(&mut list)`.
 - A light map that differs from the loaded ones in size, format, mips or encoding is refused with
   `LightMapError::Array`, which names both, and no longer with `LightMapError::Layout`.
+- What the renderer keeps for the size of a screen lives in its `ScreenTargets` now. A program
+  that draws a second picture in every frame, a mirror or a portal, swaps `renderer.screen` with
+  targets of its own and back, and nothing is made anew for it. Until then each swap made these
+  textures again. `ScreenTargets::retire` hands them over as well. Moved, before → now:
+  - `renderer.baked`: `BakedState::target` → `renderer.screen.baked_view`, without the generation.
+    `BakedState::prepass()` returns the bind group alone, `BakedState::target(&screen)` the view.
+    `BakedState::bind` takes `&mut ScreenTargets`.
 - The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.
   `terrain` holds 64 MiB less.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what

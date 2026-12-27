@@ -161,6 +161,9 @@ pub struct ScreenTargets {
     pub contact_texture: w::Texture,
     #[cfg(feature = "contact-shadows")]
     pub contact_view: w::TextureView,
+    /// Third colour of the prepass, made by the first frame with baked light.
+    #[cfg(feature = "baked-light")]
+    pub baked_view: Option<w::TextureView>,
     /// Takes what others replace, see [`LitRenderer::free_replaced`].
     pub retired: Retired,
 }
@@ -205,6 +208,10 @@ impl ScreenTargets {
         #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
         if let Some((texture, _)) = &self.hdr_snapshot {
             self.retired.retire_after_next(texture);
+        }
+        #[cfg(feature = "baked-light")]
+        if let Some(view) = &self.baked_view {
+            self.retired.retire_after_next(view);
         }
     }
 
@@ -482,6 +489,8 @@ impl ScreenTargets {
             contact_texture,
             #[cfg(feature = "contact-shadows")]
             contact_view,
+            #[cfg(feature = "baked-light")]
+            baked_view: None,
             retired: Retired::default(),
         }
     }

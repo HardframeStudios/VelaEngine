@@ -288,7 +288,7 @@ impl LitRenderer {
                     w::LoadOp::Clear(w::Color::TRANSPARENT)
                 },
                 #[cfg(feature = "baked-light")]
-                self.baked.get().and_then(|b| Some(b.prepass()?.1)),
+                self.baked.get().and_then(|b| b.target(&self.screen)),
                 #[cfg(not(feature = "baked-light"))]
                 None,
             ),

@@ -135,19 +135,20 @@ BrdfSplit eval_rect_area_light(
     float diff_lobe = rect_eval_poly_z(diff_poly, n_local);
 
     // 2. Pure-ALU GGX LTC specular integral: turn the lobe to its dominant direction, scale it
-    // along both axes and skew it. The five constants are fitted to the integral of the GGX lobe
-    // over rectangles above, beside and in front of the receiver. For an emitter of 1 x 1 m at
-    // 1.5 m the peak is within 10 % of it for a roughness of 0.2 to 1 and views up to 80 degrees.
+    // along both axes and skew it. Each law has the shape that the best lobe takes from smooth to
+    // rough and up to 85 degrees, and its constants are fitted to the integral of GGX over
+    // rectangles above, beside and in front of the receiver. For an emitter of 1 x 1 m at 1.5 m
+    // the peak is within 8 % of it for a roughness of 0.1 to 1 and views up to 70 degrees, and
+    // within 12 % at 80 degrees.
     float a = rough * rough;
     float a2 = a * a;
-    float gloss = 1.0 - a2;
     float graze = 1.0 - nv;
-    float th = acos_fast(nv) * gloss * sqrt(gloss) * (1.0 - 0.59 * a * graze * graze);
+    float th = acos_fast(nv) * max(0.0, 1.0 - a2 / (0.52 * nv + a * (1.83 * rough - a)));
     float ct = cos(th);
     float st = sin(th);
-    float sx = 2.0 * a / (1.0 + a2 * (0.83 - 0.25 * graze));
-    float sy = max(0.006, sx * (nv + 1.1 * a * graze));
-    float skew = 1.43 * a * gloss * gloss * (1.0 - nv * nv);
+    float sx = 2.0 * a / (1.0 + a2 * (0.85 - 0.35 * graze));
+    float sy = max(0.006, sx * sqrt(nv * nv + a * graze * (0.98 + 0.49 * a)));
+    float skew = 0.75 * (1.0 - a2) * (1.0 - nv * nv) * a / (a + 0.05 + 0.4 * nv);
     float inv_sx = 1.0 / max(sx, 0.008);
     float inv_sy = 1.0 / sy;
 

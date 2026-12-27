@@ -128,7 +128,8 @@ same bytes as before, except with `--profile astc`.
   failing the import.
 - Node matrices with a zero axis are imported.
 - The highlight of a `RectAreaLight` follows GGX: at its peak it was up to 30 % too dark on rough
-  surfaces and up to 90 % too bright at grazing views, and is now within 10 %.
+  surfaces and up to 90 % too bright at grazing views, and is now within 8 % for views up to
+  70 degrees and within 12 % at 80.
 
 ### Added
 

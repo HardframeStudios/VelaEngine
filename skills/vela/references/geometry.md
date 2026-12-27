@@ -29,6 +29,9 @@ Geometry::plane_geometry(w, h)?;                              // XY plane facing
 Geometry::cylinder_geometry(r_top, r_bottom, h, radial_segs)?; // Y-axis, segs >= 3
 Geometry::sphere_geometry(r, width_segs, height_segs)?;       // w >= 3, h >= 2
 Geometry::surface(u_segs, v_segs, |u, v| Vertex::new(p, n))?;
+Geometry::surface_with_uvs(u_segs, v_segs, |u, v| (Vertex::new(p, n), [u, v]))?; // single-alloc custom UVs, keeps seam verts
+Geometry::beveled_box(w, h, d, bevel)?; // watertight beveled solid (default segments=1: 96 verts, 108 tris)
+Geometry::beveled_box_with_uvs(w, h, d, BeveledBoxOptions { bevel, segments }, |face: BoxFace, pos| [u, v])?;
 Geometry::new(verts, indices)?.with_uvs(uvs)?;
 ```
 
@@ -38,6 +41,8 @@ Geometry::new(verts, indices)?.with_uvs(uvs)?;
 let mut inst = InstancedMesh::new(g.clone(), Material::metal(Vec3::splat(0.8), 0.35), 64);
 inst.set_matrix_at(0, Affine3A::from_translation(Vec3::X)); // returns bool (false if out of range)
 inst.set_color_at(0, Vec3::ONE);                            // returns bool; renders in Canvas, gpu::Renderer, LightingPipeline, Raycaster
+// Feature `instance-uv-phase`: per-instance UV offset (CPU + forward `PbrBindings`, zero SSBO when unused):
+inst.set_uv_phase_at(0, Vec2::new(0.25, 0.5));              // wraps to [0, 1); read via uv_phase_at / effective_uv_phase_at / packed_uv_phase_at
 let mesh = Mesh::new(fine, mat).with_lod(coarse, 0.05)?.with_max_distance(120.).with_min_screen_pixels(4.).with_lod_bias(1.0);
 let dag = terrain.virtualized_fast(128)?; // fast QEM-only, or .virtualized(128)? (FEM+Hausdorff), or .clustered(128)?
 // Node-switching LODs with distinct materials/lights/cull-out:

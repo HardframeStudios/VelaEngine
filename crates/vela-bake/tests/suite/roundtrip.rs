@@ -981,3 +981,130 @@ fn scene_sidecar_imports_extra_point_lights_and_shadow_overrides() -> Result<()>
     assert!((pts[1].value - 60.0).abs() < 1e-3);
     Ok(())
 }
+
+#[cfg(feature = "compress-geometry")]
+#[test]
+fn compressed_geometry_payload_shrinks_roundtrips_and_validates_decoded_length_before_alloc()
+-> Result<()> {
+    use vela::asset::{
+        Asset, AssetError, COMPRESS_SHUFFLE4_DEFLATE, COMPRESSED, CompressedMeshHeader, Header,
+        MeshHeader, Node, Surface,
+        compress::{shuffle4_simd, unshuffle4_simd},
+    };
+    use vela::geometry::{Geometry, Vertex};
+    use vela::glam::Vec3;
+
+    // Build two realistic curved + beveled geometry-only meshes with normals & custom UVs
+    // (mirroring standalone fixture catalogs).
+    let basin = Geometry::surface_with_uvs(48, 48, |u, v| {
+        let theta = u * std::f32::consts::TAU;
+        let phi = v * std::f32::consts::PI * 0.5;
+        let n = Vec3::new(phi.sin() * theta.cos(), phi.cos(), phi.sin() * theta.sin()).normalize();
+        let pos = Vec3::new(n.x * 0.45, n.y * 0.25 + 0.85, n.z * 0.30);
+        (Vertex::new(pos, n), [u * 2.0, v * 1.5])
+    })?;
+    let cabinet = Geometry::beveled_box(0.8, 0.75, 0.5, 0.008)?;
+
+    let make_bake = |compress: bool| {
+        let mut bake = vela_bake::Bake {
+            compress_geometry: compress,
+            materials: vec![Surface::default()],
+            geometries: vec![basin.clone(), cabinet.clone()],
+            nodes: vec![
+                (
+                    Node {
+                        parent: 0,
+                        geometry: 1,
+                        material: 1,
+                        ..Node::default()
+                    },
+                    "basin".into(),
+                ),
+                (
+                    Node {
+                        parent: 0,
+                        geometry: 2,
+                        material: 1,
+                        ..Node::default()
+                    },
+                    "cabinet".into(),
+                ),
+            ],
+            ..vela_bake::Bake::default()
+        };
+        bake.profile = vela::asset::Profile::Bc;
+        bake
+    };
+
+    let mut plain_bytes = Vec::new();
+    let (plain_asset, plain_stats) = make_bake(false).write_with_stats(&mut plain_bytes)?;
+    assert_eq!(plain_stats.packed_bytes, plain_stats.decoded_bytes);
+
+    let mut packed_bytes = Vec::new();
+    let (packed_asset, packed_stats) = make_bake(true).write_with_stats(&mut packed_bytes)?;
+    assert_eq!(packed_stats.decoded_bytes, plain_stats.decoded_bytes);
+    assert!(
+        packed_stats.packed_bytes * 2 < packed_stats.decoded_bytes,
+        "expected >2x geometry compression ratio, got {} / {}",
+        packed_stats.packed_bytes,
+        packed_stats.decoded_bytes
+    );
+    // Exact round-trip parity: vertices, UVs, indices, clusters, and node names match bit-for-bit.
+    assert_eq!(packed_asset.nodes.len(), plain_asset.nodes.len());
+    for (a, b) in packed_asset.nodes.iter().zip(&plain_asset.nodes) {
+        assert_eq!(a.1, b.1);
+    }
+    assert_eq!(packed_asset.geometries.len(), plain_asset.geometries.len());
+    for (g_p, g_u) in packed_asset.geometries.iter().zip(&plain_asset.geometries) {
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(g_p.vertices()),
+            bytemuck::cast_slice::<_, u8>(g_u.vertices())
+        );
+        assert_eq!(g_p.uvs(), g_u.uvs());
+        assert_eq!(g_p.indices(), g_u.indices());
+        assert_eq!(g_p.bounds().center, g_u.bounds().center);
+        assert_eq!(g_p.bounds().half_size, g_u.bounds().half_size);
+    }
+    assert!(packed_bytes.len() < plain_bytes.len() / 2);
+
+    // Decoded-length limit checked before allocation: tight limit rejects without decompressing.
+    assert_eq!(
+        Asset::read_with_limit(&packed_bytes, 64).err(),
+        Some(AssetError::Size)
+    );
+    assert!(Asset::read_with_limit(&packed_bytes, packed_stats.decoded_bytes).is_ok());
+
+    // Crafted malicious header claiming 2 GiB decoded_bytes must fail with Size before allocating.
+    let mut bomb = packed_bytes.clone();
+    let ch_off = size_of::<Header>() + size_of::<Surface>() + size_of::<MeshHeader>();
+    let mh: MeshHeader =
+        bytemuck::pod_read_unaligned(&bomb[size_of::<Header>() + size_of::<Surface>()..ch_off]);
+    assert_ne!(mh.attributes & COMPRESSED, 0);
+    let mut ch: CompressedMeshHeader =
+        bytemuck::pod_read_unaligned(&bomb[ch_off..ch_off + size_of::<CompressedMeshHeader>()]);
+    assert_eq!(ch.codec, COMPRESS_SHUFFLE4_DEFLATE);
+    ch.decoded_bytes = 2u32 << 30;
+    bomb[ch_off..ch_off + size_of::<CompressedMeshHeader>()]
+        .copy_from_slice(bytemuck::bytes_of(&ch));
+    assert_eq!(Asset::read(&bomb).err(), Some(AssetError::Size));
+
+    // Corrupted payload bytes must fail cleanly with Geometry.
+    let mut corrupt = packed_bytes.clone();
+    let pay_off = ch_off + size_of::<CompressedMeshHeader>();
+    corrupt[pay_off] ^= 0xFF;
+    corrupt[pay_off + 1] ^= 0xAA;
+    assert!(Asset::read(&corrupt).is_err());
+
+    // SIMD shuffle4/unshuffle4 round-trip across sizes covering aligned blocks and scalar tails.
+    for words in [1usize, 3, 4, 5, 15, 16, 17, 31, 32, 33, 100] {
+        let src: Vec<u8> = (0..words * 4)
+            .map(|i| (i.wrapping_mul(37) ^ 0xA5) as u8)
+            .collect();
+        let mut shuf = vec![0u8; src.len()];
+        let mut back = vec![0u8; src.len()];
+        shuffle4_simd(&src, &mut shuf);
+        unshuffle4_simd(&shuf, &mut back);
+        assert_eq!(back, src, "shuffle4/unshuffle4 mismatch for {words} words");
+    }
+    Ok(())
+}

@@ -247,6 +247,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `Context::compile_ahead` in `vela-web` compiles the pipelines of the first frame while the
+  application loads its files, and `LightingPipeline::pipelines_for` tells which those are
+  without a scene. `gpu::FrameNeeds` says in words what the scene will have, with new fields
+  for glass and clouds. The host compiles what the words left out once the scene is there.
 - `WebApp::rests` in `vela-web`: an application says that the next frame would show the same,
   and the page draws nothing until something happens. Input, another size or pixel ratio, the
   tab that comes back, a file that has arrived, a new device, `Host::with`, `Host::request` and

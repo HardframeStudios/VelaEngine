@@ -35,7 +35,7 @@ addEventListener('unhandledrejection', (event) => loud.push(`unhandled: ${event.
 
 // What the host may not do: compile while the page waits.
 const lost = new WeakSet();
-const built = { sync: 0, async: 0, slow: [] };
+const built = { sync: 0, async: 0, slow: [], asked: [] };
 for (const kind of ['Render', 'Compute']) {
   const device = globalThis.GPUDevice?.prototype;
   if (!device) break;
@@ -45,7 +45,9 @@ for (const kind of ['Render', 'Compute']) {
       built[count] += 1;
       // Whatever is asked of a lost card is refused at once and costs no time.
       if (count === 'sync' && !lost.has(this)) built.slow.push(all[0].label);
-      return made.apply(this, all);
+      const answer = made.apply(this, all);
+      if (count === 'async') built.asked.push(answer);
+      return answer;
     };
   }
 }
@@ -510,13 +512,30 @@ const checks = async () => {
 
   // The first file missing: the application does not start, and the page knows why.
   refuse = 0;
+  Object.assign(built, { async: 0, asked: [] });
   const missing = await fails(() => open(canvas, '/nowhere/'));
   same([missing.code, missing.status, missing.url.startsWith('/nowhere/court.')], ['http', 404, true], 'a missing first file');
+  // What it compiled ahead comes to an end without a word.
+  need(built.async > 0, 'nothing compiled while the first file was on its way');
+  await Promise.allSettled(built.asked);
+  await wait(100);
+  same(loud, [], 'errors in the console');
 
   [refuse, asked] = [3, 0];
   Object.assign(built, { sync: 0, async: 0 });
+  // How many pipelines the page has asked for when the first file answers.
+  let ahead;
+  const { fetch: load } = globalThis;
+  globalThis.fetch = async (...all) => {
+    const answer = await load(...all);
+    if ((all[0].url ?? String(all[0])).includes('/court.')) ahead ??= built.async;
+    return answer;
+  };
   let page = await open(canvas, '/');
+  globalThis.fetch = load;
   same(asked, 4, 'requests for an adapter');
+  // The first of those behind the first frame may be among them.
+  need(ahead > 0 && built.async - ahead <= 1, `${ahead} pipelines were asked for ahead, ${built.async} until the first frame`);
   const [device, loaded, compiled, first_ms] = page.stats();
   need(built.async > 0 && built.sync === 0, `before the first frame ${built.sync} pipelines were built the slow way`);
 
@@ -611,7 +630,7 @@ const checks = async () => {
   await life(open, memory);
   const software = (await gpu.requestAdapter()).info.isFallbackAdapter;
   return `First frame after ${first_ms.toFixed(0)} ms (device ${device.toFixed(0)}, files ${loaded.toFixed(0)}, `
-    + `pipelines ${compiled.toFixed(0)}), ${built.async} pipelines in all, none waited for, at ${panel.split('\n')[0]}`
+    + `pipelines ${compiled.toFixed(0)}), ${built.async} pipelines in all, ${ahead} of them ahead of the first file, none waited for, at ${panel.split('\n')[0]}`
     + `. ${said.join(', ')}`
     + (seen[3] ? ', on the page too' : ', the page cannot copy it here')
     + (software ? ', on software' : '');

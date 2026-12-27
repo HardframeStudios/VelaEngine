@@ -5,7 +5,7 @@ use vela::{
     asset::{Profile, cache::CachedAsset, cache::ResourceCache},
     prelude::*,
 };
-use vela_web::{Context, Event, Frame, Loading, Result, WebApp, WebError, fetch};
+use vela_web::{Context, Event, Frame, FrameNeeds, Loading, Result, WebApp, WebError, fetch};
 
 /// One round of the camera, in seconds.
 pub const ROUND: f32 = 40.;
@@ -74,6 +74,17 @@ pub fn file_url(context: &Context, files: &str, name: &str) -> String {
 
 impl Court {
     pub async fn open(context: &mut Context, files: String) -> Result<Self> {
+        // Compiled while the file is on its way. The court has the sun and no lamp, the bake cuts
+        // all of it into clusters, and nothing in it has holes. `lighting.frame_needs(&scene)` of
+        // a scene that is there tells these words.
+        context.compile_ahead(FrameNeeds {
+            lamps: false,
+            cluster_trees: false,
+            whole: false,
+            cutouts: false,
+            masked_casters: false,
+            ..FrameNeeds::default()
+        });
         let cache = Rc::<ResourceCache>::default();
         let url = file_url(context, &files, "court");
         let court = fetch::asset_with(&url, Rc::clone(&cache)).await?;

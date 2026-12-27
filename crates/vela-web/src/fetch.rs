@@ -64,7 +64,8 @@ impl<T: 'static> Loading<T> {
 
     /// [`Self::new`] of a file that has `length` bytes, unpacked. A compressed transfer does
     /// not name them: without a length its buffer grows by doubling, and the memory of a
-    /// WebAssembly program never shrinks again. A wrong length costs only that growth.
+    /// WebAssembly program never shrinks again. Another number of bytes is an error, even if
+    /// the server ends its answer as if it were whole.
     pub fn sized(
         url: &str,
         length: Option<usize>,
@@ -160,6 +161,17 @@ pub fn asset_with(
     })
 }
 
+/// `bytes`, unless `length` says that the file has another size.
+pub fn whole(url: &str, bytes: Vec<u8>, length: Option<usize>) -> Result<Vec<u8>> {
+    match length {
+        Some(length) if length != bytes.len() => Err(WebError::Network {
+            url: url.to_owned(),
+            message: format!("{} of {length} bytes arrived", bytes.len()),
+        }),
+        _ => Ok(bytes),
+    }
+}
+
 /// Fetch `url` whole and count what arrives in `progress`. `length`: its bytes, for a transfer
 /// that does not name them.
 pub async fn download(
@@ -188,12 +200,11 @@ pub async fn download(
     }
     let header = |name| response.headers().get(name).ok().flatten();
     let total = header("content-length").and_then(|length| length.parse().ok());
-    let total = total
-        .filter(|_| header("content-encoding").is_none())
-        .or(length);
+    // Another origin does not show its `content-encoding`, so a given length goes first.
+    let total = length.or(total.filter(|_| header("content-encoding").is_none()));
     progress.set(Progress { received: 0, total });
     let Some(body) = response.body() else {
-        return Ok(Vec::new());
+        return whole(url, Vec::new(), length);
     };
     let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
     let mut bytes = Vec::new();
@@ -210,7 +221,7 @@ pub async fn download(
         if field("done")?.is_truthy() {
             // What asks how much of a file it uses goes by the capacity.
             bytes.shrink_to_fit();
-            return Ok(bytes);
+            return whole(url, bytes, length);
         }
         let chunk: Uint8Array = field("value")?.unchecked_into();
         let length = chunk.length() as usize;

@@ -274,11 +274,11 @@ impl Flight {
         }
         .min(dt);
         let mut hit = *start;
+        hit.velocity -= kick;
         if at > 0. {
-            Motion::new(at, self.drag).advance(&mut hit, acceleration);
+            Motion::new(at, self.drag).advance(&mut hit, acceleration + kick / dt);
         }
         let since = dt - at;
-        hit.velocity -= kick * (since / dt);
         let off = (hit.position - contact.position).dot(normal) + rise * since;
         hit.position -= normal * off;
         hit

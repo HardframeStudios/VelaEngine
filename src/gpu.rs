@@ -265,8 +265,9 @@ pub struct Stream {
     pub multi_draw: bool,
 }
 impl Stream {
-    /// Upload `rows` (grouped by `batches`) and pool every batch geometry. Call
-    /// [`Stream::resolve_clusters`] once every stream of the frame is uploaded.
+    /// Upload `rows` (grouped by `batches`) and pool every batch geometry. One that has no room
+    /// is left out, see [`GeometryPool::admit`]. Call [`Stream::resolve_clusters`] once every
+    /// stream of the frame is uploaded.
     pub fn upload(
         &mut self,
         device: &w::Device,
@@ -359,18 +360,16 @@ impl Stream {
             }
             // Some instances of one geometry can disable clustering while others
             // use the DAG. CPU cluster runs also read the indexed representation.
-            if !whole.is_empty() || (batch.clustered > 0 && !clusters.is_empty()) {
-                pool.ensure_base(device, queue, &batch.geometry)?;
-            }
-            if !whole.is_empty() {
+            let fits = (whole.is_empty() && (batch.clustered == 0 || clusters.is_empty()))
+                || pool.admit(device, queue, &batch.geometry, true);
+            if fits && !whole.is_empty() {
                 self.draws.push(Draw {
                     key,
                     instances: whole.clone(),
                 });
                 self.draw_bounds.push(local_bounds);
             }
-            if gpu_tail && gpu_culling {
-                pool.ensure(device, queue, &batch.geometry)?;
+            if gpu_tail && gpu_culling && pool.admit(device, queue, &batch.geometry, false) {
                 let tail = whole.end..batch.instances.end;
                 self.clustered_instances.reserve(tail.len());
                 for idx in tail {
@@ -568,6 +567,7 @@ impl Stream {
                 .keys
                 .get(c.batch as usize)
                 .and_then(|&key| pool.slot(key))
+                .filter(|slot| slot.index_count != 0)
             else {
                 // An empty draw keeps the arguments aligned with the boxes.
                 self.args.push([0; 5]);
@@ -680,6 +680,10 @@ pub mod pbr;
 #[path = "gpu_renderer.rs"]
 pub mod renderer;
 pub use renderer::*;
+
+#[path = "gpu_refused.rs"]
+pub mod refused;
+pub use refused::{NoRoom, Refused};
 
 #[path = "gpu_pool.rs"]
 pub mod pool;

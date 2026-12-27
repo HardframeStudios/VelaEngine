@@ -1,0 +1,335 @@
+//! Meshes and clouds that the GPU has no room for. The picture is drawn without them.
+#[cfg(feature = "virtual-geometry")]
+use crate::streaming::StreamingPolicy;
+use crate::{
+    geometry::{Data, Geometry},
+    gpu::{BufferTooLarge, GeometryPool, Renderer, lock_scene, wgpu as w},
+    store::KeyMap,
+    view::RenderList,
+};
+use std::sync::{Arc, Weak};
+
+/// Something that the picture is drawn without.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// A whole mesh: its vertices and indices.
+    Mesh(NoRoom),
+    /// The cluster hierarchy of a mesh.
+    Clusters(NoRoom),
+    Cloud(NoRoom),
+}
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (what, NoRoom { len, error, .. }, parts) = match self {
+            Self::Mesh(room) => ("a mesh", room, "vertices"),
+            Self::Clusters(room) => ("the cluster hierarchy of a mesh", room, "vertices"),
+            Self::Cloud(room) => ("a cloud", room, "spheres"),
+        };
+        write!(f, "{what} of {len} {parts} is not drawn: {error}")
+    }
+}
+
+/// A buffer of the GPU cannot take it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct NoRoom {
+    /// [`Geometry::key`] or [`SphereCloud::key`](crate::cloud::SphereCloud::key).
+    pub key: usize,
+    /// Vertices of the mesh or spheres of the cloud.
+    pub len: usize,
+    /// The size that the buffer would need, together with what lives in it.
+    pub error: BufferTooLarge,
+}
+
+/// One entry of [`Refusals`]. `R` tells when another try is worth it.
+#[derive(Clone, Debug)]
+pub struct Refusal<T, R> {
+    /// Keeps the allocation behind the key from being reused.
+    pub owner: Weak<T>,
+    pub what: Refused,
+    pub told: bool,
+    pub room: R,
+}
+
+/// What was refused and still is, by its key.
+#[derive(Clone, Debug)]
+pub struct Refusals<T, R> {
+    pub map: KeyMap<Refusal<T, R>>,
+    /// How many found room after all.
+    pub lifted: u64,
+}
+impl<T, R> Default for Refusals<T, R> {
+    fn default() -> Self {
+        Self {
+            map: KeyMap::default(),
+            lifted: 0,
+        }
+    }
+}
+impl<T, R> Refusals<T, R> {
+    pub fn add(&mut self, key: usize, owner: &Arc<T>, what: Refused, room: R) {
+        let told = self.map.get(&key).is_some_and(|known| known.told);
+        let owner = Arc::downgrade(owner);
+        let refusal = Refusal {
+            owner,
+            what,
+            told,
+            room,
+        };
+        self.map.insert(key, refusal);
+    }
+
+    /// It has a place now.
+    pub fn lift(&mut self, key: usize) {
+        if !self.map.is_empty() && self.map.remove(&key).is_some() {
+            self.lifted += 1;
+        }
+    }
+
+    pub fn drop_dead(&mut self) {
+        if !self.map.is_empty() {
+            self.map
+                .retain(|_, refusal| refusal.owner.strong_count() > 0);
+        }
+    }
+
+    /// Everything that is refused and that somebody still has.
+    pub fn iter(&self) -> impl Iterator<Item = Refused> {
+        let alive = |refusal: &&Refusal<T, R>| refusal.owner.strong_count() > 0;
+        self.map.values().filter(alive).map(|refusal| refusal.what)
+    }
+
+    /// What no earlier call has returned.
+    pub fn take(&mut self) -> impl Iterator<Item = Refused> {
+        self.map.values_mut().filter_map(|refusal| {
+            let new = !std::mem::replace(&mut refusal.told, true);
+            (new && refusal.owner.strong_count() > 0).then_some(refusal.what)
+        })
+    }
+}
+
+/// The state of a [`GeometryPool`] in which a mesh found no room.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Room {
+    /// [`GeometryPool::frees`] and [`GeometryPool::generation`]. `None`: the mesh alone is
+    /// over the limit, so nothing that others give back is enough.
+    pub changes: Option<[u64; 2]>,
+    #[cfg(feature = "virtual-geometry")]
+    pub policy: StreamingPolicy,
+}
+impl Room {
+    /// Whether the refusal still holds in the state `now`.
+    pub fn holds(self, now: Self) -> bool {
+        #[cfg(feature = "virtual-geometry")]
+        if self.policy != now.policy {
+            return false;
+        }
+        self.changes.is_none() || self.changes == now.changes
+    }
+}
+
+impl GeometryPool {
+    pub fn room(&self) -> Room {
+        Room {
+            changes: Some([self.frees, self.generation]),
+            #[cfg(feature = "virtual-geometry")]
+            policy: self.policy,
+        }
+    }
+
+    /// Pool the geometry for a draw: with `whole` like [`Self::ensure_base`], else like
+    /// [`Self::ensure`]. `false`: there is no room, and it has to be left out. That is kept in
+    /// [`Self::refused_meshes`] or [`Self::refused_clusters`], and the next try waits until
+    /// geometry was freed, a buffer was replaced or the streaming policy changed.
+    pub fn admit(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        g: &Geometry,
+        whole: bool,
+    ) -> bool {
+        #[cfg(feature = "virtual-geometry")]
+        let paged = !whole && g.dag().is_some();
+        #[cfg(not(feature = "virtual-geometry"))]
+        let paged = {
+            let _ = whole;
+            false
+        };
+        let there = |slot: &super::Slot| match paged {
+            true => slot.dag_group_count > 0,
+            false => slot.index_count > 0,
+        };
+        if self.slot(g.key()).is_some_and(there) {
+            return true;
+        }
+        self.admit_new(device, queue, g, paged)
+    }
+
+    /// [`Self::admit`] for what has no place yet.
+    pub fn admit_new(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        g: &Geometry,
+        paged: bool,
+    ) -> bool {
+        let now = self.room();
+        let known = self.refusals(paged).map.get(&g.key());
+        if known.is_some_and(|refusal| refusal.room.holds(now)) {
+            return false;
+        }
+        let result = if paged {
+            self.write(device, queue, g)
+        } else {
+            self.ensure_base(device, queue, g)
+        };
+        let Err(error) = result else {
+            self.refusals(paged).lift(g.key());
+            return true;
+        };
+        let mut room = self.room();
+        if self.outgrows(device, g, paged) {
+            room.changes = None;
+        }
+        let why = NoRoom {
+            key: g.key(),
+            len: g.vertices().len(),
+            error,
+        };
+        let what = if paged {
+            Refused::Clusters(why)
+        } else {
+            Refused::Mesh(why)
+        };
+        self.refusals(paged).add(g.key(), &g.0, what, room);
+        false
+    }
+
+    /// Refused cluster hierarchies if `paged`, else whole meshes.
+    pub fn refusals(&mut self, paged: bool) -> &mut Refusals<Data, Room> {
+        if paged {
+            &mut self.refused_clusters
+        } else {
+            &mut self.refused_meshes
+        }
+    }
+
+    /// Whether the geometry does not even fit into an empty pool.
+    pub fn outgrows(&self, device: &w::Device, g: &Geometry, paged: bool) -> bool {
+        let limit = Self::storage_limit(device);
+        #[cfg(feature = "virtual-geometry")]
+        {
+            let flat = g.clusters().filter(|c| c.dag.is_none()).map(|c| {
+                [
+                    c.gpu_clusters.len(),
+                    c.local_verts.len(),
+                    c.local_tris.len(),
+                ]
+                .map(|n| n as u64)
+            });
+            let payload = match g.dag().filter(|_| paged) {
+                Some(dag) => {
+                    let (tiles, groups) = (dag.tiles.len() as u32, dag.groups.len() as u32);
+                    let words = Self::dag_metadata_bytes(tiles, groups) - 8 * u64::from(groups);
+                    if words > limit || 8 * u64::from(groups) > limit {
+                        return true;
+                    }
+                    self.initial_payload(dag)
+                }
+                None => flat.unwrap_or_default(),
+            };
+            let limits = self.payload_limits(device);
+            if payload
+                .iter()
+                .zip(limits)
+                .any(|(&need, limit)| need > limit)
+            {
+                return true;
+            }
+        }
+        !paged
+            && (g.vertices().len() as u64 * Self::VERTEX_BYTES > limit
+                || g.indices().len() as u64 * 4 > limit)
+    }
+
+    /// Every mesh that is left out now.
+    pub fn refused(&self) -> impl Iterator<Item = Refused> {
+        self.refused_meshes
+            .iter()
+            .chain(self.refused_clusters.iter())
+    }
+
+    /// Meshes left out since the last call, each once.
+    pub fn take_refused(&mut self) -> impl Iterator<Item = Refused> {
+        let meshes = self.refused_meshes.take();
+        meshes.chain(self.refused_clusters.take())
+    }
+}
+
+impl Renderer {
+    /// What has been left out since the last call because the GPU has no room for it, each
+    /// mesh and cloud once. `render` draws everything else and returns `Ok`.
+    /// [`RenderList::refused`] of [`Self::list`] has all that is left out now.
+    pub fn take_refused(&mut self) -> Vec<Refused> {
+        #[cfg(feature = "clouds")]
+        let clouds = self.cloud.iter_mut().flat_map(|c| c.refused.take());
+        #[cfg(not(feature = "clouds"))]
+        let clouds = std::iter::empty();
+        clouds
+            .chain(lock_scene(&self.scene_gpu).pool.take_refused())
+            .collect()
+    }
+
+    /// Write into `list` what is left out of the picture, for DevTools.
+    pub fn note_refused(&self, list: &mut RenderList) {
+        list.refused.clear();
+        list.refused
+            .extend(lock_scene(&self.scene_gpu).pool.refused());
+        #[cfg(feature = "clouds")]
+        list.refused
+            .extend(self.cloud.iter().flat_map(|c| c.refused.iter()));
+    }
+}
+
+#[cfg(any(feature = "csm", feature = "hdr"))]
+impl crate::lighting::LightingPipeline {
+    /// What has been left out since the last call because the GPU has no room for it, each
+    /// mesh and cloud once. `render` draws everything else and returns `Ok`.
+    /// [`RenderList::refused`] of [`Self::list`] has all that is left out now.
+    pub fn take_refused(&mut self) -> Vec<Refused> {
+        #[cfg(feature = "clouds")]
+        let clouds = self.cloud.iter_mut().flat_map(|c| c.refused.take());
+        #[cfg(not(feature = "clouds"))]
+        let clouds = std::iter::empty();
+        clouds
+            .chain(lock_scene(&self.scene_gpu).pool.take_refused())
+            .collect()
+    }
+
+    /// Write into `list` what is left out of the picture, for DevTools. Shadows kept from
+    /// earlier frames are drawn again once something of it has found room.
+    pub fn note_refused(
+        &mut self,
+        list: &mut RenderList,
+        extractor: &mut crate::lighting::SceneLightingExtractor,
+    ) {
+        list.refused.clear();
+        let shared = self.scene_gpu.clone();
+        let gpu = lock_scene(&shared);
+        list.refused.extend(gpu.pool.refused());
+        #[cfg(feature = "clouds")]
+        list.refused
+            .extend(self.cloud.iter().flat_map(|c| c.refused.iter()));
+        extractor.telemetry.refused = list.refused.len() as u32;
+        let lifted = gpu.pool.refused_meshes.lifted + gpu.pool.refused_clusters.lifted;
+        if extractor.lifted != lifted {
+            extractor.lifted = lifted;
+            extractor.invalidate_static_shadows();
+            #[cfg(feature = "local-shadows")]
+            extractor.local_shadows.invalidate();
+            #[cfg(feature = "csm")]
+            {
+                self.movable_layer_valid.fill(false);
+            }
+        }
+    }
+}

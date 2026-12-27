@@ -48,7 +48,7 @@ pipe.settings.csm.shadow_size = 1024;
 scene.add("sun").at(4., 7., 3.).with(DirectionalLight::new(Vec3::new(1.,0.94,0.84), 3.2).with_target(Vec3::ZERO).with_shadows(true));
 scene.add("spot").at(-3., 4., 2.).with(SpotLight::new(Vec3::ONE, 30., 12., 0.5, 0.3).with_target(Vec3::ZERO).with_shadows(true));
 pipe.render(&queue, &mut scene, camera, &target)?;
-let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, local_shadow_slots, local_shadow_renders, local_shadow_cache_hits, lost_triangles, lost_fog_volumes (more than 256 `LocalFogVolume`s in view)
+let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, local_shadow_slots, local_shadow_renders, local_shadow_cache_hits, lost_triangles, refused (meshes and clouds without room on the GPU, `render.md`), lost_fog_volumes (more than 256 `LocalFogVolume`s in view)
 ```
 
 - **Sun shadow memory:** the maps take `shadow_size² × 32` bytes (134 MB at 2048) from the first frame with sun until `settings.csm.keep_frames` (300) frames without it. `settings.set_stage(STAGE_CSM, false)` frees them at once. Their size is `settings.csm.shadow_size`, not the argument of `LightingPipeline::new`.

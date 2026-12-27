@@ -11,6 +11,14 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- `render` and `prepare` of `LightingPipeline` and `gpu::Renderer` return `Ok` where a mesh or
+  cloud does not fit into a buffer of the GPU, and draw everything else. Until then they returned
+  `RenderError::Buffer` in every frame and drew nothing. `take_refused()` returns each such mesh
+  and cloud once, with the size that it needs; print it. DevTools warns of it by itself, and a web
+  page gets `WebError::Refused`, code `refused`, after which the picture goes on. Another try waits
+  until there may be room: geometry was freed, a buffer grew or the streaming policy changed.
+  `prepare_ahead`, `reserve_ahead` and `GeometryPool::ensure` still return the error, and so does
+  `render` for the instances of the whole scene and for baked light.
 - A light map that differs from the loaded ones in size, format, mips or encoding is refused with
   `LightMapError::Array`, which names both, and no longer with `LightMapError::Layout`.
 - The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.

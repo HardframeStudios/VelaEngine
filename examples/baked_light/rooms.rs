@@ -488,6 +488,9 @@ impl Rooms {
             },
         )?;
         let spent = start.elapsed();
+        for refused in self.pipe.take_refused() {
+            eprintln!("{refused}");
+        }
         let ms = spent.as_secs_f64() * 1e3;
         let times = &mut self.times;
         if work == Work::Change {

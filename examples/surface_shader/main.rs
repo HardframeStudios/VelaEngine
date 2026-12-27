@@ -222,6 +222,9 @@ impl Demo {
                 hud.text([14., 30.], 1., [190, 190, 190, 255], keys);
                 hud.render_overlay(encoder, &self.device, &self.queue, target);
             })?;
+        for refused in self.pipe.take_refused() {
+            eprintln!("{refused}");
+        }
         let target = LiveTarget {
             scene: &self.scene,
             time: self.time,

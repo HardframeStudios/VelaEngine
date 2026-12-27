@@ -25,9 +25,10 @@ pub struct PagedLevel {
 
 impl LitLevel {
     /// Whether the light of the whole mesh is needed: always without a hierarchy, else once
-    /// something, such as a transparent instance, has put the mesh into the pool.
+    /// something, such as a transparent instance, has put the mesh into the pool. Never while
+    /// the pool has no room for the mesh.
     pub fn whole(&self, pool: &GeometryPool) -> bool {
-        !self.paged
+        (!self.paged && !pool.refused_meshes.map.contains_key(&self.geometry))
             || pool
                 .slot(self.geometry)
                 .is_some_and(|slot| slot.index_count != 0)

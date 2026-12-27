@@ -361,6 +361,9 @@ impl Renderer {
         } else if let Some(cloud) = &mut self.cloud {
             cloud.active_batches = 0;
         }
+        let mut list = std::mem::take(&mut self.list);
+        self.note_refused(&mut list);
+        self.list = list;
         self.draw_shadows(&mut encoder);
         if let Some((depth, _)) = &self.depth {
             let mut pass = begin_pass(&mut encoder, target, depth, scene.background);

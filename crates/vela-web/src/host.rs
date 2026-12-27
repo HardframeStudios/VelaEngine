@@ -129,8 +129,8 @@ pub trait WebApp: Sized + 'static {
         context.draw(target)
     }
 
-    /// Something went wrong while running. The picture goes on after [`WebError::Gpu`], and
-    /// after [`WebError::Lost`] as soon as there is another device. Anything else stops it.
+    /// Something went wrong while running. The picture goes on after [`WebError::Gpu`] and
+    /// [`WebError::Refused`], and after [`WebError::Lost`] as soon as there is another device. Anything else stops it.
     fn error(&mut self, context: &mut Context, error: &WebError) {
         let _ = context;
         error.log();
@@ -334,6 +334,10 @@ impl<A: WebApp> State<A> {
         #[cfg(feature = "devtools")]
         if let Some(panel) = &mut self.panel {
             panel.show(context, time_ms);
+        }
+        for refused in self.context.lighting.take_refused() {
+            self.page
+                .error(&mut self.context, &WebError::Refused(refused));
         }
         self.tell_gpu_errors();
         Ok(())

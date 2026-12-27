@@ -196,7 +196,8 @@ impl Renderer {
         pass.set_vertex_buffer(1, rows.slice(..));
         pass.set_index_buffer(gpu.pool.indices.slice(..), w::IndexFormat::Uint32);
         for draw in &pbr.blended {
-            let Some(slot) = gpu.pool.slot(draw.key) else {
+            let slot = gpu.pool.slot(draw.key);
+            let Some(slot) = slot.filter(|slot| slot.index_count != 0) else {
                 continue;
             };
             let indices = draw.indices.clone().unwrap_or(0..slot.index_count);

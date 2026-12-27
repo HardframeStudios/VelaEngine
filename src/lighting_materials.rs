@@ -225,8 +225,8 @@ impl LightingMaterials {
                     });
                 }
             }
-            if start != self.blended.len() {
-                pool.ensure_base(device, queue, &batch.geometry)?;
+            if start != self.blended.len() && !pool.admit(device, queue, &batch.geometry, true) {
+                self.blended.truncate(start);
             }
         }
         if !self.blended.is_empty() {

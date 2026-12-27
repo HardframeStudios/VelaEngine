@@ -15,7 +15,11 @@ pub mod grow;
 pub mod instances;
 pub use instances::*;
 
-use super::{BufferTooLarge, w};
+use super::{
+    BufferTooLarge,
+    refused::{Refusals, Room},
+    w,
+};
 use crate::{
     geometry::{Data, Geometry, Vertex},
     store::KeyMap,
@@ -173,6 +177,11 @@ pub struct GeometryPool {
     pub streamer: VirtualStreamer,
     /// By [`Geometry::key`].
     pub slots: KeyMap<Slot>,
+    /// Whole meshes and cluster hierarchies that found no room, see [`Self::admit`].
+    pub refused_meshes: Refusals<Data, Room>,
+    pub refused_clusters: Refusals<Data, Room>,
+    /// Incremented whenever geometry whose last owner is gone gives its room back.
+    pub frees: u64,
     /// Incremented whenever the vertices of a geometry get a place, their first or another.
     pub vertex_moves: u64,
     /// Incremented whenever any pool buffer is replaced or live slots move.
@@ -301,6 +310,9 @@ impl GeometryPool {
             #[cfg(feature = "virtual-geometry")]
             streamer: VirtualStreamer::new(),
             slots: KeyMap::default(),
+            refused_meshes: Refusals::default(),
+            refused_clusters: Refusals::default(),
+            frees: 0,
             vertex_moves: 0,
             generation: vela_shader::first_generation(),
             #[cfg(feature = "virtual-geometry")]
@@ -445,7 +457,10 @@ impl GeometryPool {
                 }
             }
         }
+        self.refused_meshes.drop_dead();
+        self.refused_clusters.drop_dead();
         if freed_any {
+            self.frees += 1;
             self.free_vertices.trim_tail(&mut self.vertex_len);
             self.free_indices.trim_tail(&mut self.index_len);
             #[cfg(feature = "virtual-geometry")]

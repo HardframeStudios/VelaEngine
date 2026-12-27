@@ -229,6 +229,9 @@ pub struct SceneLightingExtractor {
     pub movable_cascade_mask: u8,
     pub volumetrics: VolumetricExtractState,
     pub telemetry: LightingTelemetry,
+    /// Meshes that found room on the GPU after they had been refused, when shadows were last
+    /// invalidated for it.
+    pub lifted: u64,
 }
 
 include!("lighting_shadow_settle.rs");

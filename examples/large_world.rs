@@ -555,6 +555,9 @@ impl Survey {
                 observatory.draw(encoder, output, manager);
             }
         })?;
+        for refused in pipe.take_refused() {
+            eprintln!("{refused}");
+        }
         let occ = pipe.renderer.poll_occlusion_stats();
         if publish {
             let live = pipe.renderer.culler.live_draws;

@@ -10,7 +10,7 @@ pub use crate::gpu::cloud_layouts::{
 };
 use crate::{
     cloud::{CloudData, CloudInstance, Sphere},
-    gpu::{BufferTooLarge, wgpu as w},
+    gpu::{BufferTooLarge, NoRoom, Refused, refused::Refusals, wgpu as w},
     view::{CloudBatch, Light, RenderList},
 };
 use glam::Mat4;
@@ -123,6 +123,8 @@ pub struct CloudRenderer {
     /// Write linear HDR radiance instead of ACES-tonemapped output.
     pub linear_output: bool,
     pub active_batches: u32,
+    /// Clouds with more spheres than one pass or buffer takes. They are not drawn.
+    pub refused: Refusals<CloudData, ()>,
     pub stat_staging: w::Buffer,
     pub stat_tx: SyncSender<bool>,
     pub stat_rx: Receiver<bool>,
@@ -229,6 +231,7 @@ impl CloudRenderer {
             time_seconds: 0.0,
             linear_output,
             active_batches: 0,
+            refused: Refusals::default(),
             stat_staging,
             stat_tx,
             stat_rx,
@@ -375,6 +378,7 @@ impl CloudRenderer {
     }
 
     pub fn reclaim_dead_templates(&mut self) {
+        self.refused.drop_dead();
         for (_, entry) in self
             .templates
             .extract_if(|_, v| v.owner.strong_count() == 0)
@@ -485,21 +489,35 @@ impl CloudRenderer {
 
     /// The packed prefix and shell share one 128-lane stream per instance.
     /// Bound each indirect launch *before* culling, without reading GPU counts back.
+    /// A cloud that does not fit gets no dispatch and an entry in [`Self::refused`].
     pub fn plan_dispatches(&mut self, batches: &[CloudBatch]) -> Result<u32, BufferTooLarge> {
         self.dispatches.clear();
         self.dispatches.reserve(batches.len());
+        let limits = self.device.limits();
         let limit = self
             .max_tiles
             .max(1)
-            .min(self.device.limits().max_compute_workgroups_per_dimension);
+            .min(limits.max_compute_workgroups_per_dimension);
+        let bytes = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
         for (batch, b) in batches.iter().enumerate() {
-            let tiles = b.cloud.spheres().len().div_ceil(128).max(1);
-            if tiles > limit as usize {
-                return Err(BufferTooLarge {
-                    required: tiles as u64 * 16,
-                    limit: u64::from(limit) * 16,
-                });
+            let len = b.cloud.spheres().len();
+            let tiles = len.div_ceil(128).max(1);
+            let too_large = [
+                (tiles as u64 * 16, u64::from(limit) * 16),
+                (len as u64 * Self::sphere_stride(), bytes),
+            ]
+            .into_iter()
+            .find(|(required, limit)| required > limit);
+            if let Some((required, limit)) = too_large {
+                let key = b.cloud.key();
+                let error = BufferTooLarge { required, limit };
+                let what = Refused::Cloud(NoRoom { key, len, error });
+                self.refused.add(key, &b.cloud.data, what, ());
+                continue;
             }
+            self.refused.lift(b.cloud.key());
             let chunk = limit / tiles as u32;
             let mut start = b.instances.start;
             while start < b.instances.end {
@@ -578,6 +596,9 @@ impl CloudRenderer {
         }
 
         let tile_limit = self.plan_dispatches(batches)?;
+        if self.dispatches.is_empty() {
+            return Ok(());
+        }
         self.ensure_resources(
             pass.width,
             pass.height,
@@ -604,6 +625,9 @@ impl CloudRenderer {
         };
 
         for b in batches {
+            if self.refused.map.contains_key(&b.cloud.key()) {
+                continue;
+            }
             self.ensure_template(queue, b.cloud.key(), &b.cloud.data)?;
         }
         for (bi, dispatch) in self.dispatches.iter().enumerate() {
@@ -704,7 +728,8 @@ impl CloudRenderer {
                 cp.dispatch_workgroups_indirect(&self.work_indirect, 0);
             }
         }
-        self.active_batches = batches.len() as u32;
+        let drawn = self.dispatches.chunk_by(|a, b| a.batch == b.batch);
+        self.active_batches = drawn.count() as u32;
         Ok(())
     }
 

@@ -311,6 +311,10 @@ impl GpuSkin {
         weights: [&[f32]; 2],
     ) -> Result<()> {
         if pool.slot(self.geometry.key()).is_none() {
+            // Nothing to pose where the GPU has no room for the mesh.
+            if pool.refused_meshes.map.contains_key(&self.geometry.key()) {
+                return Ok(());
+            }
             return Err(AnimationError::Mesh);
         }
         if palette.current.len() != self.bones

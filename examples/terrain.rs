@@ -494,6 +494,9 @@ impl TerrainDemo {
             settings,
             [width, height],
         )?;
+        for refused in self.pipeline.take_refused() {
+            eprintln!("{refused}");
+        }
         let cpu_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.pipeline

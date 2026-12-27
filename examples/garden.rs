@@ -680,6 +680,9 @@ impl GardenDemo {
             self.overlay.idle();
         }
         self.queue.submit([encoder.finish()]);
+        for refused in self.pipeline.take_refused() {
+            eprintln!("{refused}");
+        }
 
         self.format_status(extract_ms, summary);
         devtools::publish(

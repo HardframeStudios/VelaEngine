@@ -142,7 +142,7 @@ pub struct PoolShared {
     pub cvar_start: Box<[Condvar]>,
     /// [`AWAKE`], [`ASLEEP`], [`CHOSEN`] or [`WOKEN`] for each helper. A helper falls asleep
     /// and is chosen under the state mutex, so one that is chosen does wait for its
-    /// `cvar_start`.
+    /// `cvar_start`. Every store is `Release`: a caller that notifies reads without the mutex.
     pub sleeping: Box<[AtomicU8]>,
     pub cvar_done: Condvar,
 }
@@ -228,11 +228,11 @@ pub unsafe fn helper_loop(wid: usize, shared: Arc<PoolShared>) {
             if st.shutdown {
                 return;
             }
-            shared.sleeping[wid - 1].store(ASLEEP, Ordering::Relaxed);
+            shared.sleeping[wid - 1].store(ASLEEP, Ordering::Release);
             st = shared.cvar_start[wid - 1]
                 .wait(st)
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            shared.sleeping[wid - 1].store(AWAKE, Ordering::Relaxed);
+            shared.sleeping[wid - 1].store(AWAKE, Ordering::Release);
             continue;
         };
         let claimed = job.next;
@@ -336,7 +336,7 @@ impl WorkerPool {
                 // first. With none asleep, the next helper to finish takes the task.
                 let asleep = |helper: &AtomicU8| helper.load(Ordering::Relaxed) == ASLEEP;
                 if let Some(index) = queue.sleeping.iter().rposition(asleep) {
-                    queue.sleeping[index].store(WOKEN, Ordering::Relaxed);
+                    queue.sleeping[index].store(WOKEN, Ordering::Release);
                     queue.cvar_start[index].notify_one();
                 }
                 true
@@ -414,7 +414,7 @@ pub unsafe fn dispatch(
             }
             match helper.load(Ordering::Relaxed) {
                 ASLEEP => {
-                    helper.store(CHOSEN, Ordering::Relaxed);
+                    helper.store(CHOSEN, Ordering::Release);
                     chosen += 1;
                     wanted -= 1;
                 }
@@ -428,13 +428,14 @@ pub unsafe fn dispatch(
     };
     // Notified without the mutex, which they take first. A helper that is awake looks for a job
     // under it before it sleeps, so it sees this one; one that wakes too late sees none. With
-    // two callers here, one may notify a helper that the other has chosen.
+    // two callers here, one may notify a helper that the other has chosen. The other then finds
+    // it no longer chosen, and must see whom the first had chosen: hence Acquire on a failure.
     for (helper, start) in shared.sleeping.iter().zip(&shared.cvar_start) {
         if chosen == 0 {
             break;
         }
         if helper
-            .compare_exchange(CHOSEN, WOKEN, Ordering::Relaxed, Ordering::Relaxed)
+            .compare_exchange(CHOSEN, WOKEN, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             start.notify_one();

@@ -26,10 +26,15 @@ impl SceneLightingExtractor {
             ..DrawnShadows::default()
         };
         if drawn != DrawnShadows::default() {
-            // What this frame draws anew does not depend on the frames before.
+            // What this frame draws anew does not depend on the frames before. A lamp whose
+            // movable casters alone are drawn still copies the static layer of one of them.
+            #[cfg(feature = "local-shadows")]
+            let whole = self.local_shadows.static_dirty_mask;
+            #[cfg(not(feature = "local-shadows"))]
+            let whole = 0;
             for (_, before) in &mut self.shadow_frames.0 {
                 before.cascades &= !drawn.cascades;
-                before.lamps &= !drawn.lamps;
+                before.lamps &= !whole;
             }
             self.shadow_frames.note(submission, drawn);
         }

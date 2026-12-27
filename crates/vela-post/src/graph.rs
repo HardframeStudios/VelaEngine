@@ -2,7 +2,7 @@
 //! bind-group creation, pipeline compilation or host reads on a steady-state frame.
 pub use crate::contracts::*;
 use crate::{PostSettings, gpu::PostInputs};
-use vela_shader::{CompiledShader, ShaderError};
+use vela_shader::{CompiledShader, ShaderContract, ShaderError};
 use vela_shader::{FAST_PIPELINE_OPTIONS, create_checked_shader_module};
 use vela_shader::{LazyCompute, LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
@@ -226,12 +226,18 @@ impl Pipelines {
         pass.ahead()
     }
 
+    /// `contract` for a shader that may use what this device has.
+    pub fn fit(&self, contract: ShaderContract) -> ShaderContract {
+        contract.features(self.device.features().into())
+    }
+
     /// Build the pre-tonemap pass from precompiled WGSL (e.g. compiled in `build.rs` with `vela-shader`,
     /// requiring zero runtime `glsl` feature).
     pub fn custom_tonemap_wgsl(&self, wgsl: &str) -> Result<LazyRender, ShaderError> {
         let compiled =
-            CompiledShader::from_wgsl(crate::contracts::pre_tonemap_contract(), wgsl.to_owned())?;
-        let module = compiled.create_shader_module(&self.device, Some("post custom tone map"));
+            CompiledShader::from_wgsl(self.fit(pre_tonemap_contract()), wgsl.to_owned())?;
+        let module =
+            compiled.try_create_shader_module(&self.device, Some("post custom tone map"))?;
         Ok(self.custom_tonemap_module(&module))
     }
 
@@ -270,27 +276,28 @@ impl Pipelines {
     /// Build the final display pass from precompiled WGSL (e.g. compiled in `build.rs` with `vela-shader`,
     /// requiring zero runtime `glsl` feature).
     pub fn display_transform_wgsl(&self, wgsl: &str) -> Result<LazyRender, ShaderError> {
-        let compiled = CompiledShader::from_wgsl(
-            crate::contracts::display_transform_contract(),
-            wgsl.to_owned(),
-        )?;
-        let module = compiled.create_shader_module(&self.device, Some("post display transform"));
+        let compiled =
+            CompiledShader::from_wgsl(self.fit(display_transform_contract()), wgsl.to_owned())?;
+        let module =
+            compiled.try_create_shader_module(&self.device, Some("post display transform"))?;
         Ok(self.display_transform_module(&module))
     }
 
     /// Build the pass for [`custom_tonemap_shader`].
     #[cfg(feature = "glsl")]
     pub fn custom_tonemap(&self, body: &str) -> Result<LazyRender, ShaderError> {
-        let compiled = custom_tonemap_shader(body)?;
-        let module = compiled.create_shader_module(&self.device, Some("post custom tone map"));
+        let compiled = custom_tonemap_shader_with(body, self.device.features().into())?;
+        let module =
+            compiled.try_create_shader_module(&self.device, Some("post custom tone map"))?;
         Ok(self.custom_tonemap_module(&module))
     }
 
     /// Build the final display pass for [`display_transform_shader`].
     #[cfg(feature = "glsl")]
     pub fn display_transform_pipeline(&self, body: &str) -> Result<LazyRender, ShaderError> {
-        let compiled = display_transform_shader(body)?;
-        let module = compiled.create_shader_module(&self.device, Some("post display transform"));
+        let compiled = display_transform_shader_with(body, self.device.features().into())?;
+        let module =
+            compiled.try_create_shader_module(&self.device, Some("post display transform"))?;
         Ok(self.display_transform_module(&module))
     }
 

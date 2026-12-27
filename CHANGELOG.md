@@ -108,6 +108,20 @@ same bytes as before, except with `--profile astc`.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
+- A shader that uses what the device of the engine lacks is an error where it is compiled, in a
+  build script too, and names the feature. Before, the device refused it at run time. If you open
+  the device with more, allow it in the contract: `contract.features(device.features().into())`,
+  or by name in a build script. `SurfaceShader::compile_with`, `custom_tonemap_shader_with` and
+  `display_transform_shader_with` take the features. A `ShaderContract { .. }` literal needs
+  `features: ShaderFeatures::DEFAULT`. What is refused, and what allows it:
+  - `enable f16;`, `float16_t`: `ShaderFeatures::SHADER_F16`;
+  - `f64`, `double`: `SHADER_F64`; `i16`, `u16`: `SHADER_I16`; `i64`, `u64`: `SHADER_INT64`;
+  - `var<immediate>`, `push_constant`: `IMMEDIATES`, or use a uniform buffer;
+  - `primitive_index`, `gl_PrimitiveID`: `PRIMITIVE_INDEX`;
+  - `clip_distances`: `CLIP_DISTANCES`; `blend_src`: `DUAL_SOURCE_BLENDING`;
+  - `barycentric`: `SHADER_BARYCENTRICS`; `@early_depth_test`: `SHADER_EARLY_DEPTH_TEST`;
+  - `subgroup*`: `SUBGROUP`, `SUBGROUP_VERTEX` in vertex shaders, `SUBGROUP_BARRIER`;
+  - the rest: the feature that the error names, as in `wgpu::Features`.
 
 ### Fixed
 
@@ -138,6 +152,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `CompiledShader::try_create_shader_module` returns an error where a device refuses a shader and
+  `create_shader_module` panics. The hooks of `PostProcessor` use it.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

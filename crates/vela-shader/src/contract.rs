@@ -1,7 +1,7 @@
 //! Common shader contract describing resource bindings, buffer/vertex layouts,
 //! specialization overrides, and entry points shared by GLSL, TSL, WGSL, and `wgpu`.
 
-use crate::error::ShaderError;
+use crate::{error::ShaderError, features::ShaderFeatures};
 use std::{
     borrow::Cow,
     ops::{BitAnd, BitOr},
@@ -304,6 +304,8 @@ pub struct ShaderContract {
     pub vertex_buffers: Vec<VertexStreamSpec>,
     pub overrides: Vec<OverrideSpec>,
     pub entry_points: Vec<EntryPointSpec>,
+    /// What the shader may use beyond plain WebGPU.
+    pub features: ShaderFeatures,
 }
 
 impl ShaderContract {
@@ -314,7 +316,15 @@ impl ShaderContract {
             vertex_buffers: Vec::with_capacity(2),
             overrides: Vec::with_capacity(4),
             entry_points: Vec::with_capacity(4),
+            features: ShaderFeatures::DEFAULT,
         }
+    }
+
+    /// Let the shader use `features` in place of [`ShaderFeatures::DEFAULT`], for a device that
+    /// has them: `device.features().into()` at run time, constants in a build script.
+    pub fn features(mut self, features: ShaderFeatures) -> Self {
+        self.features = features;
+        self
     }
 
     pub fn with_binding(mut self, spec: BindingSpec) -> Self {
@@ -791,20 +801,16 @@ impl ShaderContract {
     ///
     /// When the `glsl` feature is enabled, performs full Naga WGSL parsing, validation,
     /// resource binding matching, struct size matching, and entry-point/workgroup verification.
-    /// Rejects calls that only some backends can translate ([`crate::ir_calls`]).
+    /// Rejects calls that only some backends can translate ([`crate::ir_calls`]), and what
+    /// [`Self::features`] does not allow.
     /// Without `glsl`, performs lightweight structural verification of entry points and bindings.
     pub fn validate_wgsl(&self, wgsl: &str) -> Result<(), ShaderError> {
         #[cfg(feature = "glsl")]
         {
-            let module = naga::front::wgsl::parse_str(wgsl)
-                .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
-            let mut validator = naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::all(),
-            );
-            let info = validator
-                .validate(&module)
-                .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
+            let (module, info) = self.features.check(
+                || format!("contract `{}`", self.name),
+                |capabilities| crate::features::parse_wgsl(wgsl, capabilities),
+            )?;
             crate::ir_calls::check_pointer_arguments(&module, wgsl)?;
             crate::ir_link::validate_contract_with_info(&module, &info, self)
         }

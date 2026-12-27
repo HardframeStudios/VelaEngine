@@ -5,7 +5,7 @@
 use super::{BufferTooLarge, GeometryPool, w};
 use crate::{
     shader::{
-        FAST_PIPELINE_OPTIONS, StageResources, create_trusted_shader_module,
+        FAST_PIPELINE_OPTIONS, ShaderFeatures, StageResources, create_trusted_shader_module,
         gpu_bridge::{LazyCompute, LazyPipeline},
     },
     view::{Instance, InstanceTable},
@@ -628,6 +628,17 @@ pub const OPTIONAL_FEATURES: w::Features = w::Features::TIMESTAMP_QUERY
     } else {
         w::Features::empty()
     });
+
+// A shader compiled with the default features must run on the device of [`device_descriptor`],
+// and what that device has must be in the default. If Vela starts to ask for a feature that
+// shaders depend on, this fails: add it to the default if every device has it.
+// 16-bit textures are for sampling, contracts have no such storage format.
+const _: () = assert!(
+    ShaderFeatures::DEFAULT.contains(ShaderFeatures::from_wgpu(
+        OPTIONAL_FEATURES.difference(TEXTURE_FEATURES)
+    )),
+    "OPTIONAL_FEATURES has a feature for shaders that ShaderFeatures::DEFAULT lacks"
+);
 
 /// Instance flags for Vela: wgpu's defaults for the build, minus its re-validation
 /// of indirect draw and dispatch arguments in release builds. That check runs

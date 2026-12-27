@@ -96,8 +96,17 @@ pub const SOURCE_MARK: &str = "VELA_APP_SURFACE_SOURCE";
 impl SurfaceShader {
     /// Compile `glsl`, which defines `app_surface` as described in the [module](self).
     pub fn compile(glsl: &str) -> Result<Self, vela_shader::ShaderError> {
+        Self::compile_with(glsl, vela_shader::ShaderFeatures::DEFAULT)
+    }
+
+    /// [`Self::compile`] for a device with `features`: `device.features().into()`.
+    pub fn compile_with(
+        glsl: &str,
+        features: vela_shader::ShaderFeatures,
+    ) -> Result<Self, vela_shader::ShaderError> {
         let source = RESOLVE_GLSL.replace(SOURCE_MARK, glsl);
-        let compile = |contract, more: &[(bool, &str)]| {
+        let compile = |contract: ShaderContract, more: &[(bool, &str)]| {
+            let contract = contract.features(features);
             let mut source = vela_shader::glsl::PreprocessedGlsl {
                 source: source.clone(),
                 included_files: Vec::new(),

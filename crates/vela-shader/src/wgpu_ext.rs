@@ -7,6 +7,11 @@ use crate::contract::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, SampleKind, SamplerKind, ShaderContract,
     StageMask, StorageFormat, StorageTextureAccess, TextureDim, VertexStep,
 };
+use crate::error::ShaderError;
+#[cfg(any(feature = "glsl", doc))]
+use crate::features::ShaderFeatures;
+#[cfg(not(target_arch = "wasm32"))]
+use std::task::{Context, Poll, Waker};
 use wgpu as w;
 
 /// High-performance pipeline compilation options for verified shaders that explicitly initialize
@@ -235,6 +240,48 @@ impl CompiledShader {
     /// Create a safely bounds-checked `wgpu::ShaderModule` from this compiled WGSL shader.
     pub fn create_shader_module(&self, device: &w::Device, label: Option<&str>) -> w::ShaderModule {
         create_checked_shader_module(device, label, &self.wgsl)
+    }
+
+    /// [`Self::create_shader_module`] with an error of ours if the device refuses the shader.
+    /// Some devices lack even a part of [`ShaderFeatures::DEFAULT`] and do not tell. In a browser
+    /// the answer comes later, to the error handler of the device.
+    pub fn try_create_shader_module(
+        &self,
+        device: &w::Device,
+        label: Option<&str>,
+    ) -> Result<w::ShaderModule, ShaderError> {
+        #[cfg(target_arch = "wasm32")]
+        return Ok(self.create_shader_module(device, label));
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let scope = device.push_error_scope(w::ErrorFilter::Validation);
+            let module = self.create_shader_module(device, label);
+            let answer = std::pin::pin!(scope.pop());
+            let mut context = Context::from_waker(Waker::noop());
+            // Outside a browser the answer is there at once.
+            match answer.poll(&mut context) {
+                Poll::Ready(Some(error)) => Err(self.refused(&error)),
+                _ => Ok(module),
+            }
+        }
+    }
+
+    /// Says what `error` of a device means for this shader.
+    pub fn refused(&self, error: &w::Error) -> ShaderError {
+        let name = &self.contract.name;
+        #[cfg(feature = "glsl")]
+        {
+            let allowed = self.contract.features.capabilities();
+            let check = |capabilities| crate::features::parse_wgsl(&self.wgsl, capabilities);
+            let needs = ShaderFeatures::needed(allowed, check);
+            if !needs.is_empty() {
+                return ShaderError::Validation(format!(
+                    "the device refuses contract `{name}`, which needs {}: {error}",
+                    needs.join(", ")
+                ));
+            }
+        }
+        ShaderError::Validation(format!("the device refuses contract `{name}`: {error}"))
     }
 
     /// Create an unchecked high-performance `wgpu::ShaderModule` for trusted pre-validated shaders.

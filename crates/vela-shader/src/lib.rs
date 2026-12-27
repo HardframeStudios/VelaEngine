@@ -26,6 +26,7 @@ pub const PARALLAX_GLSL: &str = include_str!("../shaders/parallax.glsl");
 pub mod background;
 pub mod contract;
 pub mod error;
+pub mod features;
 pub mod ggx;
 #[cfg(feature = "glsl")]
 pub mod glsl;
@@ -61,6 +62,7 @@ pub use contract::{
     StorageTextureAccess, TextureDim, VertexAttrSpec, VertexStep, VertexStreamSpec,
 };
 pub use error::ShaderError;
+pub use features::ShaderFeatures;
 #[cfg(feature = "glsl")]
 pub use glsl::{
     compile_glsl_file, compile_glsl_str, compile_preprocessed, preprocess_file,

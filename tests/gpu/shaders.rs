@@ -985,6 +985,22 @@ fn shader_contract_rejects_invalid_glsl_and_mismatches() -> TestResult {
 }
 
 #[test]
+fn a_feature_the_engine_device_lacks_is_refused_until_the_contract_allows_it() -> TestResult {
+    use vela::shader::{ShaderContract, ShaderError, ShaderFeatures};
+    let wgsl = "enable f16;\n@compute @workgroup_size(1) fn main() { var a = 1.0h; a += 1.0h; }";
+    let contract = ShaderContract::new("half").compute_entry("main", [1, 1, 1]);
+    let refused = contract.validate_wgsl(wgsl);
+    assert!(
+        matches!(&refused, Err(ShaderError::Validation(text)) if text.contains("SHADER_F16,")),
+        "{refused:?}"
+    );
+    contract
+        .features(ShaderFeatures::SHADER_F16)
+        .validate_wgsl(wgsl)?;
+    Ok(())
+}
+
+#[test]
 fn glsl_switch_return_parallax_reflection_and_common_material_preview() -> TestResult {
     use naga::{
         back,

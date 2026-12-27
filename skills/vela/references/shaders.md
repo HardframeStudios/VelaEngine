@@ -15,6 +15,8 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 - **Naga strictness:** cast `uint i = uint(gl_VertexIndex);` + `1u`/`2u` before bitwise ops (mixed `int`/`uint` fails validation); use `gl_VertexIndex`/`gl_InstanceIndex` (not `ID`); lowercase `inversesqrt`, `clamp(x, 0.0, 1.0)` (no `saturate`); avoid identifiers `near`, `far`, `packed`.
 - **Depth binding rule:** `.depth_texture_2d` rewrites to `Depth` (pair with `.comparison_sampler` + `texture(sampler2DShadow(t, s), vec3(uv, ref))`, rewritten to `textureSampleCompareLevel` at LOD `0`). For raw `texelFetch(depth_tex, px, 0).r` use `.texture_2d(..., false)`; for uint buffers use `utexture2D` + `.utexture_2d(...)`. `textureLod` of a shadow sampler takes only a constant level `0.0`.
 - **Storage blocks:** write `std430`. A `std140` `buffer` with `float[]`, or with a struct whose size is not a multiple of 16 bytes, is a compile error.
+- **Device features:** a shader may use what the device opened by the engine has (`ShaderFeatures::DEFAULT`); `enable f16;`, `double`, `push_constant`, `gl_PrimitiveID` and the like are a compile error. On a device opened with more, allow it: `contract.features(device.features().into())` at run time, `contract.features(ShaderFeatures::SHADER_F16)` in `build.rs`, `SurfaceShader::compile_with(glsl, features)`. `compile_glsl_{str,file}` go by the contract they are given.
+- **Weak devices** may lack cube arrays, `packHalf2x16` or `gl_SampleID` even though the default allows them: `try_create_shader_module` returns an error there, `create_shader_module` panics.
 - **Unit-test runtime shaders:** `compile_glsl_str` is unchecked by `cargo check`; add a `#[test]` calling `compile_glsl_str` for every runtime shader.
 - **Shadow hazard & dynamic offsets:** do not bind a depth target as sampled in the pass writing it; pass one offset per dynamic binding in ascending binding order (including `0`).
 - **Runtime compile cost (`glsl` enabled):** `NodeMaterial::compile()` and `CompiledShader::from_wgsl()` perform an extra WGSL parse to populate `CompiledShader::layouts` — prefer `build.rs` or cache compiled shaders outside hot loops.
@@ -30,7 +32,8 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 //   .storage_texture_2d/3d(g,b,n,vis,fmt,access) .sampler/comparison_sampler(g,b,n,vis)
 //   .vertex_stream(slot,stride,VertexStep::Vertex|Instance,&[VertexAttrSpec{location,offset,format}])
 //   .override_const(n,id,ty) .vertex_entry[_invariant](n) .fragment_entry(n) .compute_entry(n,[wx,wy,wz])
-// CompiledShader { contract, wgsl, included_files, layouts }: create_shader_module, emit_rerun_if_changed, write_to_out_dir
+//   .features(ShaderFeatures)
+// CompiledShader { contract, wgsl, included_files, layouts }: [try_]create_shader_module, emit_rerun_if_changed, write_to_out_dir
 use vela::shader::{ShaderContract, StageMask, compile_glsl_str};
 
 let hdr = "layout(std140,set=0,binding=0) uniform Params { vec4 color; } f;";
@@ -47,7 +50,7 @@ let c = ShaderContract::new("tint").uniform(0, 0, "f", StageMask::VERTEX_FRAGMEN
     .vertex_entry("tri_vs").fragment_entry("tri_fs");
 let compiled = compile_glsl_str(src, &[("frame.glsl", hdr)], c)?; // auto-defines ENTRY_<name>, STAGE_*
 let layout = compiled.contract.create_bind_group_layout(&device, 0, Some("tint"));
-let module = compiled.create_shader_module(&device, Some("tint")); // entry_point: Some("tri_vs")
+let module = compiled.try_create_shader_module(&device, Some("tint"))?; // entry_point: Some("tri_vs")
 ```
 
 ## Build-Time (`build.rs`) & Dynamic Uniform Ring

@@ -1,4 +1,5 @@
 //! 6D Spatial Vector Algebra (Featherstone) with SIMD-aligned `Vec3A`/`Mat3A` kernels.
+use super::safe_inv_mat3a;
 use glam::{Mat3, Mat3A, Vec3, Vec3A};
 
 /// 6D spatial motion or force vector `[angular; linear]` in 16-byte SIMD alignment.
@@ -266,18 +267,9 @@ impl SpatialMat {
     #[inline]
     pub fn point_inverse_mass_3x3(&self, r: Vec3A) -> Mat3 {
         // Solve [[a, b], [b^T, d]]^{-1} via Schur complement S = d - b^T a^{-1} b.
-        let det_a = self.a.determinant();
-        if det_a.abs() <= 1e-12 {
-            return Mat3::ZERO;
-        }
-        let a_inv = self.a.inverse();
+        let a_inv = safe_inv_mat3a(self.a);
         let bt = self.b.transpose();
-        let schur = self.d - bt * a_inv * self.b;
-        let det_s = schur.determinant();
-        if det_s.abs() <= 1e-12 {
-            return Mat3::ZERO;
-        }
-        let inv_d = schur.inverse();
+        let inv_d = safe_inv_mat3a(self.d - bt * a_inv * self.b);
         let inv_b = -(a_inv * self.b * inv_d);
         let inv_a = a_inv - inv_b * bt * a_inv;
         // Point velocity v_p = lin + ang × r = lin - r × ang.

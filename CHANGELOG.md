@@ -137,6 +137,8 @@ same bytes as before, except with `--profile astc`.
   `2.5 * c / radius²` for a ball. With the default a large body spins less than before: set 0.8
   for the ball of 0.5 m. The default hides that a doll with loose joints gains energy at 30 Hz,
   it does not cure it. `linear_damping` acts at the centre of mass of a link.
+- Joints of light links swing at the right period: a spherical joint with a link of 20 g took
+  0.89 s in place of 0.35. `SpatialMat::point_inverse_mass_3x3` answers for light links too.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

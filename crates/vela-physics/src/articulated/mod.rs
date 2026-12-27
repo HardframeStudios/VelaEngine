@@ -659,7 +659,7 @@ impl ArticulatedBody {
                 JointKind::Revolute { axis } => {
                     let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
                     let u = l.ia.mul_vec(s);
-                    let d = (s.dot(u) + kd_dt).max(1e-6);
+                    let d = (s.dot(u) + kd_dt).max(f32::MIN_POSITIVE);
                     let d_inv = d.recip();
                     let u_tau = tau.x - s.dot(l.pa);
                     l.u1 = u;

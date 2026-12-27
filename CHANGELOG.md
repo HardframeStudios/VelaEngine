@@ -184,9 +184,13 @@ same bytes as before, except with `--profile astc`.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
+- `VirtualStreamer::readback`, a `vela_shader::Readback`, takes the place of `readback_tx`,
+  `readback_rx` and `readback_pending`. `readback.is_pending()` is what the flag was.
 
 ### Fixed
 
+- Streamed detail goes on loading after a frame that was recorded and not submitted. One dropped
+  encoder used to stop its feedback from the GPU for good.
 - A second picture in the frame, drawn after swapping `renderer.screen` with targets of its own,
   has the blurred mips of its own HDR colour (`mip-blur`), and so has the first. Until then they
   came from whichever screen had last made its textures. The swap is all it needs now:

@@ -560,8 +560,7 @@ impl GeometryPool {
         let mut evicted_count = 0u32;
         let mut requested_count = 0u32;
 
-        if let Ok(mapped) = self.streamer.readback_rx.try_recv() {
-            self.streamer.readback_pending = false;
+        if let Some(mapped) = self.streamer.readback.take() {
             if mapped {
                 let mut reqs = std::mem::take(&mut self.streamer.req_scratch);
                 reqs.clear();

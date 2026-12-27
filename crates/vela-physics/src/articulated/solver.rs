@@ -1,6 +1,9 @@
 //! Contact collection (`SpatialWorld::query_batch`), 3×3 Coulomb friction PGS solver,
 //! and pose integration for [`super::ArticulatedBody`].
-use super::{ArticulatedBody, ArticulatedContact, JointKind, JointLimits, SpatialMat, SpatialVec};
+use super::{
+    ArticulatedBody, ArticulatedContact, JointKind, JointLimits, LinkWay, SpatialMat, SpatialVec,
+    joined_bounds, last_place, same_pose, shape_core,
+};
 use crate::{Aabb, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
 
@@ -16,6 +19,9 @@ impl ArticulatedBody {
             return;
         }
         let n = self.links.len();
+        // What the last tick found is where the links come from.
+        core::mem::swap(&mut self.shape_scratch, &mut self.from_shapes);
+        core::mem::swap(&mut self.aabb_scratch, &mut self.from_bounds);
         self.aabb_scratch.resize(
             n,
             Aabb {
@@ -32,7 +38,14 @@ impl ArticulatedBody {
         self.push_synced_parent_v.resize(n, SpatialVec::ZERO);
         self.push_dirty.resize(n, false);
 
-        // 1. Forward kinematics + world shapes + AABBs
+        self.crossed.clear();
+        core::mem::swap(&mut self.floors, &mut self.last_floors);
+        self.floors.clear();
+        let moving = world.epoch != self.last_epoch;
+        self.last_epoch = world.epoch;
+
+        // 1. Forward kinematics + world shapes + AABBs. The query covers the whole way of a link,
+        // or a fast one would jump over a triangle.
         self.update_kinematics();
         for i in 0..n {
             let l = &self.links[i];
@@ -46,17 +59,65 @@ impl ArticulatedBody {
                 Shape::bounds,
             );
         }
+        let went_on = self.from_shapes.len() == n
+            && self.from_bounds.len() == n
+            && (self.last_root).is_some_and(|last| same_pose(last, (self.root_pos, self.root_rot)));
+        if !went_on {
+            self.from_shapes.clone_from(&self.shape_scratch);
+            self.from_bounds.clone_from(&self.aabb_scratch);
+            self.last_floors.clear();
+        }
+        self.sweep_scratch.clear();
+        self.sweep_scratch.extend(
+            (self.from_bounds.iter().zip(&self.aabb_scratch))
+                .map(|(&from, &to)| joined_bounds(from, to)),
+        );
 
         // 2. Single batched SIMD BVH query for all links + self-collisions
         self.contacts.clear();
         let contacts = &mut self.contacts;
         let shapes = &self.shape_scratch;
         let links = &self.links;
-        world.query_batch(&self.aabb_scratch, filter, |li, col, _leaf_bounds| {
+        let from_shapes = &self.from_shapes;
+        let crossed = &mut self.crossed;
+        let floors = &mut self.floors;
+        let last_floors = &self.last_floors;
+        let mut way: (usize, Option<LinkWay>) = (usize::MAX, None);
+        world.query_batch(&self.sweep_scratch, filter, |li, col, _leaf_bounds| {
             let Some(link_shape) = shapes[li] else {
                 return;
             };
-            if let Some((ct, pt)) = shape_contact_point(link_shape, col.shape)
+            let contact = if let Shape::Triangle(triangle) = col.shape {
+                if way.0 != li {
+                    let from = from_shapes[li].unwrap_or(link_shape);
+                    way = (li, LinkWay::new(from, link_shape));
+                }
+                let Some(mut way) = way.1 else {
+                    return;
+                };
+                if moving
+                    && let Some(last) = last_place(last_floors, col.id, triangle)
+                    && last != triangle
+                {
+                    way = way.carried(last, triangle);
+                }
+                way.contact(triangle).map(|(ct, pt, through)| {
+                    if moving && ct.depth > 0.0 {
+                        floors.push((col.id, triangle));
+                    }
+                    if through {
+                        let from = Shape::OrientedCapsule(way.from);
+                        match crossed.iter_mut().find(|(link, _)| *link == li) {
+                            Some(link) => link.1 = from,
+                            None => crossed.push((li, from)),
+                        }
+                    }
+                    (ct, pt)
+                })
+            } else {
+                shape_contact_point(link_shape, col.shape)
+            };
+            if let Some((ct, pt)) = contact
                 && ct.depth > 0.0
             {
                 let (t1, t2) = orthonormal_basis(ct.normal);
@@ -355,6 +416,11 @@ impl ArticulatedBody {
             }
         }
         self.update_kinematics();
+        for &(i, from) in &self.crossed {
+            self.shape_scratch[i] = Some(from);
+            self.aabb_scratch[i] = from.bounds();
+        }
+        self.last_root = Some((self.root_pos, self.root_rot));
     }
 
     /// Exact `O(depth)` cross-link velocity change at `world_point` on `query_link` caused by a
@@ -631,8 +697,8 @@ pub fn shape_contact_point(a: Shape, b: Shape) -> Option<(crate::Contact, Vec3)>
         Shape::Sphere(sp) => OrientedCapsule::from(sp).contact_point(b),
         Shape::Capsule(cap) => OrientedCapsule::from(cap).contact_point(b),
         Shape::OrientedBox(obb) => {
-            // Represent OBB contact via longest-axis oriented capsule approximation against triangles/shapes,
-            // or exact sphere/box flip when `b` is a sphere/capsule.
+            // A capsule along the longest side stands for the box (`shape_core`), except against
+            // a sphere or an oriented capsule, which know their contact with a box: flip it.
             match b {
                 Shape::Sphere(s) => {
                     let mut ct = s.contact_oriented_box(obb)?;
@@ -645,20 +711,7 @@ pub fn shape_contact_point(a: Shape, b: Shape) -> Option<(crate::Contact, Vec3)>
                     ct.normal = -ct.normal;
                     Some((ct, pt))
                 }
-                _ => {
-                    let r = obb.half.min_element();
-                    let h = (obb.half - Vec3::splat(r)).max(Vec3::ZERO);
-                    let axis = if h.x >= h.y && h.x >= h.z {
-                        Vec3::X * h.x
-                    } else if h.y >= h.z {
-                        Vec3::Y * h.y
-                    } else {
-                        Vec3::Z * h.z
-                    };
-                    let half = obb.rotation.normalize() * axis;
-                    OrientedCapsule::new(obb.center - half, obb.center + half, r.max(1e-4))
-                        .contact_point(b)
-                }
+                _ => shape_core(a)?.contact_point(b),
             }
         }
         Shape::Box(ab) => shape_contact_point(

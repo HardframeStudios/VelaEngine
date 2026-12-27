@@ -6,7 +6,10 @@
 //! encoders may still use what was replaced and destroys it after the last of them.
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex, MutexGuard, PoisonError, Weak},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 use wgpu as w;
 
@@ -15,6 +18,14 @@ use wgpu as w;
 pub use std::rc::Rc as Shared;
 #[cfg(not(target_arch = "wasm32"))]
 pub use std::sync::Arc as Shared;
+
+/// First value of a counter of replaced resources. No other counter reaches it, so a bind group
+/// kept under a number never passes for one of another pool, pyramid or instance buffer.
+/// It is never zero.
+pub fn first_generation() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed) << 32
+}
 
 /// Something with memory of its own on the GPU.
 #[derive(Clone, Debug)]

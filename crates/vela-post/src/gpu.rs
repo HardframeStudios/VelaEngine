@@ -367,14 +367,18 @@ impl PostProcessor {
         let generate =
             tracked && previous.is_some() && inputs.velocity.is_none() && topology.tracks_motion();
         let deformation = deformation.filter(|_| cfg!(feature = "deformation") && generate);
+        let bindings = &mut self.pipelines.motion;
+        let followed = bindings.follow(objects.map(|motion| motion.visibility));
+        let buffer = self.retired.is_on().then(|| bindings.buffer.clone());
         let (range, rebind) = objects
             .filter(|_| generate)
             .map_or(([0; 2], false), |motion| {
-                self.pipelines
-                    .motion
-                    .upload(&self.pipelines.device, queue, motion)
+                bindings.upload(&self.pipelines.device, queue, motion)
             });
-        if rebind {
+        if let Some(old) = buffer.filter(|old| *old != bindings.buffer) {
+            self.retired.retire_after_next(&old);
+        }
+        if followed || rebind {
             targets.plans = Default::default();
         }
         let moving = topology.blur
@@ -402,6 +406,10 @@ impl PostProcessor {
             .as_ref()
             .is_none_or(|plan| !plan.matches(inputs))
         {
+            // The others would keep the images of another screen until their turn comes.
+            for plan in targets.plans.iter_mut().flatten() {
+                plan.take_if(|plan| !plan.reads(inputs));
+            }
             targets.plans[index][slot] = Some(targets.plan(&self.pipelines, inputs, index, moving));
         }
         let mut uniform = FrameUniform::new(

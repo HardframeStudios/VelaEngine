@@ -79,6 +79,11 @@ impl LitRenderer {
         screen.retired = self.retired.clone();
         self.screen.retire();
         self.screen = screen;
+        // The next transparent surface makes it again. Until then it would keep the old screen.
+        #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+        {
+            self.blend_ssr_bg = None;
+        }
     }
 
     pub fn rebuild_bind_groups(&mut self) {

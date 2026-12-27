@@ -111,10 +111,11 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
-- `vela_web::fetch::bytes_sized` and `Loading::sized` fail with `network` if another number of
-  bytes arrives. An answer that ended early used to count as the whole file and failed later,
-  while it was decoded. The length can no longer be an estimate. It also goes before
-  `Content-Length`, which counts packed bytes when another origin compresses.
+- `vela_web::fetch::bytes_exact` and `Loading::exact` fail with `network` if another number of
+  bytes arrives. An answer that ends early otherwise counts as the whole file and fails later,
+  while it is decoded. The exact length also goes before `Content-Length`, which counts packed
+  bytes when another origin compresses. `bytes_sized` and `Loading::sized` still take an
+  estimate.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

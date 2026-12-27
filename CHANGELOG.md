@@ -186,9 +186,15 @@ same bytes as before, except with `--profile astc`.
   `Environment::none(&device)` is the empty one.
 - `VirtualStreamer::readback`, a `vela_shader::Readback`, takes the place of `readback_tx`,
   `readback_rx` and `readback_pending`. `readback.is_pending()` is what the flag was.
+- One `vela_shader::Readback` also takes the place of the channel and the flag of statistics:
+  `stats_readback` of `Occlusion` and `GpuClusterCuller` for `stats_tx`, `stats_rx` and
+  `stats_pending`; `CloudRenderer::stat_readback` for `stat_tx`, `stat_rx` and `stat_pending`;
+  `readback` of `PassTimer` and `TimerSlot` for `tx`, `rx` and `pending`. The methods are the same.
 
 ### Fixed
 
+- Timings and the statistics of culling, occlusion and clouds go on after a frame that was not
+  submitted. One dropped encoder used to stop them for good.
 - Volumetric fog goes on from the last frame that was submitted when one was dropped. When that was
   the very first one, the fog used to be too thin for many frames.
 - Exposure, TAA and motion blur go on from the last frame that was submitted when one was dropped,

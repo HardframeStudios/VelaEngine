@@ -22,8 +22,7 @@ use crate::{
     gpu_coverage::{PrepassKind, PrepassPipelines},
     gpu_targets::HDR_FORMAT,
 };
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use vela_shader::{LazyCompute, LazyPipeline, LazyRender};
+use vela_shader::{LazyCompute, LazyPipeline, LazyRender, Readback};
 use wgpu as w;
 
 pub const CLUSTER_CULL_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/cluster_cull.wgsl"));
@@ -71,9 +70,7 @@ pub struct GpuClusterCuller {
     /// Shared GPU occlusion stats counters `[early_drawn, late_drawn, candidates, 0]`.
     pub stats_buf: w::Buffer,
     pub stats_staging: w::Buffer,
-    pub stats_tx: SyncSender<bool>,
-    pub stats_rx: Receiver<bool>,
-    pub stats_pending: bool,
+    pub stats_readback: Readback,
     pub frame_ran_clusters: bool,
     pub frame_ran_dag: bool,
     pub frame_ran_whole: bool,
@@ -293,7 +290,6 @@ impl GpuClusterCuller {
             usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let (stats_tx, stats_rx) = mpsc::sync_channel(1);
 
         Self {
             reset_cull_pipeline: lazy_compute(
@@ -416,9 +412,7 @@ impl GpuClusterCuller {
             },
             stats_buf,
             stats_staging,
-            stats_tx,
-            stats_rx,
-            stats_pending: false,
+            stats_readback: Readback::default(),
             frame_ran_clusters: false,
             frame_ran_dag: false,
             frame_ran_whole: false,

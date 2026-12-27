@@ -14,6 +14,7 @@
 | `GeometryError::Deformable` | Call `.with_uvs`/`.with_colors`/`.with_tangents`/`.with_light_uvs`/`.virtualized*` **before** making a mesh deformable / `GpuSkin::new` (`geometry.md`, `animation.md`). |
 | `.vanim` untextured or scrambled UVs | `.vanim` V3/V4 preserve quantized `TEXCOORD_0` UVs (V4 also preserves `PrimitiveMaterial`; V2 strips UVs) in glTF DFS order; match `skeleton.joints[mesh.node].name` (`animation.md`). |
 | `GpuSkin` frozen in 2nd view | Call idempotent `gpu_skin.dispatch(...)` in every view's compute hook (`animation.md`). |
+| Own encoder dropped after `prepare`/`encode` | Safe, nothing to call: the engine sees that it was never submitted and the next frame does the work again (`vela_shader::{Submission, Journal}` do the same for your own state). A submission refused by validation counts as drawn. |
 | A mesh, `InstancedMesh` or cloud is missing, no error | `pipe.take_refused()`: over the device's buffer limit (`render.md`). |
 | One object takes live instead of baked light, no error | `pipe.take_refused()` names the mistake, the map that is not loaded, or light without room (`lighting.md`). |
 | `Blend`/`Glass` turns into hard cutout | Enable feature `hdr-transparency` (OFF in `default`); without it `set_materials` downgrades `Blend`/`Glass` to `AlphaMode::Mask(0.5)` (`materials.md`). |

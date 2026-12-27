@@ -18,11 +18,9 @@ use std::{
     collections::HashMap,
     num::NonZeroU64,
     ops::Range,
-    sync::{
-        Arc, Weak,
-        mpsc::{self, Receiver, SyncSender},
-    },
+    sync::{Arc, Weak},
 };
+use vela_shader::Readback;
 
 pub const CLOUD_COMPUTE_SHADER: &str =
     include_str!(concat!(env!("OUT_DIR"), "/cloud_compute.wgsl"));
@@ -126,9 +124,7 @@ pub struct CloudRenderer {
     /// Clouds with more spheres than one pass or buffer takes. They are not drawn.
     pub refused: Refusals<CloudData, ()>,
     pub stat_staging: w::Buffer,
-    pub stat_tx: SyncSender<bool>,
-    pub stat_rx: Receiver<bool>,
-    pub stat_pending: bool,
+    pub stat_readback: Readback,
     pub stats: CloudStats,
 }
 
@@ -198,7 +194,6 @@ impl CloudRenderer {
             usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let (stat_tx, stat_rx) = mpsc::sync_channel(1);
 
         Self {
             device: device.clone(),
@@ -233,9 +228,7 @@ impl CloudRenderer {
             active_batches: 0,
             refused: Refusals::default(),
             stat_staging,
-            stat_tx,
-            stat_rx,
-            stat_pending: false,
+            stat_readback: Readback::default(),
             stats: CloudStats::default(),
         }
     }
@@ -810,21 +803,16 @@ impl CloudRenderer {
 
     /// Schedule a non-blocking 96-byte counter copy after `encode`.
     pub fn request_stats(&mut self, encoder: &mut w::CommandEncoder) {
-        if self.stat_pending || self.active_batches == 0 {
+        if self.stat_readback.is_pending() || self.active_batches == 0 {
             return;
         }
         encoder.copy_buffer_to_buffer(&self.state, 0, &self.stat_staging, 0, STATE_BYTES);
-        let tx = self.stat_tx.clone();
-        encoder.map_buffer_on_submit(&self.stat_staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
-        self.stat_pending = true;
+        self.stat_readback.map(encoder, &self.stat_staging, ..);
     }
 
     /// Consume any completed async counter readback without blocking.
     pub fn poll_stats(&mut self) -> CloudStats {
-        if let Ok(mapped) = self.stat_rx.try_recv() {
-            self.stat_pending = false;
+        if let Some(mapped) = self.stat_readback.take() {
             if mapped {
                 if let Ok(bytes) = self.stat_staging.get_mapped_range(..) {
                     let st = bytemuck::pod_read_unaligned::<[u32; 28]>(&bytes);

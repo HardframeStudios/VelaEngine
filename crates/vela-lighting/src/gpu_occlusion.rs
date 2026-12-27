@@ -1,8 +1,7 @@
 //! Two-phase GPU occlusion culling of indirect draws against the depth pyramid.
 use crate::{OcclusionStats, gpu_prewarm::lazy_compute, gpu_pyramid::DepthPyramid};
 use glam::Mat4;
-use std::sync::mpsc::{self, Receiver, SyncSender};
-use vela_shader::{LazyCompute, Retired};
+use vela_shader::{LazyCompute, Readback, Retired};
 use wgpu as w;
 
 pub const OCCLUSION_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/occlusion.wgsl"));
@@ -56,9 +55,7 @@ pub struct Occlusion {
     /// GPU atomic counters `[early_drawn, late_drawn]` and async readback staging buffer.
     pub counts: w::Buffer,
     pub counts_staging: w::Buffer,
-    pub stats_tx: SyncSender<bool>,
-    pub stats_rx: Receiver<bool>,
-    pub stats_pending: bool,
+    pub stats_readback: Readback,
     pub inflight_candidates: u32,
     pub frame_ran: bool,
     pub last_encoded_ran: bool,
@@ -114,7 +111,6 @@ impl Occlusion {
             usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let (stats_tx, stats_rx) = mpsc::sync_channel(1);
         Self {
             pipeline,
             layout,
@@ -126,9 +122,7 @@ impl Occlusion {
             clip: Mat4::IDENTITY,
             counts,
             counts_staging,
-            stats_tx,
-            stats_rx,
-            stats_pending: false,
+            stats_readback: Readback::default(),
             inflight_candidates: 0,
             frame_ran: false,
             last_encoded_ran: false,
@@ -260,26 +254,21 @@ impl Occlusion {
         let ran = std::mem::replace(&mut self.frame_ran, false);
         self.last_encoded_ran = ran;
         if !ran {
-            if !self.stats_pending {
+            if !self.stats_readback.is_pending() {
                 self.latest_stats = OcclusionStats::default();
             }
             return;
         }
-        if self.stats_pending {
+        if self.stats_readback.is_pending() {
             return;
         }
         encoder.copy_buffer_to_buffer(&self.counts, 0, &self.counts_staging, 0, COUNTS_BYTES);
-        let tx = self.stats_tx.clone();
-        encoder.map_buffer_on_submit(&self.counts_staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
+        self.stats_readback.map(encoder, &self.counts_staging, ..);
         self.inflight_candidates = self.count;
-        self.stats_pending = true;
     }
     /// Consume any completed async GPU readback of skipped/drawn range counts.
     pub fn poll_stats(&mut self) -> OcclusionStats {
-        if let Ok(mapped) = self.stats_rx.try_recv() {
-            self.stats_pending = false;
+        if let Some(mapped) = self.stats_readback.take() {
             if mapped {
                 if let Ok(bytes) = self.counts_staging.get_mapped_range(..) {
                     let [early_drawn, late_drawn] =

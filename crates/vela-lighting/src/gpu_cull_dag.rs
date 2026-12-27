@@ -517,14 +517,14 @@ impl GpuClusterCuller {
             self.lost.camera = 0;
         }
         if !ran_any {
-            if !self.stats_pending {
+            if !self.stats_readback.is_pending() {
                 self.latest_stats = OcclusionStats::default();
             }
             if !self.has_unread_losses() {
                 return;
             }
         }
-        if self.stats_pending {
+        if self.stats_readback.is_pending() {
             return;
         }
         if ran_c {
@@ -555,19 +555,14 @@ impl GpuClusterCuller {
             );
         }
         self.copy_losses(encoder, ran_d);
-        let tx = self.stats_tx.clone();
-        encoder.map_buffer_on_submit(&self.stats_staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
+        self.stats_readback.map(encoder, &self.stats_staging, ..);
         self.inflight_clusters = ran_c;
         self.inflight_dag = ran_d;
         self.inflight_whole = ran_w;
-        self.stats_pending = true;
     }
 
     pub fn poll_stats(&mut self) -> OcclusionStats {
-        if let Ok(mapped) = self.stats_rx.try_recv() {
-            self.stats_pending = false;
+        if let Some(mapped) = self.stats_readback.take() {
             if mapped {
                 if let Ok(bytes) = self.stats_staging.get_mapped_range(..) {
                     let [ce, cl, cc, _] = if self.inflight_clusters {
@@ -609,6 +604,8 @@ impl GpuClusterCuller {
                     };
                 }
                 self.stats_staging.unmap();
+            } else {
+                self.lost.unread |= std::mem::take(&mut self.lost.inflight);
             }
         }
         if !self.last_encoded_any {

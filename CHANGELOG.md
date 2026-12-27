@@ -32,6 +32,10 @@ same bytes as before, except with `--profile astc`.
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
+- TAA at the full resolution bounds its history by six texels, and by nine only where those would
+  clip it. It looks for edges only where the history does not fit the surface, or a neighbor is
+  another one. With the smoother edges (see Fixed) a frame in motion costs 0.14 ms more than
+  before on an Apple M1 at 1440x900, some 3 %.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The

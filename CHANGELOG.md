@@ -16,7 +16,8 @@ same bytes as before, except with `--profile astc`.
   `RenderError::Buffer` in every frame and drew nothing. `take_refused()` returns each such mesh
   and cloud once, with the size that it needs; print it. DevTools warns of it by itself, and a web
   page gets `WebError::Refused`, code `refused`, after which the picture goes on. Another try waits
-  until there may be room: geometry was freed, a buffer grew or the streaming policy changed.
+  until there may be room: geometry was freed, a buffer grew, the streaming policy changed or, for
+  a cluster hierarchy, streamed pages left.
   `prepare_ahead`, `reserve_ahead` and `GeometryPool::ensure` still return the error, and so does
   `render` for the instances of the whole scene and for baked light.
 - A light map that differs from the loaded ones in size, format, mips or encoding is refused with

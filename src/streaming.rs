@@ -254,6 +254,10 @@ pub struct VirtualStreamer {
     pub frame_stamp: u32,
     pub frame_counter: u64,
     pub resident_bytes: u64,
+    /// Pages evicted since creation.
+    pub exits: u64,
+    /// [`Self::frame_counter`] when pages last came. They may not leave in that frame.
+    pub last_entry: Option<u64>,
     pub latest_stats: StreamingStats,
     pub overflow_slabs: Vec<VirtualSlab>,
     /// Reusable scratch queues, retained at the high-water mark.
@@ -284,6 +288,8 @@ impl VirtualStreamer {
             frame_stamp: 1,
             frame_counter: 0,
             resident_bytes: 0,
+            exits: 0,
+            last_entry: None,
             latest_stats: StreamingStats::default(),
             overflow_slabs: Vec::new(),
             req_scratch: Vec::with_capacity(256),

@@ -115,7 +115,30 @@ pub struct Room {
     pub changes: Option<[u64; 2]>,
     #[cfg(feature = "virtual-geometry")]
     pub policy: StreamingPolicy,
+    /// For a cluster hierarchy, whose first cut may displace streamed pages. A whole mesh packs
+    /// the pool anew without them, so it gains nothing when they go.
+    #[cfg(feature = "virtual-geometry")]
+    pub pages: Option<PageRoom>,
 }
+
+/// The state of the streamed pages when a cluster hierarchy found no room.
+#[cfg(feature = "virtual-geometry")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageRoom {
+    /// [`VirtualStreamer::exits`](crate::streaming::VirtualStreamer::exits).
+    pub exits: u64,
+    pub frame: u64,
+    /// Pages came in this very frame. They may leave from the next one on.
+    pub just_came: bool,
+}
+#[cfg(feature = "virtual-geometry")]
+impl PageRoom {
+    /// Whether no page has left or may leave now that could not then.
+    pub fn holds(self, now: Self) -> bool {
+        self.exits == now.exits && (!self.just_came || self.frame == now.frame)
+    }
+}
+
 impl Room {
     /// Whether the refusal still holds in the state `now`.
     pub fn holds(self, now: Self) -> bool {
@@ -123,7 +146,16 @@ impl Room {
         if self.policy != now.policy {
             return false;
         }
-        self.changes.is_none() || self.changes == now.changes
+        if self.changes.is_none() {
+            return true;
+        }
+        #[cfg(feature = "virtual-geometry")]
+        if let (Some(then), Some(now)) = (self.pages, now.pages)
+            && !then.holds(now)
+        {
+            return false;
+        }
+        self.changes == now.changes
     }
 }
 
@@ -133,13 +165,35 @@ impl GeometryPool {
             changes: Some([self.frees, self.generation]),
             #[cfg(feature = "virtual-geometry")]
             policy: self.policy,
+            #[cfg(feature = "virtual-geometry")]
+            pages: None,
         }
+    }
+
+    /// [`Self::room`] for a cluster hierarchy if `paged`.
+    pub fn room_for(&self, paged: bool) -> Room {
+        #[cfg(feature = "virtual-geometry")]
+        if paged {
+            let frame = self.streamer.frame_counter;
+            let pages = PageRoom {
+                exits: self.streamer.exits,
+                frame,
+                just_came: self.streamer.last_entry == Some(frame),
+            };
+            return Room {
+                pages: Some(pages),
+                ..self.room()
+            };
+        }
+        let _ = paged;
+        self.room()
     }
 
     /// Pool the geometry for a draw: with `whole` like [`Self::ensure_base`], else like
     /// [`Self::ensure`]. `false`: there is no room, and it has to be left out. That is kept in
     /// [`Self::refused_meshes`] or [`Self::refused_clusters`], and the next try waits until
-    /// geometry was freed, a buffer was replaced or the streaming policy changed.
+    /// geometry was freed, a buffer was replaced or the streaming policy changed; for a cluster
+    /// hierarchy also until pages leave, or may leave that had only just come.
     pub fn admit(
         &mut self,
         device: &w::Device,
@@ -172,7 +226,7 @@ impl GeometryPool {
         g: &Geometry,
         paged: bool,
     ) -> bool {
-        let now = self.room();
+        let now = self.room_for(paged);
         let known = self.refusals(paged).map.get(&g.key());
         if known.is_some_and(|refusal| refusal.room.holds(now)) {
             return false;
@@ -186,7 +240,7 @@ impl GeometryPool {
             self.refusals(paged).lift(g.key());
             return true;
         };
-        let mut room = self.room();
+        let mut room = self.room_for(paged);
         if self.outgrows(device, g, paged) {
             room.changes = None;
         }

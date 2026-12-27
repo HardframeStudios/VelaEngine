@@ -187,8 +187,8 @@ pub mod prelude {
     };
     pub use crate::{
         geometry::{
-            Bounds, Color, ColorHex, Geometry, Material, Mesh, SurfaceDetail, Vertex,
-            VertexAttributes,
+            BeveledBoxOptions, Bounds, BoxFace, Color, ColorHex, Geometry, Material, Mesh,
+            SurfaceDetail, Vertex, VertexAttributes,
         },
         large_world::WorldPos,
         lights::{DirectionalLight, HemisphereLight, PointLight, RectAreaLight, SpotLight},

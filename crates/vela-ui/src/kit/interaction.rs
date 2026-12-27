@@ -255,11 +255,24 @@ impl<M: Copy + Eq> Surface<M> {
                 .as_ref()
                 .and_then(|(_, _, explicit)| *explicit)
                 .or_else(|| self.dialog.map_or(self.ui.focus, |(_, focus)| focus));
+            #[cfg(feature = "editor")]
+            let initial_focus = self
+                .tree
+                .popup
+                .filter(|(pi, _, _)| self.tree.nodes[*pi].id == dismiss)
+                .and(self.tree.popup_focus);
+            #[cfg(not(feature = "editor"))]
+            let initial_focus: Option<M> = None;
             self.ui.capture = None;
             self.ui.hover = None;
             self.drag = None;
             self.ui.focus = if dismiss.is_none() {
                 self.dialog.and_then(|(_, focus)| focus)
+            } else {
+                initial_focus
+            };
+            self.last_focus = if dismiss.is_none() {
+                self.ui.focus
             } else {
                 None
             };
@@ -355,6 +368,30 @@ impl<M: Copy + Eq> Surface<M> {
             .nodes
             .iter()
             .find(|n| n.id == Some(id) && !n.disabled && is_focusable_role(n.role))
+    }
+
+    /// Project a logical layout rectangle into physical surface coordinates using the
+    /// most recent [`Self::build`] / [`Self::build_scaled`] `origin` and `zoom`.
+    #[inline]
+    pub fn project(&self, [x, y, w, h]: Rect) -> Rect {
+        [
+            self.origin[0] + x * self.zoom,
+            self.origin[1] + y * self.zoom,
+            w * self.zoom,
+            h * self.zoom,
+        ]
+    }
+
+    /// Physical screen rectangle of the laid-out node with `id`, independent of the
+    /// active modal input scope (dialogs and popups). Hit testing stays modal via
+    /// [`Self::hit_rect`]. Returns `None` when `id` is absent or the surface has zero size.
+    pub fn screen_rect(&self, id: M) -> Option<Rect> {
+        if self.zoom <= 0. {
+            return None;
+        }
+        let node = self.tree.nodes.iter().find(|n| n.id == Some(id))?;
+        let rect = self.project(node.rect);
+        (rect[2] > 0. && rect[3] > 0.).then_some(rect)
     }
 
     /// Physical hit rectangle registered for `id` in the most recent `build` / `build_scaled`.
@@ -508,6 +545,26 @@ impl<M: Copy + Eq> Surface<M> {
             None
         };
 
+        #[cfg(feature = "editor")]
+        let keep_popup_unfocused = if self.tree.popup.is_some() && self.ui.focus.is_none() {
+            if ui.navigate != 0 && !self.ui.buttons.is_empty() {
+                let len = self.ui.buttons.len() as i64;
+                let idx = if ui.navigate > 0 {
+                    (i64::from(ui.navigate) - 1).rem_euclid(len)
+                } else {
+                    i64::from(ui.navigate).rem_euclid(len)
+                } as usize;
+                self.ui.focus = Some(self.ui.buttons[idx].0);
+                ui.navigate = 0;
+                false
+            } else {
+                ui.accept = false;
+                true
+            }
+        } else {
+            false
+        };
+
         let mut release = None;
         let click = self.ui.interact(ui, |id, point, inside| {
             if release.is_none()
@@ -520,6 +577,11 @@ impl<M: Copy + Eq> Surface<M> {
                 release = Some((id, point));
             }
         });
+        #[cfg(feature = "editor")]
+        if keep_popup_unfocused && self.ui.capture.is_none() && click.is_none() && release.is_none()
+        {
+            self.ui.focus = None;
+        }
 
         // 6. Native `canvas_drag` capture, move, end (including single-frame press+release).
         if let Some((id, Some(end_pt))) = release

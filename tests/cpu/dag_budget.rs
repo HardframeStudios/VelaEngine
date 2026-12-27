@@ -1,4 +1,6 @@
 //! Packing and demand must agree with the cluster and pixel budgets.
+#![cfg(feature = "virtual-geometry")]
+
 use anyhow::{Context, Result};
 use vela::{
     dag::{self, INVALID_GROUP},

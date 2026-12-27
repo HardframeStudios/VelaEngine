@@ -195,7 +195,7 @@ fn translucent_layers_composite_in_linear_hdr_before_post() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(feature = "hdr", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "gpu", feature = "hdr", not(target_arch = "wasm32")))]
 #[test]
 fn offscreen_hdr_camera_prepares_without_display_target_and_tracks_generation() -> Result<()> {
     use vela::{

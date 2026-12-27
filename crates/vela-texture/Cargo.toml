@@ -12,6 +12,7 @@ test = false
 
 [features]
 copy-source = ["gpu"]
+render-target = ["gpu"]
 default = []
 rgba8 = []
 r8 = []

@@ -561,7 +561,7 @@ impl GpuClusterCuller {
             0.0,
         ];
         let early_compact = CompactParams {
-            clip: cam.clip.to_cols_array_2d(),
+            clip: cam.compact_clip(),
             viewport: vp,
             limits: [slot.indices_cap, 0, slot.split(), 0],
         };
@@ -597,7 +597,7 @@ impl GpuClusterCuller {
             };
             queue.write_buffer(&slot.cull_params_late, 0, bytemuck::bytes_of(&late_params));
             let late_compact = CompactParams {
-                clip: cam.clip.to_cols_array_2d(),
+                clip: cam.compact_clip(),
                 viewport: vp,
                 limits: [slot.indices_cap, 1, slot.split(), 0],
             };

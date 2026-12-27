@@ -364,7 +364,7 @@ impl Probe {
             let vertices = indices
                 .map(|i| world.transform_point3(geometry.vertices()[i as usize].position.into()));
             let [a, b, c] = vertices;
-            let normal = (b - a).cross(c - a);
+            let normal = (b - a).cross(c - a) * world.matrix3.determinant().signum();
             json!({
                 "id": hit.object.debug_id(),
                 "triangle": hit.triangle,

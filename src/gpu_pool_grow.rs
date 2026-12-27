@@ -192,11 +192,17 @@ impl GeometryPool {
                 .min(limit / elem_bytes)
         };
         #[cfg(feature = "virtual-geometry")]
-        if need[3] > Self::MAX_CLUSTER_VERT_WORDS {
-            return Err(BufferTooLarge {
-                required: need[3] * 4,
-                limit: Self::MAX_CLUSTER_VERT_WORDS * 4,
-            });
+        for (need, max, stride) in [
+            (need[2], Self::MAX_CLUSTERS, Self::CLUSTER_BYTES),
+            (need[3], Self::MAX_CLUSTER_VERT_WORDS, 4),
+            (need[4], Self::MAX_CLUSTER_TRIS, 4),
+        ] {
+            if need > max {
+                return Err(BufferTooLarge {
+                    required: need * stride,
+                    limit: max * stride,
+                });
+            }
         }
         let mut poses = live
             .iter()

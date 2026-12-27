@@ -14,13 +14,18 @@ pub struct MeshContact {
 impl Geometry {
     /// Bake static triangles into world space once, before building a SpatialWorld.
     /// The collider ID identifies the owning object; all its faces share a filter.
+    /// Faces keep their outside under a mirroring `world`, which turns the winding over.
     #[cfg(feature = "spatial")]
     pub fn append_colliders(&self, world: Affine3A, id: u32, out: &mut Vec<Collider>) {
         let triangles = self.indices().as_chunks::<3>().0;
+        let mirrored = world.matrix3.determinant() < 0.;
         out.reserve(triangles.len());
         out.extend(triangles.iter().map(|indices| {
-            let points = indices
+            let mut points = indices
                 .map(|i| world.transform_point3(self.vertices()[i as usize].position.into()));
+            if mirrored {
+                points.swap(1, 2);
+            }
             Collider::new(id, Shape::Triangle(points))
         }));
     }
@@ -43,13 +48,14 @@ impl Geometry {
         let source = self.clusters().and_then(|c| c.source_triangles.as_deref());
         #[cfg(not(feature = "virtual-geometry"))]
         let source: Option<&[u32]> = None;
+        let outside = world.matrix3.determinant().signum();
         let mut best = None;
         let mut distance = sphere.radius * sphere.radius;
         let mut visit = |first: usize, count: usize| {
             for (i, indices) in faces[first..first + count].iter().enumerate() {
                 let [a, b, c] =
                     indices.map(|j| world.transform_point3(vertices[j as usize].position.into()));
-                let normal = (b - a).cross(c - a);
+                let normal = (b - a).cross(c - a) * outside;
                 if normal.length_squared() == 0. {
                     continue;
                 }

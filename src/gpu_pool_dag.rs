@@ -549,6 +549,7 @@ impl GeometryPool {
             return;
         };
 
+        self.streamer.keep_cuts(cached);
         let mut uploaded_bytes = 0u64;
         let mut evicted_count = 0u32;
         let mut requested_count = 0u32;

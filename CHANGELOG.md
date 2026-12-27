@@ -134,7 +134,8 @@ same bytes as before, except with `--profile astc`.
 - Clouds stay whole after a frame that was refused for its size or number of clouds. Most of
   them could vanish until the next change of size.
 - With a small `max_resident_bytes` detail came and went every few frames under a camera at rest,
-  and cached shadows were drawn again each time. Pages in a cached shadow now count as wanted.
+  and cached shadows were drawn again each time. Pages in a cached shadow now count as wanted,
+  also when a new hierarchy needs room.
 - Streamed detail follows the camera when a buffer has reached the limit of the device. It used
   to stay where it was loaded first. Pages leave only if the new one then fits in one piece.
 - A hierarchy that arrives while streamed detail fills the buffers takes the place of some of it.

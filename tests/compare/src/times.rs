@@ -78,15 +78,16 @@ fn milliseconds(line: &str, name: &str, whole: bool) -> Option<f64> {
 /// The number in `1.23 ms/f` or `1.23 ms/frame`.
 fn per_frame(line: &str) -> Option<f64> {
     let before = line[..line.find("ms/f")?].trim_end();
-    let start = before
-        .rfind(|c: char| !c.is_ascii_digit() && c != '.')
-        .map_or(0, |at| at + 1);
-    before[start..].parse().ok()
+    let label = before.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
+    before[label.len()..].parse().ok()
 }
 
 fn field(record: &str, name: &str) -> Option<f64> {
-    let key = format!("\"{name}\":");
-    let rest = record[record.rfind(&key)? + key.len()..].trim_start();
+    let key = format!("\"{name}\"");
+    let rest = record.rmatch_indices(&key).find_map(|(at, _)| {
+        let value = record[at + key.len()..].trim_start().strip_prefix(':')?;
+        Some(value.trim_start())
+    })?;
     if let Some(inner) = rest.strip_prefix('{') {
         return field(&inner[..inner.find('}')?], "mean");
     }

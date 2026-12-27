@@ -42,6 +42,8 @@ same bytes as before, except with `--profile astc`.
 - Nor does light by vertex that does not fit into its buffer. The objects whose mesh is on the GPU
   get room first, in the order of the scene, and the others take the live light.
   `take_refused()` says how many as `BakedLightError::NoRoom`, again only when more do.
+  The same holds when the pages of cluster hierarchies have no room for the few bytes that light
+  needs in them: what is drawn from pages takes the live light until something in the pool changes.
 - Nor does a mesh with a cluster hierarchy without texture coordinates under a material with maps.
   `LightingPipeline` draws the whole mesh, with its maps, as if `Mesh::use_clusters` were off. That
   can be slow: `take_refused()` returns each such mesh and material once as

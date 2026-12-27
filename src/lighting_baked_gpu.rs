@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     asset::light::{AssetLight, MAX_ACTIVE_LAYERS},
-    gpu::{BufferTooLarge, GeometryPool, RenderError, wgpu as w},
+    gpu::{BufferTooLarge, GeometryPool, RenderError, refused::Room, wgpu as w},
     store::KeyMap,
     texture::{Texture, TextureError, TextureLayout},
     view::{RenderList, lod},
@@ -184,6 +184,9 @@ pub struct BakedLighting {
     pub pages_seen: u64,
     /// [`BakedScene::version`] that the pool knows the planes of.
     pub pages_scene: Option<u64>,
+    /// The pool has no room for its pages with light. What is drawn from pages takes the live
+    /// light until something in the pool changes.
+    pub pages_full: Option<(Room, BufferTooLarge)>,
     /// How often all records were written, how often only the groups, and how many groups of
     /// clusters got or lost their light in place.
     pub rebuilds: u64,
@@ -496,23 +499,20 @@ impl BakedLighting {
             self.leave_out(pool, scene, &assets, full.limit);
             self.require_planes(pool, scene, &assets);
             self.planes.commit(device, queue, places, &self.options)?;
-        } else {
-            self.live.told_objects = 0;
         }
 
         let groups = HEADER + rows;
         let tables = scene.levels.iter().filter(|level| level.paged);
         let tables = tables.filter_map(|level| assets.get(&level.geometry));
         let tables = tables.map(|asset| asset.groups.len() * PAGE).sum::<usize>();
+        let fixed = groups + scene.groups.len() * GROUP;
+        if !self.live.is_short() {
+            self.live.told_objects = 0;
+        }
         let mut words = std::mem::take(&mut self.words);
         words.clear();
-        words.reserve(
-            groups
-                + tables
-                + scene.groups.len() * GROUP
-                + (scene.records.len() + scene.levels.len()) * LEVEL,
-        );
-        words.resize(groups + scene.groups.len() * GROUP, 0);
+        words.reserve(fixed + tables + (scene.records.len() + scene.levels.len()) * LEVEL);
+        words.resize(fixed, 0);
         for (record, _) in live::lit(scene, &self.live.records) {
             let at = words.len();
             let levels = &scene.levels[record.levels.clone()];

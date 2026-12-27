@@ -44,6 +44,24 @@ impl Live {
         self.why.iter().any(short)
     }
 
+    /// So many more objects have no room. The size is that of the first buffer that is full.
+    pub fn refuse(&mut self, more: usize, required: u64, limit: u64) {
+        if more == 0 {
+            return;
+        }
+        for why in &mut self.why {
+            if let BakedLightError::NoRoom { objects, .. } = why {
+                *objects += more;
+                return;
+            }
+        }
+        self.why.push(BakedLightError::NoRoom {
+            objects: more,
+            required,
+            limit,
+        });
+    }
+
     /// Whether geometry has come to `pool` whose light goes before that of others now.
     pub fn is_outdated(&self, pool: &GeometryPool) -> bool {
         self.absent.iter().any(|&key| pool.slot(key).is_some())
@@ -100,7 +118,8 @@ impl BakedLighting {
         live.waiting != before
     }
 
-    /// Begin [`Live::records`] with the surfaces that wait for a map.
+    /// Begin [`Live::records`] with the surfaces that wait for a map, and those drawn from
+    /// pages while the pages have no room for light.
     pub fn begin_live(&mut self, scene: &BakedScene) {
         let live = &mut self.live;
         (live.why).retain(|why| !matches!(why, BakedLightError::NoRoom { .. }));
@@ -108,6 +127,18 @@ impl BakedLighting {
         live.absent.clear();
         let waits = |record: &LitRecord| record.mapped && live.waiting.contains(&record.group);
         live.records.extend(scene.records.iter().map(waits));
+        let Some((_, full)) = self.pages_full else {
+            return;
+        };
+        let (mut objects, mut last) = (0, None);
+        for (record, live) in scene.records.iter().zip(&mut live.records) {
+            let mut levels = scene.levels[record.levels.clone()].iter();
+            if !*live && levels.any(|level| level.paged) {
+                *live = true;
+                objects += usize::from(last.replace(record.object) != Some(record.object));
+            }
+        }
+        live.refuse(objects, full.required, full.limit);
     }
 
     /// Name the light of all records that have some.
@@ -195,11 +226,7 @@ impl BakedLighting {
         for at in left {
             self.live.records[at] = true;
         }
-        self.live.why.push(BakedLightError::NoRoom {
-            objects,
-            required: all * 4,
-            limit,
-        });
+        self.live.refuse(objects, all * 4, limit);
     }
 }
 

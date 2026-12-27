@@ -382,7 +382,7 @@ impl LightingPipeline {
         gpu.pool.release_dead();
         #[cfg(feature = "baked-light")]
         self.baked
-            .prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked)?;
+            .prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked);
         #[cfg(feature = "shadow-cache")]
         let cached = shadows::cached_shadow_cuts(&self.static_streams, &extracted.shadow_cache);
         #[cfg(not(feature = "shadow-cache"))]

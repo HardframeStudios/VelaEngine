@@ -61,7 +61,7 @@ impl Vertex {
         }
     }
 }
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Bounds {
     pub center: Vec3,
     pub half_size: Vec3,

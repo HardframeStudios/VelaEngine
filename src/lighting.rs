@@ -773,6 +773,8 @@ impl LightingPipeline {
         gpu.instances.flush_scatter(encoder);
         {
             let pool = &gpu.pool;
+            #[cfg(feature = "csm")]
+            self.settle_poses(extracted, pool);
             #[cfg(feature = "advanced-lighting")]
             let Some(group) = &self.materials.group else {
                 return;

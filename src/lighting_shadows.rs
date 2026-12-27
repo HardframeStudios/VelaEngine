@@ -10,6 +10,10 @@ use crate::{
     view::{RenderList, lod::ROW_MASK},
 };
 
+#[path = "lighting_pose.rs"]
+pub mod pose;
+pub use pose::pose_digest;
+
 /// Identity of a movable depth layer. Even during a stagger interval we
 /// must never sample previously rasterized depth with a different projection.
 #[derive(Clone, Copy, Default)]
@@ -19,6 +23,8 @@ pub struct MovableLayer {
     pub coverage: Option<super::receivers::ReceiverFootprint>,
     pub min_far_texels: f32,
     pub clustered: bool,
+    /// [`pose_digest`] of the casters drawn.
+    pub pose: Option<u64>,
 }
 
 impl MovableLayer {
@@ -79,6 +85,7 @@ impl LightingPipeline {
         settings: &LightingSettings,
     ) -> Result<CsmFrameState, BufferTooLarge> {
         self.shadow_frame_parity = self.shadow_frame_parity.wrapping_add(1);
+        extracted.pose_checks = Default::default();
         let Some(cascades) = &extracted.cascades else {
             self.movable_update_mask = 0;
             return Ok(CsmFrameState {
@@ -133,14 +140,10 @@ impl LightingPipeline {
                     coverage: extracted.receivers[i],
                     min_far_texels: settings.csm.min_far_caster_texels,
                     clustered: settings.clustered_shadows,
+                    pose: None,
                 };
-                let previous = &self.movable_layers[i];
-                let changed = next.content.0 == 0
-                    || next.content != previous.content
-                    || extracted.movable_lists[i]
-                        .batches
-                        .iter()
-                        .any(|b| b.geometry.deformable());
+                let previous = self.movable_layers[i];
+                let changed = next.content.0 == 0 || next.content != previous.content;
                 let scheduled = cadence <= 1
                     || i < start_c
                     || (self.shadow_frame_parity as usize + i).is_multiple_of(cadence as usize);
@@ -150,10 +153,18 @@ impl LightingPipeline {
                     || !previous.covers(&next)
                     || shadow_page_state(pool, &self.movable_streams[i], extracted.shadow_lod_fade)
                         != ShadowPageState::Stable;
-                if due {
+                // The compute hook has yet to run: `settle_poses` drops the update of a held pose.
+                let posable = !due
+                    && scheduled
+                    && (extracted.movable_lists[i].batches.iter()).any(|b| b.geometry.deformable());
+                if due || posable {
                     // Only encode() can validate this pending layer, including
                     // a transition to an empty layer (no depth pass needed).
-                    self.movable_layer_valid[i] = false;
+                    if posable && self.movable_layer_nonempty[i] {
+                        extracted.pose_checks[i] = Some(previous);
+                    } else {
+                        self.movable_layer_valid[i] = false;
+                    }
                     self.movable_layers[i] = next;
                     movable_update_mask |= bit;
                     let list = &extracted.movable_lists[i];

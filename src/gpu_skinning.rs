@@ -1,13 +1,17 @@
 //! Compute skinning into an indexed pool slot. Prepare all draws first, then
 //! encode once before shadows/color. Share `geometry` across followers of the
-//! same pose, never across independent players. Use movable (uncached) casters.
+//! same pose, never across independent players. Shadow layers are drawn again only when a pose
+//! changes, see [`PoseRevision`].
 use super::{GeometryPool, w};
 use crate::shader::gpu_bridge::{LazyCompute, LazyPipeline};
 use crate::{
     animation::{AnimationError, BonePalette, Influence, Result},
     geometry::{Bounds, Data, Geometry},
 };
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use w::util::DeviceExt;
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/skinning.wgsl"));
@@ -59,13 +63,42 @@ pub struct SkinSource<'a> {
 }
 
 #[cfg(feature = "post")]
-pub static NEXT_DISPATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+pub static NEXT_DISPATCH: AtomicU64 = AtomicU64::new(1);
+
+pub static NEXT_POSE: AtomicU64 = AtomicU64::new(1);
+
+/// Names the pose in the pooled vertices of a deformable geometry. Shadow layers are drawn again
+/// when it changes. `0`, the start: not known, so they are drawn in every frame.
+///
+/// [`GpuSkin`] gives each new pose a new number and keeps the number of a held one. After writing
+/// vertices that a `GpuSkin` wrote before, call [`Self::renew`].
+#[derive(Debug, Default)]
+pub struct PoseRevision(pub AtomicU64);
+
+impl PoseRevision {
+    pub fn get(&self) -> u64 {
+        self.0.load(Ordering::Relaxed)
+    }
+    pub fn set(&self, revision: u64) {
+        self.0.store(revision, Ordering::Relaxed);
+    }
+    /// The vertices have changed.
+    pub fn renew(&self) {
+        self.set(NEXT_POSE.fetch_add(1, Ordering::Relaxed));
+    }
+}
+
+impl Clone for PoseRevision {
+    fn clone(&self) -> Self {
+        Self(self.get().into())
+    }
+}
 
 #[cfg(feature = "post")]
 #[derive(Debug)]
 pub struct PreviousPositions {
     pub buffer: w::Buffer,
-    pub revision: std::sync::atomic::AtomicU64,
+    pub revision: AtomicU64,
 }
 
 #[path = "skin_bounds.rs"]
@@ -179,6 +212,8 @@ pub struct GpuSkin {
     /// model/view/projection for per-vertex motion; indexed relative to this mesh.
     pub previous: w::Buffer,
     pub staging: Vec<[f32; 4]>,
+    /// Bones and weights of the last dispatch, and the [`PoseRevision`] it wrote.
+    pub posed: (Vec<[f32; 4]>, u64),
     pub bones: usize,
     pub targets: usize,
     pub binding: Option<(w::Buffer, w::BindGroup)>,
@@ -204,6 +239,7 @@ impl GpuSkin {
         let bones = mesh.bones;
         let targets = mesh.targets;
         let staging = vec![[0.; 4]; 1 + bones * 6 + targets];
+        let posed = (vec![[0.; 4]; bones * 3 + targets], 0);
         let frame = device.create_buffer(&w::BufferDescriptor {
             label: Some("skin pose"),
             size: staging.len() as u64 * 16,
@@ -241,6 +277,7 @@ impl GpuSkin {
             frame,
             previous,
             staging,
+            posed,
             bones,
             targets,
             binding: None,
@@ -362,9 +399,9 @@ impl GpuSkin {
         pass.set_pipeline(&self.pipeline.pipeline);
         pass.set_bind_group(0, &*group, &[]);
         pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+        slot.pose.set(self.revise_pose());
         #[cfg(feature = "post")]
         {
-            use std::sync::atomic::{AtomicU64, Ordering};
             let stream = slot.deformation.get_or_init(|| {
                 super::GpuRef::new(PreviousPositions {
                     buffer: self.previous.clone(),
@@ -384,6 +421,27 @@ impl GpuSkin {
         self.history = true;
         self.pending = false;
         Ok(())
+    }
+
+    /// The revision of the staged pose: a new one unless it equals the last dispatched pose.
+    pub fn revise_pose(&mut self) -> u64 {
+        let (bones, weights) = self.staging[1..].split_at(self.bones * 6);
+        let bones = bones.as_chunks::<6>().0;
+        let (posed, revision) = &mut self.posed;
+        let (rows, posed_weights) = posed.split_at_mut(self.bones * 3);
+        let rows = rows.as_chunks_mut::<3>().0;
+        // A moving character differs in one of its first bones.
+        let held = *revision != 0
+            && rows.iter().zip(bones).all(|(old, new)| old[..] == new[..3])
+            && (posed_weights.iter().zip(weights)).all(|(old, new)| old[0] == new[0]);
+        if !held {
+            for (old, new) in rows.iter_mut().zip(bones) {
+                old.copy_from_slice(&new[..3]);
+            }
+            posed_weights.copy_from_slice(weights);
+            *revision = NEXT_POSE.fetch_add(1, Ordering::Relaxed);
+        }
+        *revision
     }
 
     /// True if any staged bone matrix row or morph weight changed by more than `eps`.

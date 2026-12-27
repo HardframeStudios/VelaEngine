@@ -304,9 +304,13 @@ impl GeometryPool {
                 .filter(|_| g.deformable())
                 .map(|(encoder, buffer)| (encoder, &*buffer, slot.base_vertex));
             self.write_base_from(device, queue, g, pose)?;
-            #[cfg(all(feature = "gpu-skinning", feature = "post"))]
+            #[cfg(feature = "gpu-skinning")]
             if let Some(next) = self.slots.get_mut(&g.key()) {
-                next.deformation = slot.deformation;
+                next.pose = slot.pose;
+                #[cfg(feature = "post")]
+                {
+                    next.deformation = slot.deformation;
+                }
             }
         }
         if slot.dag_group_count > 0 {

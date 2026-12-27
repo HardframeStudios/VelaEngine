@@ -75,6 +75,8 @@ pub struct Slot {
     /// Registered by the first compute dispatch, not by static uploads.
     #[cfg(all(feature = "gpu-skinning", feature = "post"))]
     pub deformation: std::sync::OnceLock<super::GpuRef<super::skinning::PreviousPositions>>,
+    #[cfg(feature = "gpu-skinning")]
+    pub pose: super::skinning::PoseRevision,
     /// Added to every index: pass as `base_vertex` of `draw_indexed`.
     pub base_vertex: u32,
     pub first_index: u32,

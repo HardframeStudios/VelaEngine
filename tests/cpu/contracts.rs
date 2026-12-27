@@ -268,6 +268,7 @@ fn mesh_handoff_reverses_without_holes_or_duplicate_lod_ranks() -> anyhow::Resul
     Ok(())
 }
 
+#[cfg(feature = "clouds")]
 #[test]
 fn sphere_cloud_packing_culling_and_picking() -> anyhow::Result<()> {
     let mat = Material {
@@ -911,7 +912,7 @@ fn simd_math_local_planes_spheres_cones_lod_and_octahedral() -> anyhow::Result<(
             sign | ((exp + (127 - 15)) << 23) | (mant << 13)
         };
         assert_eq!(
-            vela::cloud::f16_to_f32(h).to_bits(),
+            simd::f16_to_f32(h).to_bits(),
             ref_bits,
             "f16_to_f32 mismatch for 0x{h:04X}"
         );

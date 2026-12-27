@@ -1,6 +1,6 @@
 [package]
 name = "vela-bake"
-version = "0.1.14"
+version = "0.1.15"
 edition.workspace = true
 description = "Offline asset baker for Vela: meshes, textures, environments, animation, audio and glTF"
 license-file.workspace = true
@@ -19,7 +19,8 @@ test = false
 profile-astc = ["png"]
 profile-etc2 = ["png"]
 profile-bc = ["png", "hdr", "vela-texture/encode-bc"]
-default = ["devtools", "obj", "gltf", "meshopt", "hdr", "png", "profile-bc", "ktx2"]
+default = ["devtools", "obj", "gltf", "meshopt", "hdr", "png", "profile-bc", "ktx2", "compress-geometry"]
+compress-geometry = ["vela/asset-compress"]
 devtools = ["dep:vela-devtools"]
 texture-buckets = ["vela/texture-buckets"]
 texture-buckets-4 = ["texture-buckets", "vela/texture-buckets-4"]
@@ -47,10 +48,10 @@ png = ["dep:image", "image/png", "dep:texture-compressor", "dep:vela-texture"]
 hdr = ["dep:image", "image/hdr", "dep:vela-ibl", "dep:texture-compressor"]
 
 [dependencies]
-vela = { package = "vela-engine", path = "../..", version = "0.1.14", default-features = false, features = ["asset", "dag-uv"] }
+vela = { package = "vela-engine", path = "../..", version = "0.1.15", default-features = false, features = ["asset", "dag-uv"] }
 vela-devtools = { path = "../vela-devtools", version = "0.1.7", optional = true, features = ["devtools"] }
 vela-ibl = { path = "../vela-ibl", version = "0.1.1", optional = true }
-vela-texture = { path = "../vela-texture", version = "0.1.7", optional = true, default-features = false, features = ["mips"] }
+vela-texture = { path = "../vela-texture", version = "0.1.8", optional = true, default-features = false, features = ["mips"] }
 anyhow = "1"
 bytemuck = "1.25"
 image = { version = "0.25", optional = true, default-features = false }

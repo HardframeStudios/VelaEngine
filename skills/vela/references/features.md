@@ -1,13 +1,13 @@
 # Features, Prelude & Crate Layout
 
-`vela-engine = { version = "0.1.14", default-features = false, features = [...] }` (lib `vela`). Avoid `git =` on SHA-256 repos.
+`vela-engine = { version = "0.1.15", default-features = false, features = [...] }` (lib `vela`). Avoid `git =` on SHA-256 repos.
 Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `cargo tree -d`.
 `glam 0.34`: `Mat4::perspective_rh` / `look_at_rh` are gone — use `Camera::perspective(fov, n, f).projection_matrix(aspect)?` (reverse-Z) and `vela::glam::camera::rh::view::look_at_mat4`; `f32::lerp`/`move_towards` need `use vela::glam::FloatExt;`.
 
 ## Default-Feature Caveats
 
 - **Pulled by `default` (may surprise lean apps):** `example-sound` (`audio-voices, audio-output` → `cpal`), `pelagia` (`devtools, glsl, spatial, droplet, gpu-liquid, aetherloom, particle-sprites`), `clouds`, `virtual-geometry`. Use `default-features = false` unless you want them.
-- **OFF in `default` (must opt in):** `pbr`, `advanced-lighting`, `ibl`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `hdr-transparency`, `parallax`, `baked-light`, `surface-shader`, `decals`, `hdr-water`, `hdr-liquid`, `gpu-crawlers`, `asset`, `asset-scene`, `asset-light`, `animation`, `time`, `replay`, `texture-buckets`, `texture-buckets-4`, `profile-bc`, `hud-images`, `ui-editor`.
+- **OFF in `default` (must opt in):** `pbr`, `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `texture-render-target`, `advanced-lighting`, `ibl`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `hdr-transparency`, `parallax`, `baked-light`, `surface-shader`, `decals`, `hdr-water`, `hdr-liquid`, `gpu-crawlers`, `asset`, `asset-compress`, `asset-scene`, `asset-light`, `animation`, `time`, `replay`, `texture-buckets`, `texture-buckets-4`, `profile-bc`, `hud-images`, `ui-editor`.
 
 ## Recipes (`default-features = false`)
 
@@ -16,7 +16,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 | Live PNG/comic; H.264 | `devtools-capture` (default); `devtools-video` (`ffmpeg`) |
 | Offscreen HUD + editor | `ui-kit` (+ `devtools`, `input`, `ui-charts` (implies `ui-kit`), opt-in `ui-editor`, opt-in `hud-images`) |
 | Custom passes + TAA | `devtools,taa` (`taa` → `post` → `gpu,hdr`) |
-| Forward PBR RGBA8 | `devtools,pbr,texture-rgba8` |
+| Forward PBR RGBA8 (+ POM / Glass / UV phase / renderable arrays) | `devtools,pbr,texture-rgba8` (+ opt-in `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `texture-render-target`; zero `hdr`/`vela-lighting`) |
 | Lit scalar / +area & local shadows | `devtools,lighting` / `devtools,lighting,area-lights,local-shadows` |
 | Textured lit + IBL + post | `devtools,lighting,advanced-lighting,texture-rgba8,ibl,post` |
 | Baked V4/V6 glTF scene (BC) | `devtools,asset-scene,texture-buckets,lighting,advanced-lighting,profile-bc,ibl,post` (+ `baked-light` for V6 lightmaps) |
@@ -37,14 +37,15 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 - `lighting` = `csm, shadow-cache, hdr, gtao, contact-shadows, clustered-lights, volumetric-fog`; it does **not** pull `gpu`, `post`, `ibl`, or `pbr`.
 - `pbr` pulls `textures`, **not** `texture-rgba8`; `LightingPipeline::set_materials` requires `advanced-lighting`.
 - `volumetric-fog` and `aerial-perspective` imply `height-fog`; enable standalone `height-fog` when you want `STAGE_HEIGHT_FOG` without `VELA_AERIAL` or froxel shaders.
-- `parallax` compiles `VELA_PARALLAX` into lit fragment shaders even when `default_parallax_scale == 0.0` — enable it only when setting parallax scale.
+- `pbr-parallax` (`pbr`, `vela-texture/parallax`) enables POM in forward `gpu::Renderer` without `advanced-lighting`/`hdr`; `parallax` composes `pbr-parallax` + `advanced-lighting` (`vela-lighting/parallax`). Both compile `VELA_PARALLAX` into lit fragment shaders even when `default_parallax_scale == 0.0` — enable only when using height relief.
+- `pbr-glass` (`pbr`) enables forward `AlphaMode::Glass` sky-hemisphere dielectric reflection via `override FORWARD_GLASS` (zero cost on opaque/mask); `instance-uv-phase` (zero deps) enables per-instance `InstancedMesh` UV phase on CPU and forward `PbrBindings` (zero SSBO when unused); `texture-render-target` (`textures`, `vela-texture/render-target`) enables GPU-renderable `D2Array` allocation.
 - `dag_cull.glsl` compiles under `gpu`; `gpu-driven` gates `MULTI_DRAW_INDIRECT_COUNT` for both whole-instance Hi-Z culling and DAGs.
 - `showcase` = `texture-rgba8, textured-geometry, ibl, hdr-transparency`; `gameplay` = `character, input, events, prefab, navigation, ui`.
 - `water`/`fluid` enable explicit SIMD kernels in `vela-water`/`vela-fluid`.
 
 ## `vela::prelude::*` vs Explicit Imports
 
-- **Always in `prelude`:** `App, Hook, Plugin, Resources, Schedule, Stage, Time, World`, `Object, Scene, SceneError, Transform`, `Camera, Hit, Light, RenderList, ViewError, frustum_planes`, `Bounds, Color, ColorHex, Geometry, Material, Mesh, SurfaceDetail, Vertex, VertexAttributes`, `DirectionalLight, HemisphereLight, PointLight, RectAreaLight, SpotLight`, `Clock, Group, InstancedMesh, Lod, LodGroup, LodGroupEntry, Raycaster`, `WorldPos`, `BoundingSphere`, `FixedStep, FramePacing, Interpolation, SimulationTick`, `glam::{Affine3A, Mat3, Mat4, Quat, Vec2, Vec3, Vec4}`.
+- **Always in `prelude`:** `App, Hook, Plugin, Resources, Schedule, Stage, Time, World`, `Object, Scene, SceneError, Transform`, `Camera, Hit, Light, RenderList, ViewError, frustum_planes`, `BeveledBoxOptions, Bounds, BoxFace, Color, ColorHex, Geometry, Material, Mesh, SurfaceDetail, Vertex, VertexAttributes`, `DirectionalLight, HemisphereLight, PointLight, RectAreaLight, SpotLight`, `Clock, Group, InstancedMesh, Lod, LodGroup, LodGroupEntry, Raycaster`, `WorldPos`, `BoundingSphere`, `FixedStep, FramePacing, Interpolation, SimulationTick`, `glam::{Affine3A, Mat3, Mat4, Quat, Vec2, Vec3, Vec4}`.
 - **Feature-gated in `prelude`:**
   - `clouds`: `CloudBatch, CloudData, CloudInstance, CloudSphere, Orbital, Sphere` *(cloud, not physics!)*, `SphereCloud`
   - `virtual-geometry`: `ClusterDag, DagBuildConfig`

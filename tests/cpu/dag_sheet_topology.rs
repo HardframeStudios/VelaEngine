@@ -1,4 +1,6 @@
 //! Regression coverage for mirrored sheets, forced stalls and sampled cut errors.
+#![cfg(feature = "virtual-geometry")]
+
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use vela::{

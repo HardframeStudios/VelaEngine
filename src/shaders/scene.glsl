@@ -41,6 +41,12 @@ layout(location = 6) flat out uint v_map;
 layout(std430, set = 1, binding = 2) readonly buffer MapsBuf {
     uint map_ids[];
 };
+#if defined(VELA_PBR) && defined(VELA_UV_PHASE)
+layout(constant_id = 101) const bool INSTANCE_UV_PHASE = false;
+layout(std430, set = 1, binding = 21) readonly buffer UvPhasesBuf {
+    uint uv_phases[];
+};
+#endif
 #endif
 
 #ifdef ENTRY_depth
@@ -48,11 +54,16 @@ layout(location = 0) in vec3 i_p;
 layout(location = 2) in uint i_row;
 
 void main() {
-    Instance inst = instances[i_row & 0x03ffffffu];
+    uint row_idx = i_row & 0x03ffffffu;
+    Instance inst = instances[row_idx];
     gl_Position = frame.shadow * vec4(world_pos(i_p, inst), 1.0);
 #ifdef VELA_PBR
+#ifdef VELA_UV_PHASE
+    v_uv = INSTANCE_UV_PHASE ? (i_uv + unpackUnorm2x16(uv_phases[row_idx])) : i_uv;
+#else
     v_uv = i_uv;
-    v_map = map_ids[i_row & 0x03ffffffu];
+#endif
+    v_map = map_ids[row_idx];
 #endif
 }
 #endif
@@ -83,13 +94,21 @@ void main() {
     v_glow = inst.glow;
     v_draw = i_row;
 #ifdef VELA_TEXTURES
+    uint row_idx = i_row & 0x03ffffffu;
+#if defined(VELA_PBR) && defined(VELA_UV_PHASE)
+    v_uv = INSTANCE_UV_PHASE ? (i_uv + unpackUnorm2x16(uv_phases[row_idx])) : i_uv;
+#else
     v_uv = i_uv;
-    v_map = map_ids[i_row & 0x03ffffffu];
+#endif
+    v_map = map_ids[row_idx];
 #endif
 }
 #endif
 
 #ifdef ENTRY_fragment
+#if defined(VELA_PBR) && defined(VELA_FORWARD_GLASS)
+layout(constant_id = 102) const bool FORWARD_GLASS = false;
+#endif
 #if defined(VELA_TEXTURES) && !defined(VELA_PBR)
 layout(location = 5) in vec2 v_uv;
 layout(location = 6) flat in uint v_map;
@@ -204,12 +223,35 @@ void main() {
     vec3 f = mix(f0, vec3(1.0), pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0));
     vec3 albedo = base_color * (1.0 - metal);
     BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
-    vec3 direct = (energy.diffuse / 3.14159265 + f * energy.gain * d * smith) * frame.radiance.rgb * nl * visibility(v_p, n, nl);
+    vec3 light_irrad = frame.radiance.rgb * nl * visibility(v_p, n, nl);
+    vec3 direct_diff = (energy.diffuse / 3.14159265) * light_irrad;
+    vec3 direct_spec = (f * energy.gain * d * smith) * light_irrad;
+    vec3 direct = direct_diff + direct_spec;
     vec3 r_dir = reflect(-v, n);
     vec3 hemi_diff = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5);
     vec3 hemi_spec = mix(frame.ground.rgb, frame.sky.rgb, specular_sky_weight(n.y, r_dir.y, rough));
-    vec3 ambient = hemi_diff * energy.diffuse + hemi_spec * energy.specular;
-#ifdef VELA_PBR
+    vec3 ambient_diff = hemi_diff * energy.diffuse;
+    vec3 ambient_spec = hemi_spec * energy.specular;
+    vec3 ambient = ambient_diff + ambient_spec;
+#if defined(VELA_PBR) && defined(VELA_FORWARD_GLASS)
+    if (FORWARD_GLASS) {
+        uint mode = mat.layers.x >> 30u;
+        if (mode == 3u) {
+            float body_opacity = mat.factors.z;
+            float kept = 1.0 - metal;
+            float mirrored = kept * dot(energy.specular, vec3(1.0 / 3.0));
+            float glass_alpha = clamp(mix(mirrored, 1.0, body_opacity), 0.0, 1.0);
+            float spec_scale = mix(body_opacity, 1.0, kept);
+            vec3 glass_rad = (emission + ambient_diff * ao + direct_diff) * body_opacity
+                + (ambient_spec * ao + direct_spec) * spec_scale;
+            o_color = vec4(tonemap(glass_rad) * color.a, color.a * glass_alpha);
+        } else {
+            o_color = vec4(tonemap(emission + ambient * ao + direct) * opacity, opacity);
+        }
+    } else {
+        o_color = vec4(tonemap(emission + ambient * ao + direct), opacity);
+    }
+#elif defined(VELA_PBR)
     o_color = vec4(tonemap(emission + ambient * ao + direct), opacity);
 #else
     o_color = vec4(tonemap(v_glow.rgb + ambient + direct), 1.0);

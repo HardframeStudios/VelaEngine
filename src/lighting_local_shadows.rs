@@ -53,6 +53,25 @@ pub struct ShadowLightCandidate {
 /// offset lifts receivers out of the map before the cone ends.
 pub const MAX_SPOT_MAP_ANGLE: f32 = 1.3;
 
+/// Widest field of view of one shadow map, in radians.
+pub const MAX_SPOT_MAP_FOV: f32 = 2.85;
+
+/// Field of view of a map that lights up to `half_angle` from its axis. The shader looks a receiver
+/// up `bias_texels` along its normal, which near the edge would be past the map and count as lit.
+#[inline]
+pub fn guarded_fov(half_angle: f32, bias_texels: f32, inv_res: f32) -> f32 {
+    let widest = MAX_SPOT_MAP_FOV * 0.5;
+    let step = 2.0 * bias_texels.max(0.0) * inv_res;
+    // The offset is in texels of the wider map, so close in on it.
+    let half = (0..3).fold(half_angle.min(widest), |half, _| {
+        (half_angle + (step * half.tan()).atan()).min(widest)
+    });
+    (2.0 * half).max(0.05)
+}
+
+/// A corner of a cube face is sqrt(1.5) times as sensitive to the offset as the middle of its edge.
+pub const CUBE_CORNER_BIAS: f32 = 1.2248;
+
 impl ShadowLightCandidate {
     /// Slots for all the light of this lamp. A wide spot takes one where six are not free.
     #[inline]
@@ -401,7 +420,7 @@ impl LocalShadowExtractState {
                     } if need == 1 => {
                         let d = dir.normalize_or(Vec3::NEG_Y);
                         let up = if d.y.abs() < 0.99 { Vec3::Y } else { Vec3::Z };
-                        let fov = (2.0 * outer_angle).clamp(0.05, 2.85);
+                        let fov = guarded_fov(outer_angle, cfg.normal_bias, inv_res);
                         let near = (radius * near_fraction).clamp(min_near, max_near);
                         let far = radius.max(near + 0.1);
                         (pos, d, up, fov, near, far)
@@ -428,7 +447,12 @@ impl LocalShadowExtractState {
                     ShadowLightKind::Point { pos, radius }
                     | ShadowLightKind::Spot { pos, radius, .. } => {
                         let (d, up) = (face_dir, face_up);
-                        let fov = std::f32::consts::FRAC_PI_2;
+                        let fov = if matches!(cand.kind, ShadowLightKind::Spot { .. }) {
+                            let bias = cfg.normal_bias * CUBE_CORNER_BIAS;
+                            guarded_fov(std::f32::consts::FRAC_PI_4, bias, inv_res)
+                        } else {
+                            std::f32::consts::FRAC_PI_2
+                        };
                         let near = (radius * near_fraction).clamp(min_near, max_near);
                         let far = radius.max(near + 0.1);
                         (pos, d, up, fov, near, far)
@@ -454,7 +478,7 @@ impl LocalShadowExtractState {
                 let depth_bias_per_m = cfg.depth_bias_texels.max(0.0) * texel_per_m;
                 let normal_bias_per_m = cfg.normal_bias.max(0.0) * texel_per_m;
                 // Camera motion and receiver bias do not affect the depth
-                // layers. Deformation, however, can bypass table updates.
+                // layers, but for the field of view in the key. Deformation, however, can bypass table updates.
                 if matching.is_some_and(|prev| {
                     !prev.any_deformable
                         && table.id != 0

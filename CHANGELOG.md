@@ -126,6 +126,8 @@ same bytes as before, except with `--profile astc`.
   in its way over the whole cone: it takes six shadow slots, like a point light. Before, its one
   map ended before the cone did and light went through walls there. Where six slots are not free
   it still gets that one map: raise `local_shadows.budget`.
+- Light of a shadowed `SpotLight` no longer gets past a wall along the rim of its cone: its map
+  covers a little more than the cone, as much as `normal_bias` moves a receiver.
 - Shadows of spot, point and area lights no longer vanish with distance from the lamp. At 10 m
   only what stood 0.5 to 1 m off a surface cast one; now a few shadow texels are enough, and a
   shadow starts at the foot of what casts it. Froxel fog and god rays follow the same rule.

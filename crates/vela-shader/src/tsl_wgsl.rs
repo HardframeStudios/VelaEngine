@@ -4,6 +4,8 @@ use crate::{
     contract::{ShaderContract, Stage},
     error::ShaderError,
     tsl::{NodeId, NodeOp, Stmt, TslArena, TslEntry, TslType},
+    tsl_flow::Flow,
+    tsl_place::{Bindings, stmt_key},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -63,6 +65,8 @@ pub struct EntryAnalysis {
     pub hoisted_names: HashMap<NodeId, String>,
     pub var_names: HashMap<u32, String>,
     pub after_load: HashMap<u32, Vec<NodeId>>,
+    /// Shared expressions that only a part of the entry needs, by [`stmt_key`].
+    pub before: HashMap<usize, Bindings>,
     /// Snapshots that share the name of the variable they read and need no declaration.
     pub aliases: HashSet<u32>,
 }
@@ -149,15 +153,30 @@ impl EntryAnalysis {
             hoisted_names,
             var_names,
             after_load,
+            before: HashMap::new(),
             aliases: HashSet::new(),
         };
-        // Programs without `Var::get` have no such node and skip the flow analysis.
-        if arena
+        // Straight programs without `Var::get` skip the flow analysis.
+        let branches = !analysis.hoisted_names.is_empty()
+            && entry.stmts.iter().any(|stmt| {
+                matches!(
+                    stmt,
+                    Stmt::If { .. } | Stmt::ForRange { .. } | Stmt::While { .. } | Stmt::Return(_)
+                )
+            });
+        let copies = arena
             .nodes
             .iter()
-            .any(|node| !node.pure && matches!(node.op, NodeOp::ReadVar(_)))
-        {
-            analysis.drop_redundant_copies(arena, entry);
+            .any(|node| !node.pure && matches!(node.op, NodeOp::ReadVar(_)));
+        if branches || copies {
+            let flow = Flow::build(arena, entry);
+            if branches {
+                let derivatives = matches!(entry.stage, Stage::Fragment);
+                analysis.sink_shared(arena, &flow, derivatives);
+            }
+            if copies {
+                analysis.drop_redundant_copies(arena, &flow);
+            }
         }
         Ok(analysis)
     }
@@ -309,15 +328,7 @@ pub fn emit_entry(arena: &TslArena, entry: &TslEntry, out: &mut String) -> Resul
     out.push_str(" {\n");
 
     // Emit hoisted CSE `let` bindings in topological order.
-    for &nid in &analysis.hoisted {
-        if let Some(hname) = analysis.hoisted_names.get(&nid) {
-            out.push_str("    let ");
-            out.push_str(hname);
-            out.push_str(" = ");
-            emit_expr_inline(arena, &analysis, nid, out);
-            out.push_str(";\n");
-        }
-    }
+    emit_lets(arena, &analysis, &analysis.hoisted, 1, out);
 
     emit_stmts(arena, &analysis, &entry.stmts, 1, out);
 
@@ -352,6 +363,9 @@ pub fn emit_stmts(
     out: &mut String,
 ) {
     for stmt in stmts {
+        if let Some(bindings) = analysis.before.get(&stmt_key(stmt)) {
+            emit_lets(arena, analysis, &bindings.nodes, indent, out);
+        }
         if let Stmt::DeclVar { var_id, .. } = stmt
             && analysis.aliases.contains(var_id)
         {
@@ -483,7 +497,20 @@ pub fn emit_bindings(
     indent: usize,
     out: &mut String,
 ) {
-    for &id in analysis.after_load.get(&var_id).into_iter().flatten() {
+    if let Some(ids) = analysis.after_load.get(&var_id) {
+        emit_lets(arena, analysis, ids, indent, out);
+    }
+}
+
+/// Emit one `let` for each shared expression of `ids`.
+pub fn emit_lets(
+    arena: &TslArena,
+    analysis: &EntryAnalysis,
+    ids: &[NodeId],
+    indent: usize,
+    out: &mut String,
+) {
+    for &id in ids {
         push_indent(out, indent);
         let _ = write!(out, "let {} = ", analysis.hoisted_names[&id]);
         emit_expr_inline(arena, analysis, id, out);

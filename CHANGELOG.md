@@ -115,6 +115,9 @@ same bytes as before, except with `--profile astc`.
   `wgsl_call("f", &args)` to `wgsl_call_pure("f", &args)`.
 - TSL `loop_range` reads its bound once: with `loop_range(start, n.get(), body)` an assignment
   to `n` in the body changed the number of passes and no longer does. Use `while_` for that.
+- TSL computes a shared expression in the deepest block that holds all of its uses, not at the top
+  of the entry, and after an early `return_void`, `break_` or `continue_`: a branch that is not
+  taken costs nothing. Expressions with derivatives or `textureSample` stay where they were.
 
 ### Fixed
 

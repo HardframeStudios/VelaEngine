@@ -3,6 +3,7 @@
 
 use crate::{
     tsl::{NodeId, NodeOp, Stmt, TslArena, TslEntry},
+    tsl_place::stmt_key,
     tsl_wgsl::{EntryAnalysis, visit_children},
 };
 
@@ -12,6 +13,17 @@ pub struct LoopSpan {
     pub start: u32,
     pub end: u32,
     pub parent: Option<u32>,
+}
+
+/// One `{ ... }` of an entry. Block 0 is the body of the entry and its own parent.
+#[derive(Clone, Copy, Debug)]
+pub struct BlockSpan {
+    pub parent: u32,
+    pub depth: u32,
+    /// Position in the parent of the statement that holds the block.
+    pub owner: u32,
+    /// True for the body of a loop.
+    pub repeats: bool,
 }
 
 /// `snapshot = source` made by `Var::get` at `position`.
@@ -28,12 +40,24 @@ pub struct Flow {
     pub loops: Vec<LoopSpan>,
     /// Innermost loop of every position.
     pub loop_of: Vec<Option<u32>>,
+    pub blocks: Vec<BlockSpan>,
+    /// Block of every position. The bound of a counted loop belongs outside of its body.
+    pub block_of: Vec<u32>,
+    /// The statement printed at a position, with its first position. `None` where no statement
+    /// starts: the test of a `while_`, the end of a loop, the outputs of the entry.
+    pub stmt_at: Vec<Option<(usize, u32)>>,
+    /// `(block, position)` of every statement that may leave its block, sorted by `Flow::build`.
+    pub exits: Vec<(u32, u32)>,
+    /// Block that is being walked.
+    pub block: u32,
     /// Expressions and the position that evaluates them.
     pub roots: Vec<(NodeId, u32)>,
     /// `(variable, position)` of every assignment, sorted by `Flow::build`.
     pub writes: Vec<(u32, u32)>,
     /// Where each variable is declared, by variable ID.
     pub declared: Vec<u32>,
+    /// Block where each variable is visible, by variable ID.
+    pub home: Vec<u32>,
     pub copies: Vec<VarCopy>,
 }
 
@@ -42,29 +66,74 @@ impl Flow {
         let mut flow = Self {
             loops: Vec::with_capacity(8),
             loop_of: Vec::with_capacity(entry.stmts.len() * 2 + 2),
+            blocks: Vec::with_capacity(8),
+            block_of: Vec::with_capacity(entry.stmts.len() * 2 + 2),
+            stmt_at: Vec::with_capacity(entry.stmts.len() * 2 + 2),
+            exits: Vec::with_capacity(8),
+            block: 0,
             roots: Vec::with_capacity(entry.stmts.len() * 2 + entry.outputs.len()),
             writes: Vec::with_capacity(entry.stmts.len()),
             declared: vec![0; arena.next_var_id as usize],
+            home: vec![0; arena.next_var_id as usize],
             copies: Vec::with_capacity(entry.stmts.len()),
         };
-        flow.loop_of.push(None);
+        flow.blocks.push(BlockSpan {
+            parent: 0,
+            depth: 0,
+            owner: 0,
+            repeats: false,
+        });
+        flow.step(None);
         flow.walk(arena, &entry.stmts, None);
         let end = flow.step(None);
         let outputs = entry.outputs.iter().filter_map(|io| io.value);
         flow.roots.extend(outputs.map(|value| (value, end)));
         flow.writes.sort_unstable();
+        flow.exits.sort_unstable();
         flow
     }
 
     pub fn step(&mut self, inside: Option<u32>) -> u32 {
         let position = self.loop_of.len() as u32;
         self.loop_of.push(inside);
+        self.block_of.push(self.block);
+        self.stmt_at.push(None);
         position
+    }
+
+    pub fn open_block(&mut self, owner: u32, repeats: bool) {
+        let parent = self.block;
+        self.block = self.blocks.len() as u32;
+        self.blocks.push(BlockSpan {
+            parent,
+            depth: self.blocks[parent as usize].depth + 1,
+            owner,
+            repeats,
+        });
+    }
+
+    pub fn close_block(&mut self) {
+        self.block = self.blocks[self.block as usize].parent;
+    }
+
+    /// Record that a statement ends the pass of its loop, or the whole entry.
+    pub fn exit(&mut self, mut position: u32, entry: bool) {
+        let mut block = self.block;
+        loop {
+            self.exits.push((block, position));
+            let span = self.blocks[block as usize];
+            if block == 0 || (span.repeats && !entry) {
+                return;
+            }
+            position = span.owner;
+            block = span.parent;
+        }
     }
 
     pub fn declare(&mut self, var: u32, position: u32) {
         if let Some(slot) = self.declared.get_mut(var as usize) {
             *slot = position;
+            self.home[var as usize] = self.block;
         }
     }
 
@@ -87,6 +156,8 @@ impl Flow {
     pub fn walk(&mut self, arena: &TslArena, stmts: &[Stmt], inside: Option<u32>) {
         for stmt in stmts {
             let position = self.step(inside);
+            let printed = Some((stmt_key(stmt), position));
+            self.stmt_at[position as usize] = printed;
             match stmt {
                 Stmt::DeclVar { var_id, init, .. } => {
                     self.declare(*var_id, position);
@@ -111,8 +182,10 @@ impl Flow {
                     self.roots.push((*target, position));
                     self.roots.push((*value, position));
                 }
-                Stmt::Expr(value) | Stmt::Return(Some(value)) => {
-                    self.roots.push((*value, position));
+                Stmt::Expr(value) => self.roots.push((*value, position)),
+                Stmt::Return(value) => {
+                    self.roots.extend(value.map(|value| (value, position)));
+                    self.exit(position, true);
                 }
                 Stmt::If {
                     cond,
@@ -120,8 +193,11 @@ impl Flow {
                     else_body,
                 } => {
                     self.roots.push((*cond, position));
-                    self.walk(arena, then_body, inside);
-                    self.walk(arena, else_body, inside);
+                    for body in [then_body, else_body] {
+                        self.open_block(position, false);
+                        self.walk(arena, body, inside);
+                        self.close_block();
+                    }
                 }
                 Stmt::ForRange {
                     iter_var,
@@ -134,25 +210,27 @@ impl Flow {
                     let span = self.open_loop(position, inside);
                     // WGSL evaluates the bound before every pass.
                     let header = self.step(span);
+                    self.stmt_at[header as usize] = printed;
                     self.roots.push((*end, header));
+                    self.open_block(position, true);
                     self.declare(*iter_var, header);
                     self.walk(arena, body, span);
                     self.close_loop(span);
+                    self.close_block();
                 }
                 Stmt::While { header, cond, body } => {
                     let span = self.open_loop(position, inside);
+                    self.open_block(position, true);
                     self.walk(arena, header, span);
                     let test = self.step(span);
                     self.roots.push((*cond, test));
+                    self.exit(test, false);
                     self.walk(arena, body, span);
                     self.close_loop(span);
+                    self.close_block();
                 }
-                Stmt::Break
-                | Stmt::Continue
-                | Stmt::Discard
-                | Stmt::WorkgroupBarrier
-                | Stmt::StorageBarrier
-                | Stmt::Return(None) => {}
+                Stmt::Break | Stmt::Continue => self.exit(position, false),
+                Stmt::Discard | Stmt::WorkgroupBarrier | Stmt::StorageBarrier => {}
             }
         }
     }
@@ -177,6 +255,10 @@ impl Flow {
         for (var, ids) in &analysis.after_load {
             let position = self.declared.get(*var as usize).copied().unwrap_or(0);
             ids.iter().for_each(|&id| bind(id, position));
+        }
+        for bindings in analysis.before.values() {
+            let position = bindings.position;
+            bindings.nodes.iter().for_each(|&id| bind(id, position));
         }
         for (idx, node) in arena.nodes.iter().enumerate().rev() {
             if analysis.uses[idx] == 0 {
@@ -219,8 +301,7 @@ impl Flow {
 
 impl EntryAnalysis {
     /// Give a snapshot the name of its variable where the two cannot differ.
-    pub fn drop_redundant_copies(&mut self, arena: &TslArena, entry: &TslEntry) {
-        let flow = Flow::build(arena, entry);
+    pub fn drop_redundant_copies(&mut self, arena: &TslArena, flow: &Flow) {
         if flow.copies.is_empty() {
             return;
         }

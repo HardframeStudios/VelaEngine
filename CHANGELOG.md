@@ -141,6 +141,9 @@ same bytes as before, except with `--profile astc`.
   compute pass of your own that writes the pooled vertices of a `GpuSkin` has to call
   `slot.pose.renew()`, see `PoseRevision`.
 - The shadow of a lamp follows a movable mesh that gets another `material_id`, such as a cutout.
+- A lamp that leaves the view and comes back no longer draws all its shadow maps again: they
+  rest in their slots until another lamp needs them, and what has changed meanwhile is drawn.
+  The maps stay in memory while a lamp with a shadow is on, even with none in view.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.

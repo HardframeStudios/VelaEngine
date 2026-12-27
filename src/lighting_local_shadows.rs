@@ -124,6 +124,23 @@ pub struct LocalShadowSlotCache {
     pub pose: Option<u64>,
 }
 
+/// The maps of a lamp that has no shadow in this frame, still in their layers of the array.
+#[derive(Clone, Copy, Debug)]
+pub struct RestingLamp {
+    pub key_id: u64,
+    pub first: usize,
+    pub count: usize,
+    /// What `slot_cache` held. A lamp that returns is checked against it like one that stayed.
+    pub maps: [Option<LocalShadowSlotCache>; 6],
+}
+
+impl RestingLamp {
+    #[inline]
+    pub fn overlaps(&self, first: usize, count: usize) -> bool {
+        self.first < first + count && first < self.first + self.count
+    }
+}
+
 pub struct LocalShadowExtractState {
     pub uniform: GpuLocalShadowsUniform,
     pub views: [ShadowViewUniform; MAX_LOCAL_SHADOWS],
@@ -142,9 +159,13 @@ pub struct LocalShadowExtractState {
     pub dirty_mask: u32,
     pub active_count: u32,
     pub allocated_budget: u32,
+    pub allocated_resolution: u32,
     pub last_scene_id: Option<NonZeroU32>,
     pub last_origin_generation: u64,
     pub last_owners: Vec<(u64, u32, usize)>,
+    /// Lamps that went out of view or lost their place, the longest away first. Their maps stay
+    /// until another lamp needs the slots.
+    pub resting: Vec<RestingLamp>,
     pub ranked: Vec<(f32, usize)>,
     /// Score, candidate and number of slots of the lamps that get a shadow.
     pub selected: Vec<(f32, usize, usize)>,
@@ -175,9 +196,11 @@ impl Default for LocalShadowExtractState {
             dirty_mask: 0,
             active_count: 0,
             allocated_budget: 0,
+            allocated_resolution: 0,
             last_scene_id: None,
             last_origin_generation: 0,
             last_owners: Vec::new(),
+            resting: Vec::with_capacity(MAX_LOCAL_SHADOWS),
             ranked: Vec::new(),
             selected: Vec::new(),
             spare_waits: Vec::new(),
@@ -245,6 +268,8 @@ pub struct LocalShadowExtractInput<'a> {
     pub static_rev: u64,
     pub settings: &'a LightingSettings,
     pub candidates: &'a [ShadowLightCandidate],
+    /// With no candidates: some lamp with a shadow is on, but out of view.
+    pub lamps_out_of_view: bool,
     pub local_lights: &'a mut [GpuLocalLight],
     pub telemetry: &'a mut LightingTelemetry,
 }
@@ -253,6 +278,7 @@ impl LocalShadowExtractState {
     pub fn invalidate(&mut self) {
         self.slot_cache = [None; MAX_LOCAL_SHADOWS];
         self.last_owners.clear();
+        self.resting.clear();
         self.spare_waits.clear();
     }
 
@@ -305,6 +331,40 @@ impl LocalShadowExtractState {
         free
     }
 
+    /// Set aside the maps of the owners of the last frame that are not among the selected.
+    pub fn rest_owners(&mut self, candidates: &[ShadowLightCandidate], budget: usize) {
+        for &(key_id, first, count) in &self.last_owners {
+            let first = first as usize;
+            let stays = (self.selected.iter()).any(|&(_, ci, _)| candidates[ci].key_id == key_id);
+            if stays || first + count > budget {
+                continue;
+            }
+            let mut maps = [None; 6];
+            let slots = &mut self.slot_cache[first..first + count];
+            for (map, slot) in maps.iter_mut().zip(slots) {
+                *map = slot.take();
+            }
+            self.resting.push(RestingLamp {
+                key_id,
+                first,
+                count,
+                maps,
+            });
+        }
+    }
+
+    /// Give a lamp that comes back the maps it left, if it still wants as many. Returns the first
+    /// slot.
+    pub fn wake(&mut self, key_id: u64, need: usize) -> Option<usize> {
+        let at = self.resting.iter().position(|r| r.key_id == key_id)?;
+        let lamp = self.resting.remove(at);
+        if lamp.count != need {
+            return None;
+        }
+        self.slot_cache[lamp.first..lamp.first + need].copy_from_slice(&lamp.maps[..need]);
+        Some(lamp.first)
+    }
+
     /// Forget slots planned by an extraction that was never encoded: they still hold older depth.
     pub fn drop_unconfirmed(&mut self) {
         let mut lost = std::mem::take(&mut self.unconfirmed);
@@ -327,6 +387,7 @@ impl LocalShadowExtractState {
             static_rev,
             settings,
             candidates,
+            lamps_out_of_view,
             local_lights,
             telemetry,
         } = input;
@@ -337,7 +398,7 @@ impl LocalShadowExtractState {
         let enabled = budget > 0
             && settings.stage_enabled(STAGE_CLUSTERED_LIGHTS)
             && settings.light_grid.enabled
-            && !candidates.is_empty();
+            && (!candidates.is_empty() || (lamps_out_of_view && self.allocated_budget > 0));
 
         if self.last_scene_id != Some(scene.id)
             || self.last_origin_generation != scene.origin_generation
@@ -365,6 +426,11 @@ impl LocalShadowExtractState {
 
         let res = cfg.resolution.clamp(64, 2048);
         let inv_res = (res as f32).recip();
+        if (self.allocated_budget, self.allocated_resolution) != (budget as u32, res) {
+            // The array is made anew, and maps at rest must not outlive a change there and back.
+            self.slot_cache = [None; MAX_LOCAL_SHADOWS];
+            self.resting.clear();
+        }
 
         let hysteresis = cfg.retention_hysteresis.max(1.0);
         let min_near = cfg.min_near.max(1e-3);
@@ -412,30 +478,39 @@ impl LocalShadowExtractState {
         }
         remaining_budget = self.share_spare_slots(candidates, remaining_budget, hysteresis);
 
-        for &(_, ci, need) in &self.selected {
-            if let Some(&(_, prev_base, prev_count)) = self
-                .last_owners
-                .iter()
-                .find(|&&(k, _, _)| k == candidates[ci].key_id)
+        self.rest_owners(candidates, budget);
+        for index in 0..self.selected.len() {
+            let (_, ci, need) = self.selected[index];
+            let key_id = candidates[ci].key_id;
+            let owned = self.last_owners.iter().find(|o| o.0 == key_id);
+            let place = match owned {
+                Some(&(_, base, count)) => (count == need).then_some(base as usize),
+                None => self.wake(key_id, need),
+            };
+            if let Some(base) = place
+                && base + need <= budget
+                && (base..base + need).all(|s| !slot_used[s])
             {
-                let base = prev_base as usize;
-                if prev_count == need
-                    && base + need <= budget
-                    && (base..base + need).all(|s| !slot_used[s])
-                {
-                    for s in &mut slot_used[base..base + need] {
-                        *s = true;
-                    }
-                    self.assigned.push((ci, base, need));
-                    continue;
+                for s in &mut slot_used[base..base + need] {
+                    *s = true;
                 }
+                self.assigned.push((ci, base, need));
+                continue;
             }
             self.pending.push((ci, need));
         }
 
         for (index, &(ci, need)) in self.pending.iter().enumerate() {
-            if let Some(base) = (0..=budget - need).find(|&b| (b..b + need).all(|s| !slot_used[s]))
-            {
+            // First a place where no maps rest, else the one whose maps rest the longest.
+            let resting = &self.resting;
+            let place = (0..=budget - need)
+                .filter(|&b| (b..b + need).all(|s| !slot_used[s]))
+                .min_by_key(|&b| {
+                    (resting.iter())
+                        .rposition(|r| r.overlaps(b, need))
+                        .map_or(0, |i| i + 1)
+                });
+            if let Some(base) = place {
                 for s in &mut slot_used[base..base + need] {
                     *s = true;
                 }
@@ -455,6 +530,9 @@ impl LocalShadowExtractState {
                 break;
             }
         }
+
+        self.resting
+            .retain(|r| !slot_used[r.first..r.first + r.count].contains(&true));
 
         self.last_owners.clear();
         self.static_dirty_mask = 0;
@@ -741,7 +819,9 @@ impl LocalShadowExtractState {
 
         self.unconfirmed = self.dirty_mask;
         self.active_count = max_slot_end as u32;
-        self.allocated_budget = if max_slot_end > 0 { budget_u32 } else { 0 };
+        let kept = max_slot_end > 0 || !self.resting.is_empty();
+        self.allocated_budget = if kept { budget_u32 } else { 0 };
+        self.allocated_resolution = res;
         self.uniform.counts = [self.active_count, res, 0, 0];
         telemetry.local_shadow_slots = (budget - remaining_budget) as u32;
         telemetry.local_shadow_renders = renders;

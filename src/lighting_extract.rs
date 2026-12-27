@@ -224,6 +224,9 @@ pub struct SceneLightingExtractor {
     pub light_mask: Vec<u64>,
     #[cfg(feature = "local-shadows")]
     pub local_shadow_candidates: Vec<local_shadows::ShadowLightCandidate>,
+    /// See [`local_shadows::LocalShadowExtractInput::lamps_out_of_view`].
+    #[cfg(feature = "local-shadows")]
+    pub shadow_lamps_out_of_view: bool,
     #[cfg(feature = "local-shadows")]
     pub local_shadows: local_shadows::LocalShadowExtractState,
     pub movable_cascade_mask: u8,
@@ -516,6 +519,7 @@ impl SceneLightingExtractor {
                         static_rev,
                         settings,
                         candidates: &self.local_shadow_candidates,
+                        lamps_out_of_view: self.shadow_lamps_out_of_view,
                         local_lights: &mut self.local_lights,
                         telemetry: &mut self.telemetry,
                     });
@@ -532,6 +536,7 @@ impl SceneLightingExtractor {
                         static_rev,
                         settings,
                         candidates: &self.local_shadow_candidates,
+                        lamps_out_of_view: self.shadow_lamps_out_of_view,
                         local_lights: &mut self.local_lights,
                         telemetry: &mut self.telemetry,
                     });

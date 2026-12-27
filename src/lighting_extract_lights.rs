@@ -21,6 +21,10 @@ impl SceneLightingExtractor {
         self.local_lights.clear();
         #[cfg(feature = "local-shadows")]
         self.local_shadow_candidates.clear();
+        #[cfg(feature = "local-shadows")]
+        {
+            self.shadow_lamps_out_of_view = false;
+        }
         self.telemetry.grid_cells = settings.light_grid.total_cells(width, height);
         if !settings.stage_enabled(STAGE_CLUSTERED_LIGHTS) || !settings.light_grid.enabled {
             self.telemetry.visible_local_lights = 0;
@@ -334,6 +338,19 @@ impl SceneLightingExtractor {
                 }
             }
         });
+        #[cfg(feature = "local-shadows")]
+        {
+            self.shadow_lamps_out_of_view = self.local_shadow_candidates.is_empty()
+                && self.light_sources.iter().any(|&(kind, row)| {
+                    let row = row as usize;
+                    match kind {
+                        0 => local_col.is_some_and(|c| c.values[row].cast_shadow),
+                        1 => point_col.is_some_and(|c| c.values[row].cast_shadow),
+                        2 => spot_col.is_some_and(|c| c.values[row].cast_shadow),
+                        _ => rect_col.is_some_and(|c| c.values[row].cast_shadow),
+                    }
+                });
+        }
         self.telemetry.visible_local_lights = self.local_lights.len() as u32;
     }
 }

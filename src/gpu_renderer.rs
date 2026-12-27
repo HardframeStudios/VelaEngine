@@ -55,8 +55,9 @@ pub struct Renderer {
     pub shadows: bool,
     /// Dimension of the square light depth texture in texels.
     pub shadow_size: u32,
-    /// Reverse-Z depth offset, packed into `frame.sun.w`. Zero is a valid bias:
-    /// shadows are switched by `frame.radiance.w`, not by this value.
+    /// Reverse-Z depth offset, a share of the depth of the light view. `frame.sun.w` holds it
+    /// times [`RenderList::bias_scale`]. Zero is a valid bias: shadows are switched by
+    /// `frame.radiance.w`, not by this value.
     pub shadow_bias: f32,
     /// Render-layer bitmask of meshes allowed to cast shadows (default `u32::MAX`), as
     /// `CascadeConfig::shadow_layers` of `LightingPipeline`. The camera's layers do not matter,
@@ -487,7 +488,7 @@ impl Renderer {
         data[10] = light
             .direction
             .normalize_or_zero()
-            .extend(self.shadow_bias)
+            .extend(self.shadow_bias * shadow.map_or(1., RenderList::bias_scale))
             .to_array();
         data[11] = light
             .radiance
@@ -604,6 +605,7 @@ pub fn shadow_reach(
 /// Fit a texel-snapped orthographic shadow frustum around the meshes of `main_list.table` on
 /// `shadow_layers` and extract the casters among them. Meshes on other layers do not widen it;
 /// it only grows down the light to those below the casters that the view of `main_list` sees.
+/// `prepare` then scales the bias by [`RenderList::bias_scale`]; do so where you use your own.
 pub fn build_auto_shadow_view(
     shadow_list: &mut RenderList,
     scene: &Scene,
@@ -666,10 +668,12 @@ pub fn build_auto_shadow_view(
     let Ok(proj) = Camera::orthographic(radius * 2.0, near, far).projection_matrix(1.0) else {
         return false;
     };
-    shadow_list
+    let extracted = shadow_list
         .extract_casters_from_table(scene, table, light_world, proj, (near, far), shadow_layers)
-        .is_ok()
-        && (!shadow_list.rows().is_empty() || !shadow_list.instances().is_empty())
+        .is_ok();
+    // A receiver far below must not move the shadows of the casters on each other.
+    shadow_list.bias_depth = (below > above).then_some(2.0 * above - near);
+    extracted && (!shadow_list.rows().is_empty() || !shadow_list.instances().is_empty())
 }
 
 /// The scene bind group of the main pipeline and the depth-only one of the

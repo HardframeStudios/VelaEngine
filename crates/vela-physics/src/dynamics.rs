@@ -234,6 +234,183 @@ pub struct Dynamics {
     pub prev_centers: Vec<Vec3>,
     /// Shared island broadphase collider cache reused across unswept steps.
     pub scratch_colliders: Vec<Collider>,
+    /// When the links must not add energy, and the buffers for it. On by default.
+    pub link_guard: LinkGuard,
+}
+/// Keeps [`Distance`] links from speeding bodies up.
+///
+/// A link that is still stretched after a tick corrects the rest in the next one, and the
+/// correction divided by `dt` becomes velocity. Over even ticks that evens out. After a long
+/// tick a short one turns the same stretch into a kick, and a hard bounce stretches a link by
+/// itself. So near a body that bounced, for some steps, a link may take energy out but not put
+/// it in. After an uneven tick that holds for every chain of links in the steps in which it would
+/// gain energy as a whole, until none does.
+///
+/// The default is on: it acts after a tick more than 30 % longer or shorter than the ones before
+/// and for 8 steps after a bounce. Even ticks without bounces give the same result as without it.
+/// To turn it off, set [`Self::tolerance`] to `f32::INFINITY` and [`Self::bounce_steps`] to zero.
+///
+/// It does not make up for very long ticks: after several pauses of a second or more, each taken
+/// as one tick, a rope can still gain some energy. Limit `dt` or use a fixed step.
+#[derive(Clone, Debug)]
+pub struct LinkGuard {
+    /// A tick is uneven when it differs from [`Self::tick`] by more than this share of it.
+    /// 0.3 by default, `f32::INFINITY` for no guard after uneven ticks.
+    pub tolerance: f32,
+    /// A tick longer than this, in seconds, is a pause: all links are guarded for
+    /// [`Self::steps`] after it, whatever they do. 0.1 by default.
+    pub pause: f32,
+    /// How many steps in a row no chain may gain energy from its links for the guard to end.
+    /// 10 by default.
+    pub steps: u64,
+    /// A body has bounced when a touch throws it back faster than about this, in m/s: its change
+    /// of velocity times its restitution. 0.5 by default.
+    pub bounce_speed: f32,
+    /// How many steps the links of a body stay guarded after it bounced. The next links along
+    /// the chain are guarded too, each for one step less. 8 by default, zero for no guard after
+    /// bounces.
+    pub bounce_steps: u64,
+    /// The tick length the next ones are compared with. Zero before the first step.
+    pub tick: f32,
+    /// Steps so far.
+    pub step: u64,
+    /// All links are watched in this step.
+    pub active: bool,
+    /// All links are guarded up to this step after a pause.
+    pub until: u64,
+    /// Steps in a row in which no chain would have gained energy.
+    pub calm: u64,
+    /// For each body the lowest index in its chain, the bodies that links join.
+    pub chains: Vec<usize>,
+    /// Kinetic energy the links would add to each chain without the guard, by that index.
+    pub gains: Vec<f32>,
+    /// Some body is guarded after a bounce up to this step.
+    pub bounce_until: u64,
+    /// The links of each body are guarded up to this step.
+    pub body_until: Vec<u64>,
+    /// Under guard, for each body: on the swept path the velocity held back in this step, on the
+    /// unswept path the velocity the links gave it. Empty without guard.
+    pub pulls: Vec<Vec3>,
+}
+impl Default for LinkGuard {
+    fn default() -> Self {
+        Self {
+            tolerance: 0.3,
+            pause: 0.1,
+            steps: 10,
+            bounce_speed: 0.5,
+            bounce_steps: 8,
+            tick: 0.,
+            step: 0,
+            active: false,
+            until: 0,
+            calm: 0,
+            chains: Vec::new(),
+            gains: Vec::new(),
+            bounce_until: 0,
+            body_until: Vec::new(),
+            pulls: Vec::new(),
+        }
+    }
+}
+impl LinkGuard {
+    /// Count a step and compare its tick with the ones before.
+    pub fn begin(&mut self, dt: f32) {
+        self.step += 1;
+        if self.tick == 0. {
+            self.tick = dt;
+        } else if (dt - self.tick).abs() > self.tolerance * self.tick {
+            self.tick = dt;
+            self.active = true;
+            self.calm = 0;
+            if dt > self.pause {
+                self.until = self.step + self.steps;
+            }
+        } else if self.calm >= self.steps {
+            self.active = false;
+            self.calm = 0;
+        }
+        self.pulls.clear();
+    }
+    /// Find the chains. A fixed body does not join those that hang on it.
+    pub fn group(&mut self, bodies: &[Body], links: &[Distance]) {
+        self.chains.clear();
+        self.chains.extend(0..bodies.len());
+        let moves = |body: usize| bodies.get(body).is_some_and(|body| body.inverse_mass > 0.);
+        for link in links.iter().filter(|link| moves(link.a) && moves(link.b)) {
+            let (a, b) = (self.first(link.a), self.first(link.b));
+            self.chains[a.max(b)] = a.min(b);
+        }
+        for body in 0..bodies.len() {
+            self.chains[body] = self.chains[self.chains[body]];
+        }
+        self.gains.clear();
+        self.gains.resize(bodies.len(), 0.);
+    }
+    /// The lowest index in the chain as far as it is known, for [`Self::group`].
+    pub fn first(&mut self, mut body: usize) -> usize {
+        while self.chains[body] != body {
+            self.chains[body] = self.chains[self.chains[body]];
+            body = self.chains[body];
+        }
+        body
+    }
+    /// Add `sign` times the kinetic energy of the bodies to that of their chains, each body with
+    /// `extra` added to its velocity.
+    pub fn count(&mut self, bodies: &[Body], sign: f32, extra: impl Fn(usize, &Body) -> Vec3) {
+        for ((index, body), &chain) in bodies.iter().enumerate().zip(&self.chains) {
+            if body.inverse_mass > 0. && body.valid() {
+                let velocity = body.velocity + extra(index, body);
+                self.gains[chain] += sign * 0.5 * velocity.length_squared() / body.inverse_mass;
+            }
+        }
+    }
+    /// Add the kinetic energy that `pull`, a change of velocity, gives each body to its chain.
+    pub fn count_pulls(&mut self, bodies: &[Body], pull: impl Fn(usize, &Body) -> Vec3) {
+        for ((index, body), &chain) in bodies.iter().enumerate().zip(&self.chains) {
+            if body.inverse_mass > 0. && body.valid() {
+                let pull = pull(index, body);
+                self.gains[chain] += pull.dot(body.velocity + pull * 0.5) / body.inverse_mass;
+            }
+        }
+    }
+    /// Close the count of a step. After a pause no chain is let off.
+    pub fn settle(&mut self) {
+        if self.step < self.until {
+            self.gains.fill(f32::INFINITY);
+        }
+        let calm = self.gains.iter().all(|&gain| gain <= 0.);
+        self.calm = if calm { self.calm + 1 } else { 0 };
+    }
+    /// True for a body that may have the velocity of the plain solve in this step.
+    pub fn free(&self, body: usize) -> bool {
+        self.gains[self.chains[body]] <= 0.
+    }
+    /// Guard the links of a body that has bounced.
+    #[cold]
+    pub fn bounced(&mut self, body: usize) {
+        self.bounce_until = self.step + self.bounce_steps;
+        if let Some(until) = self.body_until.get_mut(body) {
+            *until = self.bounce_until;
+        }
+    }
+    /// True for a link near a body that bounced a few steps ago. Passes the guard on along it.
+    pub fn after_bounce(&mut self, link: &Distance) -> bool {
+        let Ok([a, b]) = self.body_until.get_disjoint_mut([link.a, link.b]) else {
+            return false;
+        };
+        let until = (*a).max(*b);
+        *a = (*a).max(until.saturating_sub(1));
+        *b = (*b).max(until.saturating_sub(1));
+        self.step < until
+    }
+    /// The least bounce, squared, that starts the guard. None without links.
+    pub fn arm(&mut self, bodies: usize, links: usize) -> Option<f32> {
+        (links > 0).then(|| {
+            self.body_until.resize(bodies, 0);
+            self.bounce_speed.powi(2)
+        })
+    }
 }
 impl Dynamics {
     pub fn step(&mut self, world: &SpatialWorld, gravity: Vec3, dt: f32, iterations: u32) {
@@ -243,8 +420,12 @@ impl Dynamics {
         let acceleration_step = gravity * dt;
         // The mean velocity over a tick is half a step behind the final one.
         let half_step = acceleration_step * 0.5;
+        self.link_guard.begin(dt);
+        let bounced = self
+            .link_guard
+            .arm(self.bodies.len(), self.constraints.len());
         if self.config.swept_constraints {
-            for body in &mut self.bodies {
+            for (index, body) in self.bodies.iter_mut().enumerate() {
                 if body.inverse_mass > 0. && body.valid() {
                     let velocity = body.velocity + acceleration_step;
                     let delta = (velocity - half_step) * dt;
@@ -257,14 +438,23 @@ impl Dynamics {
                             dt,
                             |cap, d| world.sweep_capsule(cap, d, self.filter),
                         );
+                        let bounce = |body: &Body| (body.velocity - velocity) * body.restitution;
+                        if bounced.is_some_and(|least| bounce(body).length_squared() > least) {
+                            self.link_guard.bounced(index);
+                        }
                     }
                 }
             }
-            for _ in 0..iterations {
-                for constraint in &self.constraints {
-                    constraint.solve(&mut self.bodies, world, self.filter, dt);
+            let guard = &mut self.link_guard;
+            if !guard.active && guard.step >= guard.bounce_until {
+                for _ in 0..iterations {
+                    for constraint in &self.constraints {
+                        constraint.solve(&mut self.bodies, world, self.filter, dt);
+                    }
                 }
+                return;
             }
+            self.solve_guarded(world, dt, iterations);
             return;
         }
 
@@ -289,9 +479,15 @@ impl Dynamics {
                 }
             }
         }
-        for _ in 0..iterations {
-            for constraint in &self.constraints {
-                constraint.solve_unswept(&mut self.bodies);
+        let inv_dt = 1. / dt;
+        let guard = &self.link_guard;
+        if !self.constraints.is_empty() && (guard.active || guard.step < guard.bounce_until) {
+            self.project_guarded(half_step, dt, iterations);
+        } else {
+            for _ in 0..iterations {
+                for constraint in &self.constraints {
+                    constraint.solve_unswept(&mut self.bodies);
+                }
             }
         }
         if !any_moving {
@@ -321,15 +517,18 @@ impl Dynamics {
             } else {
                 (true, false)
             };
-        let inv_dt = 1. / dt;
-        for (body, &prev) in self.bodies.iter_mut().zip(&self.prev_centers) {
+        for (index, (body, &prev)) in self.bodies.iter_mut().zip(&self.prev_centers).enumerate() {
             if body.inverse_mass <= 0. || !body.valid() {
                 continue;
             }
             // What the links added to free flight. Exactly zero for a body without links.
             let flight = (body.velocity - half_step) * dt;
             let correction = body.sphere.center - (prev + flight);
-            let link = (correction * inv_dt).clamp_length_max(50.);
+            let link = match self.link_guard.pulls.get(index) {
+                Some(&pull) => pull,
+                None => correction * inv_dt,
+            }
+            .clamp_length_max(50.);
             let velocity = body.velocity + link;
             if !velocity.is_finite() {
                 continue;
@@ -340,7 +539,7 @@ impl Dynamics {
                 let delta = flight + correction;
                 // Links are solved before the sweep here. A bounce would stretch them again,
                 // and the next tick would turn the stretch into speed.
-                let bounce = if link == Vec3::ZERO {
+                let bounce = if correction == Vec3::ZERO {
                     body.restitution
                 } else {
                     0.
@@ -353,6 +552,76 @@ impl Dynamics {
                     body.sweep_tick(delta, Some(acceleration_step), bounce, dt, |cap, d| {
                         world.sweep_capsule(cap, d, self.filter)
                     });
+                }
+                let bounce = |body: &Body| (body.velocity - velocity) * body.restitution;
+                if bounced.is_some_and(|least| bounce(body).length_squared() > least) {
+                    self.link_guard.bounced(index);
+                }
+            }
+        }
+    }
+    /// Solve the links of the swept path while the guard is on, see [`LinkGuard`].
+    #[inline(never)]
+    pub fn solve_guarded(&mut self, world: &SpatialWorld, dt: f32, iterations: u32) {
+        let guard = &mut self.link_guard;
+        guard.pulls.resize(self.bodies.len(), Vec3::ZERO);
+        if guard.active {
+            guard.group(&self.bodies, &self.constraints);
+            guard.count(&self.bodies, -1., |_, _| Vec3::ZERO);
+        }
+        for _ in 0..iterations {
+            for constraint in &self.constraints {
+                let (bodies, held) = (&mut self.bodies, &mut guard.pulls);
+                if guard.active {
+                    constraint.solve_passive(bodies, held, world, self.filter, dt);
+                } else if guard.after_bounce(constraint) {
+                    constraint.solve_passive(bodies, &mut [], world, self.filter, dt);
+                } else {
+                    constraint.solve(bodies, world, self.filter, dt);
+                }
+            }
+        }
+        if guard.active {
+            let held = std::mem::take(&mut guard.pulls);
+            guard.count(&self.bodies, 1., |index, _| held[index]);
+            guard.settle();
+            for (index, body) in self.bodies.iter_mut().enumerate() {
+                if guard.free(index) {
+                    body.velocity += held[index];
+                }
+            }
+            guard.pulls = held;
+        }
+    }
+    /// Solve the links of the unswept path while the guard is on, see [`LinkGuard`]. The bodies
+    /// stand at the end of their free flight, half a step of acceleration behind their velocity.
+    #[inline(never)]
+    pub fn project_guarded(&mut self, half_step: Vec3, dt: f32, iterations: u32) {
+        let inv_dt = 1. / dt;
+        let guard = &mut self.link_guard;
+        guard.pulls.resize(self.bodies.len(), Vec3::ZERO);
+        for _ in 0..iterations {
+            for constraint in &self.constraints {
+                let guarded = guard.active || guard.after_bounce(constraint);
+                let (bodies, pulls) = (&mut self.bodies, &mut guard.pulls);
+                if guarded {
+                    constraint.project_unswept::<true>(bodies, pulls, inv_dt);
+                } else {
+                    constraint.project_unswept::<false>(bodies, pulls, inv_dt);
+                }
+            }
+        }
+        if guard.active {
+            let plain = |index: usize, body: &Body| {
+                let free = self.prev_centers[index] + (body.velocity - half_step) * dt;
+                ((body.sphere.center - free) * inv_dt).clamp_length_max(50.)
+            };
+            guard.group(&self.bodies, &self.constraints);
+            guard.count_pulls(&self.bodies, plain);
+            guard.settle();
+            for (index, body) in self.bodies.iter().enumerate() {
+                if guard.free(index) {
+                    guard.pulls[index] = plain(index, body);
                 }
             }
         }

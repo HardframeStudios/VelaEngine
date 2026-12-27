@@ -136,8 +136,20 @@ same bytes as before, except with `--profile astc`.
 - A `Body` in `Dynamics` bounces to the height its `restitution` gives, at any tick length. It
   lost 4 % per bounce at 60 Hz, and with `swept_constraints = false` it hardly bounced at all.
   With `swept_constraints = false`, a body that a link pulls in that tick does not bounce.
-  Known limit: at 30 Hz, linked bodies with a `restitution` of 0.9 or more can still gain energy
-  when they land. That is rare, but the worst case is about twice as strong as before.
+- `Distance` links in `Dynamics` no longer throw bodies when the tick length jumps or after a
+  hard bounce. A rope at ticks of 4 and 33 ms in turn reached 16 times its energy, and a doll
+  with a `restitution` of 1 could rise above the height it fell from. Now links near a body that
+  bounced, and chains of links after a tick more than 30 % longer or shorter than the ones
+  before, may slow bodies down but not speed them up, until the links have calmed down.
+  - It is on by default. `Dynamics::link_guard` tunes it; `tolerance = f32::INFINITY` and
+    `bounce_steps = 0` turn it off. A `Dynamics` literal that names every field needs the new one.
+  - Even ticks without bounces give the same result as before.
+  - `Dynamics::step` with links takes 9 to 10 % longer at uneven ticks, and 24 % longer with
+    `swept_constraints = false`, where even ticks also cost up to 2 % more. Scenes without links
+    cost the same.
+  - At uneven ticks links stretch about 15 % more on average.
+  - Known limit: after several pauses of a second or more, each taken as one tick, a rope can
+    still gain energy, though far less than before. Limit `dt` or use a fixed step.
 
 ### Added
 

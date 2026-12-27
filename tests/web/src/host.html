@@ -178,6 +178,8 @@ const life = async (open, memory) => {
   await frames(3);
   same(visitor().yaw, start.yaw, 'yaw after passing by');
   const turn = async (what, from, held = { button: 'left', buttons: 1 }) => {
+    // Moves that came before count into `before`, not into this turn.
+    await frames(2);
     const before = visitor().yaw;
     await mouse('mouseMoved', from + 60, 140, held);
     await until(what, () => visitor().yaw < before - 0.1);

@@ -115,6 +115,12 @@ same bytes as before, except with `--profile astc`.
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
+- `Aetherloom` behaves alike at any frame rate. A particle at rest on a floor sent an impact
+  and its splashes every frame; now contacts slower than `Emitter::rest_speed` (0.1 m/s) send
+  none, and it lies or slides. Bounces, impacts and deaths happen at their moment within the
+  frame, and `Event::since` tells how long ago that was. Particles of `Emitter::rate` leave
+  one by one instead of in a clump per frame. `Event` and `Emitter` have new fields: add them
+  where you build one without `new`.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools

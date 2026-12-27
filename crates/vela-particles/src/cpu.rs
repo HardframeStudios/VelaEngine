@@ -118,6 +118,55 @@ impl Style {
     }
 }
 
+/// Exact flight over `dt` under uniform acceleration and linear drag.
+#[derive(Clone, Copy, Debug)]
+pub struct Motion {
+    pub dt: f32,
+    /// What is left of the velocity.
+    pub decay: f32,
+    /// Path per unit of the initial velocity, and change of velocity per unit of acceleration.
+    pub travel: f32,
+    /// Path per unit of acceleration.
+    pub lift: f32,
+}
+
+impl Motion {
+    pub fn new(dt: f32, drag: f32) -> Self {
+        let x = drag.max(0.) * dt;
+        let (decay, travel, lift) = if x < 0.001 {
+            (
+                1. - x + x * x * 0.5,
+                dt * (1. - 0.5 * x + x * x / 6.),
+                dt * dt * (0.5 - x / 6.),
+            )
+        } else {
+            let travel = -(-x).exp_m1() / drag;
+            ((-x).exp(), travel, (dt - travel) / drag)
+        };
+        Self {
+            dt,
+            decay,
+            travel,
+            lift,
+        }
+    }
+
+    pub fn advance(&self, p: &mut Particle, acceleration: Vec3) {
+        p.position += p.velocity * self.travel + acceleration * self.lift;
+        p.velocity = p.velocity * self.decay + acceleration * self.travel;
+        p.age += self.dt;
+    }
+
+    /// Undo [`Self::advance`]. A velocity that drag has all but erased stays as it is.
+    pub fn rewind(&self, p: &mut Particle, acceleration: Vec3) {
+        if self.decay > 1e-3 {
+            p.velocity = (p.velocity - acceleration * self.travel) / self.decay;
+        }
+        p.position -= p.velocity * self.travel + acceleration * self.lift;
+        p.age -= self.dt;
+    }
+}
+
 #[derive(Debug)]
 pub struct Pool {
     pub live: Vec<Particle>,
@@ -266,17 +315,12 @@ impl Pool {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
-        let x = drag.max(0.) * dt;
-        let (decay, travel, lift) = if x < 0.001 {
-            (
-                1. - x + x * x * 0.5,
-                dt * (1. - 0.5 * x + x * x / 6.),
-                dt * dt * (0.5 - x / 6.),
-            )
-        } else {
-            let travel = -(-x).exp_m1() / drag;
-            ((-x).exp(), travel, (dt - travel) / drag)
-        };
+        let Motion {
+            decay,
+            travel,
+            lift,
+            ..
+        } = Motion::new(dt, drag);
         let shift = acceleration * lift;
         let impulse = acceleration * travel;
         for p in &mut self.live {
@@ -292,17 +336,12 @@ impl Pool {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
-        let x = drag.max(0.) * dt;
-        let (decay, travel, lift) = if x < 0.001 {
-            (
-                1. - x + x * x * 0.5,
-                dt * (1. - 0.5 * x + x * x / 6.),
-                dt * dt * (0.5 - x / 6.),
-            )
-        } else {
-            let travel = -(-x).exp_m1() / drag;
-            ((-x).exp(), travel, (dt - travel) / drag)
-        };
+        let Motion {
+            decay,
+            travel,
+            lift,
+            ..
+        } = Motion::new(dt, drag);
         let shift = acceleration * lift;
         let impulse = acceleration * travel;
 

@@ -102,6 +102,8 @@ pub struct BakeOptions {
     pub dag_quality: bool,
     /// Encode opaque Base/Emissive arrays as 4 bpp BC1 instead of 8 bpp BC7.
     pub compress_bc1: bool,
+    /// Compress mesh geometry payloads with 4-byte SIMD byte-shuffle + raw DEFLATE (requires `asset-compress` to read).
+    pub compress_geometry: bool,
     /// Maximum resolution buckets per material slot (`1..=4`, default `4` with `texture-buckets-4`, else `2`).
     pub max_buckets: u8,
     /// Far distance of glTF cameras without `zfar`. The camera and the file need a
@@ -149,6 +151,7 @@ impl Default for BakeOptions {
             build_dag: false,
             dag_quality: false,
             compress_bc1: false,
+            compress_geometry: false,
             max_buckets: if cfg!(feature = "texture-buckets-4") {
                 4
             } else {
@@ -204,6 +207,8 @@ pub struct Bake {
     pub build_dag: bool,
     /// Use full FEM + Hausdorff DAG quality when `build_dag` is `true`.
     pub dag_quality: bool,
+    /// When `true`, [`Bake::write`] compresses mesh payloads using 4-byte SIMD shuffle + DEFLATE.
+    pub compress_geometry: bool,
     pub materials: Vec<Surface>,
     pub material_names: Vec<String>,
     pub geometries: Vec<Geometry>,
@@ -263,6 +268,7 @@ impl Bake {
         let finish = |mut bake: Self| -> Result<Self> {
             bake.build_dag = opts.build_dag;
             bake.dag_quality = opts.dag_quality;
+            bake.compress_geometry = opts.compress_geometry;
             #[cfg(feature = "baked-light")]
             {
                 bake.light_metres_per_unit = opts.light_metres_per_unit;
@@ -513,6 +519,14 @@ impl Bake {
 
     /// Reuse the destination allocation and return a validated view for inspection.
     pub fn write<'a>(&self, out: &'a mut Vec<u8>) -> Result<Asset<'a>> {
+        self.write_with_stats(out).map(|(asset, _)| asset)
+    }
+
+    /// Like [`Self::write`], also returning packed and decoded geometry payload byte counts.
+    pub fn write_with_stats<'a>(
+        &self,
+        out: &'a mut Vec<u8>,
+    ) -> Result<(Asset<'a>, BakeGeometryStats)> {
         ensure!(
             cfg!(target_endian = "little"),
             "VELA v1 requires little-endian storage"
@@ -570,10 +584,11 @@ impl Bake {
                 config,
                 light: &light,
             };
-            written.push(mesh::write_with_dag(
+            written.push(mesh::write_with_options(
                 out,
                 g,
                 self.build_dag.then_some(input),
+                self.compress_geometry,
             )?);
         }
         for (node, name) in &self.nodes {
@@ -610,6 +625,18 @@ impl Bake {
             }
             out.extend_from_slice(&texture.bytes);
         }
-        Asset::read(out).context("checking compiled asset")
+        let stats = BakeGeometryStats {
+            packed_bytes: written.iter().map(|w| w.packed_bytes).sum(),
+            decoded_bytes: written.iter().map(|w| w.decoded_bytes).sum(),
+        };
+        let asset = Asset::read(out).context("checking compiled asset")?;
+        Ok((asset, stats))
     }
+}
+
+/// Packed vs decoded geometry payload totals produced by [`Bake::write_with_stats`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BakeGeometryStats {
+    pub packed_bytes: usize,
+    pub decoded_bytes: usize,
 }

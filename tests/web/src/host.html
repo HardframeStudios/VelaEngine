@@ -17,8 +17,9 @@ const fails = async (run) => {
   try { await run(); } catch (error) { return error; }
   throw new Error(`no error from ${run}`);
 };
+// Its limit also holds on a page that gets no animation frames any more.
 const until = async (what, ready, ms = 20000) => {
-  for (const end = performance.now() + ms; performance.now() < end; await frame()) {
+  for (const end = performance.now() + ms; performance.now() < end; await Promise.race([frame(), wait(1000)])) {
     const got = await ready();
     if (got) return got;
   }

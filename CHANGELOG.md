@@ -117,6 +117,11 @@ same bytes as before, except with `--profile astc`.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
+- Edges of sun shadows no longer jump by about a pixel some time after a scene loads or an object
+  is added. An object at rest was drawn into the shadow cache twice, on two grids, and the second
+  copy stayed until the camera moved. The picture changes in the first frames only: edges there
+  look at once as they did after the jump. Against a shadow map of 8192 texels that is 44.19 dB
+  in place of 45.14 dB, which came from the two grids on top of each other.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.

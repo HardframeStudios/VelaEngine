@@ -653,8 +653,9 @@ impl SceneLightingExtractor {
         let cascade_bounds = set.simd;
         let texels = set.movable_slices.map(|slice| slice.texel_size);
         let penumbra_lod = settings.csm.penumbra_lod.max(0.);
+        let receivers = self.receivers;
         let caster_lods: [_; csm::MAX_CASCADES] = std::array::from_fn(|i| casters::ShadowLod {
-            receivers: self.receivers[i].as_ref(),
+            receivers: receivers[i].as_ref(),
             error: set.movable_slices[i].lod_error(i),
             penumbra: penumbra_lod * cone,
             max_penumbra_error: penumbra_lod * reaches[i],
@@ -673,6 +674,104 @@ impl SceneLightingExtractor {
             && table.instanced_meta.is_empty()
             && meshes.is_some_and(|m| self.last_mesh_epoch == m.epoch);
 
+        // A rebuild uses a different, padded grid. Only miss lanes are
+        // current-basis static pages; hits need neither culling nor drawing.
+        // Pages come first: what they bake must not be drawn into the movable layer too,
+        // which would keep that copy until something else makes it redraw.
+        for static_pass in [true, false] {
+            let moved_bits = self.moved_bits.as_slice();
+            let slabs = if static_pass {
+                if !caching_active || rebuild_static_mask == 0 {
+                    continue;
+                }
+                let mut s = cascade_slabs(&csm::CascadeBoundsSimd::from_slices(
+                    set.basis,
+                    &set.slices,
+                    count,
+                ));
+                s.active &= rebuild_static_mask;
+                s
+            } else if use_movable_fast_path {
+                continue;
+            } else {
+                cascade_slabs(&cascade_bounds)
+            };
+            simd::cull_boxes_slabs(&slabs, table.boxes(), &mut self.cascade_rows);
+            let base_rows = table.base_mesh_rows;
+            for (c, &live_lod) in caster_lods.iter().take(count).enumerate() {
+                if slabs.active & (1u8 << c) == 0 {
+                    continue;
+                }
+                let (lod, texel) = if static_pass {
+                    // A static page can outlive the current camera footprint.
+                    let page = &set.slices[c];
+                    (
+                        casters::ShadowLod {
+                            receivers: None,
+                            error: page.lod_error(c),
+                            ..live_lod
+                        },
+                        page.texel_size,
+                    )
+                } else {
+                    (live_lod, texels[c])
+                };
+                let min_half = if c >= 2 && min_far_texels > 0.0 {
+                    0.5 * min_far_texels * texel
+                } else {
+                    0.0
+                };
+                let (statics, movables, combined) = (
+                    &mut self.static_lists[c],
+                    &mut self.movable_lists[c],
+                    &mut self.combined_lists[c],
+                );
+                simd::for_each_bit(&self.cascade_rows[c], |row| {
+                    if min_half > 0.0
+                        && table.hx[row].max(table.hy[row]).max(table.hz[row]) < min_half
+                    {
+                        return;
+                    }
+                    let kind = table.kind_of(row);
+                    let moving = moved_bits
+                        .get(row >> 6)
+                        .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
+                    let baked = (row < base_rows && kind.static_caster && !kind.deformable)
+                        || (static_pass
+                            && !kind.deformable
+                            && table.instanced_meta.is_empty()
+                            && row < base_rows
+                            && !moving);
+                    let already = caching_active
+                        && !static_pass
+                        && self
+                            .settled_pages
+                            .get(c)
+                            .and_then(|page| page.get(row >> 6))
+                            .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
+                    if already
+                        || !kind.cast_shadows
+                        || (kind.layers & shadow_layers) == 0
+                        || (caching_active && baked != static_pass)
+                    {
+                        return;
+                    }
+                    if !caching_active {
+                        combined.push_caster(kind, table, row, lod);
+                    } else if baked {
+                        statics.push_caster(kind, table, row, lod);
+                    } else {
+                        movables.push_caster(kind, table, row, lod);
+                    }
+                });
+            }
+            if static_pass {
+                for i in (0..count).filter(|i| rebuild_static_mask & (1u8 << i) != 0) {
+                    self.static_lists[i].finalize();
+                    self.remember_baked_page(i);
+                }
+            }
+        }
         if use_movable_fast_path && let Some(meshes) = meshes {
             if self.movable_rows.len() >= 16 {
                 let capacity = self.movable_rows.len();
@@ -794,107 +893,12 @@ impl SceneLightingExtractor {
                 }
             }
         }
-        // A rebuild uses a different, padded grid. Only miss lanes are
-        // current-basis static pages; hits need neither culling nor drawing.
-        let moved_bits = self.moved_bits.as_slice();
-        for static_pass in [false, true] {
-            let slabs = if static_pass {
-                if !caching_active || rebuild_static_mask == 0 {
-                    continue;
-                }
-                let mut s = cascade_slabs(&csm::CascadeBoundsSimd::from_slices(
-                    set.basis,
-                    &set.slices,
-                    count,
-                ));
-                s.active &= rebuild_static_mask;
-                s
-            } else if use_movable_fast_path {
-                continue;
-            } else {
-                cascade_slabs(&cascade_bounds)
-            };
-            simd::cull_boxes_slabs(&slabs, table.boxes(), &mut self.cascade_rows);
-            let base_rows = table.base_mesh_rows;
-            for (c, &live_lod) in caster_lods.iter().take(count).enumerate() {
-                if slabs.active & (1u8 << c) == 0 {
-                    continue;
-                }
-                let (lod, texel) = if static_pass {
-                    // A static page can outlive the current camera footprint.
-                    let page = &set.slices[c];
-                    (
-                        casters::ShadowLod {
-                            receivers: None,
-                            error: page.lod_error(c),
-                            ..live_lod
-                        },
-                        page.texel_size,
-                    )
-                } else {
-                    (live_lod, texels[c])
-                };
-                let min_half = if c >= 2 && min_far_texels > 0.0 {
-                    0.5 * min_far_texels * texel
-                } else {
-                    0.0
-                };
-                let (statics, movables, combined) = (
-                    &mut self.static_lists[c],
-                    &mut self.movable_lists[c],
-                    &mut self.combined_lists[c],
-                );
-                simd::for_each_bit(&self.cascade_rows[c], |row| {
-                    if min_half > 0.0
-                        && table.hx[row].max(table.hy[row]).max(table.hz[row]) < min_half
-                    {
-                        return;
-                    }
-                    let kind = table.kind_of(row);
-                    let moving = moved_bits
-                        .get(row >> 6)
-                        .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
-                    let baked = (row < base_rows && kind.static_caster && !kind.deformable)
-                        || (static_pass
-                            && !kind.deformable
-                            && table.instanced_meta.is_empty()
-                            && row < base_rows
-                            && !moving);
-                    // A page rebuilt beside instanced meshes bakes no resting caster.
-                    let already = caching_active
-                        && !static_pass
-                        && (table.instanced_meta.is_empty()
-                            || rebuild_static_mask & (1u8 << c) == 0)
-                        && self
-                            .settled_pages
-                            .get(c)
-                            .and_then(|page| page.get(row >> 6))
-                            .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
-                    if already
-                        || !kind.cast_shadows
-                        || (kind.layers & shadow_layers) == 0
-                        || (caching_active && baked != static_pass)
-                    {
-                        return;
-                    }
-                    if !caching_active {
-                        combined.push_caster(kind, table, row, lod);
-                    } else if baked {
-                        statics.push_caster(kind, table, row, lod);
-                    } else {
-                        movables.push_caster(kind, table, row, lod);
-                    }
-                });
-            }
-        }
         let mut static_total = 0u32;
         let mut movable_total = 0u32;
         let mut movable_mask = 0u8;
         for i in 0..count {
             if caching_active {
                 if (rebuild_static_mask & (1u8 << i)) != 0 {
-                    self.static_lists[i].finalize();
-                    self.remember_baked_page(i);
                     static_total += self.static_lists[i].caster_count();
                 }
                 self.movable_lists[i].finalize();

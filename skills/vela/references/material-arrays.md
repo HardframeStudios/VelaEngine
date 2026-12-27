@@ -1,6 +1,6 @@
 # Dynamic Material Arrays, Extra Layers & Buckets
 
-Features: `textures`, `pbr`, `advanced-lighting`, `texture-buckets` (2 buckets/slot, `BUCKET = 1 << 29`), `texture-buckets-4` (4 buckets/slot, `BUCKET_FLAGS`), `parallax` (POM via `orm.a` + `PbrMaterial::parallax_scale` + `pack_ormh`), `texture-encode-bc` (SIMD BC1/BC4/BC5/BC7 + `OwnedExtraLayer::from_rgba8`).
+Features: `textures`, `texture-render-target` (`vela-texture/render-target`), `pbr`, `pbr-parallax` / `parallax` (POM via `orm.a` + `PbrMaterial::parallax_scale` + `pack_ormh`), `advanced-lighting`, `texture-buckets` (2 buckets/slot, `BUCKET = 1 << 29`), `texture-buckets-4` (4 buckets/slot, `BUCKET_FLAGS`), `texture-encode-bc` (SIMD BC1/BC4/BC5/BC7 + `OwnedExtraLayer::from_rgba8`).
 
 ## Mip & Alpha Rules
 
@@ -46,3 +46,16 @@ let tex = Texture::upload_per_layer(&device, &queue, single_layout, &[&layer0_mi
 - All layers in one array share `(w, h, format, mip_count)` and must satisfy `< max_texture_array_layers` and `< BUCKET_LIMIT` (`1 << 28`, reserving top bits for 4-bucket `BUCKET_FLAGS`).
 - **All-bucket inspection:** `asset.slot_bucket_layouts(Slot::Base)?` returns `[Option<TextureLayout>; 4]`; feature-aware zero-alloc `asset.slot_layout_entries(Slot::Base)?` (on both `Asset` and `CachedAsset`) iterates `(binding, TextureLayout)` across every occupied bucket (1, 2, or 4 depending on `texture-buckets`/`texture-buckets-4`).
 - **ORM+Height baking (`vela-bake`):** pass `--preserve-orm-height` on the CLI or set `BakeOptions::preserve_orm_height = true` (library: `vela_bake::gltf::materials::orm_with_height`) to preserve the alpha height channel through constant-folding and mip generation for POM.
+
+## GPU-Renderable `D2Array` Materials & `D2` Layer Views (`texture-render-target`)
+
+```rust
+use vela::texture::{RenderableArrayOptions, Texture, TextureFormat, TextureLayout};
+// Allocates RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_DST (+ optional COPY_SRC).
+// Set `sampled_format` (e.g. Rgba8Unorm storage + Rgba8UnormSrgb D2Array view) for linear shader writes sampled as sRGB:
+let opts = RenderableArrayOptions::default().with_sampled_format(TextureFormat::Rgba8UnormSrgb);
+let base = Texture::allocate_renderable(&device, unorm_layout, opts)?; // or allocate_renderable_with_shared_sampler
+// Checked single-layer D2 views (for render targets or `Hud::register_texture` without readback):
+let rt_view = base.layer_view(layer, mip)?;
+let hud_view = base.layer_view_with_format(layer, 0, TextureFormat::Rgba8UnormSrgb)?;
+```

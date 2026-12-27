@@ -55,6 +55,10 @@ pub fn scene_pbr_contract() -> ShaderContract {
     let mut contract = scene_textured_contract()
         .storage_ro(1, 3, "materials", StageMask::FRAGMENT, Some(32))
         .fragment_entry("coverage");
+    #[cfg(feature = "instance-uv-phase")]
+    {
+        contract = contract.storage_ro(1, 21, "uv_phases", StageMask::VERTEX, Some(4));
+    }
     contract.name = "scene_pbr".into();
     for (binding, name) in [
         (4, "normal_maps"),

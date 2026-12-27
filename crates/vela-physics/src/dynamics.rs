@@ -456,7 +456,9 @@ impl Dynamics {
                             dt,
                             |cap, d| world.sweep_capsule(cap, d, self.filter),
                         );
-                        let bounce = |body: &Body| (body.velocity - velocity) * body.restitution;
+                        let bounce = |body: &Body| {
+                            (body.velocity - velocity) * body.restitution.clamp(0., 1.)
+                        };
                         if bounced.is_some_and(|least| bounce(body).length_squared() > least) {
                             self.link_guard.bounced(index);
                         }
@@ -571,7 +573,8 @@ impl Dynamics {
                         world.sweep_capsule(cap, d, self.filter)
                     });
                 }
-                let bounce = |body: &Body| (body.velocity - velocity) * body.restitution;
+                let bounce =
+                    |body: &Body| (body.velocity - velocity) * body.restitution.clamp(0., 1.);
                 if bounced.is_some_and(|least| bounce(body).length_squared() > least) {
                     self.link_guard.bounced(index);
                 }

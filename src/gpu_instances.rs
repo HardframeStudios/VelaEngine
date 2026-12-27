@@ -11,7 +11,7 @@ use crate::{
     view::{Instance, InstanceTable},
 };
 use std::sync::{Mutex, MutexGuard};
-use vela_shader::Retired;
+use vela_shader::{Journal, Retired, Submission};
 
 /// Compiled GLSL compute shader scattering sparse `Instance` updates on the GPU.
 pub const INSTANCE_SCATTER_SHADER: &str =
@@ -116,6 +116,8 @@ pub struct InstanceScatterState {
     pub bound_dst_gen: u64,
     pub scratch: Vec<u8>,
     pub pending_count: u32,
+    /// Frames on their way that scatter rows.
+    pub frames: Journal<()>,
 }
 
 impl InstanceScatterState {
@@ -141,6 +143,7 @@ impl InstanceScatterState {
             bound_dst_gen: u64::MAX,
             scratch: Vec::with_capacity(Self::staged_bytes(initial_cap) as usize),
             pending_count: 0,
+            frames: Journal::default(),
         }
     }
 
@@ -271,6 +274,7 @@ impl InstanceBuffer {
             pass.set_pipeline(&scatter.pipeline.pipeline);
             pass.set_bind_group(0, bg, &[]);
             pass.dispatch_workgroups(scatter.pending_count.div_ceil(64), 1, 1);
+            scatter.frames.note(&Submission::of_pass(&pass), ());
         }
         scatter.pending_count = 0;
     }
@@ -284,6 +288,12 @@ impl InstanceBuffer {
     ) -> Result<(), BufferTooLarge> {
         let rows = table.instances.len() as u64;
         let epochs = [table.mesh_epoch, table.graph_epoch, table.instanced_epoch];
+        if let Some(scatter) = &mut self.scatter {
+            // Its rows never arrived: write the whole table, whichever it is.
+            while scatter.frames.take_dropped().is_some() {
+                (self.table_id, self.scene_id) = (0, 0);
+            }
+        }
         // Independently synced tables use the same column order. A match can
         // switch the delta baseline, but never discharge a pending scatter.
         if self.table_id != table.id

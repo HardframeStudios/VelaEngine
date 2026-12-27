@@ -189,6 +189,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Instances that moved in a frame that was not submitted are drawn where they are. With sparse
+  changes written on the GPU they used to stay behind until they moved again.
 - A `GpuSkin` takes its pose again when the encoder of its `dispatch` was dropped. It used to stay
   in the pose before until the next change.
 - Streamed detail goes on loading after a frame that was recorded and not submitted. One dropped

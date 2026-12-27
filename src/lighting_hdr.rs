@@ -208,6 +208,7 @@ impl LightingPipeline {
         } else {
             0
         };
+        self.list.fit_device(&self.renderer.device);
         self.list.capture(scene, camera, extent[0], extent[1])?;
         Ok(())
     }
@@ -229,6 +230,7 @@ impl LightingPipeline {
         } else {
             0
         };
+        self.list.fit_device(&self.renderer.device);
         self.list.extract_at(
             scene,
             camera,

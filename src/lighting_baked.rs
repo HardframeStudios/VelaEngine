@@ -167,6 +167,7 @@ pub struct BakedStamp {
     pub meshes: u64,
     pub instanced: u64,
     pub rows: usize,
+    pub row_changes: u64,
     pub lights: u64,
 }
 
@@ -213,6 +214,7 @@ impl BakedScene {
             meshes: table.mesh_epoch,
             instanced: table.instanced_epoch,
             rows: table.len(),
+            row_changes: table.left_out.changes,
             lights: lights.epoch,
         };
         if self.stamp == Some(stamp) {

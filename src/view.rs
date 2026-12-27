@@ -20,6 +20,8 @@ use std::{fmt, ops::Range};
 pub mod kinds;
 #[path = "view_lod.rs"]
 pub mod lod;
+#[path = "view_rows.rs"]
+pub mod rows;
 #[path = "view_table.rs"]
 pub mod table;
 pub use table::InstanceTable;
@@ -665,8 +667,8 @@ impl RenderList {
             if considered > u32::MAX as usize {
                 return Err(ViewError::TooManyInstances);
             }
-            self.stats.considered = considered;
             self.stats.refreshed = self.table.sync(scene);
+            self.stats.considered = self.table.len();
             let found = simd::cull_boxes(&planes, self.table.boxes(), &mut self.mask);
             let fading = self.table.any_lod && self.fade_width() > 0. && !casters_only;
             #[cfg(feature = "mesh-fade")]

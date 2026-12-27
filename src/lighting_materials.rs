@@ -17,7 +17,7 @@ pub struct LightingMaterials {
     pub ids: w::Buffer,
     pub group: Option<w::BindGroup>,
     pub bound: Option<(w::Buffer, w::Buffer)>,
-    pub stamp: Option<(u32, u64, u64, usize)>,
+    pub stamp: Option<crate::view::rows::RowStamp>,
     /// Some material is not opaque. A program that compiles its pipelines before it has the
     /// table sets this first, see [`LightingPipeline::frame_needs`].
     pub has_cutouts: bool,
@@ -146,12 +146,7 @@ impl LightingMaterials {
             self.bound = None;
         }
         if let Some(table) = &self.table {
-            let stamp = (
-                rows.scene_id,
-                rows.mesh_epoch,
-                rows.instanced_epoch,
-                rows.len(),
-            );
+            let stamp = rows.row_stamp();
             if self.stamp != Some(stamp) {
                 pbr::write_material_ids(queue, &self.ids, table, rows);
                 self.stamp = Some(stamp);

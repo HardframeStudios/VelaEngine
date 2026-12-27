@@ -14,7 +14,7 @@
 | `GeometryError::Deformable` | Call `.with_uvs`/`.with_colors`/`.with_tangents`/`.with_light_uvs`/`.virtualized*` **before** making a mesh deformable / `GpuSkin::new` (`geometry.md`, `animation.md`). |
 | `.vanim` untextured or scrambled UVs | `.vanim` V3/V4 preserve quantized `TEXCOORD_0` UVs (V4 also preserves `PrimitiveMaterial`; V2 strips UVs) in glTF DFS order; match `skeleton.joints[mesh.node].name` (`animation.md`). |
 | `GpuSkin` frozen in 2nd view | Call idempotent `gpu_skin.dispatch(...)` in every view's compute hook (`animation.md`). |
-| A mesh or cloud is missing, no error | `pipe.take_refused()`: over the device's buffer limit (`render.md`). |
+| A mesh, `InstancedMesh` or cloud is missing, no error | `pipe.take_refused()`: over the device's buffer limit (`render.md`). |
 | One object takes live instead of baked light, no error | `pipe.take_refused()` names the mistake (`lighting.md`). |
 | `Blend`/`Glass` turns into hard cutout | Enable feature `hdr-transparency` (OFF in `default`); without it `set_materials` downgrades `Blend`/`Glass` to `AlphaMode::Mask(0.5)` (`materials.md`). |
 | `Limit 'max_sampled_textures_per_shader_stage' value N > 16` | Enabled features bind `N` textures (`gpu::required_resources()`). Base Group 0 (7) + Group 1 (4) = 11: `ibl` (+1) + `texture-buckets` (+4) fits at 16 **only without `local-shadows` (17) or `spot-cookies` (17–18)**; all features without `texture-buckets*` fit in 16; `texture-buckets-4` (≥23) exceeds WebGPU's 16 (`embedding.md`, `web.md`). |

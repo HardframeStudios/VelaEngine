@@ -17,8 +17,14 @@ same bytes as before, except with `--profile astc`.
   and cloud once, with the size that it needs; print it. DevTools warns of it by itself, and a web
   page gets `WebError::Refused`, code `refused`, after which the picture goes on. Another try waits
   until there may be room: geometry was freed, a buffer grew or the streaming policy changed.
-  `prepare_ahead`, `reserve_ahead` and `GeometryPool::ensure` still return the error, and so does
-  `render` for the instances of the whole scene and for baked light.
+  `prepare_ahead`, `reserve_ahead` and `GeometryPool::ensure` still return the error.
+- The same goes for a scene with more instances than the instance buffer holds, 1.6 million with
+  the usual limit of 128 MiB. `Mesh` objects get room first, then every `InstancedMesh` in the
+  order of the scene, whole or not at all: one that does not fit is left out with its shadows,
+  and smaller ones after it are drawn. Split a very large one into several. Hidden
+  `InstancedMesh` objects take room only while there is enough for everything. Which objects are
+  left out depends on the scene alone, not on the camera. `take_refused()` names each once as
+  `Refused::Instances`. Call `RenderList::fit_device` for a list that you capture yourself.
 - Wrong baked light of one object (`BakedLightError::Group`, `Layers`, `Surfaces`, `Geometry`) no
   longer makes `LightingPipeline::render` and `prepare` return an error in every frame. The object
   takes the live light, the others keep their baked light, and `take_refused()` returns the

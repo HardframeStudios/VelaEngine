@@ -1,11 +1,11 @@
-//! Meshes and clouds that the GPU has no room for. The picture is drawn without them.
+//! Meshes, instances and clouds that the GPU has no room for. The picture is drawn without them.
 #[cfg(feature = "virtual-geometry")]
 use crate::streaming::StreamingPolicy;
 use crate::{
     geometry::{Data, Geometry},
-    gpu::{BufferTooLarge, GeometryPool, Renderer, lock_scene, wgpu as w},
+    gpu::{BufferTooLarge, GeometryPool, InstanceBuffer, Renderer, lock_scene, wgpu as w},
     store::KeyMap,
-    view::RenderList,
+    view::{RenderList, rows::NoRows},
 };
 use std::sync::{Arc, Weak};
 
@@ -17,6 +17,9 @@ pub enum Refused {
     /// The cluster hierarchy of a mesh.
     Clusters(NoRoom),
     Cloud(NoRoom),
+    /// All instances of an `InstancedMesh`, or the last `Mesh` objects of a scene with more of
+    /// them than the instance buffer holds.
+    Instances(NoRows),
     /// The object of the error is drawn with the live light, for its baked light is wrong.
     #[cfg(feature = "baked-light")]
     BakedLight(crate::lighting::baked::BakedLightError),
@@ -27,6 +30,7 @@ impl std::fmt::Display for Refused {
             Self::Mesh(room) => ("a mesh", room, "vertices"),
             Self::Clusters(room) => ("the cluster hierarchy of a mesh", room, "vertices"),
             Self::Cloud(room) => ("a cloud", room, "spheres"),
+            Self::Instances(rows) => return rows.fmt(f),
             #[cfg(feature = "baked-light")]
             Self::BakedLight(error) => return write!(f, "drawn without baked light: {error}"),
         };
@@ -270,23 +274,41 @@ impl GeometryPool {
     }
 }
 
+impl RenderList {
+    /// Let captures leave out what `device` has no room for, see [`crate::view::rows`]. The
+    /// pipelines do it with their own lists. Call it for a list that you capture yourself:
+    /// `prepare` returns an error for one that holds too much.
+    pub fn fit_device(&mut self, device: &w::Device) {
+        self.table.row_limit = Some(InstanceBuffer::max_rows(device));
+    }
+
+    /// Begin [`Self::refused`] with what found no rows.
+    pub fn note_rows(&mut self) {
+        self.refused.clear();
+        let left = self.table.left_out.objects.iter().copied();
+        self.refused.extend(left.map(Refused::Instances));
+    }
+}
+
 impl Renderer {
     /// What has been left out since the last call because the GPU has no room for it, each
-    /// mesh and cloud once. `render` draws everything else and returns `Ok`.
+    /// mesh, instanced mesh and cloud once. `render` draws everything else and returns `Ok`.
     /// [`RenderList::refused`] of [`Self::list`] has all that is left out now.
     pub fn take_refused(&mut self) -> Vec<Refused> {
         #[cfg(feature = "clouds")]
         let clouds = self.cloud.iter_mut().flat_map(|c| c.refused.take());
         #[cfg(not(feature = "clouds"))]
         let clouds = std::iter::empty();
+        let rows = self.list.table.left_out.take().map(Refused::Instances);
         clouds
+            .chain(rows)
             .chain(lock_scene(&self.scene_gpu).pool.take_refused())
             .collect()
     }
 
     /// Write into `list` what is left out of the picture, for DevTools.
     pub fn note_refused(&self, list: &mut RenderList) {
-        list.refused.clear();
+        list.note_rows();
         list.refused
             .extend(lock_scene(&self.scene_gpu).pool.refused());
         #[cfg(feature = "clouds")]
@@ -297,8 +319,8 @@ impl Renderer {
 
 #[cfg(any(feature = "csm", feature = "hdr"))]
 impl crate::lighting::LightingPipeline {
-    /// What has been left out since the last call, each once: meshes and clouds that the GPU has
-    /// no room for, and wrong baked light. `render` draws everything else and returns `Ok`.
+    /// What has been left out since the last call, each once: meshes, instances and clouds that
+    /// the GPU has no room for, and wrong baked light. `render` draws everything else and returns `Ok`.
     /// [`RenderList::refused`] of [`Self::list`] has all that is left out now.
     pub fn take_refused(&mut self) -> Vec<Refused> {
         #[cfg(feature = "clouds")]
@@ -307,7 +329,8 @@ impl crate::lighting::LightingPipeline {
         let clouds = std::iter::empty();
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
-        let refused = clouds.chain(gpu.pool.take_refused());
+        let rows = self.list.table.left_out.take().map(Refused::Instances);
+        let refused = clouds.chain(rows).chain(gpu.pool.take_refused());
         #[cfg(feature = "baked-light")]
         let refused = {
             let wrong = self.extractor.baked.take_wrong();
@@ -323,7 +346,7 @@ impl crate::lighting::LightingPipeline {
         list: &mut RenderList,
         extractor: &mut crate::lighting::SceneLightingExtractor,
     ) {
-        list.refused.clear();
+        list.note_rows();
         let shared = self.scene_gpu.clone();
         let gpu = lock_scene(&shared);
         list.refused.extend(gpu.pool.refused());
@@ -340,7 +363,9 @@ impl crate::lighting::LightingPipeline {
                 .map(Refused::BakedLight),
         );
         extractor.telemetry.refused = list.refused.len() as u32;
-        let lifted = gpu.pool.refused_meshes.lifted + gpu.pool.refused_clusters.lifted;
+        let lifted = gpu.pool.refused_meshes.lifted
+            + gpu.pool.refused_clusters.lifted
+            + list.table.left_out.lifted;
         if extractor.lifted != lifted {
             extractor.lifted = lifted;
             extractor.invalidate_static_shadows();

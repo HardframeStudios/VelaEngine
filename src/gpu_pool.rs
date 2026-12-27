@@ -26,6 +26,7 @@ use crate::{
 };
 #[cfg(feature = "virtual-geometry")]
 use crate::{
+    gpu::refused::Crowded,
     simd,
     streaming::{StreamingPolicy, VirtualStreamer},
 };
@@ -180,6 +181,8 @@ pub struct GeometryPool {
     /// Whole meshes and cluster hierarchies that found no room, see [`Self::admit`].
     pub refused_meshes: Refusals<Data, Room>,
     pub refused_clusters: Refusals<Data, Room>,
+    #[cfg(feature = "virtual-geometry")]
+    pub crowded: Option<Crowded>,
     /// Incremented whenever geometry whose last owner is gone gives its room back.
     pub frees: u64,
     /// Incremented whenever the vertices of a geometry get a place, their first or another.
@@ -312,6 +315,8 @@ impl GeometryPool {
             slots: KeyMap::default(),
             refused_meshes: Refusals::default(),
             refused_clusters: Refusals::default(),
+            #[cfg(feature = "virtual-geometry")]
+            crowded: None,
             frees: 0,
             vertex_moves: 0,
             generation: vela_shader::first_generation(),

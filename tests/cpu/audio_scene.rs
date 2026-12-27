@@ -260,7 +260,8 @@ fn sync_occluded_prioritizes_uncached_oneshots_and_preserves_state_on_queue_full
 }
 
 /// Behind a door that has just closed, every source goes quiet within a bounded number of
-/// calls, although a source with a radius needs five rays at once and all of them stay stale.
+/// calls and no call casts more rays than the budget, although a source with a radius needs
+/// five and all of them stay stale.
 #[cfg(feature = "audio-occlusion")]
 #[test]
 fn every_ray_budget_reaches_every_source_of_any_radius() -> anyhow::Result<()> {
@@ -304,15 +305,17 @@ fn every_ray_budget_reaches_every_source_of_any_radius() -> anyhow::Result<()> {
         let mut audio = AudioScene::new(control);
         audio.occlusion_cache.enabled = true;
         audio.occlusion_cache.ray_budget = budget;
-        let most = if wide == 0 { budget } else { budget.max(5) };
+        // Twice: what began before the door closed is not yet right.
+        let rays = |i: usize| if wide >> (i % 5) & 1 == 1 { 5 } else { 1 };
+        let calls = 2 * (0..count).map(rays).sum::<usize>().div_ceil(budget);
         let mut out = [[0.; 2]; 32];
         for world in [&open, &closed] {
-            for _ in 0..2 * count {
+            for _ in 0..calls {
                 audio.bump_obstruction_epoch();
                 audio.sync_occluded(&scene, world)?;
                 let stats = audio.occlusion_stats;
                 assert!(
-                    (1..=most).contains(&stats.rays_cast),
+                    (1..=budget).contains(&stats.rays_cast),
                     "{case}: {} rays in one call",
                     stats.rays_cast
                 );

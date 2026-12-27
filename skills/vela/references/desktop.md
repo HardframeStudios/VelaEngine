@@ -38,7 +38,7 @@ impl WindowHost for Host {
   - `preview::headless_adapter(w::PowerPreference::HighPerformance) -> Result<w::Adapter>`
   - `preview::create_headless_target(&device, [w, h], format, "label") -> (w::Texture, w::TextureView)` (and `create_headless_target_with_usage(&device, [w, h], format, usage, "label") -> (w::Texture, w::TextureView)`)
   - `preview::offscreen_with_usage(&device, [w, h], format, usage, "label") -> w::TextureView` (view only)
-- **CLI `Preview` runner (`preview`+`devtools`):** `preview::run::<T>(title, size, setup, opts)` parses `--frames`, `--vsync`, `--headless`, `--output`, `--no-hud` (plus custom flags via `Options::parse`), supports `Preview::window_attributes(_setup: &Self::Setup, attrs) -> WindowAttributes`, falls back to an offscreen target for windowed `--frames N` when occluded, and sleeps while covered unless DevTools requests capture.
+- **CLI `Preview` runner (`preview`+`devtools`):** `preview::run::<T>(title, size, setup, opts)` parses `--frames`, `--vsync`, `--headless`, `--benchmark`, `--output`, `--no-hud` (plus custom flags via `Options::parse`), supports `Preview::window_attributes(_setup: &Self::Setup, attrs) -> WindowAttributes`, falls back to an offscreen target for windowed `--frames N` when occluded, and sleeps while covered unless DevTools requests capture. Headless `--benchmark` JSON reports cold frame-0 `first_draw_ms` alongside warm steady-state `wall_ms` / `wall_p95_ms` with zero extra draws or readbacks.
 
 ## Raw `winit` + `Surface` + `FramePacer` Invariants
 

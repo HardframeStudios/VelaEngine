@@ -1,0 +1,94 @@
+//! What a run printed about its times. Everything is in milliseconds.
+
+/// A mean time of whole frames, as the examples without GPU timers print it.
+const FRAMES: [&str; 2] = ["wall_ms", "frame_ms"];
+
+#[derive(Clone, Copy, Default)]
+pub struct Times {
+    /// Not every example prints it.
+    pub cpu: Option<f64>,
+    pub gpu: Option<f64>,
+    pub frame: Option<f64>,
+    /// The one that `--metric` asks for.
+    pub named: Option<f64>,
+}
+
+impl Times {
+    #[must_use]
+    pub fn of(said: &str, metric: Option<&str>) -> Self {
+        let last = |name| {
+            said.lines()
+                .rev()
+                .find_map(|line| milliseconds(line, name, false))
+        };
+        Self {
+            cpu: last("cpu "),
+            gpu: last("gpu ").or_else(|| last("lighting_chain=")),
+            frame: said
+                .lines()
+                .rev()
+                .find_map(per_frame)
+                .or_else(|| FRAMES.iter().find_map(|name| named(said, name))),
+            named: metric.and_then(|name| named(said, name)),
+        }
+    }
+}
+
+/// `name 1.23ms`, `name=1.23ms`, or a field of a JSON record: `"name":1.23`, or the `mean` of
+/// `"name":{…}`. A field that ends in `_us` or `_ns` is converted.
+#[must_use]
+pub fn named(said: &str, name: &str) -> Option<f64> {
+    let unit = match name.rsplit('_').next() {
+        Some("us") => 1e-3,
+        Some("ns") => 1e-6,
+        _ => 1.0,
+    };
+    said.lines().rev().find_map(|line| {
+        field(line, name)
+            .map(|value| value * unit)
+            .or_else(|| milliseconds(line, name, true))
+    })
+}
+
+/// The number in `name 1.23ms`. A `whole` name does not match the end of a longer one.
+fn milliseconds(line: &str, name: &str, whole: bool) -> Option<f64> {
+    line.match_indices(name).find_map(|(at, _)| {
+        let inside = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if whole && line[..at].ends_with(inside) {
+            return None;
+        }
+        let rest = &line[at + name.len()..];
+        let rest = if whole {
+            rest.strip_prefix([' ', '='])?
+        } else {
+            rest
+        };
+        let rest = rest.trim_start();
+        let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
+        rest[end..]
+            .trim_start()
+            .starts_with("ms")
+            .then(|| rest[..end].parse().ok())?
+    })
+}
+
+/// The number in `1.23 ms/f` or `1.23 ms/frame`.
+fn per_frame(line: &str) -> Option<f64> {
+    let before = line[..line.find("ms/f")?].trim_end();
+    let start = before
+        .rfind(|c: char| !c.is_ascii_digit() && c != '.')
+        .map_or(0, |at| at + 1);
+    before[start..].parse().ok()
+}
+
+fn field(record: &str, name: &str) -> Option<f64> {
+    let key = format!("\"{name}\":");
+    let rest = record[record.rfind(&key)? + key.len()..].trim_start();
+    if let Some(inner) = rest.strip_prefix('{') {
+        return field(&inner[..inner.find('}')?], "mean");
+    }
+    let end = rest
+        .find(|c: char| !c.is_ascii_digit() && !"+-.eE".contains(c))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
+}

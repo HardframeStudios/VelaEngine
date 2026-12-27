@@ -111,6 +111,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Culling with SIMD keeps exactly the boxes that `simd::box_in_planes` keeps. It added the terms
+  in another order, and with NEON without rounding between them, so some boxes that touch a
+  plane were drawn or left out at random.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

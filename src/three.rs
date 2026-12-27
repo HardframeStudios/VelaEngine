@@ -482,10 +482,11 @@ impl Raycaster {
         let mut hit = None;
         // Every ray that is not narrowed skips the look-up.
         let narrow = self.layers != u32::MAX;
+        let layers = list.layers_by_index();
         for b in list.batches() {
             let geom = &b.geometry;
             for idx in b.instances.clone() {
-                if narrow && (list.layers_at(idx as usize)).is_some_and(|l| l & self.layers == 0) {
+                if narrow && layers(idx as usize).is_some_and(|l| l & self.layers == 0) {
                     continue;
                 }
                 let Some(inst) = list.instance_at(idx as usize) else {

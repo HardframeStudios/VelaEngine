@@ -255,8 +255,7 @@ impl RenderList {
         }
         self.objects.clear();
         self.objects.extend_from_slice(&src.objects);
-        self.layers.clear();
-        self.layers.extend(src.instance_layers());
+        src.copy_layers(&mut self.layers);
         self.batches.clear();
         self.batches.extend(src.batches.iter().cloned());
         #[cfg(feature = "clouds")]

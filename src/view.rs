@@ -326,8 +326,9 @@ pub struct RenderList {
     /// Per-worker scratch of [`RenderList::classify_parallel`]; holds no geometry between frames.
     pub kind_chunks: Vec<std::sync::Mutex<kinds::KindChunk>>,
     pub objects: Vec<Object>,
-    /// Layers of every instance of a copy without a `table`: a [`RenderList::snapshot`] or
-    /// [`RenderList::copy_pick_from`]. Ask [`RenderList::layers_at`].
+    /// Layers of the instances of a copy without a `table`, a [`RenderList::snapshot`] or
+    /// [`RenderList::copy_pick_from`]: one for each, or a single one that all have. Ask
+    /// [`RenderList::layers_at`].
     pub layers: Vec<u32>,
     pub batches: Vec<Batch>,
     #[cfg(feature = "clouds")]
@@ -412,26 +413,41 @@ impl RenderList {
     }
     /// Layers of the mesh that an instance belongs to, or `None` if the list does not know.
     pub fn layers_at(&self, draw_index: usize) -> Option<u32> {
-        if let Some(&layers) = self.layers.get(draw_index) {
-            return Some(layers);
-        }
-        let &row = self.rows.get(draw_index).filter(|_| self.has_own_table())?;
-        Some(self.table.kind_of((row & lod::ROW_MASK) as usize).layers)
+        self.layers_by_index()(draw_index)
     }
-    /// Layers of every instance, or nothing if the list does not know them.
-    pub fn instance_layers(&self) -> impl Iterator<Item = u32> {
+    /// [`Self::layers_at`] for many instances: where to look is decided once.
+    pub fn layers_by_index(&self) -> impl Fn(usize) -> Option<u32> {
         let own = self.layers.is_empty() && self.has_own_table();
         let rows = if own { &self.rows[..] } else { &[] };
-        let table = &self.table;
-        (self.layers.iter().copied()).chain(
-            rows.iter()
-                .map(|&row| table.kind_of((row & lod::ROW_MASK) as usize).layers),
-        )
+        move |index| match self.layers[..] {
+            [] => {
+                let &row = rows.get(index)?;
+                Some(self.table.kind_of((row & lod::ROW_MASK) as usize).layers)
+            }
+            [all] => Some(all),
+            ref each => each.get(index).copied(),
+        }
+    }
+    /// Write what [`Self::layers`] of a copy of this list has to be.
+    pub fn copy_layers(&self, to: &mut Vec<u32>) {
+        to.clear();
+        to.extend_from_slice(&self.layers);
+        if !to.is_empty() || !self.has_own_table() {
+            return;
+        }
+        if let Some(all) = self.table.shared_layers() {
+            to.push(all);
+        } else {
+            let layers = |&row: &u32| self.table.kind_of((row & lod::ROW_MASK) as usize).layers;
+            to.extend(self.rows.iter().map(layers));
+        }
     }
     /// Retain exactly the draw streams for historical picking and software
     /// rendering, not extraction scratch space. A snapshot has no `rows` and no
     /// `table`, so the GPU renderers draw none of its meshes.
     pub fn snapshot(&self) -> Self {
+        let mut layers = Vec::new();
+        self.copy_layers(&mut layers);
         let instances = if self.instances.is_empty() && !self.rows.is_empty() {
             let mut out = Vec::with_capacity(self.rows.len());
             for &r in &self.rows {
@@ -462,7 +478,7 @@ impl RenderList {
             parallel: self.parallel,
             instances,
             objects: self.objects.clone(),
-            layers: self.instance_layers().collect(),
+            layers,
             batches: self.batches.clone(),
             clusters: self.clusters.clone(),
             #[cfg(feature = "clouds")]

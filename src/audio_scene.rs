@@ -240,6 +240,16 @@ impl AudioScene {
                 stats.cache_hits += 1;
                 return c_gain;
             }
+            let left = cfg.ray_budget.saturating_sub(stats.rays_cast);
+            if left == 0 {
+                stats.deferred += 1;
+                binding.occlusion_probe = probe;
+                let Some(cached) = binding.cached_occlusion else {
+                    return probe.map_or(1., |probe| probe.gain(obstruction.transmission));
+                };
+                first_waiting.get_or_insert(object);
+                return cached.3;
+            }
             let radius = obstruction.radius;
             let axis = (radius.is_finite() && radius > 0.)
                 .then(|| delta.try_normalize())
@@ -254,25 +264,22 @@ impl AudioScene {
                     rays: 0,
                     hits: 0,
                 });
-            let left = cfg.ray_budget.saturating_sub(stats.rays_cast);
             let rays = (needed - probe.rays).min(u32::try_from(left).unwrap_or(u32::MAX));
-            if rays > 0 {
-                let (u, v) = axis.map_or_else(Default::default, |a| a.any_orthonormal_pair());
-                let offsets = [Vec3::ZERO, u, -u, v, -v];
-                for &offset in offsets.iter().skip(probe.rays as usize).take(rays as usize) {
-                    let ray = delta + offset * radius;
-                    let length = ray.length();
-                    let blocked = length > 0.
-                        && world.raycast_any(origin, ray, length.next_down(), obstruction.filter);
-                    probe.hits += u32::from(blocked);
-                }
-                probe.rays += rays;
-                stats.rays_cast += rays as usize;
+            let (u, v) = axis.map_or_else(Default::default, |a| a.any_orthonormal_pair());
+            let offsets = [Vec3::ZERO, u, -u, v, -v];
+            for &offset in offsets.iter().skip(probe.rays as usize).take(rays as usize) {
+                let ray = delta + offset * radius;
+                let length = ray.length();
+                let blocked = length > 0.
+                    && world.raycast_any(origin, ray, length.next_down(), obstruction.filter);
+                probe.hits += u32::from(blocked);
             }
+            probe.rays += rays;
+            stats.rays_cast += rays as usize;
             let gain = probe.gain(obstruction.transmission);
             if probe.rays < needed {
                 stats.deferred += 1;
-                binding.occlusion_probe = (probe.rays > 0).then_some(probe);
+                binding.occlusion_probe = Some(probe);
                 return binding.cached_occlusion.map_or(gain, |c| {
                     first_waiting.get_or_insert(object);
                     c.3

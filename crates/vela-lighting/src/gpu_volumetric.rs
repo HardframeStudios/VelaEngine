@@ -746,7 +746,7 @@ impl LitRenderer {
             let h = halved([inputs.width.max(1), inputs.height.max(1)]);
             let hw = h[0] as f32;
             let hh = h[1] as f32;
-            let phase_index = if self.temporal_jitter {
+            let phase_index = if self.temporal_jitter || self.taa_active {
                 self.frame_index & 63
             } else {
                 0

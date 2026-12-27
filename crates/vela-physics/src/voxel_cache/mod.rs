@@ -42,14 +42,13 @@ pub use simd::{
 #[derive(Debug)]
 pub struct PlanePatchCache {
     pub config: PlanePatchConfig,
-    /// The largest sphere so far. Voxels look this far past their sides for patches.
-    pub reach: f32,
     pub world_epoch: u64,
     pub filter_layers: u32,
     pub filter_ignore: Option<u32>,
     pub mask: usize,
     pub occupied_count: usize,
     pub keys: Vec<[i32; 3]>,
+    /// One more than the [`VoxelLevel::index`] of the voxel in a slot, zero in an empty one.
     pub occupied: Vec<u8>,
     pub ranges: Vec<VoxelRange>,
     pub blocks: Vec<PatchBlock4>,
@@ -73,7 +72,6 @@ impl PlanePatchCache {
         let cap = 2048usize;
         Self {
             config,
-            reach: 0.,
             world_epoch: u64::MAX,
             filter_layers: 0,
             filter_ignore: None,
@@ -112,12 +110,7 @@ impl PlanePatchCache {
 
     #[inline]
     pub fn voxel_coord(&self, p: Vec3) -> [i32; 3] {
-        let inv = 1. / self.config.cell_size.max(1e-4);
-        [
-            (p.x * inv).floor() as i32,
-            (p.y * inv).floor() as i32,
-            (p.z * inv).floor() as i32,
-        ]
+        self.config.level(0.).coord(p)
     }
 
     #[inline]
@@ -130,16 +123,6 @@ impl PlanePatchCache {
             self.world_epoch = world.epoch;
             self.filter_layers = filter.layers;
             self.filter_ignore = filter.ignore;
-        }
-    }
-
-    /// Make every voxel know all patches that a sphere of `radius` with its centre inside can touch.
-    #[inline]
-    pub fn fit(&mut self, radius: f32) {
-        if radius > self.config.query_pad.max(self.reach) {
-            // Some room, so that a slowly growing sphere does not empty the cache at every step.
-            self.reach = radius * 1.25;
-            self.clear_voxels();
         }
     }
 
@@ -157,7 +140,7 @@ impl PlanePatchCache {
                     slot = (slot + 1) & new_mask;
                 }
                 new_keys[slot] = k;
-                new_occ[slot] = 1;
+                new_occ[slot] = self.occupied[i];
                 new_ranges[slot] = self.ranges[i];
             }
         }
@@ -169,12 +152,17 @@ impl PlanePatchCache {
 
     #[inline]
     pub fn lookup(&self, key: [i32; 3]) -> Option<VoxelRange> {
+        self.lookup_in(0, key)
+    }
+
+    #[inline]
+    pub fn lookup_in(&self, level: u8, key: [i32; 3]) -> Option<VoxelRange> {
         let mut slot = voxel_hash(key, self.mask);
         loop {
             if self.occupied[slot] == 0 {
                 return None;
             }
-            if self.keys[slot] == key {
+            if self.keys[slot] == key && self.occupied[slot] == level + 1 {
                 return Some(self.ranges[slot]);
             }
             slot = (slot + 1) & self.mask;
@@ -182,19 +170,23 @@ impl PlanePatchCache {
     }
 
     pub fn insert_voxel(&mut self, key: [i32; 3], range: VoxelRange) {
+        self.insert_in(0, key, range);
+    }
+
+    pub fn insert_in(&mut self, level: u8, key: [i32; 3], range: VoxelRange) {
         if (self.occupied_count + 1) * 10 >= self.keys.len() * 7 {
             self.grow_table();
         }
         let mut slot = voxel_hash(key, self.mask);
         while self.occupied[slot] != 0 {
-            if self.keys[slot] == key {
+            if self.keys[slot] == key && self.occupied[slot] == level + 1 {
                 self.ranges[slot] = range;
                 return;
             }
             slot = (slot + 1) & self.mask;
         }
         self.keys[slot] = key;
-        self.occupied[slot] = 1;
+        self.occupied[slot] = level + 1;
         self.ranges[slot] = range;
         self.occupied_count += 1;
     }
@@ -300,8 +292,19 @@ impl PlanePatchCache {
         filter: Filter,
         key: [i32; 3],
     ) -> VoxelRange {
+        self.ensure_in(self.config.level(0.), world, filter, key)
+    }
+
+    /// [`Self::ensure_voxel`] of any level, with a key from [`VoxelLevel::coord`].
+    pub fn ensure_in(
+        &mut self,
+        level: VoxelLevel,
+        world: &SpatialWorld,
+        filter: Filter,
+        key: [i32; 3],
+    ) -> VoxelRange {
         self.sync_world(world, filter);
-        if let Some(range) = self.lookup(key) {
+        if let Some(range) = self.lookup_in(level.index, key) {
             return range;
         }
         if self.occupied_count >= self.config.max_voxels.max(16)
@@ -310,8 +313,7 @@ impl PlanePatchCache {
         {
             self.clear_voxels();
         }
-        let cell = self.config.cell_size.max(1e-4);
-        let pad = self.config.query_pad.max(self.reach);
+        let VoxelLevel { cell, pad, .. } = level;
         let lo = Vec3::new(
             key[0] as f32 * cell,
             key[1] as f32 * cell,
@@ -533,7 +535,7 @@ impl PlanePatchCache {
             extra_start,
             extra_count,
         };
-        self.insert_voxel(key, range);
+        self.insert_in(level.index, key, range);
         range
     }
 
@@ -591,11 +593,11 @@ impl PlanePatchCache {
                 hits: 0,
             };
         }
-        self.fit(radius);
+        let level = self.config.level(radius);
         let neg_tol = -radius * self.config.backside_tolerance_factor;
         let max_back_pen = self.config.max_back_pen.max(0.);
-        let key = self.voxel_coord(p);
-        let range = self.ensure_voxel(world, filter, key);
+        let key = level.coord(p);
+        let range = self.ensure_in(level, world, filter, key);
         let sphere = SphereSweep {
             old_p,
             radius,
@@ -628,9 +630,9 @@ impl PlanePatchCache {
         }
         // Whatever the sphere went through within the padding of its voxel is already resolved.
         let step = (p - old_p).abs().max_element() - neg_tol;
-        let old_key = self.voxel_coord(old_p);
-        if old_key != key && step > self.config.query_pad.max(self.reach) {
-            let old_range = self.ensure_voxel(world, filter, old_key);
+        let old_key = level.coord(old_p);
+        if old_key != key && step > level.pad {
+            let old_range = self.ensure_in(level, world, filter, old_key);
             if old_range.count > 0 {
                 let r2 = self.sweep(old_range, sphere).resolve(res.position);
                 if r2.hits > 0 {
@@ -817,10 +819,9 @@ impl PlanePatchCache {
         if skin <= 0. || !skin.is_finite() || !p.is_finite() {
             return None;
         }
-        self.fit(skin);
         let p3 = Vec3::from(p);
-        let key = self.voxel_coord(p3);
-        let range = self.ensure_voxel(world, filter, key);
+        let level = self.config.level(skin);
+        let range = self.ensure_in(level, world, filter, level.coord(p3));
         let mut best = SupportBest::with_min_wall_rise(min_wall_rise);
         if range.count > 0 {
             let sphere = SphereSweep {

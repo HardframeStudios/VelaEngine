@@ -132,8 +132,8 @@ same bytes as before, except with `--profile astc`.
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - `PlanePatchCache` pushes a sphere only where it touches a face. It took the bounding box of a
   face for the face, so it pushed beside triangles and slopes and threw spheres off ledges. Faces
-  past `max_patches_per_voxel` are no longer dropped, and a sphere larger than `query_pad` widens
-  the padding of the voxels (`PlanePatchCache::reach`), which empties the cache once.
+  past `max_patches_per_voxel` are no longer dropped, and spheres larger than `query_pad` have
+  voxels of their own size (`PlanePatchConfig::level`), so they no longer miss walls and floors.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.

@@ -11,7 +11,7 @@ pub struct PlanePatchConfig {
     /// Edge length of each cubic cache voxel, in world units.
     pub cell_size: f32,
     /// Query padding around each voxel so border spheres see adjacent-edge planes. Spheres with a
-    /// larger radius widen it: [`super::PlanePatchCache::reach`].
+    /// larger radius have voxels of their own: [`Self::level`].
     pub query_pad: f32,
     /// Minimum normal dot product required to merge two coplanar triangles into one patch.
     pub normal_cos: f32,
@@ -52,6 +52,44 @@ impl Default for PlanePatchConfig {
             min_wall_rise: 0.0,
             max_scratch_patches: 128,
         }
+    }
+}
+
+/// Voxels for spheres up to one size. Each level looks twice as far past the sides of its voxels as
+/// the one before, so a large sphere finds all it touches and a small one still finds little.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VoxelLevel {
+    pub index: u8,
+    /// The largest sphere of the level, and how far its voxels look past their sides.
+    pub pad: f32,
+    /// Edge length of its voxels.
+    pub cell: f32,
+}
+
+impl VoxelLevel {
+    #[inline]
+    pub fn coord(self, p: Vec3) -> [i32; 3] {
+        (p * self.cell.recip()).floor().to_array().map(|c| c as i32)
+    }
+}
+
+impl PlanePatchConfig {
+    /// The level for a sphere of `radius`, the first one for all up to [`Self::query_pad`].
+    #[inline]
+    pub fn level(&self, radius: f32) -> VoxelLevel {
+        let cell = self.cell_size.max(1e-4);
+        let mut level = VoxelLevel {
+            index: 0,
+            pad: self.query_pad,
+            cell,
+        };
+        // Past this there is no world, and the bounds of a voxel would not be finite.
+        while level.pad < radius.min(1e30) {
+            level.index += 1;
+            level.pad = level.pad.max(cell * 0.125) * 2.;
+            level.cell = cell.max(level.pad);
+        }
+        level
     }
 }
 

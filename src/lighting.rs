@@ -379,6 +379,8 @@ impl LightingPipeline {
         settings: LightingSettings,
         extent: [u32; 2],
     ) -> Result<(), RenderError> {
+        #[cfg(feature = "advanced-lighting")]
+        self.materials.check_clusters(view)?;
         extracted.telemetry.timings = self.renderer.poll_timings();
         extracted.telemetry.occlusion = self.renderer.poll_occlusion_stats();
         let device = self.renderer.device.clone();

@@ -87,7 +87,14 @@ fn scene(kinds: &[u32]) -> Result<(Scene, Object)> {
     };
     // The coarse level is narrower, so that a picture tells whether one fades into the other.
     let (fine, coarse) = (panel(24, 1.)?, panel(12, 0.6)?);
-    let tree = fine.clone().virtualized(64)?;
+    // Without the feature a tree has no texture coordinates, and one of a mesh that has them is
+    // refused under a material with maps.
+    let trunk = if cfg!(feature = "textured-geometry") {
+        fine.clone()
+    } else {
+        Geometry::new(fine.vertices().to_vec(), fine.indices().to_vec())?
+    };
+    let tree = trunk.virtualized(64)?;
     let colors = [Vec3::X, Vec3::Y, Vec3::new(0.9, 0.7, 0.2), Vec3::Z];
     for (depth, &kind) in kinds.iter().enumerate() {
         let paint = |geometry: &Geometry| {

@@ -53,6 +53,18 @@ impl PbrMaterial {
         self
     }
 
+    /// Whether it reads any map, and so needs texture coordinates.
+    pub fn has_maps(&self) -> bool {
+        [
+            self.base_map,
+            self.normal_map,
+            self.orm_map,
+            self.emissive_map,
+        ]
+        .iter()
+        .any(Option::is_some)
+    }
+
     /// Whether it does anything but repeat.
     pub fn wraps(&self) -> bool {
         self.wrap != [Wrap::Repeat; 2]

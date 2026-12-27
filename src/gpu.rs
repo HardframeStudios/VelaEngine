@@ -98,6 +98,14 @@ pub enum RenderError {
     Buffer(BufferTooLarge),
     #[cfg(feature = "baked-light")]
     BakedLight(crate::lighting::baked::BakedLightError),
+    #[cfg(feature = "advanced-lighting")]
+    UntexturedClusters(crate::lighting::materials::UntexturedClusters),
+}
+#[cfg(feature = "advanced-lighting")]
+impl From<crate::lighting::materials::UntexturedClusters> for RenderError {
+    fn from(error: crate::lighting::materials::UntexturedClusters) -> Self {
+        Self::UntexturedClusters(error)
+    }
 }
 #[cfg(feature = "baked-light")]
 impl From<crate::lighting::baked::BakedLightError> for RenderError {
@@ -130,6 +138,8 @@ impl std::fmt::Display for RenderError {
             Self::Buffer(error) => error.fmt(f),
             #[cfg(feature = "baked-light")]
             Self::BakedLight(error) => error.fmt(f),
+            #[cfg(feature = "advanced-lighting")]
+            Self::UntexturedClusters(error) => error.fmt(f),
         }
     }
 }

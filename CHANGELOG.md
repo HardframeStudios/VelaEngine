@@ -111,6 +111,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- A mesh with a cluster hierarchy and a material with maps no longer draws in flat color where the
+  Cargo feature `textured-geometry` is off: `render` returns `RenderError::UntexturedClusters`.
+  Enable the feature, or set `Mesh::use_clusters = false`. Without the feature a program that
+  relied on the flat color now gets this error.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

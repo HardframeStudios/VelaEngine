@@ -118,6 +118,8 @@ same bytes as before, except with `--profile astc`.
   finds that surface in the history at any texel around; before, moving edges came out rougher
   than without TAA. Where a velocity texture is given, edges take the velocity of that surface.
 - TAA no longer draws a dark rim beside the sun, lamps and highlights while the view moves.
+- Shutter blur fades the edge of a moving object over its way instead of cutting it off at one
+  texel, so the edge no longer flickers with TAA.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.

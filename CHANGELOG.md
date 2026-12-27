@@ -189,6 +189,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- A `GpuSkin` takes its pose again when the encoder of its `dispatch` was dropped. It used to stay
+  in the pose before until the next change.
 - Streamed detail goes on loading after a frame that was recorded and not submitted. One dropped
   encoder used to stop its feedback from the GPU for good.
 - A second picture in the frame, drawn after swapping `renderer.screen` with targets of its own,

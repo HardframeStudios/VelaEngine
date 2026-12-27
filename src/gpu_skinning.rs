@@ -12,6 +12,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
+use vela_shader::{Journal, Submission};
 use w::util::DeviceExt;
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/skinning.wgsl"));
@@ -199,6 +200,8 @@ pub struct GpuSkin {
     pub bounds: SkinBounds,
     pub history: bool,
     pub pending: bool,
+    /// Dispatches on their way, and `history` before each.
+    pub dispatched: Journal<bool>,
     /// Whether vertex deformation emits screen-space velocity for post shutter blur (default `true`).
     /// Disable on subtly breathing viewmodels to avoid full-screen idle shutter blur passes.
     pub deformation_motion: bool,
@@ -270,6 +273,7 @@ impl GpuSkin {
             bounds,
             history: false,
             pending: false,
+            dispatched: Journal::default(),
             deformation_motion: true,
             deformation_motion_threshold: 1e-4,
             geometry,
@@ -349,6 +353,7 @@ impl GpuSkin {
         pass: &mut w::ComputePass<'_>,
         pool: &GeometryPool,
     ) -> Result<()> {
+        self.redo_dropped();
         if !self.pending {
             return Ok(());
         }
@@ -403,6 +408,8 @@ impl GpuSkin {
         pass.set_pipeline(&self.pipeline.pipeline);
         pass.set_bind_group(0, &*group, &[]);
         pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+        self.dispatched
+            .note(&Submission::of_pass(pass), self.history);
         slot.pose.set(self.revise_pose());
         #[cfg(feature = "post")]
         {
@@ -425,6 +432,18 @@ impl GpuSkin {
         self.history = true;
         self.pending = false;
         Ok(())
+    }
+
+    /// Stage the pose of the last dispatch again if its encoder was dropped.
+    pub fn redo_dropped(&mut self) {
+        while let Some(history) = self.dispatched.take_last_dropped() {
+            self.pending = true;
+            self.history = history;
+            // The vertices are not of this pose: what was drawn with them is not either.
+            self.posed.1 = 0;
+        }
+        // A later dispatch wrote every vertex again.
+        while self.dispatched.take_dropped().is_some() {}
     }
 
     /// The revision of the staged pose: a new one unless it equals the last dispatched pose.

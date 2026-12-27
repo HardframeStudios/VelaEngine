@@ -264,6 +264,11 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `vela_shader::Submission` tells whether the GPU got what you recorded into an encoder, or the
+  encoder was dropped. `Journal` keeps what each frame on its way has changed, to take it back,
+  and `Readback` maps a buffer without blocking and is free again in both cases. The engine uses
+  them for its own state, and your program can for its own. A submission that `wgpu` refuses with
+  a validation error counts as submitted.
 - `lighting::ahead::SceneAhead` and `LightingPipeline::prepare_ahead`: bring the next scene to
   the GPU in portions while another one is drawn, geometry with all its levels, light by vertex
   and light UVs. What is prepared keeps its place while the `SceneAhead` lives, and what does

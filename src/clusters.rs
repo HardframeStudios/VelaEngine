@@ -214,7 +214,10 @@ impl<'a> ClusterPackState<'a> {
 
         let sphere = compute_sphere_epos14(&self.scratch_pts);
         let cone = compute_normal_cone(&self.scratch_tris, Some(&self.scratch_vns)).pack_snorm8x4();
-        let (center, half) = (min * 0.5 + max * 0.5, max * 0.5 - min * 0.5);
+        let Bounds {
+            center,
+            half_size: half,
+        } = Bounds::from_min_max(min, max);
         let mut box_r2 = 0.0_f32;
         for &p in &self.scratch_pts {
             box_r2 = box_r2.max((Vec3::from(p) - center).length_squared());
@@ -272,7 +275,10 @@ impl Geometry {
                     indices.push(i);
                 }
             }
-            let (center, half) = (min * 0.5 + max * 0.5, max * 0.5 - min * 0.5);
+            let Bounds {
+                center,
+                half_size: half,
+            } = Bounds::from_min_max(min, max);
             clusters.ranges.push([first, indices.len() as u32 - first]);
             clusters.cx.push(center.x);
             clusters.cy.push(center.y);

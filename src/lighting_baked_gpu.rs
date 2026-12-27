@@ -506,6 +506,11 @@ impl BakedLighting {
         let tables = tables.filter_map(|level| assets.get(&level.geometry));
         let tables = tables.map(|asset| asset.groups.len() * PAGE).sum::<usize>();
         let fixed = groups + scene.groups.len() * GROUP;
+        let most = fixed + tables + (scene.records.len() + 2 * scene.levels.len()) * LEVEL;
+        let limit = GeometryPool::storage_limit(device);
+        if most as u64 > limit / 4 {
+            self.leave_out_records(pool, scene, &assets, (fixed, limit));
+        }
         if !self.live.is_short() {
             self.live.told_objects = 0;
         }

@@ -1,9 +1,9 @@
 //! What is drawn with the live light although its baked light is right: it has no room on the
 //! GPU, or its map is not loaded yet.
-use super::{BakedLighting, MapArray, Plane};
+use super::{BakedLighting, LEVEL, MapArray, PAGE, Plane};
 use crate::{
     gpu::GeometryPool,
-    lighting::baked::{BakedLightError, BakedScene, LitGroup, LitRecord},
+    lighting::baked::{BakedLightError, BakedScene, LevelLight, LitGroup, LitLevel, LitRecord},
     store::KeyMap,
     streaming::StreamedAsset,
 };
@@ -228,6 +228,57 @@ impl BakedLighting {
         }
         self.live.refuse(objects, all * 4, limit);
     }
+
+    /// The records may not fit into `limit` bytes beside `fixed` words. Go through the objects
+    /// in the order of the scene and leave out each whose records have no room.
+    pub fn leave_out_records(
+        &mut self,
+        pool: &GeometryPool,
+        scene: &BakedScene,
+        assets: &KeyMap<&StreamedAsset>,
+        (fixed, limit): (usize, u64),
+    ) {
+        let (mut words, mut all, mut objects) = (fixed, fixed, 0);
+        let mut at = 0;
+        for records in scene.records.chunk_by(|a, b| a.object == b.object) {
+            let live = &mut self.live.records[at..at + records.len()];
+            at += records.len();
+            let lit = records.iter().zip(&*live).filter(|(_, live)| !**live);
+            let need = lit
+                .map(|(record, _)| record_words(record, pool, scene, assets))
+                .sum::<usize>();
+            all += need;
+            if (words + need) as u64 <= limit / 4 {
+                words += need;
+            } else {
+                live.fill(true);
+                objects += 1;
+            }
+        }
+        self.live.refuse(objects, all as u64 * 4, limit);
+    }
+}
+
+/// Words of one record and its tables, as [`BakedLighting::build`] writes them.
+pub fn record_words(
+    record: &LitRecord,
+    pool: &GeometryPool,
+    scene: &BakedScene,
+    assets: &KeyMap<&StreamedAsset>,
+) -> usize {
+    let level_words = |level: &LitLevel| {
+        let whole = pool
+            .slot(level.geometry)
+            .is_some_and(|s| s.index_count != 0);
+        let asset = assets.get(&level.geometry).filter(|_| level.paged);
+        let table = asset.map_or(0, |asset| match level.light {
+            LevelLight::Mapped { .. } => 0,
+            LevelLight::Vertices(_) => asset.groups.len() * PAGE,
+        });
+        (usize::from(whole) + usize::from(asset.is_some())) * LEVEL + table
+    };
+    let levels = &scene.levels[record.levels.clone()];
+    LEVEL + levels.iter().map(level_words).sum::<usize>()
 }
 
 /// The records that are not left to the live light, with their places.

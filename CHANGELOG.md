@@ -44,6 +44,8 @@ same bytes as before, except with `--profile astc`.
   `take_refused()` says how many as `BakedLightError::NoRoom`, again only when more do.
   The same holds when the pages of cluster hierarchies have no room for the few bytes that light
   needs in them: what is drawn from pages takes the live light until something in the pool changes.
+  And for the records of the light, which a very large `InstancedMesh` with light of its own for
+  every instance can fill: an object without room for its records takes the live light as a whole.
 - Nor does a mesh with a cluster hierarchy without texture coordinates under a material with maps.
   `LightingPipeline` draws the whole mesh, with its maps, as if `Mesh::use_clusters` were off. That
   can be slow: `take_refused()` returns each such mesh and material once as

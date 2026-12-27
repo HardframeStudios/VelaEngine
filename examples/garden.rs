@@ -323,6 +323,8 @@ impl GardenDemo {
         settings.csm.cascade_count = opts.cascades;
         settings.csm.shadow_size = opts.shadow_size;
         settings.csm.receiver_culling = opts.receiver_culling;
+        settings.csm.lod_scale = 1.5;
+        settings.csm.lod_fade_scale = 0.0;
         settings.clustered_shadows = opts.clustered_shadows;
         settings.set_stage(STAGE_CSM, opts.shadows);
         let mut pipeline =
@@ -579,9 +581,7 @@ impl GardenDemo {
             self.cam_pos.y =
                 world::height(self.cam_pos.x, self.cam_pos.z) + world::START.y + self.altitude;
         }
-        if world::stream(&mut self.world, self.cam_pos)? {
-            self.extractor.invalidate_static_shadows();
-        }
+        let _ = world::stream(&mut self.world, self.cam_pos)?;
         if dt > 0.0 {
             self.time.tick += 1;
             step_world(&mut self.world, dt, self.opts.sun_move);

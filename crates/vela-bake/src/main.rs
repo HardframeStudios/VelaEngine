@@ -9,7 +9,7 @@ const USAGE: &str = "usage: vela-bake INPUT [OUTPUT.vela|OUTPUT.vanim|OUTPUT.vau
 [--max-texture-size N] [--max-base N] [--max-normal N] [--max-orm N] [--max-emissive N] \
 [--role color|data|normal|light] [--light-range F] [--flip-y] [--zstd] \
 [--light-units compat|photometric] [--strip-tangents] [--fold-constants] [--preserve-orm-height] [--toksvig F] \
-[--scene-sidecar FILE.json] [--strict] [--dag|--virtualize] [--dag-quality] [--compress-bc1] [--buckets N] [--linear] [--slot base|normal|orm|emissive] \
+[--scene-sidecar FILE.json] [--strict] [--dag|--virtualize] [--dag-quality] [--compress-bc1] [--compress-geometry] [--buckets N] [--linear] [--slot base|normal|orm|emissive] \
 [--audio-rate HZ] [--audio-codec i16|qoa|f32|v1] [--audio-channels auto|mono|stereo] \
 [--base-color FILE] [--environment FILE] [--size N] [--samples N] [--report FILE.json] [--benchmark]";
 
@@ -272,6 +272,16 @@ pub fn main() -> Result<()> {
                 opts.dag_quality = true;
             }
             "--compress-bc1" => opts.compress_bc1 = true,
+            "--compress-geometry" => {
+                #[cfg(not(feature = "compress-geometry"))]
+                bail!(
+                    "--compress-geometry requires building vela-bake with `--features compress-geometry`"
+                );
+                #[cfg(feature = "compress-geometry")]
+                {
+                    opts.compress_geometry = true;
+                }
+            }
             "--buckets" => opts.max_buckets = value()?.parse()?,
             "--slot" => opts.slot = Some(parse_slot(&value()?)?),
             "--size" => opts.env_size = value()?.parse()?,
@@ -510,7 +520,7 @@ pub fn main() -> Result<()> {
         })
         .collect();
     let mut bytes = Vec::with_capacity(size_of::<vela::asset::Header>());
-    let asset = bake.write(&mut bytes)?;
+    let (asset, geom_stats) = bake.write_with_stats(&mut bytes)?;
     let elapsed = start.elapsed().as_secs_f64() * 1000.;
     let triangles: u64 = asset
         .geometries
@@ -530,13 +540,24 @@ pub fn main() -> Result<()> {
     drop(bake);
     let geometry_bytes = bytes.len().saturating_sub(texture_bytes);
     std::fs::write(&output, &bytes)?;
-    println!(
-        "{}: {} bytes (geom {}, tex {}), {objects} nodes, {triangles} triangles, {meshlets} meshlets, {materials} materials, {arrays} texture arrays, {elapsed:.2} ms",
-        output.display(),
-        bytes.len(),
-        geometry_bytes,
-        texture_bytes
-    );
+    if geom_stats.packed_bytes != geom_stats.decoded_bytes {
+        println!(
+            "{}: {} bytes (geom {} packed / {} decoded, tex {}), {objects} nodes, {triangles} triangles, {meshlets} meshlets, {materials} materials, {arrays} texture arrays, {elapsed:.2} ms",
+            output.display(),
+            bytes.len(),
+            geom_stats.packed_bytes,
+            geom_stats.decoded_bytes,
+            texture_bytes
+        );
+    } else {
+        println!(
+            "{}: {} bytes (geom {}, tex {}), {objects} nodes, {triangles} triangles, {meshlets} meshlets, {materials} materials, {arrays} texture arrays, {elapsed:.2} ms",
+            output.display(),
+            bytes.len(),
+            geometry_bytes,
+            texture_bytes
+        );
+    }
     let mut timings = Vec::with_capacity(4);
     if benchmark {
         timings.push((
@@ -598,6 +619,8 @@ pub fn main() -> Result<()> {
             .metric("materials", materials)
             .metric("texture_arrays", arrays)
             .metric("geometry_bytes", geometry_bytes)
+            .metric("geometry_packed_bytes", geom_stats.packed_bytes)
+            .metric("geometry_decoded_bytes", geom_stats.decoded_bytes)
             .metric("texture_bytes", texture_bytes)
             .metric("texture_buckets", serde_json::Value::Array(bucket_rows))
             .metric("warnings", serde_json::Value::Array(warning_rows));

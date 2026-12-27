@@ -2,7 +2,7 @@
 //! culling, and per-slot static shadow caching.
 
 use crate::{
-    lighting::extract::casters::{CasterList, ShadowLod},
+    lighting::extract::casters::{CasterList, CasterRoom, ShadowLod},
     lighting::{LightingSettings, LightingTelemetry},
     scene::Scene,
     simd,
@@ -148,6 +148,8 @@ pub struct LocalShadowExtractState {
     pub static_lists: [CasterList; MAX_LOCAL_SHADOWS],
     /// Movable caster lists rendered into layers `budget..2*budget` over a copied static layer.
     pub movable_lists: [CasterList; MAX_LOCAL_SHADOWS],
+    /// Room that every one of `static_lists` has, and of `movable_lists`.
+    pub list_room: [CasterRoom; 2],
     pub slot_cache: [Option<LocalShadowSlotCache>; MAX_LOCAL_SHADOWS],
     /// Bitmask of slots needing static layer (`0..budget`) rasterization this frame.
     pub static_dirty_mask: u32,
@@ -189,6 +191,7 @@ impl Default for LocalShadowExtractState {
             views: [ShadowViewUniform::default(); MAX_LOCAL_SHADOWS],
             static_lists: std::array::from_fn(|_| CasterList::default()),
             movable_lists: std::array::from_fn(|_| CasterList::default()),
+            list_room: [CasterRoom::default(); 2],
             slot_cache: [None; MAX_LOCAL_SHADOWS],
             static_dirty_mask: 0,
             movable_dirty_mask: 0,
@@ -369,6 +372,28 @@ impl LocalShadowExtractState {
         Some(lamp.first)
     }
 
+    /// Give the lists of all slots the room of the largest. A lamp that returns may get other slots
+    /// than it had, and must not find lists there that have yet to grow.
+    pub fn level_lists(&mut self, budget: usize) {
+        let [static_room, movable_room] = &mut self.list_room;
+        for (lists, room, drawn) in [
+            (&mut self.static_lists, static_room, self.static_dirty_mask),
+            (
+                &mut self.movable_lists,
+                movable_room,
+                self.movable_dirty_mask,
+            ),
+        ] {
+            let mut grew = false;
+            for (slot, list) in lists.iter().enumerate() {
+                grew |= drawn & (1 << slot) != 0 && room.grow(list.room());
+            }
+            if grew {
+                lists[..budget].iter_mut().for_each(|l| l.make_room(*room));
+            }
+        }
+    }
+
     /// Forget slots planned by an extraction that was never encoded: they still hold older depth.
     pub fn drop_unconfirmed(&mut self) {
         let mut lost = std::mem::take(&mut self.unconfirmed);
@@ -434,6 +459,7 @@ impl LocalShadowExtractState {
             // The array is made anew, and maps at rest must not outlive a change there and back.
             self.slot_cache = [None; MAX_LOCAL_SHADOWS];
             self.resting.clear();
+            self.list_room = [CasterRoom::default(); 2];
         }
 
         let hysteresis = cfg.retention_hysteresis.max(1.0);
@@ -821,6 +847,7 @@ impl LocalShadowExtractState {
             }
         }
 
+        self.level_lists(budget);
         self.unconfirmed = self.dirty_mask;
         self.active_count = max_slot_end as u32;
         let kept = max_slot_end > 0 || !self.resting.is_empty();

@@ -870,8 +870,15 @@ impl LitRenderer {
             .map_or_else(PassTimings::default, StageTimers::poll)
     }
 
+    /// What the last [`Self::poll_occlusion_stats`] found missing from the picture.
+    pub fn lost_triangles(&self) -> crate::LostTriangles {
+        self.culler.lost.total()
+    }
+
     pub fn poll_occlusion_stats(&mut self) -> OcclusionStats {
         if self.used_legacy_occlusion {
+            // Shadow layers are drawn from clusters all the same.
+            self.culler.poll_stats();
             self.occlusion
                 .as_mut()
                 .map_or_else(OcclusionStats::default, Occlusion::poll_stats)

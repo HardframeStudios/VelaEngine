@@ -94,7 +94,8 @@ layout(std430, set = 0, binding = 7) buffer WorkQueuesBuf {
 //   [31]     dag_reject_count
 //   [32..34] cull_dag_late dispatch (offset 128)
 //   [35]     dag_tile_reject_count
-//   [36..39] dag stats: [early_drawn, late_drawn, candidates, 0] (offset 144)
+//   [36..38] dag stats: [early_drawn, late_drawn, candidates] (offset 144)
+//   [39]     triangles that found no room, of both phases
 //   [40..42] cull_dag_tiles_late dispatch (offset 160)
 //   [43]     dag_late_cand_group_count
 //   [44..46] cut_and_cull_dag_groups_late dispatch (offset 176)
@@ -330,7 +331,8 @@ bool hidden_sphere_hiz(vec3 world_center, float r_world) {
         level = level + 1u;
     }
     int ilevel = int(level);
-    uvec2 edge = uvec2(textureSize(pyramid, ilevel)) - uvec2(1u);
+    // Not `textureSize`: Mesa's llvmpipe before 25.3 gives every invocation the size of one level.
+    uvec2 edge = max(uvec2(size) >> uvec2(level + 1u), uvec2(1u)) - uvec2(1u);
     ivec2 t0 = ivec2(min(p0 >> uvec2(level + 1u), edge));
     ivec2 t1 = ivec2(min(p1 >> uvec2(level + 1u), edge));
     float farthest = min(
@@ -471,6 +473,8 @@ void cut_group(uint invocation, bool late) {
                 cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job1.w & 2u) << 28u),
                 (cmeta.half_z_tris_flags >> 16u) | coverage
             );
+        } else {
+            atomicAdd(ctrl[39], ((cmeta.half_z_tris_flags >> 16u) & 127u) + 1u);
         }
         if (record_stats) {
             uint stat_idx = late ? 37u : 36u;
@@ -742,6 +746,8 @@ void main() {
             cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((item.x & 0x40000000u) >> 1u),
             cmeta.half_z_tris_flags >> 16u
         );
+    } else {
+        atomicAdd(ctrl[39], ((cmeta.half_z_tris_flags >> 16u) & 127u) + 1u);
     }
     if ((params.state.z & 4u) != 0u) {
         atomicAdd(ctrl[37], 1u);

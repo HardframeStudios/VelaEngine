@@ -6,6 +6,7 @@ use glam::Mat4;
 use vela_shader::Retired;
 use wgpu as w;
 
+use super::lost::{SHADOW_SLOTS, STAGED_SHADOW_OFFSET};
 use super::prepare::{
     CLUSTER_PREPARE, DAG_PREPARE, INST_PREPARE, PrepareBuffers, PrepareGroups, PrepareLayouts,
     dispatch_buffer, prepare_group,
@@ -19,7 +20,10 @@ pub const INST_CTRL_BYTES: u64 = if cfg!(feature = "gpu-driven") { 44 } else { 3
 pub const DRAW_BYTES: u64 = if cfg!(feature = "gpu-driven") { 40 } else { 20 };
 pub const CLUSTER_STATS_BYTES: u64 = 4 * 4;
 pub const DAG_STATS_OFFSET: u64 = 36 * 4;
-pub const TOTAL_STATS_BYTES: u64 = CLUSTER_STATS_BYTES + INST_CTRL_BYTES + CLUSTER_STATS_BYTES;
+pub const TOTAL_STATS_BYTES: u64 = STAGED_SHADOW_OFFSET + SHADOW_SLOTS as u64 * 4;
+/// From this many indices the buffers of a shadow view and of the camera grow in 1/8 steps, not
+/// to a power of two. Below 16 MiB the camera would save little and make new buffers more often.
+pub const FINE_INDICES: [u32; 2] = [65_536, 4 << 20];
 
 /// Uniform payload matching `DagCullParams` in `dag_cull.glsl`.
 #[repr(C)]
@@ -115,6 +119,8 @@ pub struct GpuDagJobsRef<'a> {
     pub total_groups: u32,
     pub max_cut_clusters: u32,
     pub max_cut_tris: u32,
+    /// The bound of the cut is larger than `max_cut_clusters` or `max_cut_tris`.
+    pub over_budget: bool,
     pub lod_fade: f32,
 }
 
@@ -289,6 +295,8 @@ pub struct ClusterSlotBuffers {
     pub has_late: bool,
     /// Takes the buffers that others replace.
     pub retired: Retired,
+    /// The view may draw more than the buffers hold, see [`crate::gpu_cull::lost`].
+    pub may_overflow: bool,
 }
 
 impl ClusterSlotBuffers {
@@ -425,6 +433,7 @@ impl ClusterSlotBuffers {
             dag_jobs_uploaded_words: u32::MAX,
             has_late: with_late,
             retired: Retired::default(),
+            may_overflow: false,
         }
     }
 
@@ -550,10 +559,9 @@ impl ClusterSlotBuffers {
         let need_idx = (u64::from(total_tris) * 3).min(u64::from(max_idx_fit)) as u32;
         let need_idx = need_idx.max(4096).min(max_idx_fit);
         if need_idx > self.indices_cap {
-            // Shadow views have no late phase. Round large transient draws
-            // to 1/8-power-of-two steps rather than reserving up to 2x.
+            // Round large draws to 1/8-power-of-two steps rather than reserving up to 2x.
             let upper = need_idx.checked_next_power_of_two().unwrap_or(max_idx_fit);
-            self.indices_cap = if !self.has_late && upper >= 65_536 {
+            self.indices_cap = if upper >= FINE_INDICES[usize::from(self.has_late)] {
                 let step = upper / 8;
                 need_idx.div_ceil(step).saturating_mul(step)
             } else {
@@ -720,9 +728,7 @@ impl WholeInstSlotBuffers {
                 w::BufferUsages::COPY_DST,
             ),
             #[cfg(feature = "gpu-driven")]
-            counted: device
-                .features()
-                .contains(w::Features::MULTI_DRAW_INDIRECT_COUNT),
+            counted: crate::gpu_passes::counted_draws(device),
             batches_cap: init_b,
             early_draws: storage(
                 "vela whole draws early",

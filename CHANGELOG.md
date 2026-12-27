@@ -11,6 +11,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.
+  `terrain` holds 64 MiB less.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.
@@ -165,6 +167,10 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- On Mesa's software Vulkan driver (llvmpipe) occlusion culling no longer drops objects that show
+  through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
+- Local fog volumes behind the camera no longer take the place of visible ones in a scene of more
+  than 256. `LightingTelemetry::lost_fog_volumes` tells how many in view were left out.
 
 ### Added
 
@@ -172,6 +178,9 @@ same bytes as before, except with `--profile astc`.
   that does not grow.
 - `vela_shader::Retired`: a list that destroys what was put into it once no command encoder
   uses it any longer. `Environment::owned` says whether the renderer may do that.
+- `LightingTelemetry::lost_triangles`: how many triangles of clustered meshes the camera and the
+  shadows left out because their buffers were full. DevTools show it when there are any
+  (`devtools::lost_triangle_metrics`). `GpuDagJobsRef` has the new field `over_budget`.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

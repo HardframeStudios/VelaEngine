@@ -183,7 +183,8 @@ bool hidden_sphere_hiz(vec3 world_center, float r_world) {
         level = level + 1u;
     }
     int ilevel = int(level);
-    uvec2 edge = uvec2(textureSize(pyramid, ilevel)) - uvec2(1u);
+    // Not `textureSize`: Mesa's llvmpipe before 25.3 gives every invocation the size of one level.
+    uvec2 edge = max(uvec2(size) >> uvec2(level + 1u), uvec2(1u)) - uvec2(1u);
     ivec2 t0 = ivec2(min(p0 >> uvec2(level + 1u), edge));
     ivec2 t1 = ivec2(min(p1 >> uvec2(level + 1u), edge));
     float farthest = min(
@@ -351,6 +352,8 @@ void main() {
             cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job.y & 0x40000000u) >> 1u),
             counts
         );
+    } else {
+        atomicAdd(ctrl[39], ((cmeta.half_z_tris_flags >> 16u) & 127u) + 1u);
     }
     if (record_stats) {
         atomicAdd(stats_counts[0], 1u);
@@ -391,6 +394,8 @@ void main() {
             cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job.y & 0x40000000u) >> 1u),
             counts
         );
+    } else {
+        atomicAdd(ctrl[39], ((cmeta.half_z_tris_flags >> 16u) & 127u) + 1u);
     }
     if ((params.state.z & 4u) != 0u) {
         atomicAdd(stats_counts[1], 1u);

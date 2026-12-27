@@ -432,6 +432,19 @@ pub fn lens(camera: &Camera) -> Lens {
     }
 }
 
+/// Show how many triangles full buffers left out of the picture, if any.
+#[cfg(feature = "lighting")]
+pub fn lost_triangle_metrics(frame: &mut Frame, lost: crate::lighting::LostTriangles) {
+    for (name, count) in [
+        ("Triangles lost: camera", lost.camera),
+        ("Triangles lost: shadows", lost.shadows),
+    ] {
+        if count > 0 {
+            frame.metric(name, count);
+        }
+    }
+}
+
 #[cfg(feature = "gpu")]
 pub fn gpu_metrics(frame: &mut Frame, renderer: &crate::gpu::Renderer, color_ms: Option<f64>) {
     let stats = renderer.buffer_stats();

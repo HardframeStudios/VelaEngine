@@ -142,6 +142,37 @@ impl SamplerCache {
     }
 }
 
+/// Opt-in configuration for [`Texture::allocate_renderable`].
+#[cfg(feature = "render-target")]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct RenderableArrayOptions {
+    /// Optional sampled `D2Array` view format when different from the storage attachment format
+    /// (for example `Rgba8Unorm` storage rendered directly and sampled as `Rgba8UnormSrgb`).
+    pub sampled_format: Option<w::TextureFormat>,
+    /// Include `COPY_SRC` usage so rendered layers can be read back without enabling `copy-source`.
+    pub copy_src: bool,
+    /// Sampler configuration for the allocated texture array.
+    pub sampler: SamplerConfig,
+}
+
+#[cfg(feature = "render-target")]
+impl RenderableArrayOptions {
+    pub fn with_sampled_format(mut self, format: w::TextureFormat) -> Self {
+        self.sampled_format = Some(format);
+        self
+    }
+
+    pub fn with_copy_src(mut self, copy_src: bool) -> Self {
+        self.copy_src = copy_src;
+        self
+    }
+
+    pub fn with_sampler(mut self, sampler: SamplerConfig) -> Self {
+        self.sampler = sampler;
+        self
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Texture {
     pub texture: w::Texture,
@@ -252,6 +283,127 @@ impl Texture {
     /// Replace this texture's sampler using `config` (e.g. anisotropy or wrap mode).
     pub fn set_sampler(&mut self, device: &w::Device, config: SamplerConfig) {
         self.sampler = config.create(device);
+    }
+
+    /// Allocate a renderable texture array (`RENDER_ATTACHMENT | TEXTURE_BINDING | COPY_DST`),
+    /// optionally exposing a compatible sRGB/linear reinterpretation on its sampled `D2Array` view
+    /// (for example `Rgba8Unorm` storage attachment with an `Rgba8UnormSrgb` sampled `D2Array` view).
+    /// Upload-only [`Self::allocate`] and [`Self::upload`] defaults remain unchanged.
+    #[cfg(feature = "render-target")]
+    pub fn allocate_renderable(
+        device: &w::Device,
+        layout: TextureLayout,
+        options: RenderableArrayOptions,
+    ) -> Result<Self, TextureError> {
+        let sampler = options.sampler.create(device);
+        Self::allocate_renderable_with_shared_sampler(device, layout, options, sampler)
+    }
+
+    /// Like [`Self::allocate_renderable`], sharing an existing `w::Sampler` handle.
+    #[cfg(feature = "render-target")]
+    pub fn allocate_renderable_with_shared_sampler(
+        device: &w::Device,
+        layout: TextureLayout,
+        options: RenderableArrayOptions,
+        sampler: w::Sampler,
+    ) -> Result<Self, TextureError> {
+        layout.level(0)?;
+        let TextureLayout {
+            size,
+            format,
+            mip_count,
+        } = layout;
+        let limits = device.limits();
+        if size.width.max(size.height) > limits.max_texture_dimension_2d
+            || size.depth_or_array_layers > limits.max_texture_array_layers
+        {
+            return Err(TextureError::InvalidSize);
+        }
+        let features = device.features();
+        if !features.contains(format.required_features())
+            || !format
+                .guaranteed_format_features(features)
+                .allowed_usages
+                .contains(w::TextureUsages::RENDER_ATTACHMENT)
+        {
+            return Err(TextureError::UnsupportedFormat(format));
+        }
+        let sampled = options.sampled_format.unwrap_or(format);
+        let alt_view = [sampled];
+        let view_formats: &[w::TextureFormat] = if sampled != format {
+            if !crate::formats::enabled(sampled)
+                || !features.contains(sampled.required_features())
+                || sampled.remove_srgb_suffix() != format.remove_srgb_suffix()
+            {
+                return Err(TextureError::UnsupportedFormat(sampled));
+            }
+            &alt_view
+        } else {
+            &[]
+        };
+        let mut usage = w::TextureUsages::TEXTURE_BINDING
+            | w::TextureUsages::COPY_DST
+            | w::TextureUsages::RENDER_ATTACHMENT;
+        if options.copy_src || cfg!(feature = "copy-source") {
+            usage |= w::TextureUsages::COPY_SRC;
+        }
+        let texture = device.create_texture(&w::TextureDescriptor {
+            label: Some("vela renderable texture"),
+            size,
+            format,
+            dimension: w::TextureDimension::D2,
+            mip_level_count: mip_count,
+            sample_count: 1,
+            usage,
+            view_formats,
+        });
+        let view = texture.create_view(&w::TextureViewDescriptor {
+            format: Some(sampled),
+            dimension: Some(w::TextureViewDimension::D2Array),
+            ..Default::default()
+        });
+        Ok(Self {
+            texture,
+            view,
+            sampler,
+        })
+    }
+
+    /// Create a checked single-layer `D2` view for `(layer, mip)` in the texture's storage format
+    /// (suitable as a render-pass color attachment or linear normal/ORM/HUD view).
+    pub fn layer_view(&self, layer: u32, mip: u32) -> Result<w::TextureView, TextureError> {
+        self.layer_view_with_format(layer, mip, self.texture.format())
+    }
+
+    /// Create a checked single-layer `D2` view for `(layer, mip)` with an explicit view `format`
+    /// (for example `Rgba8UnormSrgb` for HUD thumbnails on an `Rgba8Unorm` renderable array
+    /// allocated with `sampled_format = Some(Rgba8UnormSrgb)`).
+    pub fn layer_view_with_format(
+        &self,
+        layer: u32,
+        mip: u32,
+        format: w::TextureFormat,
+    ) -> Result<w::TextureView, TextureError> {
+        let raw = &self.texture;
+        if layer >= raw.depth_or_array_layers() {
+            return Err(TextureError::InvalidSize);
+        }
+        if mip >= raw.mip_level_count() {
+            return Err(TextureError::InvalidMipCount);
+        }
+        let storage = raw.format();
+        if format != storage && format.remove_srgb_suffix() != storage.remove_srgb_suffix() {
+            return Err(TextureError::UnsupportedFormat(format));
+        }
+        Ok(raw.create_view(&w::TextureViewDescriptor {
+            format: Some(format),
+            dimension: Some(w::TextureViewDimension::D2),
+            base_mip_level: mip,
+            mip_level_count: Some(1),
+            base_array_layer: layer,
+            array_layer_count: Some(1),
+            ..Default::default()
+        }))
     }
 
     /// Replace this texture's sampler with a pre-created shared `w::Sampler`.

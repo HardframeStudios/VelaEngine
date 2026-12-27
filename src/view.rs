@@ -306,6 +306,8 @@ pub struct RenderList {
     pub lod_pixels: f32,
     pub eye: Vec3,
     pub parallel: Option<Vec3>,
+    /// Layers this view was extracted for: those of its camera, or the shadow layers of a light.
+    pub layers: u32,
     pub instances: Vec<Instance>,
     /// Mesh column row (and record of the GPU instance buffer) of every instance.
     pub rows: Vec<u32>,
@@ -428,6 +430,7 @@ impl RenderList {
             lod_pixels: self.lod_pixels,
             eye: self.eye,
             parallel: self.parallel,
+            layers: self.layers,
             instances,
             objects: self.objects.clone(),
             batches: self.batches.clone(),
@@ -639,6 +642,7 @@ impl RenderList {
         self.lod_pixels = cam.lod_pixels;
         self.eye = world.translation.into();
         self.parallel = (!perspective).then(|| Vec3::from(world.matrix3.z_axis).normalize());
+        self.layers = cam.layers;
         self.groups.clear();
         self.batches.clear();
         self.visible.clear();

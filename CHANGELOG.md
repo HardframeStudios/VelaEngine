@@ -121,6 +121,8 @@ same bytes as before, except with `--profile astc`.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
+- The shadow map of `gpu::Renderer` stretched to meshes that cast nothing because of their
+  layers. One with `layers = 0` far away made the shadows of the whole scene coarse.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.

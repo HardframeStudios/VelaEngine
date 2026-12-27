@@ -236,6 +236,7 @@ impl RenderList {
         self.lod_pixels = src.lod_pixels;
         self.eye = src.eye;
         self.parallel = src.parallel;
+        self.layers = src.layers;
         self.instances.clear();
         self.rows.clear();
         self.clusters.clone_from(&src.clusters);
@@ -301,6 +302,7 @@ impl RenderList {
         self.lod_pixels = 0.0;
         self.eye = light_world.translation.into();
         self.parallel = Some(Vec3::from(light_world.matrix3.z_axis).normalize_or(Vec3::Y));
+        self.layers = shadow_layers;
         self.groups.clear();
         self.batches.clear();
         self.visible.clear();

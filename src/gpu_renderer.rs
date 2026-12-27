@@ -14,7 +14,7 @@ use crate::{
         CompiledShader, FAST_PIPELINE_OPTIONS, NodeMaterial, ShaderError,
         create_checked_shader_module, create_trusted_shader_module, scene_contract,
     },
-    view::{Camera, Light, RenderList},
+    view::{Camera, InstanceTable, Light, RenderList},
 };
 use glam::{Affine3A, Mat4, Vec3};
 
@@ -554,8 +554,56 @@ impl Renderer {
     }
 }
 
-/// Fit a texel-snapped orthographic shadow frustum around `main_list.table` and extract the
-/// casters on `shadow_layers`.
+/// Corners of the box around the rows of `table` that `keep` accepts. The test is a type of its
+/// own, so that a pass over all rows costs nothing for it.
+pub fn world_box(table: &InstanceTable, keep: impl Fn(usize) -> bool) -> (Vec3, Vec3) {
+    let mut lo = Vec3::splat(f32::INFINITY);
+    let mut hi = Vec3::splat(f32::NEG_INFINITY);
+    for i in 0..table.len() {
+        if !table.cx[i].is_finite() || !keep(i) {
+            continue;
+        }
+        let c = Vec3::new(table.cx[i], table.cy[i], table.cz[i]);
+        let h = Vec3::new(table.hx[i], table.hy[i], table.hz[i]);
+        lo = lo.min(c - h);
+        hi = hi.max(c + h);
+    }
+    (lo, hi)
+}
+
+/// How far down the light, from `center`, the part of a box lies that shadows of width
+/// `radius` around `center` can reach; `None` if they pass it.
+pub fn shadow_reach(
+    (lo, hi): (Vec3, Vec3),
+    center: Vec3,
+    radius: f32,
+    [right, up, dir]: [Vec3; 3],
+) -> Option<f32> {
+    // Points under the shadow map are `center - t * dir` give or take `side`. Every axis
+    // bounds `t` as it does for a ray against a box.
+    let side = radius * (right.abs() + up.abs());
+    let (mut first, mut last) = (0.0_f32, f32::INFINITY);
+    for axis in 0..3 {
+        let (near, far) = (
+            center[axis] - side[axis] - hi[axis],
+            center[axis] + side[axis] - lo[axis],
+        );
+        if dir[axis].abs() < 1e-6 {
+            if near > 0.0 || far < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = (near / dir[axis], far / dir[axis]);
+        first = first.max(a.min(b));
+        last = last.min(a.max(b));
+    }
+    (first <= last && last.is_finite()).then_some(last)
+}
+
+/// Fit a texel-snapped orthographic shadow frustum around the meshes of `main_list.table` on
+/// `shadow_layers` and extract the casters among them. Meshes on other layers do not widen it;
+/// it only grows down the light to those below the casters that the view of `main_list` sees.
 pub fn build_auto_shadow_view(
     shadow_list: &mut RenderList,
     scene: &Scene,
@@ -566,21 +614,16 @@ pub fn build_auto_shadow_view(
     shadow_layers: u32,
 ) -> bool {
     let table = &main_list.table;
-    let mut min_pt = Vec3::splat(f32::INFINITY);
-    let mut max_pt = Vec3::splat(f32::NEG_INFINITY);
-    let mut any = false;
-    for i in 0..table.len() {
-        let cx = table.cx[i];
-        if !cx.is_finite() {
-            continue;
-        }
-        let c = Vec3::new(cx, table.cy[i], table.cz[i]);
-        let h = Vec3::new(table.hx[i], table.hy[i], table.hz[i]);
-        min_pt = min_pt.min(c - h);
-        max_pt = max_pt.max(c + h);
-        any = true;
-    }
-    if !any || !min_pt.is_finite() || !max_pt.is_finite() {
+    // Rows only need a look at their kind if some kind is left out. The first one is blank.
+    let mut kinds = table.kinds.kinds.iter().skip(1);
+    let mixed = kinds.any(|kind| kind.layers & shadow_layers == 0);
+    let (min_pt, max_pt) = if mixed {
+        world_box(table, |row| table.kind_of(row).layers & shadow_layers != 0)
+    } else {
+        world_box(table, |_| true)
+    };
+    // Without any row the box is inside out and infinite.
+    if !min_pt.is_finite() || !max_pt.is_finite() {
         return false;
     }
     let center = 0.5 * (min_pt + max_pt);
@@ -598,8 +641,27 @@ pub fn build_auto_shadow_view(
         + up * ((center.dot(up) / texel).round() * texel)
         + dir * center.dot(dir);
     let near = 0.1_f32;
-    let far = (radius * 4.0 + 2.0).max(1.0);
-    let eye = snapped_center + dir * (radius * 2.0 + 1.0);
+    let above = radius * 2.0 + 1.0;
+    let mut below = above;
+    if mixed {
+        for i in 0..table.len() {
+            let layers = table.kind_of(i).layers;
+            if layers & shadow_layers != 0 || layers & main_list.layers == 0 {
+                continue;
+            }
+            let c = Vec3::new(table.cx[i], table.cy[i], table.cz[i]);
+            let h = Vec3::new(table.hx[i], table.hy[i], table.hz[i]);
+            if c.is_finite()
+                && let Some(reach) =
+                    shadow_reach((c - h, c + h), snapped_center, radius, [right, up, dir])
+            {
+                // The lookup is offset along the normal by a texel or so.
+                below = below.max(reach + 0.1 * radius);
+            }
+        }
+    }
+    let far = above + below;
+    let eye = snapped_center + dir * above;
     let light_world = Affine3A::from_cols(right.into(), up.into(), dir.into(), eye.into());
     let Ok(proj) = Camera::orthographic(radius * 2.0, near, far).projection_matrix(1.0) else {
         return false;

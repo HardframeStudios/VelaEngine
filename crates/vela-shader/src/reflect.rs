@@ -44,6 +44,12 @@ impl ReflectedBlock {
         self.member(name).map(|m| m.offset)
     }
 
+    /// Look up the byte size of `name` within this block.
+    #[inline]
+    pub fn member_size(&self, name: &str) -> Option<u32> {
+        self.member(name).map(|m| m.size)
+    }
+
     /// Verify that every `(member_name, expected_byte_offset)` pair matches the reflected layout.
     pub fn assert_offsets(&self, expected: &[(&str, u32)]) -> Result<(), ShaderError> {
         for &(name, want) in expected {
@@ -61,6 +67,32 @@ impl ReflectedBlock {
                         self.group, self.binding, self.name
                     )));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that every `(member_name, expected_byte_offset, expected_byte_size)` triple matches
+    /// the reflected layout (catches e.g. replacing a std140 `vec4` with `vec3` where offsets stay unchanged).
+    pub fn assert_member_layouts(&self, expected: &[(&str, u32, u32)]) -> Result<(), ShaderError> {
+        for &(name, want_offset, want_size) in expected {
+            let Some(member) = self.member(name) else {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "@group({}) @binding({}) `{}` missing reflected member `{name}`",
+                    self.group, self.binding, self.name
+                )));
+            };
+            if member.offset != want_offset {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "@group({}) @binding({}) `{}` member `{name}` offset mismatch: expected {want_offset} bytes, got {} bytes",
+                    self.group, self.binding, self.name, member.offset
+                )));
+            }
+            if member.size != want_size {
+                return Err(ShaderError::ContractMismatch(format!(
+                    "@group({}) @binding({}) `{}` member `{name}` size mismatch: expected {want_size} bytes, got {} bytes",
+                    self.group, self.binding, self.name, member.size
+                )));
             }
         }
         Ok(())
@@ -108,23 +140,29 @@ pub fn reflect_module_blocks(module: &naga::Module) -> Vec<ReflectedBlock> {
         let TypeInner::Struct { members, .. } = &module.types[ty].inner else {
             return;
         };
+        out.reserve(members.len());
         for (idx, m) in members.iter().enumerate() {
-            let fallback = format!("field_{idx}");
-            let raw_name = m.name.as_deref().unwrap_or(&fallback);
-            let full_name = if prefix.is_empty() {
-                raw_name.to_string()
-            } else {
-                format!("{prefix}.{raw_name}")
+            let full_name = match (prefix.is_empty(), m.name.as_deref()) {
+                (true, Some(name)) => name.to_owned(),
+                (true, None) => format!("field_{idx}"),
+                (false, Some(name)) => format!("{prefix}.{name}"),
+                (false, None) => format!("{prefix}.field_{idx}"),
             };
             let offset = base_offset.saturating_add(m.offset);
             let size = layouter[m.ty].size;
-            out.push(ReflectedMember {
-                name: full_name.clone(),
-                offset,
-                size,
-            });
             if matches!(module.types[m.ty].inner, TypeInner::Struct { .. }) {
+                out.push(ReflectedMember {
+                    name: full_name.clone(),
+                    offset,
+                    size,
+                });
                 push_struct_members(module, layouter, m.ty, offset, &full_name, out);
+            } else {
+                out.push(ReflectedMember {
+                    name: full_name,
+                    offset,
+                    size,
+                });
             }
         }
     }
@@ -162,10 +200,10 @@ pub fn reflect_module_blocks(module: &naga::Module) -> Vec<ReflectedBlock> {
             }
             _ => gv.ty,
         };
-        let TypeInner::Struct { span, .. } = module.types[target_ty].inner else {
+        let TypeInner::Struct { span, ref members } = module.types[target_ty].inner else {
             continue;
         };
-        let mut members = Vec::new();
+        let mut members = Vec::with_capacity(members.len());
         push_struct_members(module, &layouter, target_ty, 0, "", &mut members);
         let name = module.types[target_ty]
             .name

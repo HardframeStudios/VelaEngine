@@ -170,6 +170,10 @@ same bytes as before, except with `--profile astc`.
   frame, and `GpuSkin::prepare` with an unchanged pose no longer counts as an edit of the mesh. A
   compute pass of your own that writes the pooled vertices of a `GpuSkin` has to call
   `slot.pose.renew()`, see `PoseRevision`.
+- The shadow maps of the sun, 134 MB at the default size, take memory only while the sun shines.
+  The first frame with sun makes them, and `CascadeConfig::keep_frames` (300) frames without it
+  free them.
+- Ambient occlusion and contact shadows that are switched off take no textures, 19 MB at 1920×1080.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.

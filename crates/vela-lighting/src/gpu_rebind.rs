@@ -297,6 +297,19 @@ impl LitRenderer {
         {
             let settings = &inputs.settings;
             let hdr_on = settings.hdr.enabled && settings.stage_enabled(crate::STAGE_HDR);
+            #[cfg(feature = "gtao")]
+            {
+                let on =
+                    hdr_on && settings.gtao.enabled && settings.stage_enabled(crate::STAGE_GTAO);
+                dirty |= self.screen.set_gtao(&self.device, on, ds);
+            }
+            #[cfg(feature = "contact-shadows")]
+            {
+                let on = hdr_on
+                    && settings.contact.enabled
+                    && settings.stage_enabled(crate::STAGE_CONTACT_SHADOWS);
+                dirty |= self.screen.set_contact(&self.device, on);
+            }
             let hdr_scratch = hdr_on
                 && (settings.hdr.linear_output
                     || (settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit));
@@ -346,10 +359,15 @@ impl LitRenderer {
 
         #[cfg(feature = "csm")]
         {
-            let target_shadow = if inputs.settings.stage_enabled(crate::STAGE_CSM) {
-                inputs.settings.csm.shadow_size.max(1)
+            let csm = &inputs.settings.csm;
+            let target_shadow = if inputs.draws_sun_shadows() {
+                self.sunless_frames = 0;
+                csm.shadow_size.max(1)
             } else {
-                1
+                self.sunless_frames = self.sunless_frames.saturating_add(1);
+                let keep = inputs.settings.stage_enabled(crate::STAGE_CSM)
+                    && self.sunless_frames <= csm.keep_frames;
+                if keep { self.shadow_targets.size } else { 1 }
             };
             if self.shadow_targets.size != target_shadow {
                 self.retired.retire_after_next(&self.shadow_targets.texture);

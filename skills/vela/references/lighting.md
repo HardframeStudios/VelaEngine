@@ -51,6 +51,7 @@ pipe.render(&queue, &mut scene, camera, &target)?;
 let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, local_shadow_slots, local_shadow_renders, local_shadow_cache_hits, lost_triangles, lost_fog_volumes (more than 256 `LocalFogVolume`s in view)
 ```
 
+- **Sun shadow memory:** the maps take `shadow_size² × 32` bytes (134 MB at 2048) from the first frame with sun until `settings.csm.keep_frames` (300) frames without it. `settings.set_stage(STAGE_CSM, false)` frees them at once. Their size is `settings.csm.shadow_size`, not the argument of `LightingPipeline::new`.
 - **Diagnose:** `pipe.settings.debug_view = DebugView::{Lit, Cascades, CacheStatus, DirectOnly, IndirectOnly, Gtao, BentNormals, ContactShadows, LightClusters, GeometryClusters, FogTransmittance, VolumetricInscatter, LocalFogTiles}`. Return to `Lit` before tuning post-processing.
 - **ScreenViews & reverse-Z sampler:** `pipe.screen_views()` exposes `{ depth_view, vis_view, surface_view, hdr_view, hdr_pyramid_view, hdr_blur_view, hdr_mip_count, width, height, generation, hdr_generation }` (key custom bind groups on `generation`/`hdr_generation`). Use `vela::lighting::gpu::reverse_z_shadow_sampler(&device)` (`CompareFunction::GreaterEqual`) for custom reverse-Z shadow sampling.
 

@@ -390,6 +390,14 @@ pub fn source_line(source: &str, line: usize) -> Option<(&str, usize)> {
     source_places(source).nth(line.checked_sub(1)?)?
 }
 
+/// `file:line: ` of the byte `at` of an expanded `source`, or nothing when it has no files.
+pub fn place_in(source: &str, at: usize) -> String {
+    let line = source
+        .get(..at)
+        .map_or(0, |above| above.matches('\n').count() + 1);
+    source_line(source, line).map_or_else(String::new, |(file, line)| format!("{file}:{line}: "))
+}
+
 /// The errors of the front end, each with its file and line, then with the text around it.
 pub fn emit_glsl_errors(errors: &naga::front::glsl::ParseErrors, source: &str) -> String {
     let mut out = String::with_capacity(256);

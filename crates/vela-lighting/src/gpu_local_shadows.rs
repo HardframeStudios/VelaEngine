@@ -18,7 +18,8 @@ pub struct GpuLocalShadowSlot {
     pub view_proj: [[f32; 4]; 4],
     /// `xyz` = shadow apex world position, `w` = `1.0 / resolution`.
     pub apex_inv_res: [f32; 4],
-    /// `x` = constant depth bias, `y` = world normal bias per meter from apex, `z` = near, `w` = far.
+    /// `x` = depth bias and `y` = normal bias, both in meters per meter from apex, `z` = sampled
+    /// layer, `w` = `near * far / (far - near)`.
     pub params: [f32; 4],
 }
 

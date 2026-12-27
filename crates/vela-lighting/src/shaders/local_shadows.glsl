@@ -2,11 +2,7 @@
 // Optional budgeted local shadow maps (Depth32Float 2D array + UBO slots).
 // Reuses shadow_sampler (GreaterEqual linear hardware PCF) with Reverse-Z depth.
 
-struct LocalShadowSlot {
-    mat4 view_proj;
-    vec4 apex_inv_res; // xyz = shadow apex world pos, w = inv_resolution
-    vec4 params;       // x = depth_bias, y = normal_bias_world_per_m, z = sample_layer, w = far
-};
+#include "local_shadow_slot.glsl"
 
 layout(set = 0, binding = 20) uniform texture2DArray local_shadow_array;
 layout(std140, set = 0, binding = 21) uniform LocalShadows {
@@ -25,12 +21,14 @@ uint local_point_shadow_face(vec3 dir) {
     return (dir.z >= 0.0) ? 4u : 5u;
 }
 
+// `normal` is that of the triangle, not of its shading: it tells how depth changes along the map.
 float local_shadow_visibility(uint slot_idx, vec3 world_pos, vec3 normal) {
     if (slot_idx >= local_shadows.counts.x || slot_idx >= 32u) {
         return 1.0;
     }
     LocalShadowSlot slot = local_shadows.slots[slot_idx];
-    float dist = length(world_pos - slot.apex_inv_res.xyz);
+    vec3 to_apex = slot.apex_inv_res.xyz - world_pos;
+    float dist = length(to_apex);
     vec3 biased_pos = world_pos + normal * (slot.params.y * dist);
     vec4 clip = slot.view_proj * vec4(biased_pos, 1.0);
     if (clip.w <= 1e-5) {
@@ -41,7 +39,10 @@ float local_shadow_visibility(uint slot_idx, vec3 world_pos, vec3 normal) {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
         return 1.0;
     }
-    float ref_z = clamp(ndc.z + slot.params.x, 0.0, 1.0);
+    // On a plane the normal offset and this step both clear their length / cos, and the filter
+    // needs its radius * tan: enough at any slope once they add up to the radius.
+    float cos_apex = max(dot(normal, to_apex) / max(dist, 1e-6), 0.05);
+    float ref_z = local_shadow_reference(slot, ndc.z, clip.w, slot.params.x / cos_apex);
     float inv_res = slot.apex_inv_res.w;
     vec2 texel = uv / inv_res;
     vec2 base = floor(texel - vec2(0.5)) + vec2(0.5);

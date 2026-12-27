@@ -86,6 +86,10 @@ uint eval_clustered_local_lights(
     if (cell_light_count > 0u) { footprint = surface_footprint(v, ng, view_depth); }
 #endif
 
+#ifdef VELA_LOCAL_SHADOWS
+    vec3 face_n = (dot(ng, ng) > 1e-20) ? normalize(ng) : n;
+#endif
+
     for (uint k = 0u; k < cell_light_count; k = k + 1u) {
         uint light_id = k;
         if (start != 0xffffffffu) { light_id = cell_indices[start + k]; }
@@ -117,7 +121,7 @@ uint eval_clustered_local_lights(
 #ifdef VELA_LOCAL_SHADOWS
             uint slot_p1 = uint(light.attenuation.y + 0.5);
             if (slot_p1 != 0u) {
-                vis = local_shadow_visibility(slot_p1 - 1u, p, n);
+                vis = local_shadow_visibility(slot_p1 - 1u, p, face_n);
                 if (vis <= 1e-5) {
                     continue;
                 }
@@ -174,7 +178,7 @@ uint eval_clustered_local_lights(
                 if (!is_spot) {
                     slot_idx = slot_idx + local_point_shadow_face(p - light.world_pos_radius.xyz);
                 }
-                vis = local_shadow_visibility(slot_idx, p, n);
+                vis = local_shadow_visibility(slot_idx, p, face_n);
             }
 #endif
             if (vis > 1e-5) {

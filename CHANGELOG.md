@@ -32,6 +32,9 @@ same bytes as before, except with `--profile astc`.
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
+- `LocalShadowConfig::depth_bias` is now `depth_bias_texels`, 0.5 by default: a step towards the
+  lamp in shadow texels, not a constant of Reverse-Z depth. `local_shadow_visibility` takes the
+  normal of the triangle, and `GpuLocalShadowSlot::params.w` is `near * far / (far - near)`.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
@@ -119,6 +122,11 @@ same bytes as before, except with `--profile astc`.
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
+- Shadows of spot, point and area lights no longer vanish with distance from the lamp. At 10 m
+  only what stood 0.5 to 1 m off a surface cast one; now a few shadow texels are enough, and a
+  shadow starts at the foot of what casts it. Froxel fog and god rays follow the same rule.
+  With a large map, coarse round meshes can show the shadow of their own facets where light
+  fades: more segments or a larger `normal_bias` hide it.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.

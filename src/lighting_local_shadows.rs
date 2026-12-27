@@ -429,6 +429,7 @@ impl LocalShadowExtractState {
                         && prev.lod_texels_bits == lod_texels.to_bits()
                 });
                 let texel_per_m = 2.0 * (fov * 0.5).tan() * inv_res;
+                let depth_bias_per_m = cfg.depth_bias_texels.max(0.0) * texel_per_m;
                 let normal_bias_per_m = cfg.normal_bias.max(0.0) * texel_per_m;
                 // Camera motion and receiver bias do not affect the depth
                 // layers. Deformation, however, can bypass table updates.
@@ -439,7 +440,7 @@ impl LocalShadowExtractState {
                         && prev.caster_version == table.caster_version
                 }) {
                     let params = &mut self.uniform.slots[slot].params;
-                    params[0] = cfg.depth_bias.max(0.0);
+                    params[0] = depth_bias_per_m;
                     params[1] = normal_bias_per_m;
                     hits += 1;
                     continue;
@@ -493,10 +494,10 @@ impl LocalShadowExtractState {
                     view_proj: vp.to_cols_array_2d(),
                     apex_inv_res: [apex.x, apex.y, apex.z, inv_res],
                     params: [
-                        cfg.depth_bias.max(0.0),
+                        depth_bias_per_m,
                         normal_bias_per_m,
                         sample_layer as f32,
-                        far,
+                        near * far / (far - near).max(1e-4),
                     ],
                 };
 

@@ -236,8 +236,10 @@ pub struct LocalShadowConfig {
     pub budget: u32,
     /// Square depth map resolution per slot (`64..=2048`).
     pub resolution: u32,
-    /// Constant Reverse-Z depth bias in NDC units.
-    pub depth_bias: f32,
+    /// Step towards the light, in shadow texels at the receiver, larger on a slope. Together with
+    /// `normal_bias` it has to reach the filter radius of 2 texels. More detaches shadows from
+    /// what casts them, less draws stripes on lit surfaces.
+    pub depth_bias_texels: f32,
     /// World-space normal offset multiplier scaled by receiver texel width.
     pub normal_bias: f32,
     /// Score multiplier (`>= 1.0`) favoring lights that already hold a cached shadow slot.
@@ -263,7 +265,7 @@ impl Default for LocalShadowConfig {
         Self {
             budget: 8,
             resolution: 512,
-            depth_bias: 0.0005,
+            depth_bias_texels: 0.5,
             normal_bias: 1.5,
             retention_hysteresis: 1.15,
             rect_fov_degrees: 130.0,

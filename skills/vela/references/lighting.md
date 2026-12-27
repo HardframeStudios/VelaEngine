@@ -36,7 +36,7 @@ Features: `vela::lights` (base); `lighting` (`csm, shadow-cache, hdr, gtao, cont
 // HemisphereLight::new(sky, ground, intensity) { sky_color, ground_color, intensity }
 // PointLight   { color: ONE, intensity: 1., distance: 0., decay: 2., cast_shadow: false }
 // SpotLight    { color: ONE, intensity: 1., distance: 0., angle: FRAC_PI_3, penumbra: 0.2, decay: 2., target: None, cast_shadow: false, cookie_map: None }
-// RectAreaLight{ color: ONE, intensity: 10., width: 1., height: 1., distance: 0., decay: 2., cast_shadow: false } // V4 asset-scene AREA
+// RectAreaLight{ color: ONE, intensity: 10., width: 1., height: 1., distance: 0., cast_shadow: false } // V4 asset-scene AREA
 // LocalLight::point(c, r) / spot(c, r, inner, outer) + .with_direction/.with_decay/.with_falloff_exponent/.with_shadows/.with_cookie_map
 // LocalShadowConfig { budget: 8, resolution: 512, depth_bias: 0.0005, normal_bias: 1.5, retention_hysteresis: 1.15, rect_fov_degrees: 130., near_fraction: 0.005, min_near: 0.05, max_near: 0.25, shadow_layers: u32::MAX, lod_texels: 1.5 }
 // LightGridConfig   { enabled: true, pixel_size_shift: 5, z_slices: 32, log_z_scale: 4., max_distance: 800., max_lights_per_cell: 128, max_culled_entries: 1_048_576 }

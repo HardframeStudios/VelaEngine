@@ -206,7 +206,8 @@ impl SpotLight {
 ///
 /// `intensity` is total radiant flux (watts / lumens), matching Blender `AREA`
 /// power. Surface radiance is `L_e = intensity / (PI * width * height)`, so
-/// axial far-field irradiance converges to `intensity / (PI * d^2)`.
+/// axial far-field irradiance converges to `intensity / (PI * d^2)`. That falloff comes from
+/// the size of the emitter, so unlike other lamps this one has no `decay`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RectAreaLight {
     pub color: Vec3,
@@ -215,8 +216,6 @@ pub struct RectAreaLight {
     pub height: f32,
     /// Maximum influence range from the emitter (`0.0` = energy-derived cutoff).
     pub distance: f32,
-    /// Radial falloff exponent (`2.0` = physically based inverse-square, default).
-    pub decay: f32,
     /// Enable local shadow casting when `local-shadows` is enabled (default `false`).
     pub cast_shadow: bool,
 }
@@ -233,16 +232,11 @@ impl RectAreaLight {
             width: width.max(1e-3),
             height: height.max(1e-3),
             distance: 0.0,
-            decay: 2.0,
             cast_shadow: false,
         }
     }
     pub fn with_distance(mut self, distance: f32) -> Self {
         self.distance = distance.max(0.0);
-        self
-    }
-    pub fn with_decay(mut self, decay: f32) -> Self {
-        self.decay = decay.max(0.0);
         self
     }
     pub fn with_shadows(mut self, cast_shadow: bool) -> Self {
@@ -256,10 +250,6 @@ impl RectAreaLight {
         self.color * (self.intensity.max(0.0) / (std::f32::consts::PI * area))
     }
     /// Effective bounding sphere radius around the emitter center in unscaled local units.
-    ///
-    /// Note: under the `area-lights` feature, `decay` controls only the auto-derived range
-    /// cutoff when `distance == 0.0` (and the non-`area-lights` spotlight fallback); analytic
-    /// solid-angle integration always exhibits physical inverse-square far-field falloff.
     #[inline]
     pub fn effective_radius(&self) -> f32 {
         self.effective_radius_scaled(1.0, 1.0)
@@ -276,13 +266,7 @@ impl RectAreaLight {
             let axial = (self.intensity.max(0.0) / std::f32::consts::PI
                 * self.color.max_element().max(0.0))
             .max(0.01);
-            let range = if self.decay == 2.0 {
-                (axial * 100.0).sqrt().clamp(1.0, 500.0)
-            } else if self.decay > 0.0 {
-                (axial * 100.0).powf(self.decay.recip()).clamp(1.0, 500.0)
-            } else {
-                500.0
-            };
+            let range = (axial * 100.0).sqrt().clamp(1.0, 500.0);
             (range + half_diag).min(500.0 + half_diag)
         }
     }

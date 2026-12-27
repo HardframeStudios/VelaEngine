@@ -20,6 +20,8 @@ same bytes as before, except with `--profile astc`.
   the others come while it runs (`LightingPipeline::splits_cutouts`, `splits_shadow_cutouts`).
   Pipelines come in pairs: `prepass_pipeline.solid` and `.cutout`, `shadow_virtual` and
   `shadow_virtual_masked`.
+- `RectAreaLight` has no `decay` and no `with_decay`: with `area-lights` they never changed the
+  light, only the range where `distance` is 0. Remove them; the falloff comes from its size.
 - `SurfaceDetail` has a variant with a field, so `as u8` is now `code()`.
 - `asset::Surface::double_sided` is a `u16`: the upper half of its word is now `wrap`. Files
   baked before read as they did. An older engine refuses a file with a mirrored or clamped

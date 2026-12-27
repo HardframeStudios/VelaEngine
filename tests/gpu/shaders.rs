@@ -215,7 +215,8 @@ pub fn render_scene_64(
 #[test]
 fn engine_contracts_validate_compiled_wgsl() -> TestResult {
     let root = shader::all_root_contracts();
-    let total = 4
+    let total = 2
+        + 2 * usize::from(cfg!(feature = "clouds"))
         + usize::from(cfg!(feature = "hud"))
         + usize::from(cfg!(feature = "particle-sprites"))
         + usize::from(cfg!(feature = "gpu-water"))
@@ -253,7 +254,9 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             #[cfg(feature = "crawler-view")]
             "crawlers" => Cow::Borrowed(vela::crawlers::render::SHADER),
             "instance_scatter" => Cow::Borrowed(gpu::pool::INSTANCE_SCATTER_SHADER),
+            #[cfg(feature = "clouds")]
             "cloud_compute" => Cow::Borrowed(gpu::CLOUD_COMPUTE_SHADER),
+            #[cfg(feature = "clouds")]
             "cloud_render" => Cow::Borrowed(gpu::CLOUD_RENDER_SHADER),
             #[cfg(feature = "hud")]
             "hud" => {
@@ -991,10 +994,7 @@ fn glsl_switch_return_parallax_reflection_and_common_material_preview() -> TestR
         proc::{BoundsCheckPolicies, BoundsCheckPolicy},
         valid::{Capabilities, ValidationFlags, Validator},
     };
-    use vela::shader::{
-        PARALLAX_GLSL, ShaderContract, StageMask, compile_glsl_str, compile_preprocessed,
-        preprocess_str_with_includes,
-    };
+    use vela::shader::{PARALLAX_GLSL, ShaderContract, StageMask, compile_glsl_str};
 
     let check_all_backends = |label: &str, wgsl: &str| -> TestResult {
         let module = naga::front::wgsl::parse_str(wgsl)
@@ -1090,10 +1090,85 @@ void main() {
         "swapped equal-sized lanes must fail assert_member_offsets"
     );
     let block = ref_compiled.block(0, 0).ok_or("missing reflected block")?;
+    assert_eq!(ref_compiled.member_size(0, 0, "metal_ao"), Some(16));
+    block.assert_member_layouts(&[
+        ("albedo_rough", 0, 16),
+        ("metal_ao", 16, 16),
+        ("coat_params", 32, 16),
+    ])?;
+    ref_compiled.assert_member_layouts(
+        0,
+        0,
+        &[
+            ("albedo_rough", 0, 16),
+            ("metal_ao", 16, 16),
+            ("coat_params", 32, 16),
+        ],
+    )?;
     let rs = block.generate_offsets_rs("MAT_");
     assert!(rs.contains("pub const MAT_ALBEDO_ROUGH: u32 = 0;"));
     assert!(rs.contains("pub const MAT_METAL_AO: u32 = 16;"));
     assert!(rs.contains("pub const MAT_COAT_PARAMS: u32 = 32;"));
+
+    // 2b. Shortening a middle std140 vec4 lane to vec3 leaves offsets 0/16/32 and total span 48
+    // unchanged, so assert_member_offsets passes while assert_member_layouts catches size 12 != 16.
+    let narrowed_glsl = r#"#version 450
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+layout(std140, set = 0, binding = 0) uniform MaterialBlock {
+    vec4 albedo_rough;
+    vec3 metal_ao;
+    vec4 coat_params;
+} mat;
+layout(std430, set = 0, binding = 1) buffer Out { vec4 dst[]; };
+void main() {
+    dst[0] = mat.albedo_rough + vec4(mat.metal_ao, 0.0) + mat.coat_params;
+}
+"#;
+    let narrowed = compile_glsl_str(
+        narrowed_glsl,
+        &[],
+        ShaderContract::new("reflect_narrowed")
+            .uniform(0, 0, "mat", StageMask::COMPUTE, Some(48))
+            .storage_rw(0, 1, "dst", StageMask::COMPUTE, Some(16))
+            .compute_entry("main", [1, 1, 1]),
+    )?;
+    narrowed.assert_member_offsets(
+        0,
+        0,
+        &[("albedo_rough", 0), ("metal_ao", 16), ("coat_params", 32)],
+    )?;
+    let narrow_block = narrowed.block(0, 0).ok_or("missing narrowed block")?;
+    assert_eq!(narrow_block.size, 48);
+    assert_eq!(narrow_block.member_size("metal_ao"), Some(12));
+    let narrow_err = narrow_block
+        .assert_member_layouts(&[
+            ("albedo_rough", 0, 16),
+            ("metal_ao", 16, 16),
+            ("coat_params", 32, 16),
+        ])
+        .err()
+        .ok_or("narrowed vec3 lane must fail assert_member_layouts")?
+        .to_string();
+    assert!(
+        narrow_err.contains("@group(0) @binding(0)")
+            && narrow_err.contains("metal_ao")
+            && narrow_err.contains("16")
+            && narrow_err.contains("12"),
+        "unexpected layout error: {narrow_err}"
+    );
+    assert!(
+        narrowed
+            .assert_member_layouts(0, 0, &[("metal_ao", 16, 16)])
+            .is_err()
+    );
+
+    // 2c. TSL compile and CompiledShader::from_wgsl populate reflected layouts in a single parse.
+    let tsl_compiled = NodeMaterial::standard().compile()?;
+    assert!(tsl_compiled.block(0, 0).is_some());
+    assert!(tsl_compiled.block(0, 3).is_some());
+    let from_wgsl =
+        CompiledShader::from_wgsl(vela::shader::scene_contract(), tsl_compiled.wgsl.clone())?;
+    assert_eq!(from_wgsl.layouts, tsl_compiled.layouts);
 
     // 3. Binding-free `parallax.glsl` helper compiles and translates across all Naga backends.
     let parallax_glsl = format!(
@@ -1136,6 +1211,7 @@ void main() {{
     // 4. Fullscreen procedural material preview using `vela_lighting::shader_include_dir()` + `common.glsl` + `ggx_interval`.
     #[cfg(feature = "lighting")]
     {
+        use vela::shader::{compile_preprocessed, preprocess_str_with_includes};
         let preview_glsl = r#"#version 450
 #ifdef ENTRY_vertex
 layout(location = 0) out vec2 v_uv;

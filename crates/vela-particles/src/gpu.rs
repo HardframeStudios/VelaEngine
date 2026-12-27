@@ -172,7 +172,7 @@ pub struct Particles {
     pub draw_group: w::BindGroup,
     pub emitter: Emitter,
     /// Seconds simulated since the emitter last ran with `emitting`, as the bits of an `f32`.
-    /// Infinite once a pass has put every particle to rest.
+    /// Infinite once a pass has put every particle to rest. After writing `states` yourself store 0.
     pub idle: AtomicU32,
 }
 impl Particles {
@@ -257,16 +257,17 @@ impl Particles {
         if self.all_dead() && !e.emitting {
             return;
         }
-        let (dt, lifetime) = (dt.max(0.), e.lifetime.max(MIN_LIFETIME));
-        let idle = f32::from_bits(self.idle.load(Relaxed));
-        let idle = if e.emitting {
+        let (mut dt, lifetime) = (dt.max(0.), e.lifetime.max(MIN_LIFETIME));
+        let mut idle = if e.emitting {
             0.
-        } else if idle >= lifetime && dt > 0. {
-            // One pass more than the sum asks for: the ages on the GPU are rounded their own way.
-            f32::INFINITY
         } else {
-            idle + dt
+            f32::from_bits(self.idle.load(Relaxed)) + dt
         };
+        if idle >= lifetime {
+            // The last pass. A whole lifetime ends every particle, however the GPU rounds its age.
+            dt = dt.max(lifetime);
+            idle = f32::INFINITY;
+        }
         self.idle.store(idle.to_bits(), Relaxed);
         let v = |[x, y, z]: [f32; 3], w| [x, y, z, w];
         let frame = [

@@ -415,6 +415,7 @@ fn a_page_refused_before_sunset_is_drawn_at_sunrise() -> Result<()> {
     let day = SunLight::default();
     let mut view = RenderList::new();
     let mut ex = SceneLightingExtractor::new();
+    let mut refused = 0u8;
     for (sun, encoded) in [(day, true), (day, false), (night, true)] {
         if !encoded {
             scene.transform_mut(wall)?.position.x = -3.3;
@@ -423,16 +424,14 @@ fn a_page_refused_before_sunset_is_drawn_at_sunrise() -> Result<()> {
         ex.extract(&scene, &view, sun, &settings, 640, 360);
         if encoded {
             ex.confirm_shadows_rendered(1);
+        } else {
+            refused = ex.cache_plan.rebuild_static_mask;
         }
     }
     view.capture(&mut scene, cam, 640, 360)?;
     ex.extract(&scene, &view, day, &settings, 640, 360);
-    let count = ex.cascades.map_or(0, |set| set.count);
-    assert!(count > 0);
-    assert_eq!(
-        ex.cache_plan.rebuild_static_mask.count_ones() as usize,
-        count
-    );
+    assert!(refused != 0);
+    assert_eq!(ex.cache_plan.rebuild_static_mask, refused);
     Ok(())
 }
 
@@ -464,5 +463,177 @@ fn a_caster_back_at_rest_is_baked_by_the_next_rebuild() -> Result<()> {
         ex.confirm_shadows_rendered(1);
         assert_eq!((0..4).any(|c| ex.page_settled(c, 0)), baked);
     }
+    Ok(())
+}
+
+/// Moving a far static caster (e.g. a streamed chunk at 84m) invalidates only cascades whose
+/// old or new bounds overlap it; near cascades stay cached. Also checks SIMD vs scalar parity.
+#[test]
+fn distant_static_move_invalidates_only_overlapping_cascades_via_simd() -> Result<()> {
+    use vela::lighting::cache::{BoxStreams, slice_overlaps_any_box_simd, slice_overlaps_box};
+
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("camera")
+        .at(0., 2., 0.)
+        .look_at(Vec3::new(0., 2., -10.))
+        .with(Camera::perspective(60., 0.1, 300.))
+        .id();
+    let mesh = Mesh::new(Geometry::box_geometry(2., 4., 2.)?, Vec3::ONE).as_static();
+    let near = scene.add("near").at(0., 2., -3.).with(mesh.clone()).id();
+    let far = scene.add("far").at(0., 2., -84.).with(mesh).id();
+    let mut settings = LightingSettings {
+        stages: STAGE_CSM | STAGE_SHADOW_CACHE,
+        ..Default::default()
+    };
+    settings.csm.max_distance = 108.;
+    settings.csm.caster_back_distance = 112.;
+    settings.csm.distribution_ratio = 2.25;
+    let sun = SunLight {
+        direction: Vec3::new(0., 0.9, 0.4).normalize(),
+        ..Default::default()
+    };
+    let mut view = RenderList::new();
+    let mut ex = SceneLightingExtractor::new();
+    view.capture(&mut scene, cam, 640, 360)?;
+    ex.extract(&scene, &view, sun, &settings, 640, 360);
+    ex.confirm_shadows_rendered(1);
+
+    // Move far static chunk from -84m to -90m: C0 (0..6m) and C1 (6..18m) must stay cached.
+    scene.transform_mut(far)?.position.z = -90.;
+    view.capture(&mut scene, cam, 640, 360)?;
+    ex.extract(&scene, &view, sun, &settings, 640, 360);
+    ex.confirm_shadows_rendered(1);
+    assert_eq!(ex.cache_plan.rebuild_static_mask & 0b0011, 0);
+    assert_ne!(ex.cache_plan.rebuild_static_mask & 0b1000, 0);
+
+    // Move near static caster inside C0: C0 must invalidate.
+    scene.transform_mut(near)?.position.x = 1.5;
+    view.capture(&mut scene, cam, 640, 360)?;
+    ex.extract(&scene, &view, sun, &settings, 640, 360);
+    assert_ne!(ex.cache_plan.rebuild_static_mask & 0b0001, 0);
+
+    // Verify SIMD light-space overlap parity against scalar across 0..17 boxes + NaN hidden rows.
+    let slice = ex.shadow_cache.entries[0].cached_slice;
+    for n in [0usize, 1, 3, 4, 5, 7, 8, 9, 17] {
+        let mut cx = Vec::with_capacity(n);
+        let mut cy = Vec::with_capacity(n);
+        let mut cz = Vec::with_capacity(n);
+        let mut hx = Vec::with_capacity(n);
+        let mut hy = Vec::with_capacity(n);
+        let mut hz = Vec::with_capacity(n);
+        for i in 0..n {
+            cx.push(if i == 0 && n > 1 {
+                f32::NAN
+            } else {
+                500. + i as f32 * 20.
+            });
+            cy.push(500.);
+            cz.push(500.);
+            hx.push(1.);
+            hy.push(1.);
+            hz.push(1.);
+        }
+        let streams = BoxStreams {
+            cx: &cx,
+            cy: &cy,
+            cz: &cz,
+            hx: &hx,
+            hy: &hy,
+            hz: &hz,
+        };
+        let expected = (0..n).any(|i| {
+            slice_overlaps_box(
+                &slice,
+                Vec3::new(cx[i], cy[i], cz[i]),
+                Vec3::new(hx[i], hy[i], hz[i]),
+            )
+        });
+        assert_eq!(slice_overlaps_any_box_simd(&slice, streams), expected);
+        if n > 0 {
+            let last = n - 1;
+            cx[last] = 0.;
+            cy[last] = 2.;
+            cz[last] = -3.;
+            let streams = BoxStreams {
+                cx: &cx,
+                cy: &cy,
+                cz: &cz,
+                hx: &hx,
+                hy: &hy,
+                hz: &hz,
+            };
+            let expected = (0..n).any(|i| {
+                slice_overlaps_box(
+                    &slice,
+                    Vec3::new(cx[i], cy[i], cz[i]),
+                    Vec3::new(hx[i], hy[i], hz[i]),
+                )
+            });
+            assert_eq!(slice_overlaps_any_box_simd(&slice, streams), expected);
+        }
+    }
+    Ok(())
+}
+
+/// Repeated settled-caster evictions trigger thrash cooldown with exponential backoff, while
+/// `settle_resting = false` disables resting-caster baking entirely.
+#[test]
+fn settle_thrash_cooldown_stops_repeated_evictions_and_backs_off() -> Result<()> {
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("camera")
+        .at(0., 5., 12.)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(55., 0.1, 200.))
+        .id();
+    let mesh = Mesh::new(Geometry::box_geometry(1.2, 1.2, 1.2)?, Vec3::ONE);
+    let a = scene.add("a").at(-1.5, 0.6, 0.).with(mesh.clone()).id();
+    let b = scene.add("b").at(1.5, 0.6, 0.).with(mesh).id();
+    let mut settings = LightingSettings {
+        stages: STAGE_CSM | STAGE_SHADOW_CACHE,
+        ..Default::default()
+    };
+    settings.cache.settle_thrash_cooldown = 8;
+    let sun = SunLight::default();
+    let mut view = RenderList::new();
+    let mut ex = SceneLightingExtractor::new();
+
+    // Frame 0: both rest and get baked into static pages.
+    view.capture(&mut scene, cam, 320, 180)?;
+    ex.extract(&scene, &view, sun, &settings, 320, 180);
+    ex.confirm_shadows_rendered(1);
+    assert!((0..4).any(|c| ex.page_settled(c, 0)));
+    assert!((0..4).any(|c| ex.page_settled(c, 1)));
+
+    // Frame 1: `a` wakes -> 1st eviction sets window, re-bakes `b` immediately.
+    scene.transform_mut(a)?.position.x += 0.25;
+    view.capture(&mut scene, cam, 320, 180)?;
+    ex.extract(&scene, &view, sun, &settings, 320, 180);
+    ex.confirm_shadows_rendered(1);
+    assert!((0..4).any(|c| ex.page_settled(c, 1)));
+
+    // Frame 2: `b` wakes within the window -> 2nd eviction triggers thrash cooldown & stops baking.
+    scene.transform_mut(b)?.position.x += 0.25;
+    view.capture(&mut scene, cam, 320, 180)?;
+    ex.extract(&scene, &view, sun, &settings, 320, 180);
+    ex.confirm_shadows_rendered(1);
+    assert!(ex.settle_cooldown.iter().any(|&cd| cd > 0));
+    assert!(!(0..4).any(|c| ex.page_settled(c, 0) || ex.page_settled(c, 1)));
+
+    // Frame 3: `a` moves again during cooldown -> ZERO static rebuilds!
+    scene.transform_mut(a)?.position.x += 0.25;
+    view.capture(&mut scene, cam, 320, 180)?;
+    ex.extract(&scene, &view, sun, &settings, 320, 180);
+    ex.confirm_shadows_rendered(1);
+    assert_eq!(ex.cache_plan.rebuild_static_mask, 0);
+
+    // Explicit opt-out: `settle_resting = false` never settles resting casters even after cooldown.
+    settings.cache.settle_resting = false;
+    ex.invalidate_static_shadows();
+    view.capture(&mut scene, cam, 320, 180)?;
+    ex.extract(&scene, &view, sun, &settings, 320, 180);
+    ex.confirm_shadows_rendered(1);
+    assert!(!(0..4).any(|c| ex.page_settled(c, 0) || ex.page_settled(c, 1)));
     Ok(())
 }

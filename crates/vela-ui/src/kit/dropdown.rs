@@ -76,7 +76,16 @@ pub struct AnchoredPopup<M, C> {
     pub anchor: M,
     pub dismiss: M,
     pub max_height: f32,
+    /// Optional focus target applied once when the popup's modal scope opens.
+    pub initial_focus: Option<M>,
     pub children: C,
+}
+
+impl<M, C> AnchoredPopup<M, C> {
+    pub fn with_initial_focus(mut self, focus: Option<M>) -> Self {
+        self.initial_focus = focus;
+        self
+    }
 }
 
 impl<M: Copy + Eq, C: View<M>> View<M> for AnchoredPopup<M, C> {
@@ -95,6 +104,7 @@ impl<M: Copy + Eq, C: View<M>> View<M> for AnchoredPopup<M, C> {
         let anchor_node = tree.nodes.iter().rposition(|n| n.id == Some(self.anchor));
         let index = tree.begin(node.role, node.label, node.id, node.style);
         tree.popup = Some((index, anchor_node, self.anchor));
+        tree.popup_focus = self.initial_focus;
         node.children.mount(tree);
         tree.finish(index);
     }
@@ -103,6 +113,8 @@ impl<M: Copy + Eq, C: View<M>> View<M> for AnchoredPopup<M, C> {
 /// Mount an anchored, height-limited grouped dropdown overlay for `items`.
 /// `Group` rows are non-focusable headings; `Option` rows navigate with Arrow/Tab/PageUp/PageDown/Home/End
 /// without premature commit and emit `Event::Click(map_option(value))` on Enter/Space/click.
+/// Opening requests initial focus and scroll-to-visible for the enabled option whose `value` matches
+/// `state.selected` (leaving initial focus unset when no enabled option matches).
 pub fn dropdown_popup<'a, M: Copy + Eq + 'a>(
     anchor: M,
     dismiss: M,
@@ -118,10 +130,19 @@ pub fn dropdown_popup<'a, M: Copy + Eq + 'a>(
         240.
     };
     let inner_max = (max_h - 12.).max(48.);
+    let initial_focus = items.iter().find_map(|item| match *item {
+        DropdownItem::Option {
+            value,
+            disabled: false,
+            ..
+        } if value == state.selected => Some(map_option(value)),
+        _ => None,
+    });
     AnchoredPopup {
         anchor,
         dismiss,
         max_height: max_h,
+        initial_focus,
         children: scroll_y(
             scroll_id,
             state.scroll,

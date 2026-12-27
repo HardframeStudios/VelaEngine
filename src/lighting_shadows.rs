@@ -44,6 +44,7 @@ impl MovableLayer {
 pub struct CsmFrameState {
     pub count: usize,
     pub lod_fade: f32,
+    pub lod_scale: f32,
     pub caching: bool,
     pub rebuild_mask: u8,
     pub movable_update_mask: u8,
@@ -91,6 +92,7 @@ impl LightingPipeline {
             return Ok(CsmFrameState {
                 count: 0,
                 lod_fade: 0.,
+                lod_scale: settings.csm.lod_scale,
                 caching: false,
                 rebuild_mask: 0,
                 movable_update_mask: 0,
@@ -210,6 +212,7 @@ impl LightingPipeline {
         Ok(CsmFrameState {
             count,
             lod_fade: extracted.shadow_lod_fade,
+            lod_scale: settings.csm.lod_scale,
             caching,
             rebuild_mask,
             movable_update_mask,
@@ -236,7 +239,9 @@ impl LightingPipeline {
                 eye: shd_dir,
                 lod_fade: state.lod_fade,
                 lod_scale: crate::view::lod::dag_demand_scale(
-                    ctx.cascades.movable_slices[i].lod_error(i).recip(),
+                    ctx.cascades.movable_slices[i]
+                        .lod_error_scaled(i, state.lod_scale)
+                        .recip(),
                     state.lod_fade,
                 ),
                 is_ortho: true,
@@ -252,7 +257,9 @@ impl LightingPipeline {
                         ds,
                         Some(crate::gpu::DagCameraHint {
                             lod_scale: crate::view::lod::dag_demand_scale(
-                                ctx.cascades.slices[i].lod_error(i).recip(),
+                                ctx.cascades.slices[i]
+                                    .lod_error_scaled(i, state.lod_scale)
+                                    .recip(),
                                 state.lod_fade,
                             ),
                             ..shd_hint
@@ -341,7 +348,9 @@ impl LightingPipeline {
                 proj: glam::Mat4::IDENTITY,
                 eye: shd_dir,
                 lod_scale: crate::view::lod::dag_demand_scale(
-                    ctx.cascades.movable_slices[i].lod_error(i).recip(),
+                    ctx.cascades.movable_slices[i]
+                        .lod_error_scaled(i, ctx.state.lod_scale)
+                        .recip(),
                     ctx.state.lod_fade,
                 ),
                 near: 0.0,
@@ -366,7 +375,9 @@ impl LightingPipeline {
                             scissor: None,
                             clip: ctx.cascades.slices[i].view_projection,
                             lod_scale: crate::view::lod::dag_demand_scale(
-                                ctx.cascades.slices[i].lod_error(i).recip(),
+                                ctx.cascades.slices[i]
+                                    .lod_error_scaled(i, ctx.state.lod_scale)
+                                    .recip(),
                                 ctx.state.lod_fade,
                             ),
                             ..shd_cam

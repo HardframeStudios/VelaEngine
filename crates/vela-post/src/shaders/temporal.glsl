@@ -81,14 +81,21 @@ vec4 project_surface(vec2 uv, float z, Raster r) {
 }
 
 vec4 reproject(vec2 uv, float z, Raster r) {
-    if (f.shutter.w > 0.5) {
-        vec4 velocity = texelFetch(velocity_tex,f.shutter.w > 1.5 ? ivec2(gl_FragCoord.xy) : r.pixel,0);
-        if (f.shutter.w > 1.5) { return vec4(uv-velocity.xy,velocity.zw); }
-        // External RG motion can omit expected previous depth.
-        vec4 prev = project_surface(uv,z,r);
-        return vec4(uv-velocity.xy, z > 0.0 && velocity.z > 0.0 ? velocity.z : prev.z,prev.w);
+#ifdef ENTRY_shutter_fs
+    // Only a pass after the one that exports the motion can read it: while it is written,
+    // `velocity_tex` is some other image.
+    if (f.shutter.w > 1.5) {
+        vec4 exported = texelFetch(velocity_tex,ivec2(gl_FragCoord.xy),0);
+        return vec4(uv-exported.xy,exported.zw);
     }
-    return project_surface(uv,z,r);
+#endif
+    vec4 prev = project_surface(uv,z,r);
+    if (f.shutter.w == 1.0) {
+        // External RG motion can omit expected previous depth.
+        vec4 velocity = texelFetch(velocity_tex,r.pixel,0);
+        prev = vec4(uv-velocity.xy, z > 0.0 && velocity.z > 0.0 ? velocity.z : prev.z,prev.w);
+    }
+    return prev;
 }
 
 #if defined(ENTRY_taa_fs) || defined(ENTRY_taa_velocity_fs)

@@ -1,14 +1,20 @@
 //! Which file a device takes, and the files themselves.
-use vela_texture::{
-    Extent3d, Ktx2, LevelCompression, TextureError, TextureFormat, TextureLayout,
-    TextureProfile as Profile, TextureRole as Role, write_ktx2,
-};
-use wgpu_types::Features;
+use vela_texture::TextureProfile as Profile;
 
-const ALL_ROLES: [Role; 4] = [Role::Color, Role::Data, Role::Normal, Role::Light];
-
+#[cfg(all(
+    feature = "rgba8",
+    feature = "rgb9e5",
+    feature = "bc5",
+    feature = "bc6h",
+    feature = "bc7",
+    feature = "etc2",
+    feature = "astc"
+))]
 #[test]
 fn a_device_gets_the_first_profile_it_can_sample() {
+    use vela_texture::TextureRole as Role;
+    use wgpu_types::Features;
+    const ALL_ROLES: [Role; 4] = [Role::Color, Role::Data, Role::Normal, Role::Light];
     let bc = Features::TEXTURE_COMPRESSION_BC;
     let astc = Features::TEXTURE_COMPRESSION_ASTC;
     let etc2 = Features::TEXTURE_COMPRESSION_ETC2;
@@ -38,8 +44,18 @@ fn names_tell_the_profiles_apart() {
     assert_eq!(Profile::from_name("pvrtc"), None);
 }
 
+#[cfg(all(
+    feature = "ktx2-write",
+    feature = "zstd",
+    feature = "rgba8",
+    feature = "bc7"
+))]
 #[test]
-fn a_written_file_reads_back_and_wrong_levels_are_refused() -> Result<(), TextureError> {
+fn a_written_file_reads_back_and_wrong_levels_are_refused() -> Result<(), vela_texture::TextureError>
+{
+    use vela_texture::{
+        Extent3d, Ktx2, LevelCompression, TextureError, TextureFormat, TextureLayout, write_ktx2,
+    };
     for (format, texel) in [
         (TextureFormat::Rgba8UnormSrgb, 4),
         (TextureFormat::Bc7RgbaUnorm, 16),

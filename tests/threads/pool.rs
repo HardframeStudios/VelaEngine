@@ -1,7 +1,7 @@
 //! Contracts of the worker pool and of the code that splits work over it.
-use crate::scene::{hills, lcg, reference_view};
-use anyhow::{Context, Result, ensure};
-use vela::{dag::simplify::SheetTally, prelude::*, simd};
+use crate::scene::{lcg, reference_view};
+use anyhow::{Context, Result};
+use vela::{prelude::*, simd};
 
 #[test]
 fn changing_worker_counts_run_each_partition_once() {
@@ -103,9 +103,11 @@ fn retained_table_rebuild_is_identical_across_threads() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "virtual-geometry")]
 #[test]
 fn dense_lods_keep_serial_draw_order_across_parallel_chunks() -> Result<()> {
     let _pool = crate::exclusive_pool();
+    use crate::scene::hills;
     let mesh = Mesh::new(hills(12)?.virtualized(64)?, Vec3::ONE)
         .with_lod(hills(8)?.clustered(64)?, 0.125)?
         .with_lod(hills(3)?, 0.25)?;
@@ -195,9 +197,12 @@ fn parallel_box_culling_matches_the_serial_mask() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "virtual-geometry")]
 #[test]
 fn a_sheet_tally_has_the_same_bits_from_any_number_of_workers() -> Result<()> {
     let _pool = crate::exclusive_pool();
+    use anyhow::ensure;
+    use vela::dag::simplify::SheetTally;
     // Summed in fixed blocks: the same bits from one worker as from all.
     let hills = Geometry::surface(160, 160, |u, v| {
         Vertex::new(

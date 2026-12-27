@@ -492,15 +492,6 @@ impl BakedLighting {
         self.pages_seen = pool.streamer.light.change_count;
         let assets: KeyMap<_> = pool.streamer.assets.iter().map(|a| (a.key, a)).collect();
         self.begin_live(scene);
-        self.require_planes(pool, scene, &assets);
-        let places = scene.groups.iter().map(|g| g.active.layers().count()).max();
-        let places = places.unwrap_or(0) as u64;
-        if let Err(full) = self.planes.commit(device, queue, places, &self.options) {
-            self.leave_out(pool, scene, &assets, full.limit);
-            self.require_planes(pool, scene, &assets);
-            self.planes.commit(device, queue, places, &self.options)?;
-        }
-
         let groups = HEADER + rows;
         let tables = scene.levels.iter().filter(|level| level.paged);
         let tables = tables.filter_map(|level| assets.get(&level.geometry));
@@ -508,8 +499,23 @@ impl BakedLighting {
         let fixed = groups + scene.groups.len() * GROUP;
         let most = fixed + tables + (scene.records.len() + 2 * scene.levels.len()) * LEVEL;
         let limit = GeometryPool::storage_limit(device);
-        if most as u64 > limit / 4 {
+        let tight = most as u64 > limit / 4;
+        if tight {
+            // Before the planes: light whose records have no room needs none itself.
             self.leave_out_records(pool, scene, &assets, (fixed, limit));
+        }
+        self.require_planes(pool, scene, &assets);
+        let places = scene.groups.iter().map(|g| g.active.layers().count()).max();
+        let places = places.unwrap_or(0) as u64;
+        if let Err(full) = self.planes.commit(device, queue, places, &self.options) {
+            // Neither has room for all. What the planes leave out frees records for others.
+            self.begin_live(scene);
+            self.leave_out(pool, scene, &assets, full.limit);
+            if tight {
+                self.leave_out_records(pool, scene, &assets, (fixed, limit));
+            }
+            self.require_planes(pool, scene, &assets);
+            self.planes.commit(device, queue, places, &self.options)?;
         }
         if !self.live.is_short() {
             self.live.told_objects = 0;

@@ -96,12 +96,18 @@ impl PlanePatchCache {
     }
 
     pub fn clear(&mut self) {
+        self.clear_voxels();
+        self.dynamic_blocks.clear();
+    }
+
+    /// Forget the static voxels only. A query may have to do this on its way, and the
+    /// [`Self::dynamic_blocks`] it was given must outlive that.
+    pub fn clear_voxels(&mut self) {
         self.occupied.fill(0);
         self.occupied_count = 0;
         self.blocks.clear();
         self.extras.clear();
         self.extents.clear();
-        self.dynamic_blocks.clear();
     }
 
     #[inline]
@@ -120,7 +126,7 @@ impl PlanePatchCache {
             || self.filter_layers != filter.layers
             || self.filter_ignore != filter.ignore
         {
-            self.clear();
+            self.clear_voxels();
             self.world_epoch = world.epoch;
             self.filter_layers = filter.layers;
             self.filter_ignore = filter.ignore;
@@ -133,7 +139,7 @@ impl PlanePatchCache {
         if radius > self.config.query_pad.max(self.reach) {
             // Some room, so that a slowly growing sphere does not empty the cache at every step.
             self.reach = radius * 1.25;
-            self.clear();
+            self.clear_voxels();
         }
     }
 
@@ -302,7 +308,7 @@ impl PlanePatchCache {
             || self.blocks.len() >= self.config.max_cached_blocks.max(64)
             || self.extents.len() >= self.config.max_cached_blocks.max(64)
         {
-            self.clear();
+            self.clear_voxels();
         }
         let cell = self.config.cell_size.max(1e-4);
         let pad = self.config.query_pad.max(self.reach);

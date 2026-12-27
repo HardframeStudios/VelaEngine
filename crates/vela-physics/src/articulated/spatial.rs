@@ -262,6 +262,28 @@ impl SpatialMat {
         }
     }
 
+    /// Least inertia about any axis that rounding lets us tell from zero. A light link between
+    /// heavy ones has less, and the difference of their inertias can even be negative.
+    #[inline(always)]
+    pub fn least_turn(&self) -> f32 {
+        /// Share of the mean eigenvalue, ten times the rounding of an `f32`.
+        const TOLD: f32 = 1e-6;
+        (self.a.x_axis.x + self.a.y_axis.y + self.a.z_axis.z) / 3.0 * TOLD
+    }
+
+    /// What a parent feels past a ball joint, `self - U * D^{-1} * U^T` where `U = [a; b^T]` and
+    /// `d_inv` is the inverse of `D = a + hold`. A free joint passes no turning on: with `hold` of
+    /// zero `a` and `b` come out as zeros, not as what rounding leaves of a heavy link.
+    #[inline(always)]
+    pub fn past_ball(&self, d_inv: Mat3A, hold: f32) -> Self {
+        let held = d_inv * hold;
+        Self {
+            a: symmetrize(held * self.a),
+            b: held * self.b,
+            d: symmetrize(self.d - self.b.transpose() * d_inv * self.b),
+        }
+    }
+
     /// Invert this symmetric 6×6 positive-definite spatial inertia matrix via block Schur complement,
     /// returning the 3×3 inverse-mass block at point offset `r` from the link origin.
     #[inline]

@@ -139,6 +139,11 @@ same bytes as before, except with `--profile astc`.
   it does not cure it. `linear_damping` acts at the centre of mass of a link.
 - Joints of light links swing at the right period: a spherical joint with a link of 20 g took
   0.89 s in place of 0.35. `SpatialMat::point_inverse_mass_3x3` answers for light links too.
+- A light link between heavy ones keeps its own inertia on a spherical joint, where rounding of
+  the heavy ones used to drown it: of 40 000 chains with links of 1 g to 100 kg, 32 218 had a
+  joint acceleration off by more than 10 %, now none. On `Revolute` joints with parallel axes
+  5046 are left of 12 192: a link about a million times easier to turn than its neighbours
+  turns too slowly.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

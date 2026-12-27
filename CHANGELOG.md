@@ -16,7 +16,8 @@ same bytes as before, except with `--profile astc`.
   `RenderError::Buffer` in every frame and drew nothing. `take_refused()` returns each such mesh
   and cloud once, with the size that it needs; print it. DevTools warns of it by itself, and a web
   page gets `WebError::Refused`, code `refused`, after which the picture goes on. Another try waits
-  until there may be room: geometry was freed, a buffer grew or the streaming policy changed.
+  until there may be room: geometry was freed, a buffer grew, the streaming policy changed or, for
+  a cluster hierarchy, streamed pages left.
   `prepare_ahead`, `reserve_ahead` and `GeometryPool::ensure` still return the error.
 - The same goes for a scene with more instances than the instance buffer holds, 1.6 million with
   the usual limit of 128 MiB. `Mesh` objects get room first, then every `InstancedMesh` in the
@@ -193,10 +194,12 @@ same bytes as before, except with `--profile astc`.
 - Clouds stay whole after a frame that was refused for its size or number of clouds. Most of
   them could vanish until the next change of size.
 - With a small `max_resident_bytes` detail came and went every few frames under a camera at rest,
-  and cached shadows were drawn again each time. Pages in a cached shadow now count as wanted.
+  and cached shadows were drawn again each time. Pages in a cached shadow now count as wanted,
+  also when a new hierarchy needs room.
 - Streamed detail follows the camera when a buffer has reached the limit of the device. It used
   to stay where it was loaded first. Pages leave only if the new one then fits in one piece.
-- A hierarchy that arrives while streamed detail fills the buffers takes the place of some of it.
+- A hierarchy that arrives while streamed detail fills the buffers takes the place of some of it,
+  or of all if it needs that much.
   Before, every frame was refused.
 - `vela-bake` replaces its output in one step. An engine that has the old file open keeps
   reading it whole.

@@ -472,6 +472,10 @@ impl SceneLightingExtractor {
         // Without a complete change log we cannot certify baked movable poses.
         self.clear_moved();
         self.drop_settled_shadows();
+        let changed = meshes
+            .filter(|_| !scene_changed)
+            .and_then(|m| m.rows_since(self.last_mesh_epoch));
+        self.widen_static_pages(changed, self.row_caster_meta.len());
         if mutated {
             self.static_revision = self.static_revision.wrapping_add(1);
         }

@@ -9,7 +9,8 @@
 use crate::{
     error::ShaderError,
     glsl::glsl_token_results,
-    glsl_effects::{Calls, Text, is_word, word},
+    glsl_effects::{Calls, Text, is_word},
+    glsl_lines::{Lines, Word},
 };
 use naga::FastHashMap;
 use std::ops::Range;
@@ -19,12 +20,14 @@ pub fn rewrite_arrays(
     source: &str,
     defines: &FastHashMap<String, String>,
 ) -> Result<Option<String>, ShaderError> {
-    let words = glsl_token_results(source, defines).map(|token| token.map(|token| word(&token)));
+    let lines = Lines::new(source);
+    let words = glsl_token_results(source, defines);
+    let words = words.map(|token| token.map(|token| lines.word(&token)));
     // The front end reports a source without tokens better.
     let Ok(words) = words.collect::<Result<Vec<_>, _>>() else {
         return Ok(None);
     };
-    let mut text = Text::new(words, Calls::default());
+    let mut text = Text::new(words, lines, Calls::default());
     let rewritten = text.turn_sizes() | text.part_lists()?;
     Ok(rewritten.then(|| text.finish()))
 }
@@ -119,7 +122,7 @@ pub struct List {
     pub name: usize,
 }
 
-impl Text {
+impl Text<'_> {
     pub fn is_name(&self, at: usize) -> bool {
         self.words.get(at).is_some_and(|word| {
             word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
@@ -252,16 +255,17 @@ impl Text {
                 let around = self.enclosing(at).filter(|&open| self.is(open, "("));
                 if around.is_none() {
                     let mut words = Vec::with_capacity(ty.len() + 1);
-                    words.push(";".to_owned());
+                    words.push(Word::from(";"));
                     words.extend(self.type_again(ty));
                     self.replace(at..at + 1, words);
                     parted = true;
                 } else if around.is_some_and(|open| open > 0 && self.is(open - 1, "for")) {
                     return Err(ShaderError::Validation(format!(
-                        "`{} {}[…], {}` in the header of a loop: the compiler would give the size of the first variable to the second; declare the array before the loop",
+                        "{}`{} {}[…], {}` in the header of a loop: the compiler would give the size of the first variable to the second; declare the array before the loop",
+                        self.place(name),
                         self.words[ty].join(" "),
-                        self.words[name],
-                        self.words[at + 1],
+                        self.words[name].text,
+                        self.words[at + 1].text,
                     )));
                 }
             }
@@ -271,7 +275,7 @@ impl Text {
     }
 
     /// The words of a type for one more declaration: a struct is defined once.
-    pub fn type_again(&self, ty: Range<usize>) -> Vec<String> {
+    pub fn type_again(&self, ty: Range<usize>) -> Vec<Word> {
         let mut words = Vec::with_capacity(ty.len());
         let mut at = ty.start;
         while at < ty.end {

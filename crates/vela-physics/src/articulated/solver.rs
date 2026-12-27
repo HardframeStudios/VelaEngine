@@ -52,7 +52,7 @@ impl ArticulatedBody {
         self.crossed.clear();
         core::mem::swap(&mut self.floors, &mut self.last_floors);
         self.floors.clear();
-        let moving = world.epoch != self.last_epoch;
+        let moving = world.epoch != self.last_epoch || !world.dynamic.is_empty();
         self.last_epoch = world.epoch;
 
         // 1. Forward kinematics + world shapes + AABBs. The query covers the whole way of a link,
@@ -113,7 +113,7 @@ impl ArticulatedBody {
                     way = way.carried(last, triangle);
                 }
                 way.contact(triangle).map(|(ct, pt, through)| {
-                    if moving && ct.depth > 0.0 {
+                    if ct.depth > 0.0 {
                         floors.push((col.id, triangle));
                     }
                     if through {

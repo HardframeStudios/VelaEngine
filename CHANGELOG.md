@@ -119,7 +119,9 @@ same bytes as before, except with `--profile astc`.
   to 0.4 s at 30 Hz and 0.23 s at 60 Hz in drops at 2 to 30 m/s.
 - A floor of triangles that moves takes the way of the links along. The body finds where a
   triangle was by the id of its collider and by its corners, so a triangle that moves farther
-  than half its shortest edge in a tick counts as standing still.
+  than half its shortest edge in a tick counts as standing still. That holds from the first
+  tick a floor moves after standing still, and for triangles in `SpatialWorld::dynamic`. Links
+  that did not touch the floor before may still end up under it if it passes them in one tick.
 
 ### Fixed
 
@@ -171,7 +173,8 @@ same bytes as before, except with `--profile astc`.
   137 did, now none; at 4 m/s all are still left under it. A step of 32 dolls costs more: on a
   mesh of 17 000 triangles 1.5-1.7 % for dolls of capsules and 2.9-3.4 % for dolls of boxes, in
   the air 1.3-2 %, lying on a box 0-0.3 % and 0.2-0.7 %. If the world is rebuilt every tick, on
-  the mesh it is 3.7 % and 5.3 %.
+  the mesh it is 3.7 % and 5.3 %. To know the floor before it moves costs dolls of boxes on the
+  mesh 0.5 % more.
 
 ### Added
 

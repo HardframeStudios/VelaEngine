@@ -304,8 +304,8 @@ pub struct ArticulatedBody {
     pub sweep_scratch: Vec<Aabb>,
     /// Links that are past a triangle, with where they came from.
     pub crossed: Vec<(usize, Shape)>,
-    /// Triangles the links touched in this tick and the last one, by [`crate::Collider::id`]. Kept
-    /// only while the world is rebuilt between the ticks: a floor that moves takes the way along.
+    /// Triangles the links touched in this tick and the last one, by [`crate::Collider::id`]: a
+    /// floor that moves takes the way along.
     pub floors: Vec<(u32, [Vec3; 3])>,
     pub last_floors: Vec<(u32, [Vec3; 3])>,
     /// [`crate::SpatialWorld::epoch`] of the last step.

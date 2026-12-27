@@ -20,13 +20,19 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 /// Package and features, without the default ones. Each set has broken before. One costs
 /// a few seconds: add the one that breaks next.
-const REDUCED: [(&str, &str); 5] = [
+const REDUCED: [(&str, &str); 7] = [
     // Shadows without HDR: no visibility buffer, no prepass, no resolve.
     ("vela-engine", "gpu csm clouds"),
     // HDR without any of the passes that ask whether it is on.
     ("vela-engine", "gpu hdr"),
     // Transparency without baked light: its own branch of the blended pass.
     ("vela-engine", "hdr-transparency"),
+    // Forward PBR parallax, thin glass, and per-instance UV phase without HDR or vela-lighting.
+    (
+        "vela-engine",
+        "pbr-parallax pbr-glass instance-uv-phase texture-rgba8",
+    ),
+    ("vela-engine", "asset-compress"),
     // One user of a file that several features share.
     ("vela-engine", "gpu-liquid"),
     // Alone: in the workspace it gets what its neighbours ask of a shared crate.

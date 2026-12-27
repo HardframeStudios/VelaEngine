@@ -1,7 +1,8 @@
 //! Bind standard materials once per pass. Mesh rows select immutable-size
 //! table slots; changing a slot never invalidates geometry or instance data.
 use super::{
-    GeometryPool, GpuScene, Renderer, SharedGpuScene, Stream, lock_scene, scene_pipeline, wgpu as w,
+    GeometryPool, GpuScene, Renderer, ScenePipelineSpec, SharedGpuScene, Stream, lock_scene,
+    scene_pipeline, scene_pipeline_with, wgpu as w,
 };
 use crate::{
     shader::{
@@ -18,6 +19,27 @@ use w::util::DeviceExt;
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene_pbr.wgsl"));
 
+#[cfg(feature = "pbr-glass")]
+pub const GLASS_FAST_OPTIONS: w::PipelineCompilationOptions<'static> =
+    w::PipelineCompilationOptions {
+        constants: &[("102", 1.0)],
+        zero_initialize_workgroup_memory: false,
+    };
+
+#[cfg(feature = "pbr-glass")]
+pub const GLASS_WRAP_OPTIONS: w::PipelineCompilationOptions<'static> =
+    w::PipelineCompilationOptions {
+        constants: &[("100", 1.0), ("102", 1.0)],
+        zero_initialize_workgroup_memory: false,
+    };
+
+#[cfg(feature = "instance-uv-phase")]
+pub const UV_PHASE_VERTEX_OPTIONS: w::PipelineCompilationOptions<'static> =
+    w::PipelineCompilationOptions {
+        constants: &[("101", 1.0)],
+        zero_initialize_workgroup_memory: false,
+    };
+
 pub struct PbrBindings {
     /// Keep arrays and slot count fixed after construction. Use `set_material`
     /// for record edits so CPU classification and the GPU buffer stay in sync.
@@ -32,8 +54,19 @@ pub struct PbrBindings {
     pub blend_pipeline: Option<w::RenderPipeline>,
     pub shader: w::ShaderModule,
     pub layout: w::PipelineLayout,
+    pub depth_layout: w::PipelineLayout,
     pub blended: Vec<BlendDraw>,
     pub runs: Vec<(super::Draw, DrawBounds)>,
+    #[cfg(feature = "instance-uv-phase")]
+    pub uv_phases: Option<w::Buffer>,
+    #[cfg(feature = "instance-uv-phase")]
+    pub has_uv_phases: bool,
+    #[cfg(feature = "instance-uv-phase")]
+    pub phase_main: Option<w::RenderPipeline>,
+    #[cfg(feature = "instance-uv-phase")]
+    pub phase_shadow: Option<w::RenderPipeline>,
+    #[cfg(feature = "instance-uv-phase")]
+    pub phase_blend: Option<w::RenderPipeline>,
 }
 
 pub type DrawBounds = ([f32; 3], [f32; 3]);
@@ -170,9 +203,20 @@ impl Renderer {
             wraps,
             shader,
             layout,
+            depth_layout,
             blend_pipeline: None,
             blended: Vec::with_capacity(blend_count.min(64)),
             runs: Vec::with_capacity(blend_count.min(64)),
+            #[cfg(feature = "instance-uv-phase")]
+            uv_phases: None,
+            #[cfg(feature = "instance-uv-phase")]
+            has_uv_phases: false,
+            #[cfg(feature = "instance-uv-phase")]
+            phase_main: None,
+            #[cfg(feature = "instance-uv-phase")]
+            phase_shadow: None,
+            #[cfg(feature = "instance-uv-phase")]
+            phase_blend: None,
         }));
         Ok(renderer)
     }
@@ -182,7 +226,15 @@ impl Renderer {
         let Some(pbr) = self.pbr.as_deref().filter(|p| !p.blended.is_empty()) else {
             return;
         };
-        let (Some(pipeline), Some(rows)) = (&pbr.blend_pipeline, &self.color.buffer) else {
+        #[cfg(feature = "instance-uv-phase")]
+        let active_blend = if pbr.has_uv_phases {
+            pbr.phase_blend.as_ref().or(pbr.blend_pipeline.as_ref())
+        } else {
+            pbr.blend_pipeline.as_ref()
+        };
+        #[cfg(not(feature = "instance-uv-phase"))]
+        let active_blend = pbr.blend_pipeline.as_ref();
+        let (Some(pipeline), Some(rows)) = (active_blend, &self.color.buffer) else {
             return;
         };
         let gpu = lock_scene(&self.scene_gpu);
@@ -223,13 +275,98 @@ impl PbrBindings {
         Self::map_options(self.wraps)
     }
 
-    pub fn bind<'a>(
+    pub fn blend_spec(
+        &self,
+        format: w::TextureFormat,
+    ) -> (w::BlendState, w::PipelineCompilationOptions<'static>) {
+        let _ = format;
+        #[cfg(feature = "pbr-glass")]
+        {
+            (
+                w::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+                if self.wraps {
+                    GLASS_WRAP_OPTIONS
+                } else {
+                    GLASS_FAST_OPTIONS
+                },
+            )
+        }
+        #[cfg(not(feature = "pbr-glass"))]
+        {
+            (w::BlendState::ALPHA_BLENDING, self.options())
+        }
+    }
+
+    pub fn ensure_blend_pipeline(&mut self, device: &w::Device, format: w::TextureFormat) {
+        let (blend_state, frag_options) = self.blend_spec(format);
+        #[cfg(feature = "instance-uv-phase")]
+        if self.has_uv_phases {
+            self.phase_blend.get_or_insert_with(|| {
+                scene_pipeline_with(
+                    device,
+                    &self.shader,
+                    ScenePipelineSpec {
+                        format: Some(format),
+                        textured: true,
+                        layout: Some(&self.layout),
+                        blend: Some(blend_state),
+                        vertex_options: UV_PHASE_VERTEX_OPTIONS,
+                        fragment_options: frag_options,
+                    },
+                )
+            });
+            return;
+        }
+        self.blend_pipeline.get_or_insert_with(|| {
+            scene_pipeline_with(
+                device,
+                &self.shader,
+                ScenePipelineSpec {
+                    format: Some(format),
+                    textured: true,
+                    layout: Some(&self.layout),
+                    blend: Some(blend_state),
+                    vertex_options: FAST_PIPELINE_OPTIONS,
+                    fragment_options: frag_options,
+                },
+            )
+        });
+    }
+
+    #[cfg(feature = "instance-uv-phase")]
+    pub fn phase_main_pipeline(&self) -> Option<&w::RenderPipeline> {
+        self.has_uv_phases
+            .then_some(self.phase_main.as_ref())
+            .flatten()
+    }
+
+    #[cfg(feature = "instance-uv-phase")]
+    pub fn phase_shadow_pipeline(&self) -> Option<&w::RenderPipeline> {
+        self.has_uv_phases
+            .then_some(self.phase_shadow.as_ref())
+            .flatten()
+    }
+
+    pub fn bind(
+        device: &w::Device,
+        main: &w::RenderPipeline,
+        table: &MaterialTable,
+        materials: &w::Buffer,
+        ids: &w::Buffer,
+    ) -> w::BindGroup {
+        Self::bind_with_phases(device, main, table, materials, ids, None)
+    }
+
+    pub fn bind_with_phases<'a>(
         device: &w::Device,
         main: &w::RenderPipeline,
         table: &'a MaterialTable,
         materials: &w::Buffer,
         ids: &w::Buffer,
+        uv_phases: Option<&w::Buffer>,
     ) -> w::BindGroup {
+        #[cfg(not(feature = "instance-uv-phase"))]
+        let _ = uv_phases;
         // Absent arrays alias the base view; packed IDs prevent sampling it.
         let map = |binding, texture: Option<&'a Texture>| w::BindGroupEntry {
             binding,
@@ -282,6 +419,11 @@ impl PbrBindings {
                 map(19, table.buckets_extra[6].as_ref()),
                 #[cfg(feature = "texture-buckets-4")]
                 map(20, table.buckets_extra[7].as_ref()),
+                #[cfg(feature = "instance-uv-phase")]
+                w::BindGroupEntry {
+                    binding: 21,
+                    resource: uv_phases.unwrap_or(ids).as_entire_binding(),
+                },
             ],
         })
     }
@@ -338,6 +480,97 @@ impl PbrBindings {
                 bytes.next_power_of_two(),
             );
             self.group = Self::bind(device, main, &self.table, &self.materials, &self.ids);
+        }
+        write_material_ids(queue, &self.ids, &self.table, rows);
+        self.stamp = Some(stamp);
+    }
+
+    #[cfg(feature = "instance-uv-phase")]
+    pub fn sync_with_format(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        main: &w::RenderPipeline,
+        surface_format: w::TextureFormat,
+        rows: &InstanceTable,
+    ) {
+        let stamp = (
+            rows.scene_id,
+            rows.mesh_epoch,
+            rows.instanced_epoch,
+            rows.len(),
+        );
+        if self.stamp == Some(stamp) {
+            return;
+        }
+        let mut rebind = false;
+        let bytes = rows.len() as u64 * 4;
+        if bytes > self.ids.size() {
+            self.ids = GeometryPool::storage_buffer(
+                device,
+                "vela material IDs",
+                bytes.next_power_of_two(),
+            );
+            rebind = true;
+        }
+        let has_phases = !rows.uv_phases.is_empty();
+        if has_phases {
+            let phase_bytes = rows.uv_phases.len() as u64 * 4;
+            if self
+                .uv_phases
+                .as_ref()
+                .is_none_or(|b| phase_bytes > b.size())
+            {
+                self.uv_phases = Some(GeometryPool::storage_buffer(
+                    device,
+                    "vela instance UV phases",
+                    phase_bytes.max(4).next_power_of_two(),
+                ));
+                rebind = true;
+            }
+            if let Some(buf) = &self.uv_phases {
+                queue.write_buffer(buf, 0, bytemuck::cast_slice(&rows.uv_phases));
+            }
+            let wraps = self.wraps;
+            self.phase_main.get_or_insert_with(|| {
+                scene_pipeline_with(
+                    device,
+                    &self.shader,
+                    ScenePipelineSpec {
+                        format: Some(surface_format),
+                        textured: true,
+                        layout: Some(&self.layout),
+                        blend: None,
+                        vertex_options: UV_PHASE_VERTEX_OPTIONS,
+                        fragment_options: Self::map_options(wraps),
+                    },
+                )
+            });
+            self.phase_shadow.get_or_insert_with(|| {
+                scene_pipeline_with(
+                    device,
+                    &self.shader,
+                    ScenePipelineSpec {
+                        format: None,
+                        textured: true,
+                        layout: Some(&self.depth_layout),
+                        blend: None,
+                        vertex_options: UV_PHASE_VERTEX_OPTIONS,
+                        fragment_options: Self::map_options(wraps),
+                    },
+                )
+            });
+        }
+        self.has_uv_phases = has_phases;
+        if rebind {
+            self.group = Self::bind_with_phases(
+                device,
+                main,
+                &self.table,
+                &self.materials,
+                &self.ids,
+                self.uv_phases.as_ref(),
+            );
         }
         write_material_ids(queue, &self.ids, &self.table, rows);
         self.stamp = Some(stamp);

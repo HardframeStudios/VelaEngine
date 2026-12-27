@@ -126,7 +126,7 @@ fn grid_keeps_brightest_lights_even_past_shared_capacity() -> anyhow::Result<()>
     Ok(())
 }
 
-#[cfg(feature = "area-lights")]
+#[cfg(all(feature = "gpu", feature = "area-lights", not(target_arch = "wasm32")))]
 #[test]
 fn rect_area_strip_produces_elongated_highlight_and_zero_backface() -> anyhow::Result<()> {
     use vela::gpu::wgpu as w;

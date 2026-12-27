@@ -258,7 +258,7 @@ bool same_column(vec4 a, vec4 b) {
 // Neither the view nor anything in it moves.
 bool all_still() {
     mat4 m = f.previous_from_current;
-    return f.motion_ids.x == 0u && (f.motion_ids.y & 0x80000000u) == 0u && f.shutter.w < 0.5 &&
+    return f.motion_ids.x == 0u && (f.motion_ids.y & 0x80000000u) == 0u && f.shutter.w != 1.0 &&
            same_column(m[0],vec4(1.0,0.0,0.0,0.0)) && same_column(m[1],vec4(0.0,1.0,0.0,0.0)) &&
            same_column(m[2],vec4(0.0,0.0,1.0,0.0)) && same_column(m[3],vec4(0.0,0.0,0.0,1.0));
 }

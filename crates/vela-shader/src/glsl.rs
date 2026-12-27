@@ -368,18 +368,34 @@ pub fn push_line_mark(source: &mut String, name: &str, line: usize) {
     let _ = writeln!(source, "{LINE_MARK}{line} {name}");
 }
 
+/// For each line of an expanded `source`, the file and the line in it that it comes from.
+pub fn source_places(source: &str) -> impl Iterator<Item = Option<(&str, usize)>> {
+    let mut next: Option<(&str, usize)> = None;
+    // An error at the end of the source is on the line after the last one.
+    source.lines().chain([""]).map(move |text| {
+        let place = next;
+        let mark = text
+            .strip_prefix(LINE_MARK)
+            .and_then(|mark| mark.split_once(' '));
+        next = match mark {
+            Some((number, name)) => number.parse().ok().map(|number| (name, number)),
+            None => place.map(|(name, number)| (name, number + 1)),
+        };
+        place
+    })
+}
+
 /// The file and the line that `line` (from 1) of an expanded `source` comes from.
 pub fn source_line(source: &str, line: usize) -> Option<(&str, usize)> {
-    let mut found = None;
-    for (index, text) in source.lines().take(line.saturating_sub(1)).enumerate() {
-        if let Some((number, name)) = text
-            .strip_prefix(LINE_MARK)
-            .and_then(|mark| mark.split_once(' '))
-        {
-            found = Some((name, number.parse::<usize>().ok()?, index + 2));
-        }
-    }
-    found.map(|(name, number, first)| (name, number + line - first))
+    source_places(source).nth(line.checked_sub(1)?)?
+}
+
+/// `file:line: ` of the byte `at` of an expanded `source`, or nothing when it has no files.
+pub fn place_in(source: &str, at: usize) -> String {
+    let line = source
+        .get(..at)
+        .map_or(0, |above| above.matches('\n').count() + 1);
+    source_line(source, line).map_or_else(String::new, |(file, line)| format!("{file}:{line}: "))
 }
 
 /// The errors of the front end, each with its file and line, then with the text around it.

@@ -1,6 +1,9 @@
 //! `std140` storage blocks that the GLSL front end lays out by other rules.
 
-use crate::{error::ShaderError, glsl::glsl_tokens};
+use crate::{
+    error::ShaderError,
+    glsl::{glsl_tokens, place_in},
+};
 use naga::{AddressSpace, ArraySize, FastHashMap, Handle, Module, Type, TypeInner, UniqueArena};
 use pp_rs::token::{Punct, TokenValue};
 
@@ -16,23 +19,33 @@ pub fn reject_misplaced_std140(
         .global_variables
         .iter()
         .filter(|(_, g)| matches!(g.space, AddressSpace::Storage { .. }))
-        .filter(|(_, g)| std140_layout(&module.types, g.ty).is_some_and(|block| !block.as_placed))
+        .map(|(_, g)| block_type(&module.types, g.ty))
+        .filter(|&ty| std140_layout(&module.types, ty).is_some_and(|block| !block.as_placed))
         .peekable();
     if suspects.peek().is_none() || !source.contains("std140") {
         return Ok(());
     }
     let blocks = std140_blocks(source, defines);
-    for (_, global) in suspects {
-        let name = module.types[global.ty].name.as_deref().unwrap_or("?");
+    for ty in suspects {
+        let name = module.types[ty].name.as_deref().unwrap_or("?");
         // Atomic inference adds the suffix to the types it changes.
         let name = name.strip_suffix("_atomic").unwrap_or(name);
-        if blocks.iter().any(|block| block == name) {
+        if let Some((_, at)) = blocks.iter().find(|(block, _)| block == name) {
+            let place = place_in(source, *at);
             return Err(ShaderError::ContractMismatch(format!(
-                "storage block `{name}`: a std140 struct member starts and ends at a multiple of 16 bytes, which the compiler cannot express; declare the block std430 or pad the struct to 16 bytes"
+                "{place}storage block `{name}`: a std140 struct member starts and ends at a multiple of 16 bytes, which the compiler cannot express; declare the block std430 or pad the struct to 16 bytes"
             )));
         }
     }
     Ok(())
+}
+
+/// The block itself when `buffer B { … } b[2]` declares several.
+pub fn block_type(types: &UniqueArena<Type>, mut ty: Handle<Type>) -> Handle<Type> {
+    while let TypeInner::Array { base, .. } = types[ty].inner {
+        ty = base;
+    }
+    ty
 }
 
 /// Where `std140` puts a type, against where the module has it.
@@ -96,8 +109,9 @@ pub fn std140_layout(types: &UniqueArena<Type>, ty: Handle<Type>) -> Option<Std1
     }
 }
 
-/// Names of the blocks declared `layout(std140) buffer`, after macros and `#if`.
-pub fn std140_blocks(source: &str, defines: &FastHashMap<String, String>) -> Vec<String> {
+/// Names of the blocks declared `layout(std140) buffer`, after macros and `#if`, and where in the
+/// source each of them is.
+pub fn std140_blocks(source: &str, defines: &FastHashMap<String, String>) -> Vec<(String, usize)> {
     let mut blocks = Vec::with_capacity(4);
     let (mut std140, mut buffer, mut last) = (false, false, None);
     for token in glsl_tokens(source, defines) {
@@ -106,7 +120,7 @@ pub fn std140_blocks(source: &str, defines: &FastHashMap<String, String>) -> Vec
                 "std140" => std140 = true,
                 "std430" => std140 = false,
                 "buffer" => buffer = true,
-                _ => last = Some(word),
+                _ => last = Some((word, token.location.start as usize)),
             },
             TokenValue::Punct(Punct::LeftBrace) => {
                 if std140 && buffer {

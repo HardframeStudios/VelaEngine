@@ -627,12 +627,8 @@ impl LocalShadowExtractState {
                     ShadowLightKind::Point { pos, radius }
                     | ShadowLightKind::Spot { pos, radius, .. } => {
                         let (d, up) = (face_dir, face_up);
-                        let fov = if matches!(cand.kind, ShadowLightKind::Spot { .. }) {
-                            let bias = cfg.normal_bias * CUBE_CORNER_BIAS;
-                            guarded_fov(std::f32::consts::FRAC_PI_4, bias, inv_res)
-                        } else {
-                            std::f32::consts::FRAC_PI_2
-                        };
+                        let bias = cfg.normal_bias * CUBE_CORNER_BIAS;
+                        let fov = guarded_fov(std::f32::consts::FRAC_PI_4, bias, inv_res);
                         let near = (radius * near_fraction).clamp(min_near, max_near);
                         let far = radius.max(near + 0.1);
                         (pos, d, up, fov, near, far)

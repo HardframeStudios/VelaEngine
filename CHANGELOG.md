@@ -117,6 +117,7 @@ same bytes as before, except with `--profile astc`.
 - TAA smooths the edges of what moves. An edge now follows the nearest surface next to it and
   finds that surface in the history at any texel around; before, moving edges came out rougher
   than without TAA. Where a velocity texture is given, edges take the velocity of that surface.
+- TAA no longer draws a dark rim beside the sun, lamps and highlights while the view moves.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.

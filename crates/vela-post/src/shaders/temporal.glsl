@@ -103,7 +103,8 @@ vec3 from_ycocg(vec3 c) {
 // All Halton offsets lie inside one pixel. Orient the 3x3 neighborhood
 // toward the jitter, so its first four taps reconstruct the bilinear sample
 // as well as contributing to the variance bounds. Replicate border texels.
-vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma) {
+// Lowers `darkest` to those four taps.
+vec3 neighborhood(vec2 uv, Raster r, vec3 center, inout vec3 darkest, out vec3 mean, out vec3 sigma) {
     ivec2 pixel = r.pixel;
     vec2 jitter = (uv-r.uv+f.temporal.xy)*r.size;
     ivec2 step_px = ivec2(jitter.x < 0.0 ? -1 : 1, jitter.y < 0.0 ? -1 : 1);
@@ -118,6 +119,7 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma)
     // Standalone renderers may supply wider projection offsets.
     if (max(t.x,t.y)>1.0) { aligned = source(uv+f.temporal.xy); }
 
+    darkest = min(darkest,min(min(center,right),min(down,diagonal)));
     vec3 c0 = to_ycocg(center);
     vec3 c1 = to_ycocg(right);
     vec3 c2 = to_ycocg(down);
@@ -150,7 +152,9 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma)
 
 // Separable Catmull-Rom with four tiny corner weights dropped. Keep the
 // original bilinear alpha for depth validation, never sharpen depth.
-vec3 moving_history(vec2 uv) {
+// `darkest` is the least of the taps. Beside a surface much brighter than its
+// surroundings the negative lobes reach below that, down to black.
+vec3 moving_history(vec2 uv, out vec3 darkest) {
     vec2 pixel = uv*f.size.xy-0.5;
     vec2 t = fract(pixel);
     vec2 base = floor(pixel)+0.5;
@@ -159,12 +163,14 @@ vec3 moving_history(vec2 uv) {
     vec2 mid = 1.0-lo-hi;
     vec2 center = base+(0.5*t+2.0*t*t-1.5*t*t*t)/mid;
     vec2 inv = 1.0/f.size.xy;
-    vec3 c = textureLod(sampler2D(aux_tex,bilinear),center*inv,0.0).rgb*(mid.x*mid.y);
-    c += textureLod(sampler2D(aux_tex,bilinear),vec2(base.x-1.0,center.y)*inv,0.0).rgb*(lo.x*mid.y);
-    c += textureLod(sampler2D(aux_tex,bilinear),vec2(base.x+2.0,center.y)*inv,0.0).rgb*(hi.x*mid.y);
-    c += textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y-1.0)*inv,0.0).rgb*(mid.x*lo.y);
-    c += textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y+2.0)*inv,0.0).rgb*(mid.x*hi.y);
-    return max(vec3(0.0), c/(mid.x+mid.y-mid.x*mid.y));
+    vec3 c = textureLod(sampler2D(aux_tex,bilinear),center*inv,0.0).rgb;
+    vec3 left = textureLod(sampler2D(aux_tex,bilinear),vec2(base.x-1.0,center.y)*inv,0.0).rgb;
+    vec3 right = textureLod(sampler2D(aux_tex,bilinear),vec2(base.x+2.0,center.y)*inv,0.0).rgb;
+    vec3 up = textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y-1.0)*inv,0.0).rgb;
+    vec3 down = textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y+2.0)*inv,0.0).rgb;
+    darkest = min(c,min(min(left,right),min(up,down)));
+    c = c*(mid.x*mid.y) + (left*lo.x+right*hi.x)*mid.y + (up*lo.y+down*hi.y)*mid.x;
+    return c/(mid.x+mid.y-mid.x*mid.y);
 }
 
 // The surfaces around a texel. A resolved edge moves with the nearest one.
@@ -248,16 +254,20 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
     float motion = length((prev.xy-uv)*f.size.xy);
     // The history of an edge is already the blend of its two sides, so it is filtered whole.
     bool filtered = edge || depth_match(hist.a*hist.a,prev.z,f.prior.zw);
+    vec3 darkest = vec3(0.0);
     if (filtered && motion > 0.01) {
-        hist.rgb = moving_history(prev.xy);
+        hist.rgb = moving_history(prev.xy,darkest);
     } else if (!filtered && motion >= 0.5) {
         hist = nearest;
     }
 
-    // Clip to the box along the color vector, preserving hue.
     vec3 mean;
     vec3 sigma;
-    vec3 current = neighborhood(uv,r,center,mean,sigma);
+    vec3 current = neighborhood(uv,r,center,darkest,mean,sigma);
+    // Darker than the history and the frame around is ringing. A trough of fine detail
+    // that the taps blurred is still in the frame, so it stays.
+    hist.rgb = max(hist.rgb,darkest);
+    // Clip to the box along the color vector, preserving hue.
     vec3 delta = to_ycocg(hist.rgb) - mean;
     vec3 deviation = abs(delta) / (sigma*f.temporal.w + 0.0001);
     float scale = max(1.0,max(deviation.x,max(deviation.y,deviation.z)));

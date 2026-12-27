@@ -12,6 +12,7 @@
 //! - `--metric NAME`: judge this time in place of the `gpu` one, such as `ai_ms` of `swarm`: a
 //!   field of the JSON record an example prints, or a `NAME 1.23ms` in its text.
 //! - `--args "LIST"`: more arguments for the example. Some print times only with `--benchmark`.
+//! - `--build-only`: build both and stop, so that the runs can wait for a quiet machine.
 //! - `example`: default `garden`. Without a `gpu` time the time of its whole frames decides.
 //!
 //! Builds of a commit are kept in `target/compare`. The exit code is 1 when something is slower.
@@ -44,6 +45,7 @@ struct Options {
     features: String,
     metric: Option<String>,
     args: Vec<String>,
+    build_only: bool,
     examples: Vec<String>,
 }
 
@@ -58,6 +60,7 @@ impl Default for Options {
             features: "all".into(),
             metric: None,
             args: Vec::with_capacity(4),
+            build_only: false,
             examples: Vec::with_capacity(4),
         }
     }
@@ -79,6 +82,7 @@ impl Options {
                 "--args" => options
                     .args
                     .extend(value()?.split_whitespace().map(Into::into)),
+                "--build-only" => options.build_only = true,
                 name if !name.starts_with('-') => options.examples.push(arg),
                 _ => return Err(format!("unknown option {arg}").into()),
             }
@@ -126,7 +130,11 @@ fn compare() -> Outcome<bool> {
             Some(new) => store.build(new, example)?,
             None => store.build_working_copy(example)?,
         };
-        slower |= judge(example, &old, &fresh, &options)?;
+        if options.build_only {
+            println!("{example}: both builds are ready");
+        } else {
+            slower |= judge(example, &old, &fresh, &options)?;
+        }
     }
     Ok(slower)
 }

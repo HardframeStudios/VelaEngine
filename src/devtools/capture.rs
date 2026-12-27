@@ -452,6 +452,13 @@ pub fn refused_warnings<'a>(
             }
             #[cfg(feature = "baked-light")]
             Refused::BakedLight(_) => return Some(refused.to_string()),
+            #[cfg(feature = "advanced-lighting")]
+            Refused::UntexturedClusters(why) => {
+                return Some(match why.object {
+                    Some(id) => format!("{} · {refused}", id.debug_id()),
+                    None => refused.to_string(),
+                });
+            }
         };
         let drawn_with = |mesh: &Mesh| {
             mesh.geometry.key() == room.key || mesh.lods().any(|(_, level)| level.key() == room.key)

@@ -87,8 +87,8 @@ fn scene(kinds: &[u32]) -> Result<(Scene, Object)> {
     };
     // The coarse level is narrower, so that a picture tells whether one fades into the other.
     let (fine, coarse) = (panel(24, 1.)?, panel(12, 0.6)?);
-    // Without the feature a tree has no texture coordinates, and one of a mesh that has them is
-    // refused under a material with maps.
+    // Without the feature a tree has no texture coordinates, and a mesh that has them is drawn
+    // whole under a material with maps.
     let trunk = if cfg!(feature = "textured-geometry") {
         fine.clone()
     } else {

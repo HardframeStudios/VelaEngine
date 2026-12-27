@@ -42,6 +42,13 @@ same bytes as before, except with `--profile astc`.
 - Nor does light by vertex that does not fit into its buffer. The objects whose mesh is on the GPU
   get room first, in the order of the scene, and the others take the live light.
   `take_refused()` says how many as `BakedLightError::NoRoom`, again only when more do.
+- Nor does a mesh with a cluster hierarchy without texture coordinates under a material with maps.
+  `LightingPipeline` draws the whole mesh, with its maps, as if `Mesh::use_clusters` were off. That
+  can be slow: `take_refused()` returns each such mesh and material once as
+  `Refused::UntexturedClusters`, with the number of triangles, and DevTools warns of it. Build the
+  clusters after `Geometry::with_uvs` and enable the Cargo feature `textured-geometry`.
+  `prepare` still returns `RenderError::UntexturedClusters` for a list that you captured yourself
+  without `pipe.materials.fit_clusters(&mut list)`.
 - A light map that differs from the loaded ones in size, format, mips or encoding is refused with
   `LightMapError::Array`, which names both, and no longer with `LightMapError::Layout`.
 - The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.
@@ -195,9 +202,7 @@ same bytes as before, except with `--profile astc`.
 - Triangle colliders of a mirrored mesh face outwards: a sphere no longer falls through such a
   floor in `PlanePatchCache`. The picked normal in DevTools points outwards too.
 - A mesh with a cluster hierarchy and a material with maps no longer draws in flat color where the
-  Cargo feature `textured-geometry` is off: `render` returns `RenderError::UntexturedClusters`.
-  Enable the feature, or set `Mesh::use_clusters = false`. Without the feature a program that
-  relied on the flat color now gets this error.
+  Cargo feature `textured-geometry` is off. It shows its maps and is drawn whole, see above.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

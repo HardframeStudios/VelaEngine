@@ -3,48 +3,20 @@
 use super::{LightingPipeline, LightingSettings, gpu::LitRenderer};
 #[cfg(feature = "hdr-transparency")]
 use crate::gpu::{StreamInput, lock_scene};
+pub use crate::view::mapped::{MappedMaterials, UntexturedClusters};
 use crate::{
     gpu::{BufferTooLarge, GeometryPool, GpuScene, pbr, wgpu as w},
-    scene::Object,
     texture::{MaterialTable, Texture, TextureError},
     view::RenderList,
 };
+use std::sync::Arc;
 #[cfg(feature = "hdr-transparency")]
 use vela_shader::when_done;
 
-/// A mesh whose material has maps would be drawn from the pages of a cluster hierarchy
-/// without texture coordinates, every map from one point. A build without the Cargo feature
-/// `textured-geometry` does not read them, and a hierarchy made before
-/// [`Geometry::with_uvs`](crate::geometry::Geometry::with_uvs) has none. Without
-/// [`Mesh::use_clusters`](crate::geometry::Mesh::use_clusters) the whole mesh is drawn, with
-/// its maps.
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-pub struct UntexturedClusters {
-    /// One of the objects with this mesh, if any is in view.
-    pub object: Option<Object>,
-    /// `Mesh::material_id`, or `Mesh::base_map` of a mesh without one.
-    pub material: u32,
-}
-impl std::fmt::Display for UntexturedClusters {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let fix = if cfg!(feature = "textured-geometry") {
-            "build the clusters after `Geometry::with_uvs`"
-        } else {
-            "enable the Cargo feature `textured-geometry`"
-        };
-        let material = self.material;
-        write!(f, "material {material} has maps, ")?;
-        match self.object {
-            Some(id) => write!(f, "but the clusters of {id:?} have no texture coordinates")?,
-            None => write!(f, "but the clusters of a mesh have no texture coordinates")?,
-        }
-        write!(f, ": {fix}, or draw it with `use_clusters = false`")
-    }
-}
-impl std::error::Error for UntexturedClusters {}
-
 pub struct LightingMaterials {
     pub table: Option<MaterialTable>,
+    /// Which entries of [`Self::table`] read maps.
+    pub mapped: Option<Arc<MappedMaterials>>,
     pub records: w::Buffer,
     pub ids: w::Buffer,
     pub group: Option<w::BindGroup>,
@@ -66,6 +38,7 @@ impl LightingMaterials {
         let device = &renderer.device;
         Self {
             table: None,
+            mapped: None,
             records: GeometryPool::storage_buffer(device, "vela scalar material", 32),
             ids: GeometryPool::storage_buffer(device, "vela material ids", 1024),
             group: None,
@@ -81,46 +54,29 @@ impl LightingMaterials {
         }
     }
 
-    /// Refuses what would lose its maps, see [`UntexturedClusters`]. Looks only when a mesh
-    /// or the table changed, and at each kind of mesh once.
+    /// Have captures into `list` draw whole what would lose its maps by clusters, see
+    /// [`UntexturedClusters`]. The pipeline does it with its own list. Call it with
+    /// [`RenderList::fit_device`] for a list that you capture yourself: `prepare` returns an
+    /// error for one with such a mesh.
+    pub fn fit_clusters(&self, list: &mut RenderList) {
+        // Clusters culled on the CPU are drawn from the indices of the whole mesh.
+        let mapped = self.mapped.as_ref().filter(|_| list.gpu_clusters);
+        list.table.set_mapped(mapped);
+    }
+
+    /// Refuses a list without [`Self::fit_clusters`] in which a mesh would lose its maps. Looks
+    /// only when a mesh or the table changed.
     pub fn check_clusters(&self, view: &RenderList) -> Result<(), UntexturedClusters> {
-        let rows = &view.table;
-        let Some(table) = &self.table else {
+        let Some(mapped) = self.mapped.as_ref().filter(|_| view.gpu_clusters) else {
             return Ok(());
         };
-        if !view.gpu_clusters || self.stamp == Some(rows.row_stamp()) {
+        let fitted = view.table.kinds.mapped.as_ref();
+        if fitted.is_some_and(|fitted| Arc::ptr_eq(fitted, mapped))
+            || self.stamp == Some(view.table.row_stamp())
+        {
             return Ok(());
         }
-        for (index, kind) in rows.kinds.kinds.iter().enumerate() {
-            let entry = (kind.key.material_id).map(|id| (id, table.entries.get(id as usize)));
-            let material = match entry {
-                // What blends is drawn from the whole mesh.
-                Some((id, Some(m))) if m.has_maps() && !m.alpha.blends() => id,
-                Some(_) => continue,
-                None => match kind.key.base_map {
-                    Some(layer) if layer < table.base.texture.depth_or_array_layers() => layer,
-                    _ => continue,
-                },
-            };
-            let lost = kind.use_clusters
-                && kind.levels.iter().any(|level| {
-                    level.geometry.uvs().is_some()
-                        && level.geometry.dag().is_some_and(|dag| {
-                            #[cfg(feature = "textured-geometry")]
-                            let kept = dag.clusters.first().is_none_or(|c| c.has_uvs());
-                            #[cfg(not(feature = "textured-geometry"))]
-                            let kept = dag.clusters.is_empty();
-                            !kept
-                        })
-                });
-            if lost {
-                let kind_of = |row: &u32| rows.kind[(row & crate::view::lod::ROW_MASK) as usize];
-                let shown = (view.rows().iter()).position(|row| kind_of(row) == index as u32);
-                let object = shown.and_then(|i| view.objects().get(i).copied());
-                return Err(UntexturedClusters { object, material });
-            }
-        }
-        Ok(())
+        view.find_untextured(mapped).map_or(Ok(()), Err)
     }
 
     pub fn bind<'a>(
@@ -334,6 +290,7 @@ impl LightingPipeline {
         self.materials.has_cutouts =
             (table.entries.iter()).any(|m| m.alpha != crate::texture::AlphaMode::Opaque);
         self.renderer.set_map_wraps(table.wraps());
+        self.materials.mapped = Some(Arc::new(MappedMaterials::new(&table)));
         self.materials.table = Some(table);
         self.materials.stamp = None;
         self.materials.bound = None;

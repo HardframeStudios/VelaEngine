@@ -41,6 +41,9 @@ pub struct AheadGeometry {
     pub geometry: Geometry,
     /// Drawn by clusters where the device can.
     pub clustered: bool,
+    /// `Mesh::base_map` of the meshes with it that have no material and ask for clusters.
+    #[cfg(feature = "advanced-lighting")]
+    pub base_maps: Vec<Option<u32>>,
     /// Materials of the meshes with it: one that blends draws the whole mesh.
     pub materials: Vec<u32>,
     pub bytes: u64,
@@ -50,7 +53,11 @@ impl AheadGeometry {
     pub fn parts(&self, pipe: &LightingPipeline) -> [bool; 2] {
         let paged =
             self.clustered && self.geometry.dag().is_some() && pipe.renderer.supports_gpu_cull;
-        [paged, !paged || pipe.blends(&self.materials)]
+        #[cfg(feature = "advanced-lighting")]
+        let [paged, whole] = pipe.drawn_as(self).map(|part| paged && part);
+        #[cfg(not(feature = "advanced-lighting"))]
+        let whole = false;
+        [paged, !paged || whole || pipe.blends(&self.materials)]
     }
 
     /// Which of [`Self::parts`] the pool lacks.
@@ -144,6 +151,8 @@ impl SceneAhead {
                     found.push(AheadGeometry {
                         geometry: geometry.clone(),
                         clustered: false,
+                        #[cfg(feature = "advanced-lighting")]
+                        base_maps: Vec::new(),
                         materials: Vec::new(),
                         bytes: 0,
                     });
@@ -151,6 +160,13 @@ impl SceneAhead {
                 });
                 let known = &mut found[at];
                 known.clustered |= mesh.use_clusters;
+                #[cfg(feature = "advanced-lighting")]
+                if mesh.use_clusters
+                    && mesh.material_id.is_none()
+                    && !known.base_maps.contains(&mesh.base_map)
+                {
+                    known.base_maps.push(mesh.base_map);
+                }
                 #[cfg(feature = "pbr")]
                 if let Some(id) = mesh.material_id.filter(|id| !known.materials.contains(id)) {
                     known.materials.push(id);
@@ -506,6 +522,23 @@ impl LightingPipeline {
         });
         let name = |&(group, (_, layer)): &(Object, MapOf)| BakedLightError::Map { group, layer };
         missing.map(name).collect()
+    }
+
+    /// Whether some of the meshes with it are drawn by clusters, and whether some are drawn
+    /// whole to keep their maps, see [`UntexturedClusters`](super::materials::UntexturedClusters).
+    #[cfg(feature = "advanced-lighting")]
+    pub fn drawn_as(&self, item: &AheadGeometry) -> [bool; 2] {
+        let lossy = |_: &&_| crate::view::mapped::loses_uvs(&item.geometry);
+        let Some(mapped) = self.materials.mapped.as_ref().filter(lossy) else {
+            return [true, false];
+        };
+        let by_material = item.materials.iter().map(|&id| (Some(id), None));
+        let by_layer = item.base_maps.iter().map(|&layer| (None, layer));
+        let mut reads = by_material
+            .chain(by_layer)
+            .map(|(id, layer)| mapped.read_by(id, layer).is_some());
+        let whole = reads.clone().any(|reads| reads);
+        [reads.any(|reads| !reads), whole]
     }
 
     /// Whether the table has a material among `ids` that blends.

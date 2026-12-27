@@ -141,6 +141,8 @@ pub struct InstanceTable {
     pub row_limit: Option<usize>,
     pub plan: RowPlan,
     pub left_out: LeftOut,
+    #[cfg(feature = "advanced-lighting")]
+    pub drawn_whole: super::mapped::DrawnWhole,
 }
 impl InstanceTable {
     /// Pre-allocate all row streams for `rows` meshes.
@@ -180,6 +182,8 @@ impl InstanceTable {
             row_limit: None,
             plan: RowPlan::default(),
             left_out: LeftOut::default(),
+            #[cfg(feature = "advanced-lighting")]
+            drawn_whole: Default::default(),
         }
     }
 }

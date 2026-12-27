@@ -20,6 +20,9 @@ use std::{fmt, ops::Range};
 pub mod kinds;
 #[path = "view_lod.rs"]
 pub mod lod;
+#[cfg(feature = "advanced-lighting")]
+#[path = "view_mapped.rs"]
+pub mod mapped;
 #[path = "view_rows.rs"]
 pub mod rows;
 #[path = "view_table.rs"]
@@ -671,6 +674,8 @@ impl RenderList {
                 return Err(ViewError::TooManyInstances);
             }
             self.stats.refreshed = self.table.sync(scene);
+            #[cfg(feature = "advanced-lighting")]
+            self.table.note_whole(meshes_col, instanced_col);
             self.stats.considered = self.table.len();
             let found = simd::cull_boxes(&planes, self.table.boxes(), &mut self.mask);
             let fading = self.table.any_lod && self.fade_width() > 0. && !casters_only;

@@ -27,6 +27,9 @@ pub enum Refused {
     /// The object of the error is drawn with the live light, for its baked light is wrong.
     #[cfg(feature = "baked-light")]
     BakedLight(crate::lighting::baked::BakedLightError),
+    /// The mesh is drawn whole and not by clusters, which can be slow.
+    #[cfg(feature = "advanced-lighting")]
+    UntexturedClusters(crate::lighting::materials::UntexturedClusters),
 }
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -46,6 +49,8 @@ impl std::fmt::Display for Refused {
             }
             #[cfg(feature = "baked-light")]
             Self::BakedLight(error) => return write!(f, "drawn without baked light: {error}"),
+            #[cfg(feature = "advanced-lighting")]
+            Self::UntexturedClusters(why) => return write!(f, "drawn without clusters: {why}"),
         };
         write!(f, "{what} of {len} {parts} is not drawn: {error}")
     }
@@ -349,7 +354,8 @@ impl Renderer {
 #[cfg(any(feature = "csm", feature = "hdr"))]
 impl crate::lighting::LightingPipeline {
     /// What has been left out since the last call, each once: meshes, instances and clouds that
-    /// the GPU has no room for, and wrong baked light. `render` draws everything else and returns `Ok`.
+    /// the GPU has no room for, and wrong baked light. Also the meshes that are drawn whole for
+    /// want of texture coordinates in their clusters. `render` draws everything else and returns `Ok`.
     /// [`RenderList::refused`] of [`Self::list`] has all that is left out now.
     pub fn take_refused(&mut self) -> Vec<Refused> {
         #[cfg(feature = "clouds")]
@@ -358,9 +364,13 @@ impl crate::lighting::LightingPipeline {
         let clouds = std::iter::empty();
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
+        #[cfg(feature = "advanced-lighting")]
+        let whole = self.list.table.take_whole(&gpu.pool);
         let refused = clouds
             .chain(self.list.take_rows())
             .chain(gpu.pool.take_refused());
+        #[cfg(feature = "advanced-lighting")]
+        let refused = refused.chain(whole.into_iter().map(Refused::UntexturedClusters));
         #[cfg(feature = "baked-light")]
         let refused = {
             let wrong = self.extractor.baked.take_wrong().into_iter();
@@ -380,6 +390,11 @@ impl crate::lighting::LightingPipeline {
         let shared = self.scene_gpu.clone();
         let gpu = lock_scene(&shared);
         list.refused.extend(gpu.pool.refused());
+        #[cfg(feature = "advanced-lighting")]
+        {
+            let whole = list.table.whole_in(&gpu.pool);
+            list.refused.extend(whole.map(Refused::UntexturedClusters));
+        }
         #[cfg(feature = "clouds")]
         list.refused
             .extend(self.cloud.iter().flat_map(|c| c.refused.iter()));

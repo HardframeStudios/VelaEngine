@@ -37,7 +37,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 - `lighting` = `csm, shadow-cache, hdr, gtao, contact-shadows, clustered-lights, volumetric-fog`; it does **not** pull `gpu`, `post`, `ibl`, or `pbr`.
 - `pbr` pulls `textures`, **not** `texture-rgba8`; `LightingPipeline::set_materials` requires `advanced-lighting`.
 - `volumetric-fog` and `aerial-perspective` imply `height-fog`; enable standalone `height-fog` when you want `STAGE_HEIGHT_FOG` without `VELA_AERIAL` or froxel shaders.
-- `textured-geometry` (OFF in `default`) gives cluster hierarchies (`virtualized*`, `vela-bake --clusters`) their texture coordinates. Without it `LightingPipeline` returns `RenderError::UntexturedClusters` for such a mesh with a mapped material; `Mesh::use_clusters = false` draws the whole mesh instead.
+- `textured-geometry` (OFF in `default`) gives cluster hierarchies (`virtualized*`, `vela-bake --clusters`) their texture coordinates. Without it `LightingPipeline` draws such a mesh whole under a mapped material (slow when it is large) and names it once in `take_refused()` as `Refused::UntexturedClusters`.
 - `parallax` compiles `VELA_PARALLAX` into lit fragment shaders even when `default_parallax_scale == 0.0` — enable it only when setting parallax scale.
 - `dag_cull.glsl` compiles under `gpu`; `gpu-driven` gates `MULTI_DRAW_INDIRECT_COUNT` for both whole-instance Hi-Z culling and DAGs.
 - `showcase` = `texture-rgba8, textured-geometry, ibl, hdr-transparency`; `gameplay` = `character, input, events, prefab, navigation, ui`.

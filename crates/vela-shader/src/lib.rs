@@ -41,6 +41,8 @@ pub mod ir_atomic_parts;
 #[cfg(feature = "glsl")]
 pub mod ir_calls;
 #[cfg(feature = "glsl")]
+pub mod ir_depth;
+#[cfg(feature = "glsl")]
 pub mod ir_link;
 #[cfg(feature = "glsl")]
 pub mod ir_remap;

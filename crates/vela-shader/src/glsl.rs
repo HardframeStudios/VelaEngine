@@ -9,6 +9,7 @@ use crate::{
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_atomic_parts::split_atomic_accesses,
     ir_calls::lower_partial_pointer_arguments,
+    ir_depth::read_depth_as_number,
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
     ir_shadow::reject_shadow_levels,
     ir_std140::reject_misplaced_std140,
@@ -382,6 +383,14 @@ pub fn source_line(source: &str, line: usize) -> Option<(&str, usize)> {
     found.map(|(name, number, first)| (name, number + line - first))
 }
 
+/// `file:line: ` of the byte `at` of an expanded `source`, or nothing when it has no files.
+pub fn place_in(source: &str, at: usize) -> String {
+    let line = source
+        .get(..at)
+        .map_or(0, |above| above.matches('\n').count() + 1);
+    source_line(source, line).map_or_else(String::new, |(file, line)| format!("{file}:{line}: "))
+}
+
 /// The errors of the front end, each with its file and line, then with the text around it.
 pub fn emit_glsl_errors(errors: &naga::front::glsl::ParseErrors, source: &str) -> String {
     let mut out = String::with_capacity(256);
@@ -589,9 +598,7 @@ pub fn reject_lost_glsl(
         _ => None,
     });
     lost.map_or(Ok(()), |((name, instead), at)| {
-        let line = source.get(..at).map_or(0, |above| above.matches('\n').count() + 1);
-        let place = source_line(source, line)
-            .map_or_else(String::new, |(file, line)| format!("{file}:{line}: "));
+        let place = place_in(source, at);
         Err(ShaderError::Validation(format!(
             "{place}contract `{contract}`, entry point `{entry}`: `{name}` cannot be translated to WGSL; {instead}"
         )))
@@ -689,6 +696,7 @@ pub fn compile_preprocessed(
         split_atomic_accesses(&mut module)?;
         lower_partial_pointer_arguments(&mut module);
         normalize_glsl_ir(&mut module, ep_spec, &contract)?;
+        read_depth_as_number(&mut module, source)?;
         reject_misplaced_std140(&module, source, &opts.defines)?;
         parsed.push((ep_spec, module));
     }

@@ -223,8 +223,9 @@ pub fn extract_woodland(
     ) = (false, true, 0);
     view.extract(scene, cam, sz[0], sz[1])?;
     let light = Light::from_scene(scene);
-    let ok = shadows
-        .is_some_and(|d| build_auto_shadow_view(sh_list, scene, view, light.direction, 64.0, d));
+    let ok = shadows.is_some_and(|d| {
+        build_auto_shadow_view(sh_list, scene, view, light.direction, 64.0, d, u32::MAX)
+    });
     Ok((light, ok))
 }
 

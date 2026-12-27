@@ -58,6 +58,11 @@ pub struct Renderer {
     /// Reverse-Z depth offset, packed into `frame.sun.w`. Zero is a valid bias:
     /// shadows are switched by `frame.radiance.w`, not by this value.
     pub shadow_bias: f32,
+    /// Render-layer bitmask of meshes allowed to cast shadows (default `u32::MAX`), as
+    /// `CascadeConfig::shadow_layers` of `LightingPipeline`. The camera's layers do not matter,
+    /// so a mesh hidden from it by layers still casts. Set this to the camera's layers for the
+    /// default of three.js, where only what the camera sees casts.
+    pub shadow_layers: u32,
     /// Application-controlled shader input, packed into `frame.eye.w`.
     pub time_seconds: f32,
 }
@@ -271,6 +276,7 @@ impl Renderer {
             shadows: false,
             shadow_size,
             shadow_bias: 0.0008,
+            shadow_layers: u32::MAX,
             time_seconds: 0.,
         }
     }
@@ -315,6 +321,7 @@ impl Renderer {
                         light.direction,
                         sun.shadow_extent,
                         self.shadow_size,
+                        self.shadow_layers,
                     )
             });
             let shadow_ref = use_shadow.then_some(&shadow_list);
@@ -547,7 +554,8 @@ impl Renderer {
     }
 }
 
-/// Fit a texel-snapped orthographic shadow frustum around `main_list.table` and extract casters.
+/// Fit a texel-snapped orthographic shadow frustum around `main_list.table` and extract the
+/// casters on `shadow_layers`.
 pub fn build_auto_shadow_view(
     shadow_list: &mut RenderList,
     scene: &Scene,
@@ -555,6 +563,7 @@ pub fn build_auto_shadow_view(
     dir: Vec3,
     shadow_extent: f32,
     shadow_size: u32,
+    shadow_layers: u32,
 ) -> bool {
     let table = &main_list.table;
     let mut min_pt = Vec3::splat(f32::INFINITY);
@@ -596,7 +605,7 @@ pub fn build_auto_shadow_view(
         return false;
     };
     shadow_list
-        .extract_casters_from_table(scene, table, light_world, proj, (near, far))
+        .extract_casters_from_table(scene, table, light_world, proj, (near, far), shadow_layers)
         .is_ok()
         && (!shadow_list.rows().is_empty() || !shadow_list.instances().is_empty())
 }

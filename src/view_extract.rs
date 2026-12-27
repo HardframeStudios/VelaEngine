@@ -268,6 +268,7 @@ impl RenderList {
 
     /// Extract shadow-casting meshes directly from an already-synced [`InstanceTable`]
     /// for an orthographic directional light frustum, avoiding a duplicate table sync.
+    /// A mesh casts only if it is on one of `shadow_layers`; the camera's layers do not matter.
     pub fn extract_casters_from_table(
         &mut self,
         scene: &Scene,
@@ -275,6 +276,7 @@ impl RenderList {
         light_world: Affine3A,
         projection: Mat4,
         (near, far): (f32, f32),
+        shadow_layers: u32,
     ) -> Result<(), ViewError> {
         if scene.is_dirty() {
             return Err(ViewError::DirtyScene);
@@ -333,7 +335,8 @@ impl RenderList {
         simd::for_each_bit(&mask, |row| {
             // The blank kind of an unwritten row casts nothing.
             let kind = &table.kinds.kinds[table.kind[row] as usize];
-            let Some(level) = kind.levels.first().filter(|_| kind.cast_shadows) else {
+            let casts = kind.cast_shadows && kind.layers & shadow_layers != 0;
+            let Some(level) = kind.levels.first().filter(|_| casts) else {
                 return;
             };
             let g = &level.geometry;

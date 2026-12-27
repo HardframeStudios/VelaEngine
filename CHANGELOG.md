@@ -32,6 +32,13 @@ same bytes as before, except with `--profile astc`.
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
+- `gpu::Renderer` chooses casters by layers as `LightingPipeline` does: a mesh casts if it is on
+  one of `Renderer::shadow_layers`, by default all, whether the camera sees it or not. A mesh
+  with `layers = 0` casts no more. `RenderList::extract_casters_from_table` and
+  `gpu::build_auto_shadow_view` take the mask as their last argument: pass `u32::MAX`. For the
+  default of three.js, where only what the camera sees casts, set `renderer.shadow_layers` to
+  the camera's layers (in `LightingPipeline`, `settings.csm.shadow_layers` and
+  `settings.local_shadows.shadow_layers`).
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The

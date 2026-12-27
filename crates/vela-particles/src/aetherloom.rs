@@ -702,19 +702,45 @@ impl Emitter {
         }
     }
 
-    /// Fly the last `n` particles for `dt`, the time since the event that bore them. One that would
-    /// touch something or die on the way stays where it was born, and the next tick resolves that.
-    pub fn catch_up(&mut self, n: usize, dt: f32, ceiling: f32, fields: &dyn Fields) {
+    /// Fly the last `n` particles for `dt`, the time since the event that bore them, through their
+    /// contacts and their death, and add what happens to `events`; the caller sets `Event::emitter`.
+    /// One whose events find no room there, or that hits something or dies at its very birth, stays
+    /// where it was born, sends nothing, and the next tick resolves it.
+    pub fn catch_up(
+        &mut self,
+        n: usize,
+        dt: f32,
+        ceiling: f32,
+        fields: &dyn Fields,
+        events: &mut Vec<Event>,
+    ) {
         let flight = self.flight(ceiling);
         let motion = Motion::new(dt, self.drag);
-        for i in self.pool.live.len() - n..self.pool.live.len() {
-            let from = self.pool.live[i];
-            let mut p = from;
-            self.fly(&mut p, motion, fields);
-            if p.age < p.lifetime && flight.contact(from.position, p.position, fields).is_none() {
-                self.pool.live[i] = p;
+        let kicked = !self.update.is_empty();
+        let first = self.pool.live.len() - n;
+        let mut kept = first;
+        for i in first..self.pool.live.len() {
+            let born = self.pool.live[i];
+            let mut p = born;
+            let before = self.fly(&mut p, motion, fields);
+            let (sent, mut fits) = (events.len(), true);
+            let way = (born.position, before, kicked);
+            let lives = flight.settle(&mut p, way, motion, fields, &mut |event| {
+                fits &= event.since < dt && events.len() < events.capacity();
+                if fits {
+                    events.push(event);
+                }
+            });
+            if !fits {
+                events.truncate(sent);
+                p = born;
+            }
+            if lives || !fits {
+                self.pool.live[kept] = p;
+                kept += 1;
             }
         }
+        self.pool.live.truncate(kept);
     }
 
     pub fn burst(&mut self, source: Source, count: usize, fields: &dyn Fields) -> usize {
@@ -797,8 +823,10 @@ impl Aetherloom {
         }
     }
 
-    /// Route after every stack finishes. Even self-loops cannot recurse or
-    /// update a newborn twice. Read `events` until the next step.
+    /// Route after every stack finishes. A routed particle flies for the rest of the tick, and its
+    /// own events are routed in the same step, so a loop of routes may go round many times. The
+    /// capacity of `events` ends that: what finds no room waits, whole, for the next step. Read
+    /// `events` until then.
     pub fn step(&mut self, dt: f32, fields: &dyn Fields) {
         self.events.clear();
         if !dt.is_finite() || dt <= 0. {
@@ -853,7 +881,9 @@ impl Aetherloom {
             }
             e.emit(dt, ceiling, fields, &mut send);
         }
-        for event in &self.events {
+        let mut next = 0;
+        while let Some(&event) = self.events.get(next) {
+            next += 1;
             for r in &self.routes {
                 if r.from == event.emitter
                     && r.trigger == event.trigger
@@ -864,7 +894,11 @@ impl Aetherloom {
                     source.velocity += event.particle.velocity * r.inherit_velocity;
                     let n = e.burst(source, r.count, fields);
                     if event.since > 0. {
-                        e.catch_up(n, event.since, ceiling, fields);
+                        let sent = self.events.len();
+                        e.catch_up(n, event.since, ceiling, fields, &mut self.events);
+                        for event in &mut self.events[sent..] {
+                            event.emitter = r.to;
+                        }
                     }
                 }
             }

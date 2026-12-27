@@ -247,6 +247,11 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `WebApp::rests` in `vela-web`: an application says that the next frame would show the same,
+  and the page draws nothing until something happens. Input, another size or pixel ratio, the
+  tab that comes back, a file that has arrived, a new device, `Host::with`, `Host::request` and
+  `Context::waker` end the rest. It is off by default. `Host::read` looks at the application
+  without ending it, `Stats::resting` tells, and `examples/web` rests while nobody walks.
 - `lighting::ahead::SceneAhead` and `LightingPipeline::prepare_ahead`: bring the next scene to
   the GPU in portions while another one is drawn, geometry with all its levels, light by vertex
   and light UVs. What is prepared keeps its place while the `SceneAhead` lives, and what does

@@ -67,11 +67,14 @@ pub async fn restore<A: WebApp>(shared: Weak<Shared<A>>, mut state: State<A>, wh
         return;
     };
     if rest.is_none() {
+        running.stopped.set(true);
         state.page.error(&mut state.context, &WebError::Gone(last));
     }
     let restores = state.context.stats.restores;
     running.state.replace(Some(state));
     if let Some(rest) = rest {
+        // The new canvas is empty.
+        running.woken.set(true);
         running.request();
         spawn_local(compile_behind(rest, shared, restores));
     }

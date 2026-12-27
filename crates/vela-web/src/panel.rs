@@ -1,6 +1,6 @@
 //! DevTools in the page: live numbers over the canvas, and the inspector's tools for code
 //! of the page. A browser cannot serve the panel that native applications open on a port.
-use crate::{Context, Host, Result, WebApp, WebError, dom, dom::Listener};
+use crate::{Context, Host, Result, Waker, WebApp, WebError, dom, dom::Listener};
 use std::{cell::Cell, fmt::Write, rc::Rc, time::Duration};
 use vela::devtools::{Action, COMMAND_TIMEOUT, Command, Query, Value, json};
 use wasm_bindgen::JsCast;
@@ -33,7 +33,8 @@ pub struct Panel {
 }
 
 impl Panel {
-    pub fn new(canvas: &HtmlCanvasElement) -> Result<Self> {
+    /// `waker`: of the host that carries the buttons out.
+    pub fn new(canvas: &HtmlCanvasElement, waker: &Waker) -> Result<Self> {
         let document = dom::document()?;
         let element = |tag: &str, style: &str| -> Result<HtmlElement> {
             let element: HtmlElement = document
@@ -59,9 +60,10 @@ impl Panel {
             let button = element("button", BUTTON_STYLE)?;
             button.set_text_content(Some(label));
             root.append_child(&button).map_err(WebError::js)?;
-            let pressed = Rc::clone(&pressed);
+            let (pressed, waker) = (Rc::clone(&pressed), waker.clone());
             Listener::new(&button, "click", move |_: Event| {
                 pressed.set(Some(press));
+                waker.wake();
             })
         };
         let buttons = [button("Pause", Press::Pause)?, button("Step", Press::Step)?];
@@ -93,6 +95,16 @@ impl Panel {
             return;
         }
         self.shown_ms = time_ms;
+        self.write(context);
+    }
+
+    /// Say that the numbers stand still. The next frame shows them anew.
+    pub fn rest(&mut self, context: &Context) {
+        self.shown_ms = f64::NEG_INFINITY;
+        self.write(context);
+    }
+
+    pub fn write(&mut self, context: &Context) {
         self.text.clear();
         // Writing to a string does not fail.
         let _ = write_numbers(&mut self.text, context);
@@ -123,7 +135,12 @@ pub fn write_numbers(text: &mut String, context: &Context) -> std::fmt::Result {
     } else {
         0.
     };
-    write!(text, "{fps:.0} fps  cpu {:.1} ms", stats.cpu_ms)?;
+    if stats.resting {
+        write!(text, "at rest")?;
+    } else {
+        write!(text, "{fps:.0} fps")?;
+    }
+    write!(text, "  cpu {:.1} ms", stats.cpu_ms)?;
     if let Some(gpu) = stats.gpu_ms {
         write!(text, "  gpu {gpu:.1} ms")?;
     }

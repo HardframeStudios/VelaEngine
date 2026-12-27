@@ -103,6 +103,7 @@ impl Gpu {
             if let Ok(mut reports) = sink.lock() {
                 reports.errors.push(error.to_string());
             }
+            crate::rest::look_all();
         }));
         let sink = Arc::clone(&reports);
         device.set_device_lost_callback(move |reason, message| {
@@ -113,6 +114,7 @@ impl Gpu {
                     message
                 });
             }
+            crate::rest::look_all();
         });
         let [width, height] = size.map(|side| side.max(1));
         let mut config = surface

@@ -86,6 +86,8 @@ impl<T: 'static> Loading<T> {
             if let Some(waker) = slot.waker.take() {
                 waker.wake();
             }
+            // An application that rests would not ask for it.
+            crate::rest::wake_all();
         });
         Self {
             url: url.to_owned(),

@@ -24,6 +24,8 @@ pub use pbr::{MaterialTable, PbrMaterial, pack_orm, pack_ormh};
 
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(feature = "render-target")]
+pub use gpu::RenderableArrayOptions;
 #[cfg(feature = "gpu")]
 pub use gpu::{SamplerCache, SamplerConfig, SamplerKey, Texture};
 #[cfg(feature = "ktx2")]

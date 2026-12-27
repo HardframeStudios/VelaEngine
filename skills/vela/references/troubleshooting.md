@@ -17,6 +17,7 @@
 | A mesh, `InstancedMesh` or cloud is missing, no error | `pipe.take_refused()`: over the device's buffer limit (`render.md`). |
 | One object takes live instead of baked light, no error | `pipe.take_refused()` names the mistake, the map that is not loaded, or light without room (`lighting.md`). |
 | `Blend`/`Glass` turns into hard cutout | Enable feature `hdr-transparency` (OFF in `default`); without it `set_materials` downgrades `Blend`/`Glass` to `AlphaMode::Mask(0.5)` (`materials.md`). |
+| `RenderError::UntexturedClusters` | Enable feature `textured-geometry` (OFF in `default`), or set `mesh.use_clusters = false` (`features.md`). |
 | `Limit 'max_sampled_textures_per_shader_stage' value N > 16` | Enabled features bind `N` textures (`gpu::required_resources()`). Base Group 0 (7) + Group 1 (4) = 11: `ibl` (+1) + `texture-buckets` (+4) fits at 16 **only without `local-shadows` (17) or `spot-cookies` (17–18)**; all features without `texture-buckets*` fit in 16; `texture-buckets-4` (≥23) exceeds WebGPU's 16 (`embedding.md`, `web.md`). |
 | `UnsupportedFormat` adding RGBA8 to BC7 `.vela` | Enable `texture-buckets` + `Asset::upload_materials_with_extra` (`material-arrays.md`). |
 | Normal map inverted vertically | Vela uses `+dP/dv` (DirectX G); `vela-bake` auto-flips glTF, runtime uploads must match (`materials.md`). |

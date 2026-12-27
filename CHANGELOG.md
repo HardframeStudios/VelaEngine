@@ -129,6 +129,14 @@ same bytes as before, except with `--profile astc`.
   when it lands, less than before: with restitution 1 at any rate, with 0.5 and loose joints at
   30 and 60 Hz, with 0.05 and loose joints at 30 Hz. A doll at rest at 30 Hz lies up to 7 mm deeper in the floor.
   `ArticulatedContact` has a new field, `push_bias`; `ArticulatedBody::contact_speed` is new too.
+- `ArticulatedConfig::angular_damping` is a rate in 1/s, the same for a link of any size. The
+  torque took the mass in place of the moment of inertia: the old default of 0.08 slowed the
+  spin of balls of 0.5, 0.15 and 0.05 m by 0.8, 8.9 and 80 per second, and one of 0.03 m sped
+  up from 0.1 to 35 rad/s within a second. The default is now 8, close to what a doll of human
+  size had. Replace a value `c` of your own by `c * mass / inertia` about the axis of the spin,
+  `2.5 * c / radius²` for a ball. With the default a large body spins less than before: set 0.8
+  for the ball of 0.5 m. The default hides that a doll with loose joints gains energy at 30 Hz,
+  it does not cure it. `linear_damping` acts at the centre of mass of a link.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

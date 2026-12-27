@@ -11,8 +11,9 @@ use crate::{
     lights::DirectionalLight,
     scene::{Object, Scene},
     shader::{
-        CompiledShader, FAST_PIPELINE_OPTIONS, NodeMaterial, ShaderError,
-        create_checked_shader_module, create_trusted_shader_module, scene_contract,
+        CompiledShader, FAST_PIPELINE_OPTIONS, NodeMaterial, ShaderContract, ShaderError,
+        bind_group_layout_from_contract, create_checked_shader_module,
+        create_trusted_shader_module, scene_contract,
     },
     view::{Camera, Light, RenderList},
 };
@@ -116,6 +117,8 @@ impl Renderer {
     /// Supply a compiled WGSL shader matching [`scene_contract`] (runs with safe bounds checks).
     /// The text is not validated first, so a mistake in it panics inside `wgpu`;
     /// [`CompiledShader::from_wgsl`] with [`Self::with_compiled_shader`] returns an error instead.
+    /// With the `glsl` feature a shader that matches the contract may leave bindings unused; one
+    /// with groups of its own, or without the feature, must use all four of the contract.
     pub fn with_shader(
         device: &w::Device,
         format: w::TextureFormat,
@@ -137,12 +140,18 @@ impl Renderer {
         shadow_size: u32,
         compiled: &CompiledShader,
     ) -> Result<Self, ShaderError> {
-        scene_contract().validate_wgsl(&compiled.wgsl)?;
-        Ok(Self::with_shader(
+        let contract = scene_contract();
+        contract.validate_wgsl(&compiled.wgsl)?;
+        let shader = create_checked_shader_module(device, Some("vela scene"), &compiled.wgsl);
+        let (main, shadow) = contract_pipelines(device, &shader, format, &contract, false);
+        let scene_gpu = GpuScene::shared(device);
+        Ok(Self::from_pipelines(
             device,
             format,
             shadow_size,
-            &compiled.wgsl,
+            main,
+            shadow,
+            scene_gpu,
         ))
     }
     /// Compile GLSL `#version 450` source against [`crate::shader::scene_contract`] and construct a renderer.
@@ -181,6 +190,14 @@ impl Renderer {
         scene_gpu: SharedGpuScene,
     ) -> Self {
         let shader = create_checked_shader_module(device, Some("vela scene"), source);
+        #[cfg(feature = "glsl")]
+        {
+            let contract = scene_contract();
+            if contract.validate_wgsl(source).is_ok() {
+                let (main, shadow) = contract_pipelines(device, &shader, format, &contract, false);
+                return Self::from_pipelines(device, format, shadow_size, main, shadow, scene_gpu);
+            }
+        }
         Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
     }
     /// Build a renderer from the build-time validated default `scene.glsl` shader (unchecked fast path).
@@ -196,6 +213,8 @@ impl Renderer {
         Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
     }
     /// Shared constructor wiring pipelines, uniforms, shadow resources, and bind groups for `shader`.
+    /// The layout is inferred from the module, so it must use every binding of [`scene_contract`];
+    /// [`contract_pipelines`] with [`Self::from_pipelines`] does without.
     pub fn from_shader_module(
         device: &w::Device,
         format: w::TextureFormat,
@@ -778,6 +797,53 @@ pub fn pipeline_with_uv(
         false,
         FAST_PIPELINE_OPTIONS,
     )
+}
+
+/// The opaque and the depth-only pipeline of a shader checked against `contract`, with the layout
+/// of the contract. An inferred one has no place for a binding that the shader leaves unused.
+pub fn contract_pipelines(
+    device: &w::Device,
+    shader: &w::ShaderModule,
+    format: w::TextureFormat,
+    contract: &ShaderContract,
+    textured: bool,
+) -> (w::RenderPipeline, w::RenderPipeline) {
+    let group = |contract: &ShaderContract, group| {
+        bind_group_layout_from_contract(device, contract, group, Some("vela scene"))
+    };
+    let layout = |groups: &[Option<&w::BindGroupLayout>]| {
+        device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("vela scene"),
+            bind_group_layouts: groups,
+            immediate_size: 0,
+        })
+    };
+    let frame = group(contract, 0);
+    let main = if textured {
+        layout(&[Some(&frame), Some(&group(contract, 1))])
+    } else {
+        layout(&[Some(&frame)])
+    };
+    // Never bind the shadow attachment as a sampled image in its own pass.
+    let mut depth = contract.clone();
+    depth
+        .bindings
+        .retain(|b| b.group == 0 && matches!(b.binding, 0 | 3));
+    let depth = layout(&[Some(&group(&depth, 0))]);
+    let scene = |format: Option<w::TextureFormat>, layout| {
+        let textured = textured && format.is_some();
+        let options = FAST_PIPELINE_OPTIONS;
+        scene_pipeline(
+            device,
+            shader,
+            format,
+            textured,
+            Some(layout),
+            false,
+            options,
+        )
+    };
+    (scene(Some(format), &main), scene(None, &depth))
 }
 
 /// Explicit layouts let the PBR coverage, opaque and blend passes share the

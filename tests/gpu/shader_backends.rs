@@ -43,7 +43,9 @@ pub const ROOT_SWITCHES: &[Switch] = &[
         cfg!(feature = "texture-buckets-4"),
         Some("VELA_BUCKETS"),
     ),
-    ("VELA_PARALLAX", cfg!(feature = "parallax"), None),
+    ("VELA_PARALLAX", cfg!(feature = "pbr-parallax"), None),
+    ("VELA_FORWARD_GLASS", cfg!(feature = "pbr-glass"), None),
+    ("VELA_UV_PHASE", cfg!(feature = "instance-uv-phase"), None),
     ("VELA_MORPHS", cfg!(feature = "morph-targets"), None),
     ("VELA_PANELS", cfg!(feature = "ui-kit"), None),
 ];

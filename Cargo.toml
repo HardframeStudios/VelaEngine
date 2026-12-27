@@ -114,6 +114,7 @@ baked-light = ["asset-light", "advanced-lighting", "vela-lighting/baked-light"]
 surface-shader = ["advanced-lighting", "vela-lighting/surface-shader"]
 virtual-geometry = []
 asset = ["virtual-geometry", "dep:bytemuck", "bytemuck/extern_crate_alloc"]
+asset-compress = ["asset", "dep:miniz_oxide"]
 asset-cache = ["asset"]
 async-asset = ["asset-cache"]
 texture-buckets = ["asset", "vela-texture?/buckets", "vela-lighting?/buckets"]
@@ -143,8 +144,12 @@ clouds = []
 gpu = ["shader", "dep:wgpu", "dep:bytemuck", "vela-shader/wgpu", "vela-lighting?/gpu"]
 # Renderer only; choose the on-device format(s) independently of the container.
 textures = ["gpu", "dep:vela-texture", "vela-texture/gpu"]
+texture-render-target = ["textures", "vela-texture/render-target"]
 # Standard forward materials; select native texture formats separately.
 pbr = ["textures", "vela-texture/pbr"]
+pbr-parallax = ["pbr", "vela-texture/parallax"]
+pbr-glass = ["pbr"]
+instance-uv-phase = []
 texture-rgba8 = ["textures", "vela-texture/rgba8"]
 texture-r8 = ["textures", "vela-texture/r8"]
 texture-rg8 = ["textures", "vela-texture/rg8"]
@@ -183,7 +188,7 @@ post-serde = ["post", "vela-post/serde"]
 hdr = ["virtual-geometry", "dep:vela-lighting", "vela-lighting/hdr"]
 ibl = ["hdr", "vela-lighting/ibl"]
 advanced-lighting = ["hdr", "pbr", "vela-lighting/materials"]
-parallax = ["advanced-lighting", "vela-texture/parallax", "vela-lighting/parallax"]
+parallax = ["pbr-parallax", "advanced-lighting", "vela-lighting/parallax"]
 dag-uv = ["virtual-geometry"] # CPU-only attribute packing for offline virtual geometry
 textured-geometry = ["dag-uv", "advanced-lighting", "vela-lighting/textured-geometry"]
 hdr-transparency = ["advanced-lighting", "vela-lighting/hdr-transparency"]
@@ -234,6 +239,7 @@ font8x8 = { version = "0.3.1", optional = true, default-features = false }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
 wgpu = { version = "30.0.2", optional = true }
 bytemuck = { version = "1.25.2", optional = true, features = ["derive"] }
+miniz_oxide = { version = "0.9", optional = true, default-features = false, features = ["with-alloc"] }
 
 [dev-dependencies]
 anyhow = "1"

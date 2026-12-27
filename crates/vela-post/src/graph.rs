@@ -741,9 +741,11 @@ pub struct Plan {
 }
 impl Plan {
     pub fn matches(&self, inputs: PostInputs<'_>) -> bool {
-        self.color == *inputs.color
-            && self.depth == *inputs.depth
-            && self.velocity.as_ref() == inputs.velocity
+        self.reads(inputs) && self.velocity.as_ref() == inputs.velocity
+    }
+    /// Whether the scene color and depth are the ones it was made for.
+    pub fn reads(&self, inputs: PostInputs<'_>) -> bool {
+        self.color == *inputs.color && self.depth == *inputs.depth
     }
     pub fn encode(
         &self,

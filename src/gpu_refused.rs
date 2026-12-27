@@ -2,7 +2,7 @@
 #[cfg(feature = "clouds")]
 use crate::gpu::CloudRenderer;
 #[cfg(feature = "virtual-geometry")]
-use crate::streaming::StreamingPolicy;
+use crate::{dag::ClusterDag, streaming::StreamingPolicy};
 use crate::{
     geometry::{Data, Geometry},
     gpu::{BufferTooLarge, GeometryPool, InstanceBuffer, Renderer, lock_scene, wgpu as w},
@@ -157,12 +157,35 @@ pub struct PageRoom {
     pub frame: u64,
     /// Pages came in this very frame. They may leave from the next one on.
     pub just_came: bool,
+    /// [`GeometryPool::first_need`] of the refused hierarchy, for [`GeometryPool::is_crowded`].
+    pub need: [u64; 5],
 }
 #[cfg(feature = "virtual-geometry")]
 impl PageRoom {
     /// Whether no page has left or may leave now that could not then.
     pub fn holds(self, now: Self) -> bool {
         self.exits == now.exits && (!self.just_came || self.frame == now.frame)
+    }
+}
+
+/// The smallest cluster hierarchy that found no room in one state of the pool. A larger one
+/// finds none either, so it need not look through the pages again.
+#[cfg(feature = "virtual-geometry")]
+#[derive(Clone, Copy, Debug)]
+pub struct Crowded {
+    pub room: Room,
+    /// [`GeometryPool::first_need`].
+    pub need: [u64; 5],
+}
+#[cfg(feature = "virtual-geometry")]
+impl Crowded {
+    pub fn covers(&self, room: Room, need: [u64; 5]) -> bool {
+        self.room == room
+            && self
+                .need
+                .iter()
+                .zip(need)
+                .all(|(&least, need)| least <= need)
     }
 }
 
@@ -206,6 +229,7 @@ impl GeometryPool {
                 exits: self.streamer.exits,
                 frame,
                 just_came: self.streamer.last_entry == Some(frame),
+                need: [0; 5],
             };
             return Room {
                 pages: Some(pages),
@@ -258,6 +282,10 @@ impl GeometryPool {
         if known.is_some_and(|refusal| refusal.room.holds(now)) {
             return false;
         }
+        #[cfg(feature = "virtual-geometry")]
+        if paged && self.is_crowded(g.key(), now) {
+            return false;
+        }
         let result = if paged {
             self.write(device, queue, g)
         } else {
@@ -268,6 +296,14 @@ impl GeometryPool {
             return true;
         };
         let mut room = self.room_for(paged);
+        #[cfg(feature = "virtual-geometry")]
+        if let (Some(dag), Some(pages)) = (g.dag(), room.pages) {
+            let need = self.first_need(dag);
+            if !self.crowded.is_some_and(|c| c.covers(room, need)) {
+                self.crowded = Some(Crowded { room, need });
+            }
+            room.pages = Some(PageRoom { need, ..pages });
+        }
         if self.outgrows(device, g, paged) {
             room.changes = None;
         }
@@ -283,6 +319,43 @@ impl GeometryPool {
         };
         self.refusals(paged).add(g.key(), &g.0, what, room);
         false
+    }
+
+    /// Whether a hierarchy that was refused before is no smaller than one that found no room in
+    /// the state `now`. Its refusal then holds for that state too.
+    #[cfg(feature = "virtual-geometry")]
+    pub fn is_crowded(&mut self, key: usize, now: Room) -> bool {
+        let Some(crowded) = self.crowded.filter(|crowded| crowded.room == now) else {
+            return false;
+        };
+        let Some(known) = self.refused_clusters.map.get_mut(&key) else {
+            return false;
+        };
+        let (Some(then), Some(pages)) = (known.room.pages, now.pages) else {
+            return false;
+        };
+        // Light in the pages may have come since. It only adds to the need.
+        if known.room.policy != now.policy || !crowded.covers(now, then.need) {
+            return false;
+        }
+        known.room = Room {
+            pages: Some(PageRoom {
+                need: then.need,
+                ..pages
+            }),
+            ..now
+        };
+        true
+    }
+
+    /// What the first upload of a hierarchy takes: clusters, vertex words, triangles, and the
+    /// words and groups of its description.
+    #[cfg(feature = "virtual-geometry")]
+    pub fn first_need(&self, dag: &ClusterDag) -> [u64; 5] {
+        let [clusters, verts, tris] = self.initial_payload(dag);
+        let (tiles, groups) = (dag.tiles.len() as u32, dag.groups.len() as u32);
+        let bytes = Self::dag_metadata_bytes(tiles, groups);
+        [clusters, verts, tris, bytes, u64::from(groups)]
     }
 
     /// Refused cluster hierarchies if `paged`, else whole meshes.

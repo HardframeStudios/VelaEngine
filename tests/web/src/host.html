@@ -17,8 +17,9 @@ const fails = async (run) => {
   try { await run(); } catch (error) { return error; }
   throw new Error(`no error from ${run}`);
 };
+// Its limit also holds on a page that gets no animation frames any more.
 const until = async (what, ready, ms = 20000) => {
-  for (const end = performance.now() + ms; performance.now() < end; await frame()) {
+  for (const end = performance.now() + ms; performance.now() < end; await Promise.race([frame(), wait(1000)])) {
     const got = await ready();
     if (got) return got;
   }
@@ -177,6 +178,8 @@ const life = async (open, memory) => {
   await frames(3);
   same(visitor().yaw, start.yaw, 'yaw after passing by');
   const turn = async (what, from, held = { button: 'left', buttons: 1 }) => {
+    // Moves that came before count into `before`, not into this turn.
+    await frames(2);
     const before = visitor().yaw;
     await mouse('mouseMoved', from + 60, 140, held);
     await until(what, () => visitor().yaw < before - 0.1);
@@ -420,9 +423,13 @@ const checks = async () => {
   const requests = async () => (await (await fetch('/asked')).text()).split('\n');
   need(!(await requests()).some((path) => /^\/statue/.test(path)), 'the statue was loaded too early');
   const count = async () => (await page.tool('scene', '{}')).split('statue').length;
-  const slow = page.stats()[4];
-  same(await fetched(page, 'slow/statue'), 3, 'new objects');
-  need(page.stats()[4] > slow + 10, 'the picture stood still during the transfer');
+  // The end of the file waits for these frames, however long this machine takes to draw them.
+  const held = page.stats()[4];
+  page.fetch('held/statue');
+  await until('frames during the transfer', () => page.stats()[4] > held + 10);
+  same(page.fetched() ?? null, null, 'a file that is still on its way');
+  await fetch('/go');
+  same(await until('held/statue', () => page.fetched()), 3, 'new objects');
   const statue = await picture('statue');
   let changed = 0;
   for (let i = 0; i < court.data.length; i += 4) changed += [0, 1, 2].some((c) => Math.abs(court.data[i + c] - statue.data[i + c]) > 24);

@@ -13,7 +13,8 @@
 //!   field of the JSON record an example prints, or a `NAME 1.23ms` in its text.
 //! - `--args "LIST"`: more arguments for the example. Some print times only with `--benchmark`.
 //! - `--build-only`: build both and stop, so that the runs can wait for a quiet machine.
-//! - `example`: default `garden`. Without a `gpu` time the time of its whole frames decides.
+//! - `example`: default `garden`. Without a `gpu` time the time of its whole frames decides,
+//!   which holds the CPU and every wait too: it says nothing of the GPU alone.
 //!
 //! Builds of a commit are kept in `target/compare`. The exit code is 1 when something is slower.
 mod times;
@@ -28,7 +29,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-use times::Times;
+use times::{FRAMES, GPU, Times};
 use verdict::{MIN_PAIRS, Verdict};
 
 const LOOKS: u32 = 3;
@@ -179,6 +180,9 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
     );
     let mut slower = false;
     let judged_name = judge.name(options);
+    if let Judge::Frame(_) = judge {
+        println!("no gpu time in both: judged by whole frames, with the CPU and every wait");
+    }
     if judged_name == "cpu" {
         cpu.clear();
     }
@@ -196,38 +200,39 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
     Ok(slower)
 }
 
-/// Which time decides: the one asked for, else the GPU's, else that of whole frames.
+/// Which time decides: the one asked for, else the GPU's, else that of whole frames. The number
+/// is the place of its name in [`GPU`] or [`FRAMES`].
 #[derive(Clone, Copy)]
 enum Judge {
     Named,
-    Gpu,
-    Frame,
+    Gpu(usize),
+    Frame(usize),
 }
 
 impl Judge {
     /// The first one that both builds print.
     fn of(options: &Options, old: Times, new: Times) -> Option<Self> {
-        let order: &[Self] = match options.metric {
-            Some(_) => &[Self::Named],
-            None => &[Self::Gpu, Self::Frame],
-        };
         let printed = |judge: &Self| judge.time(old).and(judge.time(new)).is_some();
-        order.iter().copied().find(printed)
+        if options.metric.is_some() {
+            return Some(Self::Named).filter(printed);
+        }
+        let gpu = (0..GPU.len()).map(Self::Gpu);
+        gpu.chain((0..FRAMES.len()).map(Self::Frame)).find(printed)
     }
 
     fn time(self, times: Times) -> Option<f64> {
         match self {
             Self::Named => times.named,
-            Self::Gpu => times.gpu,
-            Self::Frame => times.frame,
+            Self::Gpu(name) => times.gpu[name],
+            Self::Frame(name) => times.frame[name],
         }
     }
 
     fn name(self, options: &Options) -> &str {
         match self {
             Self::Named => options.metric.as_deref().unwrap_or_default(),
-            Self::Gpu => "gpu",
-            Self::Frame => "frame",
+            Self::Gpu(name) => GPU[name],
+            Self::Frame(name) => FRAMES[name],
         }
     }
 }
@@ -239,10 +244,13 @@ fn nothing_to_judge(example: &str, options: &Options, runs: [(&Path, Times); 2])
     );
     let has = |times: &Times| match options.metric {
         Some(_) => times.named.is_some(),
-        None => times.gpu.or(times.frame).is_some(),
+        None => times.gpu.iter().chain(&times.frame).any(Option::is_some),
     };
     let silent = runs.iter().find(|(_, times)| !has(times));
-    let who = silent.map_or(example.into(), |(program, _)| program.to_string_lossy());
+    let Some((program, _)) = silent else {
+        return format!("{example}: the two builds print different times; `--metric` names one");
+    };
+    let who = program.to_string_lossy();
     format!("{who} prints no {wanted}; `--metric` names another, `--args` may ask for one")
 }
 

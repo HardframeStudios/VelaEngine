@@ -1,7 +1,11 @@
 //! What a run printed about its times. Everything is in milliseconds.
 
-/// A mean time of whole frames, as the examples without GPU timers print it.
-const FRAMES: [&str; 2] = ["wall_ms", "frame_ms"];
+/// Times of the GPU by the names they are printed with. They measure different spans, so one
+/// is only ever compared with itself.
+pub const GPU: [&str; 2] = ["gpu", "lighting_chain"];
+/// Times of whole frames, as the examples without GPU timers print them. Not one of them is
+/// the same as another either.
+pub const FRAMES: [&str; 3] = ["ms/f", "wall_ms", "frame_ms"];
 
 #[derive(Clone, Copy, Default)]
 pub struct Times {
@@ -9,8 +13,10 @@ pub struct Times {
     pub cpu: Option<f64>,
     /// The median over the frames of the run. Older revisions print the last frame only.
     pub cpu_median: Option<f64>,
-    pub gpu: Option<f64>,
-    pub frame: Option<f64>,
+    /// By the names in [`GPU`].
+    pub gpu: [Option<f64>; GPU.len()],
+    /// By the names in [`FRAMES`].
+    pub frame: [Option<f64>; FRAMES.len()],
     /// The one that `--metric` asks for.
     pub named: Option<f64>,
 }
@@ -26,12 +32,11 @@ impl Times {
         Self {
             cpu: last("cpu "),
             cpu_median: named(said, "cpu_median"),
-            gpu: last("gpu ").or_else(|| last("lighting_chain=")),
-            frame: said
-                .lines()
-                .rev()
-                .find_map(per_frame)
-                .or_else(|| FRAMES.iter().find_map(|name| named(said, name))),
+            gpu: [last("gpu "), last("lighting_chain=")],
+            frame: FRAMES.map(|name| match name {
+                "ms/f" => said.lines().rev().find_map(per_frame),
+                _ => named(said, name),
+            }),
             named: metric.and_then(|name| named(said, name)),
         }
     }

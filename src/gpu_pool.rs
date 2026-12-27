@@ -302,7 +302,7 @@ impl GeometryPool {
             streamer: VirtualStreamer::new(),
             slots: KeyMap::default(),
             vertex_moves: 0,
-            generation: 0,
+            generation: vela_shader::first_generation(),
             #[cfg(feature = "virtual-geometry")]
             scratch_meta: Vec::new(),
             #[cfg(feature = "virtual-geometry")]

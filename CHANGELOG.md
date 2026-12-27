@@ -127,6 +127,10 @@ same bytes as before, except with `--profile astc`.
   clones of such a resource become invalid: watch the generations. `frees_replaced = false` of
   `LightingPipeline` and `gpu::Renderer` before the first frame turns it off, and native
   programs can turn it on.
+- `LitRenderer::occlusion` that is removed and made again, and a pipeline that takes another
+  scene with `share_gpu_scene`, could go on culling with the depth or the buffers of before: the
+  picture was wrong, and black in a browser. The generations of pools, instance buffers and depth
+  pyramids no longer start from zero, so that no two of them share a number.
 - One mesh above the budget stopped the meshes and textures after it from loading, and one
   unreadable instance page hid all the others.
 - Geometry that cannot fit into `geometry_bytes` no longer evicts the streamed detail of

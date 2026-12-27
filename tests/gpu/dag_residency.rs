@@ -1,4 +1,6 @@
 //! Both DAG formats must stay self-contained through relocation and lazy fallback.
+#![cfg(feature = "virtual-geometry")]
+
 use anyhow::{Context, Result};
 use vela::{
     dag::{pack_dag_cluster_data, pack_full_vertex},

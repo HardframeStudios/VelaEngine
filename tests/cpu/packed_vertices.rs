@@ -1,9 +1,9 @@
 use vela::{
-    cloud::f32_to_f16,
     geometry::{
         GeometryError,
         packed::{pack_normals, pack_positions, pack_uvs},
     },
+    simd::f32_to_f16,
 };
 
 #[test]

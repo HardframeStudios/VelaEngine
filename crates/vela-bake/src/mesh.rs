@@ -24,6 +24,10 @@ pub struct Written {
     /// Of every given plane of light the values at those vertices, if the hierarchy was
     /// built here.
     pub cluster_light: Vec<Vec<u32>>,
+    /// Uncompressed geometry payload bytes (excluding [`MeshHeader`]).
+    pub decoded_bytes: usize,
+    /// Stored geometry payload bytes (excluding [`MeshHeader`]; equals `decoded_bytes` unless compressed).
+    pub packed_bytes: usize,
 }
 
 /// Hierarchy that [`write_with_dag`] builds for a geometry without one.
@@ -40,6 +44,16 @@ pub fn write_with_dag(
     out: &mut Vec<u8>,
     g: &Geometry,
     build: Option<DagInput<'_>>,
+) -> Result<Written> {
+    write_with_options(out, g, build, false)
+}
+
+/// Like [`write_with_dag`], optionally compressing the mesh payload with 4-byte SIMD shuffle + DEFLATE.
+pub fn write_with_options(
+    out: &mut Vec<u8>,
+    g: &Geometry,
+    build: Option<DagInput<'_>>,
+    compress: bool,
 ) -> Result<Written> {
     let (_, _, mut clusters) = build_lod0_meshlets(
         g.vertices(),
@@ -85,21 +99,6 @@ pub fn write_with_dag(
         center: bounds.center.to_array(),
         half: bounds.half_size.to_array(),
     };
-    out.extend_from_slice(bytemuck::bytes_of(&h));
-    reordered(out, g.vertices(), &order);
-    if let Some(stream) = g.uvs() {
-        reordered(out, stream, &order);
-    }
-    if let Some(stream) = g.colors() {
-        reordered(out, stream, &order);
-    }
-    if let Some(stream) = g.tangents() {
-        reordered(out, stream, &order);
-    }
-    #[cfg(feature = "baked-light")]
-    if let Some(stream) = g.light_uvs() {
-        reordered(out, stream, &order);
-    }
     let source = clusters
         .source_triangles
         .as_deref()
@@ -110,17 +109,86 @@ pub fn write_with_dag(
         bytemuck::cast_slice(&clusters.local_tris),
         bytemuck::cast_slice(source),
     ];
-    out.reserve(streams.iter().map(|s| s.len()).sum());
-    for s in streams {
-        out.extend_from_slice(s);
-    }
-    if let Some(dag) = dag {
-        write_dag(out, dag)?;
-    }
+    let write_body = |dst: &mut Vec<u8>| -> Result<()> {
+        reordered(dst, g.vertices(), &order);
+        if let Some(stream) = g.uvs() {
+            reordered(dst, stream, &order);
+        }
+        if let Some(stream) = g.colors() {
+            reordered(dst, stream, &order);
+        }
+        if let Some(stream) = g.tangents() {
+            reordered(dst, stream, &order);
+        }
+        #[cfg(feature = "baked-light")]
+        if let Some(stream) = g.light_uvs() {
+            reordered(dst, stream, &order);
+        }
+        dst.reserve(streams.iter().map(|s| s.len()).sum());
+        for s in streams {
+            dst.extend_from_slice(s);
+        }
+        if let Some(dag) = dag {
+            write_dag(dst, dag)?;
+        }
+        Ok(())
+    };
+    let (decoded_bytes, packed_bytes) = {
+        #[cfg(feature = "compress-geometry")]
+        if compress {
+            let mut raw = Vec::new();
+            write_body(&mut raw)?;
+            let decoded_bytes = raw.len();
+            let packed = vela::asset::compress::compress_mesh_payload(&raw, 8)?;
+            let ch_size = size_of::<vela::asset::CompressedMeshHeader>();
+            if packed.len().saturating_add(ch_size) < decoded_bytes {
+                let h = MeshHeader {
+                    attributes: h.attributes | vela::asset::COMPRESSED,
+                    ..h
+                };
+                let ch = vela::asset::CompressedMeshHeader {
+                    codec: vela::asset::COMPRESS_SHUFFLE4_DEFLATE,
+                    decoded_bytes: u32::try_from(decoded_bytes)?,
+                    packed_bytes: u32::try_from(packed.len())?,
+                    flags: 0,
+                };
+                out.reserve(size_of::<MeshHeader>() + ch_size + packed.len());
+                out.extend_from_slice(bytemuck::bytes_of(&h));
+                out.extend_from_slice(bytemuck::bytes_of(&ch));
+                out.extend_from_slice(&packed);
+                (decoded_bytes, ch_size + packed.len())
+            } else {
+                out.reserve(size_of::<MeshHeader>() + decoded_bytes);
+                out.extend_from_slice(bytemuck::bytes_of(&h));
+                out.extend_from_slice(&raw);
+                (decoded_bytes, decoded_bytes)
+            }
+        } else {
+            out.extend_from_slice(bytemuck::bytes_of(&h));
+            let before = out.len();
+            write_body(out)?;
+            let len = out.len() - before;
+            (len, len)
+        }
+        #[cfg(not(feature = "compress-geometry"))]
+        {
+            anyhow::ensure!(
+                !compress,
+                "geometry compression requires building vela-bake with `--features compress-geometry`"
+            );
+            out.extend_from_slice(bytemuck::bytes_of(&h));
+            let before = out.len();
+            write_body(out)?;
+            let len = out.len() - before;
+            (len, len)
+        }
+    };
     Ok(Written {
         cluster_vertices: dag.map_or(0, vertices_of),
         order,
         cluster_light: cluster_light.unwrap_or_default(),
+        decoded_bytes,
+        packed_bytes,
     })
 }
 

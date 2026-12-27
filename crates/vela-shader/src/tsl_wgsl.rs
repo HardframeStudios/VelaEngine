@@ -67,6 +67,8 @@ pub struct EntryAnalysis {
     pub after_load: HashMap<u32, Vec<NodeId>>,
     /// Shared expressions that only a part of the entry needs, by [`stmt_key`].
     pub before: HashMap<usize, Bindings>,
+    /// Expressions computed when a loop first needs them, each with the shared ones only it uses.
+    pub guards: HashMap<NodeId, Vec<NodeId>>,
     /// Snapshots that share the name of the variable they read and need no declaration.
     pub aliases: HashSet<u32>,
 }
@@ -154,25 +156,25 @@ impl EntryAnalysis {
             var_names,
             after_load,
             before: HashMap::new(),
+            guards: HashMap::new(),
             aliases: HashSet::new(),
         };
         // Straight programs without `Var::get` skip the flow analysis.
-        let branches = !analysis.hoisted_names.is_empty()
-            && entry.stmts.iter().any(|stmt| {
-                matches!(
-                    stmt,
-                    Stmt::If { .. } | Stmt::ForRange { .. } | Stmt::While { .. } | Stmt::Return(_)
-                )
-            });
+        let branches = entry.stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                Stmt::If { .. } | Stmt::ForRange { .. } | Stmt::While { .. } | Stmt::Return(_)
+            )
+        });
         let copies = arena
             .nodes
             .iter()
             .any(|node| !node.pure && matches!(node.op, NodeOp::ReadVar(_)));
         if branches || copies {
-            let flow = Flow::build(arena, entry);
+            let mut flow = Flow::build(arena, entry);
             if branches {
                 let derivatives = matches!(entry.stage, Stage::Fragment);
-                analysis.sink_shared(arena, &flow, derivatives);
+                analysis.place_shared(arena, &mut flow, derivatives);
             }
             if copies {
                 analysis.drop_redundant_copies(arena, &flow);
@@ -364,6 +366,13 @@ pub fn emit_stmts(
 ) {
     for stmt in stmts {
         if let Some(bindings) = analysis.before.get(&stmt_key(stmt)) {
+            for id in &bindings.flags {
+                let (name, ty) = (&analysis.hoisted_names[id], arena.nodes[id.0 as usize].ty);
+                push_indent(out, indent);
+                let _ = writeln!(out, "var {name}: {};", ty.wgsl());
+                push_indent(out, indent);
+                let _ = writeln!(out, "var {name}_set = false;");
+            }
             emit_lets(arena, analysis, &bindings.nodes, indent, out);
         }
         if let Stmt::DeclVar { var_id, .. } = stmt
@@ -502,7 +511,7 @@ pub fn emit_bindings(
     }
 }
 
-/// Emit one `let` for each shared expression of `ids`.
+/// Emit one `let` for each expression of `ids`, or the code that computes it once in a loop.
 pub fn emit_lets(
     arena: &TslArena,
     analysis: &EntryAnalysis,
@@ -511,8 +520,22 @@ pub fn emit_lets(
     out: &mut String,
 ) {
     for &id in ids {
+        let name = &analysis.hoisted_names[&id];
         push_indent(out, indent);
-        let _ = write!(out, "let {} = ", analysis.hoisted_names[&id]);
+        if let Some(guard) = analysis.guards.get(&id) {
+            let _ = writeln!(out, "if (!{name}_set) {{");
+            emit_lets(arena, analysis, guard, indent + 1, out);
+            push_indent(out, indent + 1);
+            let _ = write!(out, "{name} = ");
+            emit_expr_inline(arena, analysis, id, out);
+            out.push_str(";\n");
+            push_indent(out, indent + 1);
+            let _ = writeln!(out, "{name}_set = true;");
+            push_indent(out, indent);
+            out.push_str("}\n");
+            continue;
+        }
+        let _ = write!(out, "let {name} = ");
         emit_expr_inline(arena, analysis, id, out);
         out.push_str(";\n");
     }

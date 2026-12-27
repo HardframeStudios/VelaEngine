@@ -118,6 +118,9 @@ same bytes as before, except with `--profile astc`.
 - TSL computes a shared expression in the deepest block that holds all of its uses, not at the top
   of the entry, and after an early `return_void`, `break_` or `continue_`: a branch that is not
   taken costs nothing. Expressions with derivatives or `textureSample` stay where they were.
+- TSL computes a heavy expression that a loop does not change once, not on every pass: before the
+  loop if every run of it needs the value, else at the first use in the loop. A loop without
+  passes and a branch in it that is not taken cost nothing.
 
 ### Fixed
 

@@ -24,6 +24,8 @@ pub struct BlockSpan {
     pub owner: u32,
     /// True for the body of a loop.
     pub repeats: bool,
+    /// Runs at least once if it is reached: a `while_` up to its test, a counted loop with passes.
+    pub sure: bool,
 }
 
 /// `snapshot = source` made by `Var::get` at `position`.
@@ -82,6 +84,7 @@ impl Flow {
             depth: 0,
             owner: 0,
             repeats: false,
+            sure: false,
         });
         flow.step(None);
         flow.walk(arena, &entry.stmts, None);
@@ -109,6 +112,7 @@ impl Flow {
             depth: self.blocks[parent as usize].depth + 1,
             owner,
             repeats,
+            sure: false,
         });
     }
 
@@ -154,6 +158,7 @@ impl Flow {
     }
 
     pub fn walk(&mut self, arena: &TslArena, stmts: &[Stmt], inside: Option<u32>) {
+        let literal = |id: NodeId| arena.nodes.get(id.0 as usize).map(|node| &node.op);
         for stmt in stmts {
             let position = self.step(inside);
             let printed = Some((stmt_key(stmt), position));
@@ -213,6 +218,12 @@ impl Flow {
                     self.stmt_at[header as usize] = printed;
                     self.roots.push((*end, header));
                     self.open_block(position, true);
+                    if let Some(NodeOp::LitU32(start)) = literal(*start)
+                        && let Some(NodeOp::LitU32(end)) = literal(*end)
+                        && start < end
+                    {
+                        self.blocks[self.block as usize].sure = true;
+                    }
                     self.declare(*iter_var, header);
                     self.walk(arena, body, span);
                     self.close_loop(span);
@@ -223,6 +234,7 @@ impl Flow {
                     self.open_block(position, true);
                     self.walk(arena, header, span);
                     let test = self.step(span);
+                    self.blocks[self.block as usize].sure = true;
                     self.roots.push((*cond, test));
                     self.exit(test, false);
                     self.walk(arena, body, span);

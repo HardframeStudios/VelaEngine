@@ -40,6 +40,12 @@ pub struct CascadeConfig {
     pub penumbra_lod: f32,
     /// Render-layer bitmask of meshes allowed to cast sun shadows (default `u32::MAX`).
     pub shadow_layers: u32,
+    /// Multiplier on each cascade's shadow LOD error budget (`1.0` = default texel grid;
+    /// `> 1.0` selects coarser LODs in shadow passes while keeping main-view detail untouched).
+    pub lod_scale: f32,
+    /// Multiplier on the main view's LOD cross-fade width applied to shadow passes (`1.0` = match
+    /// view fade; `0.0` = single-LOD pure depth-only shadow draws with zero `discard` cross-fade).
+    pub lod_fade_scale: f32,
 }
 
 impl Default for CascadeConfig {
@@ -59,6 +65,8 @@ impl Default for CascadeConfig {
             receiver_culling: true,
             penumbra_lod: 0.25,
             shadow_layers: u32::MAX,
+            lod_scale: 1.0,
+            lod_fade_scale: 1.0,
         }
     }
 }
@@ -102,7 +110,13 @@ impl CascadeSlice {
     /// padded) texel grid. Shared by discrete casters and GPU DAG traversal.
     #[inline]
     pub fn lod_error(&self, index: usize) -> f32 {
-        (self.texel_size * cascade_lod_texels(index)).max(1e-4)
+        self.lod_error_scaled(index, 1.0)
+    }
+
+    /// World-space error scaled by [`CascadeConfig::lod_scale`].
+    #[inline]
+    pub fn lod_error_scaled(&self, index: usize, lod_scale: f32) -> f32 {
+        (self.texel_size * cascade_lod_texels(index) * lod_scale.max(0.01)).max(1e-4)
     }
 
     /// Light-grid origin modulo the coverage tile. Raster Y points down.

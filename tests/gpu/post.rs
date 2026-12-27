@@ -2,7 +2,7 @@
 #![cfg(all(feature = "post", not(target_arch = "wasm32")))]
 
 use crate::support::{self, read_texel};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use vela::{
     gpu::wgpu as w,
     lighting::{LightingPipeline, STAGE_HDR},
@@ -43,6 +43,7 @@ fn motion_target(device: &w::Device, queue: &w::Queue) -> (LightingPipeline, w::
 ))]
 #[test]
 fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<()> {
+    use anyhow::Context;
     use vela::{
         animation::{BonePalette, Influence, SurfacePoint},
         gpu::skinning::*,
@@ -224,8 +225,10 @@ fn deformation_composes_with_rigid_motion_and_stops_on_held_frames() -> Result<(
     Ok(())
 }
 
+#[cfg(feature = "glsl")]
 #[test]
 fn linear_chain_and_temporal_resets() -> Result<()> {
+    use anyhow::Context;
     let Some(lease) = support::lease() else {
         return Ok(());
     };
@@ -568,6 +571,7 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
 
     #[cfg(feature = "motion-vectors")]
     {
+        use anyhow::Context;
         post.settings = PostSettings::linear();
         sparse(&mut post, &[])?;
         assert!(post.previous.is_some(), "spatial frame kept camera history");
@@ -945,6 +949,7 @@ fn indoor_wet_glass_and_underwater_absorption_stay_dark_with_zero_light() -> Res
 #[cfg(all(feature = "transmission", feature = "motion-vectors", feature = "taa"))]
 #[test]
 fn temporal_lens_pixels_follow_the_front_surface() -> Result<()> {
+    use anyhow::Context;
     let Some(lease) = support::lease() else {
         return Ok(());
     };
@@ -1005,8 +1010,10 @@ fn temporal_lens_pixels_follow_the_front_surface() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "glsl")]
 #[test]
 fn display_transform_runs_after_linear_bloom_and_agx_looks_match_reference() -> Result<()> {
+    use anyhow::Context;
     let Some(lease) = support::lease() else {
         return Ok(());
     };
@@ -1382,6 +1389,7 @@ fn precompiled_wgsl_post_hooks_bodycam_dark_interior_and_capture_extent_at() -> 
     Ok(())
 }
 
+#[cfg(feature = "glsl")]
 #[test]
 fn display_transform_invalidates_plans_cmos_grain_user_params_and_time_wrap() -> Result<()> {
     use vela::post::{

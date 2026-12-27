@@ -420,6 +420,7 @@ fn one_call_render_agrees_on_every_backend() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "virtual-geometry")]
 #[test]
 fn cluster_draws_render_the_same_frame_as_the_whole_mesh() -> Result<()> {
     let Some(lease) = support::lease() else {
@@ -960,6 +961,7 @@ fn shared_gpu_scene_uploads_geometry_and_instances_once_across_renderers() -> Re
     Ok(())
 }
 
+#[cfg(feature = "virtual-geometry")]
 #[test]
 fn geometry_pool_reuses_freed_holes_without_repacking() -> Result<()> {
     let Some(lease) = support::lease() else {
@@ -1001,6 +1003,7 @@ fn geometry_pool_reuses_freed_holes_without_repacking() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "virtual-geometry")]
 #[test]
 fn pool_repack_sizes_mixed_dag_and_flat_clusters_safely() -> Result<()> {
     use vela::gpu::GeometryPool;
@@ -1869,40 +1872,43 @@ fn renderer_render_auto_shadows_and_sphere_cloud() -> Result<()> {
         "expected shadowed floor pixels to darken significantly, got {darker_pixels}"
     );
 
-    // Add a bright cyan SphereCloud to the same scene — `Renderer::render` must draw it automatically.
-    let cloud = SphereCloud::from_spheres(vec![CloudSphere::new(
-        Vec3::ZERO,
-        0.9,
-        Material {
-            color: Vec3::new(0.1, 0.95, 0.95),
-            roughness: 0.35,
-            metalness: 0.0,
-            emissive: Vec3::new(0.2, 1.5, 1.5),
-        },
-    )]);
-    scene.add("cloud").at(2.5, 1.2, 0.5).with(cloud);
-    let tex_cloud = make_tex();
-    let view_cloud = tex_cloud.create_view(&Default::default());
-    renderer.render(&queue, &mut scene, cam, &view_cloud)?;
-    device.poll(w::PollType::wait_indefinitely())?;
-    let px_cloud = read_pixels(&device, &queue, &tex_cloud)?;
-    let cyan_changed = px_shd
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(px_cloud.as_chunks::<4>().0)
-        .filter(|(before, after)| {
-            after[1].saturating_sub(before[1]) > 40 && after[2].saturating_sub(before[2]) > 40
-        })
-        .count();
-    assert!(
-        cyan_changed >= 20,
-        "expected SphereCloud pixels in Renderer::render output, got {cyan_changed}"
-    );
+    #[cfg(feature = "clouds")]
+    {
+        // Add a bright cyan SphereCloud to the same scene — `Renderer::render` must draw it automatically.
+        let cloud = SphereCloud::from_spheres(vec![CloudSphere::new(
+            Vec3::ZERO,
+            0.9,
+            Material {
+                color: Vec3::new(0.1, 0.95, 0.95),
+                roughness: 0.35,
+                metalness: 0.0,
+                emissive: Vec3::new(0.2, 1.5, 1.5),
+            },
+        )]);
+        scene.add("cloud").at(2.5, 1.2, 0.5).with(cloud);
+        let tex_cloud = make_tex();
+        let view_cloud = tex_cloud.create_view(&Default::default());
+        renderer.render(&queue, &mut scene, cam, &view_cloud)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+        let px_cloud = read_pixels(&device, &queue, &tex_cloud)?;
+        let cyan_changed = px_shd
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(px_cloud.as_chunks::<4>().0)
+            .filter(|(before, after)| {
+                after[1].saturating_sub(before[1]) > 40 && after[2].saturating_sub(before[2]) > 40
+            })
+            .count();
+        assert!(
+            cyan_changed >= 20,
+            "expected SphereCloud pixels in Renderer::render output, got {cyan_changed}"
+        );
+    }
     Ok(())
 }
 
-#[cfg(feature = "lighting")]
+#[cfg(all(feature = "lighting", feature = "clouds"))]
 #[test]
 fn lighting_pipeline_renders_instanced_mesh_and_sphere_cloud() -> Result<()> {
     let Some(lease) = support::lease() else {
@@ -1994,7 +2000,7 @@ fn lighting_pipeline_renders_instanced_mesh_and_sphere_cloud() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(feature = "software", feature = "hud"))]
+#[cfg(all(feature = "software", feature = "hud", feature = "clouds"))]
 #[test]
 fn software_and_gpu_cloud_macro_shading_agree_and_hud_draws_without_depth() -> Result<()> {
     let Some(lease) = support::lease() else {
@@ -2382,5 +2388,737 @@ fn hud_scissor_and_registered_image_render_clipped_atlas_quad() -> Result<()> {
 
     assert!(hud.update_texture(&device, tex_id, &atlas_view, Some(&nearest)));
     hud.unregister_texture(tex_id);
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "pbr",
+    feature = "texture-rgba8",
+    feature = "texture-render-target",
+    feature = "hud-images"
+))]
+#[test]
+fn renderable_material_arrays_write_unorm_sample_srgb_and_feed_hud_thumbnails() -> Result<()> {
+    use vela::texture::{
+        Extent3d, MaterialTable, PbrMaterial, RenderableArrayOptions, Texture, TextureError,
+        TextureFormat, TextureLayout,
+    };
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let layout = TextureLayout {
+        size: Extent3d {
+            width: 16,
+            height: 16,
+            depth_or_array_layers: 2,
+        },
+        format: TextureFormat::Rgba8Unorm,
+        mip_count: 2,
+    };
+
+    // Base array: Rgba8Unorm render attachment + Rgba8UnormSrgb sampled D2Array view.
+    let base = Texture::allocate_renderable(
+        &device,
+        layout,
+        RenderableArrayOptions::default()
+            .with_sampled_format(TextureFormat::Rgba8UnormSrgb)
+            .with_copy_src(true),
+    )?;
+    assert_eq!(base.texture.format(), TextureFormat::Rgba8Unorm);
+    assert!(base.texture.usage().contains(
+        w::TextureUsages::RENDER_ATTACHMENT
+            | w::TextureUsages::TEXTURE_BINDING
+            | w::TextureUsages::COPY_DST
+            | w::TextureUsages::COPY_SRC
+    ));
+
+    // Normal & ORM stay linear (default sampled_format = None).
+    let normal = Texture::allocate_renderable(&device, layout, RenderableArrayOptions::default())?;
+    let orm = Texture::allocate_renderable(&device, layout, RenderableArrayOptions::default())?;
+
+    // Error checks: out-of-range layer/mip, incompatible view format.
+    assert!(matches!(
+        base.layer_view(2, 0),
+        Err(TextureError::InvalidSize)
+    ));
+    assert!(matches!(
+        base.layer_view(0, 2),
+        Err(TextureError::InvalidMipCount)
+    ));
+    assert!(matches!(
+        base.layer_view_with_format(0, 0, TextureFormat::Rgba16Float),
+        Err(TextureError::UnsupportedFormat(TextureFormat::Rgba16Float))
+    ));
+    assert!(matches!(
+        Texture::allocate_renderable(
+            &device,
+            layout,
+            RenderableArrayOptions::default().with_sampled_format(TextureFormat::Rgba16Float),
+        ),
+        Err(TextureError::UnsupportedFormat(TextureFormat::Rgba16Float))
+    ));
+
+    // Render encoded sRGB bytes directly into layer 1, mip 0 & 1 (matching PNG export bytes).
+    let mut enc = device.create_command_encoder(&Default::default());
+    for mip in 0..2 {
+        let attach = base.layer_view(1, mip)?;
+        let _ = enc.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("write procedural base layer"),
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &attach,
+                resolve_target: None,
+                depth_slice: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color {
+                        r: 128.0 / 255.0,
+                        g: 192.0 / 255.0,
+                        b: 64.0 / 255.0,
+                        a: 1.0,
+                    }),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        let norm_attach = normal.layer_view(1, mip)?;
+        let _ = enc.begin_render_pass(&w::RenderPassDescriptor {
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &norm_attach,
+                resolve_target: None,
+                depth_slice: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color {
+                        r: 0.5,
+                        g: 0.5,
+                        b: 1.0,
+                        a: 1.0,
+                    }),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        let orm_attach = orm.layer_view(1, mip)?;
+        let _ = enc.begin_render_pass(&w::RenderPassDescriptor {
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &orm_attach,
+                resolve_target: None,
+                depth_slice: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color {
+                        r: 1.0,
+                        g: 0.5,
+                        b: 0.0,
+                        a: 1.0,
+                    }),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+    }
+    queue.submit([enc.finish()]);
+
+    // 1. MaterialTable validates and binds cleanly (base sampled as sRGB D2Array; normal/ORM linear).
+    let mut table = MaterialTable::new(
+        base.clone(),
+        [PbrMaterial {
+            base_map: Some(1),
+            normal_map: Some(1),
+            orm_map: Some(1),
+            ..Default::default()
+        }],
+    );
+    table.normal = Some(normal);
+    table.orm = Some(orm);
+    table.validate()?;
+    let mut renderer =
+        gpu::Renderer::with_materials(&device, TextureFormat::Rgba8UnormSrgb, 64, table)?;
+
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("cam")
+        .at(0., 0., 2.5)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(45., 0.1, 20.))
+        .id();
+    let mut mesh = Mesh::new(Geometry::plane_geometry(2., 2.)?, Material::default());
+    mesh.material.color = Vec3::ONE;
+    mesh.material_id = Some(0);
+    scene.add("quad").with(mesh);
+    scene
+        .add("sun")
+        .at(0., 0., 5.)
+        .with(DirectionalLight::new(Vec3::ONE, 2.0));
+    scene.update_world();
+
+    let target = support::target(&device, TextureFormat::Rgba8UnormSrgb, [32, 32]);
+    let target_view = target.create_view(&Default::default());
+    renderer.render(&queue, &mut scene, cam, &target_view)?;
+    let pbr_px = support::read_pixels(&device, &queue, &target)?;
+    let mid = (16 * 32 + 16) * 4;
+    assert!(
+        pbr_px[mid + 1] > pbr_px[mid] && pbr_px[mid] > pbr_px[mid + 2],
+        "PBR sample should preserve G > R > B channel ordering: {:?}",
+        &pbr_px[mid..mid + 4]
+    );
+
+    // 2. Feed the exact same base layer directly into Hud thumbnails via D2 sRGB view without readback.
+    let thumb_view = base.layer_view_with_format(1, 0, TextureFormat::Rgba8UnormSrgb)?;
+    let mut hud = vela::hud::Hud::with_depth_format(&device, TextureFormat::Rgba8UnormSrgb, None);
+    let tex_id = hud.register_texture(&device, &thumb_view, None);
+    hud.begin(32, 32);
+    hud.image(
+        [0., 0., 32., 32.],
+        tex_id,
+        [0., 0., 1., 1.],
+        [255, 255, 255, 255],
+    );
+    let mut enc = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &target_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color::BLACK),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        hud.draw_without_depth(&device, &queue, &mut pass);
+    }
+    queue.submit([enc.finish()]);
+    let hud_px = support::read_pixels(&device, &queue, &target)?;
+    let got = [
+        hud_px[mid],
+        hud_px[mid + 1],
+        hud_px[mid + 2],
+        hud_px[mid + 3],
+    ];
+    for (g, want) in got.into_iter().zip([128u8, 192, 64, 255]) {
+        assert!(
+            g.abs_diff(want) <= 1,
+            "HUD thumbnail sRGB round-trip mismatch: got {got:?}, want [128, 192, 64, 255]"
+        );
+    }
+    Ok(())
+}
+
+#[cfg(all(feature = "pbr-parallax", feature = "texture-rgba8"))]
+#[test]
+fn forward_pbr_parallax_shifts_relief_without_hdr() -> Result<()> {
+    use vela::texture::{
+        Extent3d, MaterialTable, PbrMaterial, Texture, TextureFormat, TextureLayout, pack_ormh,
+    };
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+
+    // 16x16 checkerboard base + stepped heightfield in ORM.a (left half elevated, right half recessed).
+    let (w_px, h_px) = (16usize, 16usize);
+    let mut base = vec![0u8; w_px * h_px * 4];
+    let mut ao = vec![255u8; w_px * h_px];
+    let mut rough = vec![128u8; w_px * h_px];
+    let mut metal = vec![0u8; w_px * h_px];
+    let mut height = vec![0u8; w_px * h_px];
+    for y in 0..h_px {
+        for x in 0..w_px {
+            let idx = y * w_px + x;
+            let stripe = ((x / 4) & 1) == 0;
+            let px = &mut base[idx * 4..idx * 4 + 4];
+            px.copy_from_slice(if stripe {
+                &[240, 40, 40, 255]
+            } else {
+                &[40, 40, 240, 255]
+            });
+            height[idx] = if x < w_px / 2 { 255 } else { 0 };
+        }
+    }
+    let mut ormh = vec![[0u8; 4]; w_px * h_px];
+    pack_ormh(&mut ormh, &ao, &rough, &metal, &height)?;
+    ao.clear();
+    rough.clear();
+    metal.clear();
+
+    let base_tex = Texture::upload(
+        &device,
+        &queue,
+        TextureLayout {
+            size: Extent3d {
+                width: w_px as u32,
+                height: h_px as u32,
+                depth_or_array_layers: 1,
+            },
+            format: TextureFormat::Rgba8UnormSrgb,
+            mip_count: 1,
+        },
+        &[&base[..]],
+    )?;
+    let orm_tex = Texture::upload(
+        &device,
+        &queue,
+        TextureLayout {
+            size: Extent3d {
+                width: w_px as u32,
+                height: h_px as u32,
+                depth_or_array_layers: 1,
+            },
+            format: TextureFormat::Rgba8Unorm,
+            mip_count: 1,
+        },
+        &[ormh.as_flattened()],
+    )?;
+
+    let mut table = MaterialTable::new(
+        base_tex,
+        [PbrMaterial {
+            base_map: Some(0),
+            orm_map: Some(0),
+            ..Default::default()
+        }],
+    );
+    table.orm = Some(orm_tex);
+
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = gpu::Renderer::with_materials(&device, format, 64, table)?;
+
+    let mut scene = Scene::new();
+    // Grazing camera angle so tangent-space ray shifts UV measurably across height contrast.
+    let cam = scene
+        .add("cam")
+        .at(1.8, 0.2, 1.4)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(45., 0.1, 20.))
+        .id();
+    let mut mesh = Mesh::new(Geometry::plane_geometry(2., 2.)?, Material::default());
+    mesh.material.color = Vec3::ONE;
+    mesh.material_id = Some(0);
+    scene.add("quad").with(mesh);
+    scene
+        .add("sun")
+        .at(2., 2., 4.)
+        .with(DirectionalLight::new(Vec3::ONE, 2.5));
+    scene.update_world();
+
+    let target = support::target(&device, format, [48, 48]);
+    let view = target.create_view(&Default::default());
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    let flat = support::read_pixels(&device, &queue, &target)?;
+
+    let updated = renderer.pbr.as_mut().is_some_and(|pbr| {
+        pbr.set_material(
+            &queue,
+            0,
+            PbrMaterial {
+                base_map: Some(0),
+                orm_map: Some(0),
+                ..Default::default()
+            }
+            .with_parallax_scale(0.12),
+        )
+    });
+    assert!(updated);
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    let relief = support::read_pixels(&device, &queue, &target)?;
+
+    let diff_pixels = flat
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(relief.as_chunks::<4>().0)
+        .filter(|(a, b)| a[0].abs_diff(b[0]) > 10 || a[2].abs_diff(b[2]) > 10)
+        .count();
+    assert!(
+        diff_pixels > 40,
+        "forward PBR parallax should shift pixels vs scale 0.0 (only {diff_pixels} differed)"
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "pbr-glass", feature = "texture-rgba8"))]
+#[test]
+fn forward_pbr_glass_preserves_sky_hemisphere_for_tilted_and_rippled_panes() -> Result<()> {
+    use vela::texture::{
+        AlphaMode, Extent3d, MaterialTable, PbrMaterial, Texture, TextureFormat, TextureLayout,
+    };
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+
+    let base_tex = Texture::upload(
+        &device,
+        &queue,
+        TextureLayout {
+            size: Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            format: TextureFormat::Rgba8UnormSrgb,
+            mip_count: 1,
+        },
+        &[&[255u8; 16]],
+    )?;
+    // Normal map layer 0 = flat (+Z), layer 1 = rippled (left half tilts up toward sky, right half tilts down).
+    let flat_n = [128u8, 128, 255, 255].repeat(4);
+    let ripple_n: Vec<u8> = [
+        [128u8, 32, 220, 255], // tilts up (in DirectX +dP/dv convention, low G tilts toward +Y on +Z quad)
+        [128u8, 224, 220, 255], // tilts down
+        [128u8, 32, 220, 255],
+        [128u8, 224, 220, 255],
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let normal_tex = Texture::upload_per_layer(
+        &device,
+        &queue,
+        TextureLayout {
+            size: Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            format: TextureFormat::Rgba8Unorm,
+            mip_count: 1,
+        },
+        &[&[&flat_n[..]], &[&ripple_n[..]]],
+    )?;
+
+    let mut table = MaterialTable::new(
+        base_tex,
+        [
+            PbrMaterial {
+                base_map: Some(0),
+                alpha: AlphaMode::Blend,
+                opacity: 0.05,
+                ..Default::default()
+            },
+            PbrMaterial {
+                base_map: Some(0),
+                normal_map: Some(0),
+                alpha: AlphaMode::Glass,
+                opacity: 0.05,
+                ..Default::default()
+            },
+            PbrMaterial {
+                base_map: Some(0),
+                normal_map: Some(1),
+                alpha: AlphaMode::Glass,
+                opacity: 0.05,
+                ..Default::default()
+            },
+        ],
+    );
+    table.normal = Some(normal_tex);
+
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = gpu::Renderer::with_materials(&device, format, 64, table)?;
+
+    let render_pane = |renderer: &mut gpu::Renderer, mat_id: u32, pitch: f32| -> Result<Vec<u8>> {
+        let mut scene = Scene::new();
+        scene.background = Vec3::ZERO;
+        let cam = scene
+            .add("cam")
+            .at(0., 0., 2.4)
+            .look_at(Vec3::ZERO)
+            .with(Camera::perspective(45., 0.1, 20.))
+            .id();
+        let mut mesh = Mesh::new(
+            Geometry::plane_geometry(1.6, 1.6)?,
+            Material {
+                color: Vec3::ONE,
+                roughness: 0.08,
+                metalness: 0.0,
+                emissive: Vec3::ZERO,
+            },
+        );
+        mesh.material_id = Some(mat_id);
+        let obj = scene.add("pane").with(mesh).id();
+        scene.transform_mut(obj)?.rotation = Quat::from_rotation_x(pitch);
+        // Sun behind pane (no direct glint) + strong sky vs dark ground hemisphere.
+        scene
+            .add("sun")
+            .at(0., 0., -5.)
+            .with(DirectionalLight::new(Vec3::ZERO, 0.0));
+        scene.add("hemi").with(HemisphereLight::new(
+            Vec3::new(1.5, 1.8, 2.2),
+            Vec3::new(0.02, 0.02, 0.02),
+            1.0,
+        ));
+        scene.update_world();
+
+        let target = support::target(&device, format, [32, 32]);
+        let view = target.create_view(&Default::default());
+        renderer.render(&queue, &mut scene, cam, &view)?;
+        support::read_pixels(&device, &queue, &target)
+    };
+
+    let center_luma = |px: &[u8]| -> f32 {
+        let i = (16 * 32 + 16) * 4;
+        f32::from(px[i]) + f32::from(px[i + 1]) + f32::from(px[i + 2])
+    };
+
+    // Tilted upward pane (reflects bright sky): Glass >> Blend at low opacity 0.05!
+    let blend_up = render_pane(&mut renderer, 0, -0.65)?;
+    let glass_up = render_pane(&mut renderer, 1, -0.65)?;
+    let glass_down = render_pane(&mut renderer, 1, 0.65)?;
+    assert!(
+        center_luma(&glass_up) > center_luma(&blend_up) * 1.8,
+        "forward Glass must preserve sky reflection vs Blend: glass={} blend={}",
+        center_luma(&glass_up),
+        center_luma(&blend_up)
+    );
+    // Tilted upward vent reflects bright sky while downward pane reflects dark ground.
+    assert!(
+        center_luma(&glass_up) > center_luma(&glass_down) * 2.0,
+        "tilted upward vent must reflect brighter sky than downward pane: up={} down={}",
+        center_luma(&glass_up),
+        center_luma(&glass_down)
+    );
+    // Rippled normal-mapped pane modulates sky response between left and right halves.
+    let rippled = render_pane(&mut renderer, 2, 0.0)?;
+    let left_i = (16 * 32 + 12) * 4;
+    let right_i = (16 * 32 + 20) * 4;
+    let left_luma = f32::from(rippled[left_i])
+        + f32::from(rippled[left_i + 1])
+        + f32::from(rippled[left_i + 2]);
+    let right_luma = f32::from(rippled[right_i])
+        + f32::from(rippled[right_i + 1])
+        + f32::from(rippled[right_i + 2]);
+    assert!(
+        (left_luma - right_luma).abs() > 15.0,
+        "rippled glass normal map must vary sky reflection across pane: left={left_luma} right={right_luma}"
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "pbr",
+    feature = "instance-uv-phase",
+    feature = "texture-rgba8"
+))]
+#[test]
+fn forward_pbr_instance_uv_phase_shifts_base_normal_and_orm_in_one_batch() -> Result<()> {
+    use vela::texture::{
+        Extent3d, MaterialTable, PbrMaterial, SamplerConfig, Texture, TextureFormat, TextureLayout,
+    };
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+
+    // 2x4 striped base texture: rows 0..2 = bright red, rows 2..4 = bright green.
+    // U stays fixed (left column brighter, right column darker) to verify U does not drift when phase.x == 0.
+    let mut base_bytes = Vec::with_capacity(2 * 4 * 4);
+    for y in 0..4 {
+        for x in 0..2 {
+            let gain = if x == 0 { 240u8 } else { 140u8 };
+            if y < 2 {
+                base_bytes.extend_from_slice(&[gain, 20, 20, 255]);
+            } else {
+                base_bytes.extend_from_slice(&[20, gain, 20, 255]);
+            }
+        }
+    }
+    let nearest = SamplerConfig {
+        mag_filter: w::FilterMode::Nearest,
+        min_filter: w::FilterMode::Nearest,
+        mipmap_filter: w::MipmapFilterMode::Nearest,
+        anisotropy_clamp: 1,
+        ..Default::default()
+    };
+    let base_tex = Texture::upload_with_sampler(
+        &device,
+        &queue,
+        TextureLayout {
+            size: Extent3d {
+                width: 2,
+                height: 4,
+                depth_or_array_layers: 1,
+            },
+            format: TextureFormat::Rgba8UnormSrgb,
+            mip_count: 1,
+        },
+        &[&base_bytes[..]],
+        nearest.create(&device),
+    )?;
+    let table = MaterialTable::new(
+        base_tex,
+        [PbrMaterial {
+            base_map: Some(0),
+            ..Default::default()
+        }],
+    );
+
+    let format = TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = gpu::Renderer::with_materials(&device, format, 64, table)?;
+
+    // Single InstancedMesh batch with 2 side-by-side quads sharing one geometry & material slice:
+    // instance 0 has phase (0.0, 0.0) -> samples top red half at center;
+    // instance 1 has phase (0.0, 0.5) -> V shifted by 0.5, samples green half while U stays fixed!
+    let quad = Geometry::plane_geometry(1.0, 1.0)?.with_uvs(vec![
+        [0.25, 0.1],
+        [0.75, 0.1],
+        [0.75, 0.4],
+        [0.25, 0.4],
+    ])?;
+    let mut inst = InstancedMesh::new(quad, Material::default(), 2);
+    inst.mesh.material.color = Vec3::ONE;
+    inst.mesh.material_id = Some(0);
+    assert!(inst.set_matrix_at(0, Affine3A::from_translation(Vec3::new(-0.7, 0.0, 0.0))));
+    assert!(inst.set_matrix_at(1, Affine3A::from_translation(Vec3::new(0.7, 0.0, 0.0))));
+    assert!(inst.set_uv_phase_at(0, Vec2::new(0.0, 0.0)));
+    assert!(inst.set_uv_phase_at(1, Vec2::new(0.0, 0.5)));
+    assert_eq!(inst.effective_uv_phase_at(0), Vec2::new(0.0, 0.0));
+    assert_eq!(inst.effective_uv_phase_at(1), Vec2::new(0.0, 0.5));
+    assert_eq!(inst.packed_uv_phase_at(0), 0);
+    assert_ne!(inst.packed_uv_phase_at(1), 0);
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    let cam = scene
+        .add("cam")
+        .at(0., 0., 3.2)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(45., 0.1, 20.))
+        .id();
+    scene.add("rails").with(inst);
+    scene
+        .add("sun")
+        .at(0., 0., 5.)
+        .with(DirectionalLight::new(Vec3::ONE, 2.5));
+    scene.update_world();
+
+    let target = support::target(&device, format, [64, 32]);
+    let view = target.create_view(&Default::default());
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    let px = support::read_pixels(&device, &queue, &target)?;
+
+    let left = (16 * 64 + 24) * 4;
+    let right = (16 * 64 + 40) * 4;
+    // Instance 0 (left) samples red band; Instance 1 (right) samples green band in ONE batch!
+    assert!(
+        px[left] > px[left + 1] + 40,
+        "instance 0 (phase V=0.0) should sample red band: {:?}",
+        &px[left..left + 4]
+    );
+    assert!(
+        px[right + 1] > px[right] + 40,
+        "instance 1 (phase V=0.5) should sample green band: {:?}",
+        &px[right..right + 4]
+    );
+    Ok(())
+}
+
+#[cfg(all(
+    feature = "preview",
+    feature = "devtools",
+    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+))]
+#[test]
+fn preview_headless_benchmark_retains_cold_first_draw_ms_with_same_draw_count() -> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    use std::time::Duration;
+    use vela::{
+        devtools::{Inspector, Value, json},
+        preview::{Options, Preview, headless},
+        winit::{event::WindowEvent, event_loop::ActiveEventLoop},
+    };
+
+    struct ColdWarmPreview {
+        device: w::Device,
+        queue: w::Queue,
+        inspector: Inspector,
+        draws: Arc<AtomicU32>,
+    }
+
+    impl Preview for ColdWarmPreview {
+        type Setup = Arc<AtomicU32>;
+        fn new(
+            adapter: &w::Adapter,
+            _format: w::TextureFormat,
+            _size: [u32; 2],
+            draws: Self::Setup,
+            _opts: Options,
+        ) -> anyhow::Result<Self> {
+            let (device, queue) = gpu::block_on(gpu::request_device(adapter))?;
+            Ok(Self {
+                device,
+                queue,
+                inspector: Inspector::new(8),
+                draws,
+            })
+        }
+        fn device(&self) -> &w::Device {
+            &self.device
+        }
+        fn queue(&self) -> &w::Queue {
+            &self.queue
+        }
+        fn inspector(&mut self) -> &mut Inspector {
+            &mut self.inspector
+        }
+        fn draw(&mut self, _target: &w::TextureView, _dt: Duration) -> anyhow::Result<()> {
+            if self.draws.fetch_add(1, Ordering::Relaxed) == 0 {
+                // Simulate frame-0 cached generation work that warmup frames exclude.
+                std::thread::sleep(Duration::from_millis(8));
+            }
+            Ok(())
+        }
+        fn input(
+            &mut self,
+            _events: &ActiveEventLoop,
+            _event: WindowEvent,
+            _height: u32,
+        ) -> anyhow::Result<()> {
+            Ok(())
+        }
+        fn fixed(&self) -> Duration {
+            Duration::from_secs_f64(1.0 / 60.0)
+        }
+        fn sample(&self) -> anyhow::Result<(f64, usize)> {
+            Ok((0.1, 0))
+        }
+        fn metrics(&self) -> anyhow::Result<Value> {
+            Ok(json!({ "custom_metric": 1 }))
+        }
+    }
+
+    let draws = Arc::new(AtomicU32::new(0));
+    let opts = Options {
+        frames: Some(4),
+        headless: true,
+        benchmark: true,
+        save: true,
+        ..Default::default()
+    };
+    let report = headless::<ColdWarmPreview>("cold-draw-test", [16, 16], draws.clone(), opts)?
+        .ok_or_else(|| anyhow::anyhow!("expected benchmark Report when save=true"))?;
+    // Same draw count: 12 warmup + 4 measured = 16 draws, zero extra draws or readbacks.
+    assert_eq!(draws.load(Ordering::Relaxed), 16);
+    let first = report.payload["first_draw_ms"]
+        .as_f64()
+        .ok_or_else(|| anyhow::anyhow!("missing first_draw_ms in preview benchmark payload"))?;
+    let warm = report.payload["wall_ms"]
+        .as_f64()
+        .ok_or_else(|| anyhow::anyhow!("missing wall_ms in preview benchmark payload"))?;
+    assert!(
+        first >= 6.0 && first > warm * 2.0,
+        "first_draw_ms ({first:.2} ms) should capture frame-0 cold work separately from warm wall_ms ({warm:.2} ms)"
+    );
     Ok(())
 }

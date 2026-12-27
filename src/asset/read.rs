@@ -16,6 +16,11 @@ pub const KNOWN_ATTRIBUTES: u32 = UV
         LIGHT_UV
     } else {
         0
+    }
+    | if cfg!(feature = "asset-compress") {
+        COMPRESSED
+    } else {
+        0
     };
 
 /// Image slots a file of `version` may use, or an error when this build cannot read it.
@@ -70,9 +75,12 @@ impl<'a> Reader<'a> {
         Ok(Some(data))
     }
     pub fn geometry(&mut self) -> Result<Geometry, AssetError> {
+        self.geometry_with_limit(MAX_DECODED_MESH_BYTES as usize)
+    }
+
+    pub fn geometry_with_limit(&mut self, max_decoded: usize) -> Result<Geometry, AssetError> {
         let h: MeshHeader = self.pod()?;
-        let n = h.vertices;
-        if n == 0
+        if h.vertices == 0
             || h.triangles == 0
             || h.triangles > u32::MAX / 3
             || h.attributes & !KNOWN_ATTRIBUTES != 0
@@ -82,6 +90,32 @@ impl<'a> Reader<'a> {
         {
             return Err(BadMesh);
         }
+        #[cfg(feature = "asset-compress")]
+        if h.attributes & COMPRESSED != 0 {
+            let ch: CompressedMeshHeader = self.pod()?;
+            let packed = self.take(ch.packed_bytes as usize)?;
+            let min_decoded = expected_mesh_payload_bytes(h).ok_or(Size)?;
+            let decoded = compress::decompress_mesh_payload(
+                ch,
+                packed,
+                min_decoded,
+                h.attributes & DAG == 0,
+                max_decoded,
+            )?;
+            let mut sub = Reader(&decoded);
+            let geom = sub.mesh_body(h)?;
+            if !sub.0.is_empty() {
+                return Err(Size);
+            }
+            return Ok(geom);
+        }
+        #[cfg(not(feature = "asset-compress"))]
+        let _ = max_decoded;
+        self.mesh_body(h)
+    }
+
+    pub fn mesh_body(&mut self, h: MeshHeader) -> Result<Geometry, AssetError> {
+        let n = h.vertices;
         let vertices = self.shared::<Vertex>(n)?;
         if vertices.iter().any(|v| {
             !Vec3::from(v.position).is_finite() || Vec3::from(v.normal).try_normalize().is_none()
@@ -385,10 +419,25 @@ pub fn indices_valid(words: &[u32], limit: u32) -> bool {
 
 impl<'a> Asset<'a> {
     pub fn read(bytes: &'a [u8]) -> Result<Self, AssetError> {
-        Self::parse(bytes, false)
+        Self::parse_with_limit(bytes, false, MAX_DECODED_MESH_BYTES as usize)
+    }
+    /// Like [`Self::read`], bounding each compressed mesh payload's decoded size before allocation.
+    pub fn read_with_limit(
+        bytes: &'a [u8],
+        max_decoded_mesh_bytes: usize,
+    ) -> Result<Self, AssetError> {
+        Self::parse_with_limit(bytes, false, max_decoded_mesh_bytes)
     }
     /// With separate payloads the input contains only records, image headers and SH.
     pub fn parse(bytes: &'a [u8], separate_payloads: bool) -> Result<Self, AssetError> {
+        Self::parse_with_limit(bytes, separate_payloads, MAX_DECODED_MESH_BYTES as usize)
+    }
+    /// Like [`Self::parse`], bounding each compressed mesh payload's decoded size before allocation.
+    pub fn parse_with_limit(
+        bytes: &'a [u8],
+        separate_payloads: bool,
+        max_decoded_mesh_bytes: usize,
+    ) -> Result<Self, AssetError> {
         let mut r = Reader(bytes);
         let h: Header = r.pod()?;
         if h.magic != MAGIC || cfg!(target_endian = "big") {
@@ -404,7 +453,7 @@ impl<'a> Asset<'a> {
         }
         let mut geometries = Vec::with_capacity(h.geometries as usize);
         for _ in 0..h.geometries {
-            geometries.push(r.geometry()?);
+            geometries.push(r.geometry_with_limit(max_decoded_mesh_bytes)?);
         }
         #[cfg(feature = "asset-light")]
         if h.version < LIGHT_VERSION && geometries.iter().any(|g| g.light_uvs().is_some()) {

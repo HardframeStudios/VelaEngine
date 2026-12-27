@@ -193,6 +193,9 @@ pub struct SceneLightingExtractor {
     pub receivers: [Option<super::receivers::ReceiverFootprint>; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub shadow_content: (u32, u64),
+    /// What a movable layer holds that is drawn again only if a pose in it has changed.
+    #[cfg(all(feature = "gpu", feature = "csm"))]
+    pub pose_checks: [Option<super::MovableLayer>; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub static_lists: [CasterList; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]

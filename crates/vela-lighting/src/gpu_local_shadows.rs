@@ -8,6 +8,7 @@ use crate::{
     gpu_passes::draw_shadow_stream,
     gpu_targets::DEPTH_FORMAT,
 };
+use vela_shader::Retired;
 use wgpu as w;
 
 /// Per-slot local shadow metadata uploaded in [`GpuLocalShadowsUniform`] (96 bytes, std140).
@@ -68,6 +69,8 @@ pub struct LocalShadowGpu {
     pub view_bg: w::BindGroup,
     pub budget: u32,
     pub resolution: u32,
+    /// Takes what others replace, see [`LitRenderer::free_replaced`].
+    pub retired: Retired,
 }
 
 impl LocalShadowGpu {
@@ -107,6 +110,7 @@ impl LocalShadowGpu {
             view_bg,
             budget: 0,
             resolution: 1,
+            retired: Retired::default(),
         }
     }
 
@@ -126,6 +130,7 @@ impl LocalShadowGpu {
         // store merged static+movable overlays without re-rasterizing static walls.
         let layers = if budget == 0 { 1 } else { budget * 2 };
         let (texture, array_view, layer_views) = create_depth_array(device, res, layers);
+        self.retired.retire_after_next(&self.texture);
         self.texture = texture;
         self.array_view = array_view;
         self.layer_views = layer_views;

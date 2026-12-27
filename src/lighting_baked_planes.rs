@@ -5,6 +5,7 @@ use crate::{
     store::KeyMap,
 };
 use std::{ops::Range, sync::Arc};
+use vela_shader::Retired;
 
 /// One word for every vertex of a geometry, or of a group of its clusters.
 #[derive(Clone)]
@@ -50,6 +51,8 @@ pub struct PlanePool {
     /// Since creation.
     pub written_bytes: u64,
     pub buffers_created: u32,
+    /// Takes the buffer that a larger one replaces.
+    pub retired: Retired,
 }
 
 impl PlanePool {
@@ -151,6 +154,8 @@ impl PlanePool {
         if total + spare > self.capacity || self.buffer.is_none() {
             let grown = self.capacity + self.capacity / 2;
             self.capacity = (total + spare).max(grown).clamp(4, limit.max(4));
+            // All planes are written again: the old buffer can go before the new one comes.
+            self.buffer.iter().for_each(|old| self.retired.retire(old));
             self.buffer = Some(GeometryPool::storage_buffer(
                 device,
                 "vela baked vertices",

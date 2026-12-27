@@ -312,6 +312,7 @@ impl Stream {
             });
         }
         if self.buffer.as_ref().is_none_or(|b| b.size() < size) {
+            self.buffer.iter().for_each(|old| pool.retired.retire(old));
             self.buffer = Some(
                 device.create_buffer(&w::BufferDescriptor {
                     label: Some("vela instance rows"),
@@ -575,6 +576,9 @@ impl Stream {
         let bytes: &[u8] = bytemuck::cast_slice(&self.args);
         let size = bytes.len() as u64;
         if self.indirect.as_ref().is_none_or(|b| b.size() < size) {
+            self.indirect
+                .iter()
+                .for_each(|old| pool.retired.retire(old));
             self.indirect = Some(device.create_buffer(&w::BufferDescriptor {
                 label: Some("vela cluster draws"),
                 size: size.next_power_of_two(),
@@ -593,6 +597,8 @@ impl Stream {
         let bytes: &[u8] = bytemuck::cast_slice(&self.boxes);
         let size = bytes.len() as u64;
         if self.box_buffer.as_ref().is_none_or(|b| b.size() < size) {
+            let old = self.box_buffer.iter();
+            old.for_each(|old| pool.retired.retire(old));
             self.box_buffer = Some(device.create_buffer(&w::BufferDescriptor {
                 label: Some("vela cluster boxes"),
                 size: size.next_power_of_two(),

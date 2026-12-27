@@ -26,6 +26,7 @@ use crate::{
     streaming::{StreamingPolicy, VirtualStreamer},
 };
 use std::sync::{Arc, Weak};
+use vela_shader::Retired;
 
 /// GPU-side metadata for one virtual cluster (`48 bytes`, aligned to 16 B).
 #[repr(C)]
@@ -142,6 +143,9 @@ pub struct GeometryPool {
     pub dag_vec4_len: u64,
     #[cfg(feature = "virtual-geometry")]
     pub residency_len: u64,
+    /// Takes the buffers that larger ones replace. Whoever turns it on takes a
+    /// [`Retired::hold`] for every encoder and pass that reads the pool.
+    pub retired: Retired,
     /// Coalescing free-lists allowing hole reuse without full pool repacks.
     pub free_vertices: RangeFreeList,
     pub free_indices: RangeFreeList,
@@ -267,6 +271,7 @@ impl GeometryPool {
             dag_vec4_len: 0,
             #[cfg(feature = "virtual-geometry")]
             residency_len: 0,
+            retired: Retired::default(),
             free_vertices: RangeFreeList::default(),
             free_indices: RangeFreeList::default(),
             #[cfg(feature = "virtual-geometry")]

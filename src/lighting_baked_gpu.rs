@@ -17,6 +17,7 @@ use crate::{
     view::{RenderList, lod},
 };
 use std::sync::Arc;
+use vela_shader::Retired;
 
 #[path = "lighting_baked_pages.rs"]
 pub mod pages;
@@ -143,9 +144,17 @@ pub struct BakedLighting {
     pub page_writes: u64,
     /// Record buffers and map arrays since creation. See also [`PlanePool::buffers_created`].
     pub resources_created: u32,
+    /// Takes record buffers and map arrays that are replaced or unloaded.
+    pub retired: Retired,
 }
 
 impl BakedLighting {
+    /// Destroy what is replaced or unloaded from now on by way of `retired`.
+    pub fn free_replaced(&mut self, retired: &Retired) {
+        self.retired = retired.clone();
+        self.planes.retired = retired.clone();
+    }
+
     /// Give the pipeline the map of `layer`, one-based, of `light`. `layout` describes one
     /// layer, `levels` its mips, the largest first. It takes a free place, or that of the
     /// oldest map no group uses; the array and the scene stay as they are.
@@ -222,7 +231,9 @@ impl BakedLighting {
 
     /// Forget all maps, to load others of another size or format.
     pub fn unload_maps(&mut self) {
-        self.maps = None;
+        if let Some(maps) = self.maps.take() {
+            self.retired.retire(&maps.texture.texture);
+        }
         self.maps_version += 1;
     }
 
@@ -432,6 +443,9 @@ impl BakedLighting {
                 let limit = GeometryPool::storage_limit(device);
                 if required > limit {
                     return Err(BufferTooLarge { required, limit });
+                }
+                if let Some(old) = &self.inputs {
+                    self.retired.retire(&old.records);
                 }
                 self.resources_created += 1;
                 let size = required.next_power_of_two().min(limit);

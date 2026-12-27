@@ -43,6 +43,8 @@ pub mod pipeline;
 #[cfg(all(feature = "wgpu", target_arch = "wasm32"))]
 pub mod pipeline_web;
 pub mod reflect;
+#[cfg(feature = "wgpu")]
+pub mod retire;
 pub mod tsl;
 pub mod tsl_ctrl;
 pub mod tsl_ops;
@@ -67,6 +69,8 @@ pub use material::{MaterialContext, NodeMaterial, VertexContext, scene_contract}
 #[cfg(feature = "wgpu")]
 pub use pipeline::{AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineKind, PipelineSet};
 pub use reflect::{ReflectedBlock, ReflectedMember};
+#[cfg(feature = "wgpu")]
+pub use retire::{Hold, Renew, Retired, when_done};
 #[cfg(feature = "wgpu")]
 pub use wgpu_ext::{
     FAST_PIPELINE_OPTIONS, WRAP_PIPELINE_OPTIONS, create_checked_shader_module,

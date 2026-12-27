@@ -119,6 +119,12 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- In a browser, buffers and textures that the engine replaces give their memory back after the
+  last frame that uses them. They used to wait for the garbage collector, so that the old and
+  the new scene, or every size of a window that is dragged, lay in memory side by side. Your
+  clones of such a resource become invalid: watch the generations. `frees_replaced = false` of
+  `LightingPipeline` and `gpu::Renderer` before the first frame turns it off, and native
+  programs can turn it on.
 - One mesh above the budget stopped the meshes and textures after it from loading, and one
   unreadable instance page hid all the others.
 - Geometry that cannot fit into `geometry_bytes` no longer evicts the streamed detail of
@@ -160,6 +166,8 @@ same bytes as before, except with `--profile astc`.
 
 - `GeometryPool::reserve_exact`: `reserve` without rounding up to a power of two, for a scene
   that does not grow.
+- `vela_shader::Retired`: a list that destroys what was put into it once no command encoder
+  uses it any longer. `Environment::owned` says whether the renderer may do that.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

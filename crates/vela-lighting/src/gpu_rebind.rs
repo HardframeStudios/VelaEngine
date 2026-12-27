@@ -226,8 +226,39 @@ impl LitRenderer {
 }
 
 impl LitRenderer {
+    /// Destroy buffers and textures that others replace, after the next frame. In a browser
+    /// they would take memory until the garbage collector runs. For a caller that takes a hold
+    /// of [`Self::retired`] for every encoder it records into, as `LightingPipeline` does.
+    pub fn free_replaced(&mut self) {
+        if !self.retired.is_on() {
+            self.retired = Retired::on();
+        }
+        let retired = &self.retired;
+        self.screen.retired = retired.clone();
+        self.volumetric.retired = retired.clone();
+        self.volumetric.vol_pyramid.retired = retired.clone();
+        #[cfg(feature = "local-shadows")]
+        {
+            self.local_shadows.retired = retired.clone();
+        }
+        let culler = &mut self.culler;
+        culler.whole_insts.retired = retired.clone();
+        culler.main_clusters.retired = retired.clone();
+        #[cfg(feature = "csm")]
+        for slot in (culler.shadow_static_clusters.iter_mut())
+            .chain(&mut culler.shadow_movable_clusters)
+            .chain(&mut culler.shadow_combined_clusters)
+        {
+            slot.retired = retired.clone();
+        }
+    }
+
     pub fn ensure_targets(&mut self, inputs: &FrameInputs<'_>) {
         let mut dirty = false;
+        // The caller can install it at any time.
+        if let Some(occlusion) = self.occlusion.as_mut().filter(|_| self.retired.is_on()) {
+            occlusion.pyramid.retired = self.retired.clone();
+        }
         let w = inputs.width.max(1);
         let h = inputs.height.max(1);
 
@@ -244,7 +275,10 @@ impl LitRenderer {
 
         let mut screen_reallocated = false;
         if self.screen.width != w || self.screen.height != h || ds_changed {
-            self.screen = ScreenTargets::new(&self.device, w, h, ds);
+            let mut screen = ScreenTargets::new(&self.device, w, h, ds);
+            screen.retired = self.retired.clone();
+            self.screen.retire();
+            self.screen = screen;
             #[cfg(feature = "gtao")]
             {
                 self.gtao_downsample = ds;
@@ -313,6 +347,7 @@ impl LitRenderer {
                 1
             };
             if self.shadow_targets.size != target_shadow {
+                self.retired.retire_after_next(&self.shadow_targets.texture);
                 self.shadow_targets = ShadowTargets::new(&self.device, target_shadow);
                 dirty = true;
             }
@@ -331,6 +366,7 @@ impl LitRenderer {
                     .checked_next_power_of_two()
                     .unwrap_or(max_lights)
                     .min(max_lights);
+                self.retired.retire_after_next(&self.lights_buffer);
                 self.lights_buffer = storage_buffer(
                     &self.device,
                     "vela-lighting local lights",
@@ -350,6 +386,7 @@ impl LitRenderer {
                     .checked_next_power_of_two()
                     .unwrap_or(max_cells)
                     .min(max_cells);
+                self.retired.retire_after_next(&self.cell_headers);
                 self.cell_headers = storage_buffer(
                     &self.device,
                     "vela-lighting cell headers",
@@ -368,6 +405,7 @@ impl LitRenderer {
                     .checked_next_power_of_two()
                     .unwrap_or(max_entries)
                     .min(max_entries);
+                self.retired.retire_after_next(&self.cell_indices);
                 self.cell_indices = storage_buffer(
                     &self.device,
                     "vela-lighting cell indices",

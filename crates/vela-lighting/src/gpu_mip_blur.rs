@@ -255,6 +255,7 @@ impl ScreenTargets {
         {
             return false;
         }
+        self.retired.retire_after_next(&self.hdr_texture);
         self.hdr_texture = device.create_texture(&w::TextureDescriptor {
             label: Some("vela-lighting filtered scene"),
             size: w::Extent3d {

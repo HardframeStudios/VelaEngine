@@ -12,6 +12,7 @@ use crate::{
     },
 };
 use std::sync::Arc;
+use vela_shader::Retired;
 
 /// Size in `vec4u` units of one `GpuDagTile` in `dag_hierarchy` (`4 x vec4u = 64 B`).
 pub const GPU_DAG_TILE_VEC4S: u32 = 4;
@@ -28,6 +29,7 @@ pub struct SlabGrowth<'a> {
     pub len: &'a mut u64,
     pub capacity: &'a mut u64,
     pub generation: &'a mut u64,
+    pub retired: &'a Retired,
 }
 
 impl SlabGrowth<'_> {
@@ -79,6 +81,7 @@ impl SlabGrowth<'_> {
                 enc.copy_buffer_to_buffer(&old, 0, self.buffer, 0, *self.len * self.stride);
                 queue.submit([enc.finish()]);
             }
+            self.retired.retire(&old);
             *self.capacity = cap;
             *self.generation += 1;
         }
@@ -100,6 +103,7 @@ impl GeometryPool {
             len: &mut self.cluster_len,
             capacity: &mut self.cluster_capacity,
             generation: &mut self.generation,
+            retired: &self.retired,
         }
     }
 
@@ -114,6 +118,7 @@ impl GeometryPool {
             len: &mut self.cluster_vert_len,
             capacity: &mut self.cluster_vert_capacity,
             generation: &mut self.generation,
+            retired: &self.retired,
         }
     }
 
@@ -129,6 +134,7 @@ impl GeometryPool {
             len: &mut self.cluster_tri_len,
             capacity: &mut self.cluster_tri_capacity,
             generation: &mut self.generation,
+            retired: &self.retired,
         }
     }
 
@@ -226,6 +232,7 @@ impl GeometryPool {
             len: &mut self.dag_vec4_len,
             capacity: &mut self.dag_vec4_capacity,
             generation: &mut self.generation,
+            retired: &self.retired,
         }
         .alloc(device, queue, vec4_count)
     }
@@ -278,6 +285,7 @@ impl GeometryPool {
                 );
                 queue.submit([enc.finish()]);
             }
+            self.retired.retire(&old);
             self.residency_capacity = cap;
             self.generation += 1;
         }

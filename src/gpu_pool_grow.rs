@@ -23,6 +23,7 @@ impl GeometryPool {
             return false;
         }
         let mut encoder = device.create_command_encoder(&Default::default());
+        let mut replaced = Vec::with_capacity(3);
         if vertices > self.vertex_capacity {
             self.vertex_capacity = vertices.next_power_of_two().min(max_vertices);
             let next = Self::vertex_buffer(device, self.vertex_capacity);
@@ -35,14 +36,14 @@ impl GeometryPool {
                     self.vertex_len * Self::VERTEX_BYTES,
                 );
             }
-            self.vertices = next;
+            replaced.push(std::mem::replace(&mut self.vertices, next));
             #[cfg(feature = "textures")]
             if let Some(uvs) = &mut self.uvs {
                 let next = Self::uv_buffer(device, self.vertex_capacity);
                 if self.vertex_len > 0 {
                     encoder.copy_buffer_to_buffer(uvs, 0, &next, 0, self.vertex_len * 8);
                 }
-                *uvs = next;
+                replaced.push(std::mem::replace(uvs, next));
             }
         }
         if indices > self.index_capacity {
@@ -51,9 +52,10 @@ impl GeometryPool {
             if self.index_len > 0 {
                 encoder.copy_buffer_to_buffer(&self.indices, 0, &next, 0, self.index_len * 4);
             }
-            self.indices = next;
+            replaced.push(std::mem::replace(&mut self.indices, next));
         }
         queue.submit([encoder.finish()]);
+        replaced.iter().for_each(|old| self.retired.retire(old));
         self.generation += 1;
         true
     }
@@ -205,23 +207,31 @@ impl GeometryPool {
                     self.vertices.clone(),
                 )
             });
+        // All of it is written again from the CPU, except for poses. What was there can go
+        // before its successor takes memory.
         if poses.is_some() || need[0] > self.vertex_capacity {
+            if poses.is_none() {
+                self.retired.retire(&self.vertices);
+            }
             if need[0] > self.vertex_capacity {
                 self.vertex_capacity = grow(need[0], Self::VERTEX_BYTES);
             }
             self.vertices = Self::vertex_buffer(device, self.vertex_capacity);
             #[cfg(feature = "textures")]
             if let Some(uvs) = &mut self.uvs {
+                self.retired.retire(&*uvs);
                 *uvs = Self::uv_buffer(device, self.vertex_capacity);
             }
         }
         if need[1] > self.index_capacity {
+            self.retired.retire(&self.indices);
             self.index_capacity = grow(need[1], 4);
             self.indices = Self::index_buffer(device, self.index_capacity);
         }
         #[cfg(feature = "virtual-geometry")]
         {
             if need[2] > self.cluster_capacity {
+                self.retired.retire(&self.clusters);
                 self.cluster_capacity = grow(need[2], Self::CLUSTER_BYTES);
                 self.clusters = Self::storage_buffer(
                     device,
@@ -230,6 +240,7 @@ impl GeometryPool {
                 );
             }
             if need[3] > self.cluster_vert_capacity {
+                self.retired.retire(&self.cluster_verts);
                 self.cluster_vert_capacity = grow(need[3], 4);
                 self.cluster_verts = Self::storage_buffer(
                     device,
@@ -238,6 +249,7 @@ impl GeometryPool {
                 );
             }
             if need[4] > self.cluster_tri_capacity {
+                self.retired.retire(&self.cluster_tris);
                 self.cluster_tri_capacity = grow(need[4], 4);
                 self.cluster_tris = Self::storage_buffer(
                     device,
@@ -269,8 +281,9 @@ impl GeometryPool {
         let written = live
             .into_iter()
             .try_for_each(|(g, slot)| self.rewrite(device, queue, &g, slot, &mut poses));
-        if let Some((encoder, _)) = poses {
+        if let Some((encoder, old)) = poses {
             queue.submit([encoder.finish()]);
+            self.retired.retire(&old);
         }
         written
     }

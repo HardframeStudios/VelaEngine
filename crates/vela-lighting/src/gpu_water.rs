@@ -526,6 +526,9 @@ impl HdrWaterPass {
                     self.slots[idx] = Some(slot);
                 }
             } else {
+                if let Some(old) = &self.slots[idx] {
+                    screen.retired.retire_after_next(&old.hdr_copy);
+                }
                 let hdr_copy = Self::create_hdr_copy(device, w, h);
                 let hdr_copy_view = hdr_copy.create_view(&Default::default());
                 let bg = self.build_bind_group(device, &hdr_copy_view, &screen.depth_view);

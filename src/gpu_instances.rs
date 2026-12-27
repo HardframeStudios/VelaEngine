@@ -11,6 +11,7 @@ use crate::{
     view::{Instance, InstanceTable},
 };
 use std::sync::{Mutex, MutexGuard};
+use vela_shader::Retired;
 
 /// Compiled GLSL compute shader scattering sparse `Instance` updates on the GPU.
 pub const INSTANCE_SCATTER_SHADER: &str =
@@ -180,6 +181,8 @@ pub struct InstanceBuffer {
     /// Lazy GPU scatter state used by [`InstanceBuffer::upload_scattered`] + [`InstanceBuffer::flush_scatter`].
     pub scatter: Option<InstanceScatterState>,
     pub scatter_pipeline: ScatterPipeline,
+    /// Takes `buffer` when a larger one replaces it, see [`GeometryPool::retired`].
+    pub retired: Retired,
 }
 
 impl InstanceBuffer {
@@ -202,6 +205,7 @@ impl InstanceBuffer {
             scatter_ranges: Vec::with_capacity(64),
             scatter: None,
             scatter_pipeline: ScatterPipeline::new(device),
+            retired: Retired::default(),
         }
     }
 
@@ -306,6 +310,8 @@ impl InstanceBuffer {
                 .checked_next_power_of_two()
                 .unwrap_or(limit / Self::BYTES)
                 .min(limit / Self::BYTES);
+            // Another renderer of the scene can have prepared a frame with it.
+            self.retired.retire_after_next(&self.buffer);
             self.buffer = Self::storage(device, self.capacity);
             self.generation += 1;
             full = true;
@@ -512,6 +518,7 @@ impl InstanceBuffer {
                 .unwrap_or(max_items)
                 .min(max_items)
                 .max(scatter_rows);
+            self.retired.retire(&scatter.staging);
             scatter.staging =
                 InstanceScatterState::create_staging(device, scatter.staging_capacity);
             scatter.bg = None;
@@ -577,6 +584,17 @@ impl InstanceBuffer {
 pub struct GpuScene {
     pub pool: GeometryPool,
     pub instances: InstanceBuffer,
+}
+
+impl GpuScene {
+    /// Destroy every buffer that a larger one replaces, once no frame uses it. For renderers
+    /// that hold [`GeometryPool::retired`] for whatever they record.
+    pub fn free_replaced(&mut self) {
+        if !self.pool.retired.is_on() {
+            self.pool.retired = Retired::on();
+            self.instances.retired = self.pool.retired.clone();
+        }
+    }
 }
 
 impl GpuScene {

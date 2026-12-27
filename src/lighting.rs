@@ -139,6 +139,9 @@ pub struct LightingPipeline {
     pub deferred: prewarm::Deferred,
     /// View-projection of the view of the last `prepare`.
     pub frame_clip: glam::Mat4,
+    /// See [`sharing`]. Set it before the first frame.
+    pub frees_replaced: bool,
+    pub prepared: sharing::Holds,
 }
 
 #[cfg(feature = "gpu")]
@@ -260,24 +263,9 @@ impl LightingPipeline {
             optics: optics::SceneOptics::default(),
             deferred: prewarm::Deferred::default(),
             frame_clip: glam::Mat4::IDENTITY,
+            frees_replaced: vela_shader::Retired::NEEDED,
+            prepared: Default::default(),
         }
-    }
-
-    /// Attach an externally owned [`SharedGpuScene`] so geometry and instances upload once.
-    pub fn share_gpu_scene(&mut self, scene_gpu: SharedGpuScene) {
-        self.scene_gpu = scene_gpu;
-        self.bound_instances = u64::MAX;
-    }
-
-    /// True when the GPU device supports GPU-driven cluster culling and whole-instance occlusion.
-    pub fn supports_gpu_cull(&self) -> bool {
-        self.renderer.supports_gpu_cull
-    }
-
-    /// Bind a custom `D2Array` texture view of spotlight cookie/gobo projection maps.
-    #[cfg(feature = "spot-cookies")]
-    pub fn set_spot_cookies(&mut self, view: Option<w::TextureView>) {
-        self.renderer.set_spot_cookies(view);
     }
 
     /// Draw the scene into `target` through every stage enabled in `settings` and
@@ -386,6 +374,7 @@ impl LightingPipeline {
 
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
+        self.begin_holds(&mut gpu);
         gpu.pool.release_dead();
         #[cfg(feature = "baked-light")]
         self.baked
@@ -583,6 +572,7 @@ impl LightingPipeline {
             (&extracted.baked, view),
             &settings,
         )?;
+        self.prepared = self.holds(&gpu.pool);
 
         let hdr_on = cfg!(feature = "hdr") && (self.renderer.active_stages & STAGE_HDR) != 0;
         let occ_active =
@@ -779,6 +769,7 @@ impl LightingPipeline {
         let mut gpu = lock_scene(&shared);
         #[cfg(not(feature = "csm"))]
         let _ = extracted;
+        self.end_holds(&gpu.pool, encoder);
         gpu.instances.flush_scatter(encoder);
         {
             let pool = &gpu.pool;
@@ -976,6 +967,9 @@ impl LightingPipeline {
 #[cfg(feature = "gpu")]
 #[path = "lighting_prewarm.rs"]
 pub mod prewarm;
+#[cfg(feature = "gpu")]
+#[path = "lighting_sharing.rs"]
+pub mod sharing;
 #[cfg(feature = "gpu")]
 #[path = "lighting_stream.rs"]
 pub mod stream;

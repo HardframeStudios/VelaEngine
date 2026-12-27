@@ -19,6 +19,7 @@ use crate::{
 use glam::Mat4;
 #[cfg(feature = "volumetric-fog")]
 use vela_shader::LazyCompute;
+use vela_shader::Retired;
 use wgpu as w;
 
 #[cfg(feature = "volumetric-fog")]
@@ -210,6 +211,8 @@ pub struct VolumetricGpuState {
     pub active_vol_mask: u32,
     pub last_lfv_count: u32,
     pub last_lfv_tiles_dims: [u32; 4],
+    /// Takes what others replace, see [`LitRenderer::free_replaced`].
+    pub retired: Retired,
 }
 
 impl VolumetricGpuState {
@@ -365,6 +368,7 @@ impl VolumetricGpuState {
             active_vol_mask: 0,
             last_lfv_count: 0,
             last_lfv_tiles_dims: [1, 1, 5, 0],
+            retired: Retired::default(),
         }
     }
 
@@ -399,6 +403,7 @@ impl VolumetricGpuState {
         let need_lfv = (inputs.fog_volumes.len() as u32).max(1);
         if need_lfv > self.lfv_instances_cap {
             self.lfv_instances_cap = need_lfv.next_power_of_two();
+            self.retired.retire_after_next(&self.lfv_instances);
             self.lfv_instances = create_vol_storage_buf(
                 device,
                 "vela-lighting lfv instances",
@@ -409,6 +414,7 @@ impl VolumetricGpuState {
         let need_tiles = (inputs.fog_volume_tiles.len() as u32).max(1);
         if need_tiles > self.lfv_tiles_cap {
             self.lfv_tiles_cap = need_tiles.next_power_of_two();
+            self.retired.retire_after_next(&self.lfv_tiles);
             self.lfv_tiles = create_vol_storage_buf(
                 device,
                 "vela-lighting lfv tiles",
@@ -432,7 +438,9 @@ impl VolumetricGpuState {
             let h = halved([inputs.width.max(1), inputs.height.max(1)]);
             if self.god_rays_size != h || self.god_rays_tex.is_none() {
                 let (tex, view) = create_god_rays_tex(device, h[0], h[1]);
-                self.god_rays_tex = Some(tex);
+                if let Some(old) = self.god_rays_tex.replace(tex) {
+                    self.retired.retire_after_next(&old);
+                }
                 self.god_rays_view = Some(view);
                 self.god_rays_size = h;
                 dirty = true;
@@ -448,6 +456,10 @@ impl VolumetricGpuState {
             // Normalized coordinates address the entire texture on all three axes.
             let alloc = [dims[0], dims[1], dims[2]];
             if self.integrated_tex.is_none() || self.froxel_alloc != alloc {
+                let old = (self.scatter_current.iter())
+                    .chain(self.scatter_views.iter().flatten())
+                    .chain(&self.integrated_view);
+                old.for_each(|old| self.retired.retire_after_next(old));
                 let (_, current) =
                     create_froxel_tex(device, "vela-lighting current scatter", alloc);
                 self.scatter_current = Some(current);

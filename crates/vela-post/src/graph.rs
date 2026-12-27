@@ -550,6 +550,14 @@ impl Targets {
         }
     }
 
+    /// Every texture of the targets.
+    pub fn views(&self) -> impl Iterator<Item = &w::TextureView> {
+        let views = self.meter.iter().chain(self.history.iter().flatten());
+        #[cfg(feature = "motion-vectors")]
+        let views = views.chain(&self.velocity);
+        (views.chain(&self.custom).chain(&self.blurred)).chain(&self.bloom)
+    }
+
     /// Update downstream passes without disturbing exposure, history parity
     /// or the overlapping part of the bloom pyramid. Returns whether history survived.
     pub fn reconfigure(&mut self, device: &w::Device, topology: Topology) -> bool {

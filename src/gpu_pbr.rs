@@ -13,6 +13,7 @@ use crate::{
 };
 use glam::Vec3;
 use std::ops::Range;
+use vela_shader::when_done;
 use w::util::DeviceExt;
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene_pbr.wgsl"));
@@ -185,6 +186,9 @@ impl Renderer {
             return;
         };
         let gpu = lock_scene(&self.scene_gpu);
+        if let Some(done) = when_done([gpu.pool.retired.hold()]) {
+            pass.on_submitted_work_done(done);
+        }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pbr.bind_pass(pass, &gpu.pool);

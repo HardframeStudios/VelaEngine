@@ -148,6 +148,13 @@ pub type Initializer = fn(&mut [Particle], &dyn Fields);
 /// ones are impacts.
 pub const SMOOTH_TURN: f32 = 0.2;
 
+/// Contacts of one particle within this share of a tick from each other count as one moment.
+pub const SAME_MOMENT: f32 = 1. / 1024.;
+
+/// Contacts in a row at one moment before a particle waits for the next tick. Between two surfaces
+/// they may go on without end, whatever [`Emitter::max_bounces`] allows.
+pub const MOMENT_CONTACTS: u32 = 8;
+
 /// How particles fly and what they do at a contact.
 #[derive(Clone, Copy, Debug)]
 pub struct Flight {
@@ -398,6 +405,8 @@ impl Flight {
         let mut known = None;
         // After a contact, look from just above it: see [`Self::slide`].
         let mut lift = Vec3::ZERO;
+        let moment = SAME_MOMENT * motion.dt;
+        let mut crowded = 0;
         for bounce in 0..=self.max_bounces {
             let touching = known.is_some();
             let next = match bounce {
@@ -492,7 +501,8 @@ impl Flight {
             acceleration += kick / dt;
             kick = Vec3::ZERO;
             start = hit;
-            if since <= 0. || bounce == self.max_bounces {
+            crowded = if at < moment { crowded + 1 } else { 0 };
+            if since <= 0. || bounce == self.max_bounces || crowded > MOMENT_CONTACTS {
                 let age = p.age;
                 *p = hit;
                 p.age = age;

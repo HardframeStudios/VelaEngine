@@ -44,7 +44,7 @@ use vela::{lighting::LightingPipeline, prelude::*};
 
 let mut pipe = LightingPipeline::new(&device, &queue, format, w, h, 1024);
 pipe.settings.csm.shadow_size = 1024;
-#[cfg(feature = "local-shadows")] { pipe.settings.local_shadows.budget = 4; } // 1 slot/spot|rect, 6/point and /spot with angle > 1.3 rad (1 map, lit past its edge, if 6 are not free)
+#[cfg(feature = "local-shadows")] { pipe.settings.local_shadows.budget = 4; } // 1 slot/spot|rect, 6/point; a spot with angle > 1.3 rad takes 5 more that no other lamp needs (else its 1 map leaves the rim lit)
 scene.add("sun").at(4., 7., 3.).with(DirectionalLight::new(Vec3::new(1.,0.94,0.84), 3.2).with_target(Vec3::ZERO).with_shadows(true));
 scene.add("spot").at(-3., 4., 2.).with(SpotLight::new(Vec3::ONE, 30., 12., 0.5, 0.3).with_target(Vec3::ZERO).with_shadows(true));
 pipe.render(&queue, &mut scene, camera, &target)?;

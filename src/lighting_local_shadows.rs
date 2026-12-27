@@ -72,25 +72,26 @@ pub fn guarded_fov(half_angle: f32, bias_texels: f32, inv_res: f32) -> f32 {
 /// A corner of a cube face is sqrt(1.5) times as sensitive to the offset as the middle of its edge.
 pub const CUBE_CORNER_BIAS: f32 = 1.2248;
 
+/// Frames in a row with room for all six faces before a wide spot that makes do with one map gets
+/// them: a lamp that comes and goes at the edge of the view does not make its light flicker.
+pub const SPARE_SLOT_FRAMES: u32 = 30;
+
 impl ShadowLightCandidate {
-    /// Slots for all the light of this lamp. A wide spot takes one where six are not free.
+    /// Slots without which this lamp has no shadow.
     #[inline]
     pub fn slot_count(&self) -> usize {
         match self.kind {
-            ShadowLightKind::Spot { outer_angle, .. } if outer_angle > MAX_SPOT_MAP_ANGLE => 6,
             ShadowLightKind::Spot { .. } | ShadowLightKind::RectArea { .. } => 1,
             ShadowLightKind::Point { .. } => 6,
         }
     }
 
-    /// Slots to give this lamp when `free` are left: all, or one map for a spot, else none.
+    /// Slots on top of [`Self::slot_count`] that a wide spot takes when no other lamp needs them.
     #[inline]
-    pub fn slots_within(&self, free: usize) -> Option<usize> {
-        let all = self.slot_count();
-        if all <= free {
-            Some(all)
-        } else {
-            (free > 0 && matches!(self.kind, ShadowLightKind::Spot { .. })).then_some(1)
+    pub fn spare_slot_count(&self) -> usize {
+        match self.kind {
+            ShadowLightKind::Spot { outer_angle, .. } if outer_angle > MAX_SPOT_MAP_ANGLE => 5,
+            _ => 0,
         }
     }
 }
@@ -143,6 +144,10 @@ pub struct LocalShadowExtractState {
     pub last_origin_generation: u64,
     pub last_owners: Vec<(u64, u32, usize)>,
     pub ranked: Vec<(f32, usize)>,
+    /// Score, candidate and number of slots of the lamps that get a shadow.
+    pub selected: Vec<(f32, usize, usize)>,
+    /// Light and frames left to wait, for wide spots that have one map. See [`SPARE_SLOT_FRAMES`].
+    pub spare_waits: Vec<(u64, u32)>,
     /// Candidate, first slot and number of slots.
     pub assigned: Vec<(usize, usize, usize)>,
     /// Candidate and number of slots.
@@ -170,6 +175,8 @@ impl Default for LocalShadowExtractState {
             last_origin_generation: 0,
             last_owners: Vec::new(),
             ranked: Vec::new(),
+            selected: Vec::new(),
+            spare_waits: Vec::new(),
             assigned: Vec::new(),
             pending: Vec::new(),
             cull_bits: Vec::new(),
@@ -241,6 +248,56 @@ impl LocalShadowExtractState {
     pub fn invalidate(&mut self) {
         self.slot_cache = [None; MAX_LOCAL_SHADOWS];
         self.last_owners.clear();
+        self.spare_waits.clear();
+    }
+
+    /// Give wide spots their other five faces out of the `free` slots that no lamp needs. The
+    /// brightest comes first, and the one that has them keeps them within `hysteresis`. Returns
+    /// what is left.
+    pub fn share_spare_slots(
+        &mut self,
+        candidates: &[ShadowLightCandidate],
+        mut free: usize,
+        hysteresis: f32,
+    ) -> usize {
+        let owners = &self.last_owners;
+        let held = |key: u64| owners.iter().find(|o| o.0 == key).map_or(0, |o| o.2);
+        self.ranked.clear();
+        for (index, &(score, ci, need)) in self.selected.iter().enumerate() {
+            let light = &candidates[ci];
+            if light.spare_slot_count() > 0 {
+                let kept = held(light.key_id) > need;
+                let score = score * if kept { hysteresis } else { 1.0 };
+                self.ranked.push((score, index));
+            }
+        }
+        self.ranked
+            .sort_by(|(sa, ia), (sb, ib)| sb.total_cmp(sa).then(ia.cmp(ib)));
+        let waits = &mut self.spare_waits;
+        waits.retain(|w| candidates.iter().any(|c| c.key_id == w.0));
+        for &(_, index) in &self.ranked {
+            let (_, ci, need) = &mut self.selected[index];
+            let light = &candidates[*ci];
+            let spare = light.spare_slot_count();
+            let wait = waits.iter().position(|w| w.0 == light.key_id);
+            if spare > free {
+                match wait {
+                    Some(at) => waits[at].1 = SPARE_SLOT_FRAMES,
+                    None => waits.push((light.key_id, SPARE_SLOT_FRAMES)),
+                }
+                continue;
+            }
+            if let Some(at) = wait {
+                waits[at].1 = waits[at].1.saturating_sub(1);
+                if waits[at].1 > 0 {
+                    continue;
+                }
+                waits.swap_remove(at);
+            }
+            *need += spare;
+            free -= spare;
+        }
+        free
     }
 
     /// Forget slots planned by an extraction that was never encoded: they still hold older depth.
@@ -313,7 +370,7 @@ impl LocalShadowExtractState {
         self.ranked.clear();
         self.ranked.reserve(candidates.len());
         for (i, c) in candidates.iter().enumerate() {
-            if c.slots_within(budget).is_none() {
+            if c.slot_count() > budget {
                 continue;
             }
             let d2 = c.world_pos.distance_squared(eye).max(1.0);
@@ -334,13 +391,22 @@ impl LocalShadowExtractState {
         self.pending.reserve(self.ranked.len());
         let mut remaining_budget = budget;
 
-        for &(_, ci) in &self.ranked {
-            let Some(need) = candidates[ci].slots_within(remaining_budget) else {
+        // Every lamp by rank gets what it cannot do without, then wide spots share the rest.
+        self.selected.clear();
+        self.selected.reserve(self.ranked.len());
+        for &(score, ci) in &self.ranked {
+            let need = candidates[ci].slot_count();
+            if need > remaining_budget {
                 continue;
-            };
+            }
             // Reserve by rank before considering placement. A retained dim
             // light must not consume a brighter newcomer's pending slot.
             remaining_budget -= need;
+            self.selected.push((score, ci, need));
+        }
+        remaining_budget = self.share_spare_slots(candidates, remaining_budget, hysteresis);
+
+        for &(_, ci, need) in &self.selected {
             if let Some(&(_, prev_base, prev_count)) = self
                 .last_owners
                 .iter()

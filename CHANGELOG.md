@@ -124,8 +124,8 @@ same bytes as before, except with `--profile astc`.
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - A shadowed `SpotLight` with a half-angle above 1.3 rad (74 degrees) is dark behind what stands
   in its way over the whole cone: it takes six shadow slots, like a point light. Before, its one
-  map ended before the cone did and light went through walls there. Where six slots are not free
-  it still gets that one map: raise `local_shadows.budget`.
+  map ended before the cone did and light went through walls there. It takes only slots that
+  no other lamp needs, and otherwise still gets that one map: raise `local_shadows.budget`.
 - Light of a shadowed `SpotLight` no longer gets past a wall along the rim of its cone: its map
   covers a little more than the cone, as much as `normal_bias` moves a receiver.
 - Shadows of spot, point and area lights no longer vanish with distance from the lamp. At 10 m

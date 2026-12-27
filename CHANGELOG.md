@@ -110,7 +110,8 @@ same bytes as before, except with `--profile astc`.
   geometry that cannot fit the budget, but only after they prepared everything else.
   `ResidencyManager::rejected` names all of it, and `ResourceStats::failed` counts it.
 - `vela-bake` warns of more than 256 maps in one texture array, which `--strict` refuses, and
-  fails at more than 2048, which the engine cannot load.
+  fails at more than 2048, which the engine cannot load. `Bake::layer_warnings` gives the same
+  warnings for texture arrays that a program fills by itself.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a

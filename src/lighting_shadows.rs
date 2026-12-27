@@ -115,6 +115,8 @@ impl LightingPipeline {
             self.movable_target_gen = self.renderer.shadow_targets.generation;
         }
 
+        self.forget_dropped_layers();
+
         let mut movable_update_mask = 0u8;
         let mut effective_movable_mask = 0u8;
         for i in 0..count {

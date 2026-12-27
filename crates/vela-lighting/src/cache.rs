@@ -299,6 +299,16 @@ impl ShadowCache {
         }
     }
 
+    /// The static layers in `mask` were recorded in a frame that was never submitted.
+    pub fn forget(&mut self, mask: u8) {
+        for (i, entry) in self.entries.iter_mut().enumerate() {
+            if mask & (1u8 << i) != 0 {
+                entry.static_valid = false;
+                entry.composite_clean = false;
+            }
+        }
+    }
+
     /// Record whether movable casters are active in each cascade layer this frame.
     ///
     /// Under the zero-blit dual-array cache, `composite_clean` marks static-valid cascades

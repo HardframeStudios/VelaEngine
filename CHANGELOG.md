@@ -189,6 +189,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Shadows of the sun and of lamps are drawn again after a frame that was not submitted. The
+  layers that it had drawn used to count as done, and the shadow stayed where it was.
 - Instances that moved in a frame that was not submitted are drawn where they are. With sparse
   changes written on the GPU they used to stay behind until they moved again.
 - A `GpuSkin` takes its pose again when the encoder of its `dispatch` was dropped. It used to stay

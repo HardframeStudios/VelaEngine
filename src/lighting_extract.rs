@@ -226,6 +226,9 @@ pub struct SceneLightingExtractor {
     pub local_shadow_candidates: Vec<local_shadows::ShadowLightCandidate>,
     #[cfg(feature = "local-shadows")]
     pub local_shadows: local_shadows::LocalShadowExtractState,
+    /// Shadow layers of the frames that are still on their way.
+    #[cfg(all(feature = "gpu", feature = "csm"))]
+    pub shadow_frames: vela_shader::Journal<super::drawn::DrawnShadows>,
     pub movable_cascade_mask: u8,
     pub volumetrics: VolumetricExtractState,
     pub telemetry: LightingTelemetry,
@@ -496,6 +499,8 @@ impl SceneLightingExtractor {
         #[cfg(feature = "baked-light")]
         self.baked.extract(scene, &view.table);
 
+        #[cfg(all(feature = "gpu", feature = "csm"))]
+        self.forget_dropped_shadows();
         #[cfg(feature = "csm")]
         if view.table.is_current(scene) {
             self.extract_shadows(scene, &cam, sun, settings, static_rev, &view.table);

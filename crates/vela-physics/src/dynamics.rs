@@ -404,12 +404,15 @@ impl LinkGuard {
         *b = (*b).max(until.saturating_sub(1));
         self.step < until
     }
-    /// The least bounce, squared, that starts the guard. None without links.
+    /// The least bounce, squared, that starts the guard. None without links: there is nothing to
+    /// guard then, so the guard ends.
     pub fn arm(&mut self, bodies: usize, links: usize) -> Option<f32> {
-        (links > 0).then(|| {
-            self.body_until.resize(bodies, 0);
-            self.bounce_speed.powi(2)
-        })
+        if links == 0 {
+            self.active = false;
+            return None;
+        }
+        self.body_until.resize(bodies, 0);
+        Some(self.bounce_speed.powi(2))
     }
 }
 impl Dynamics {

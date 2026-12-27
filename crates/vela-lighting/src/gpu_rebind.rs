@@ -307,10 +307,15 @@ impl LitRenderer {
 
         #[cfg(feature = "csm")]
         {
-            let target_shadow = if inputs.settings.stage_enabled(crate::STAGE_CSM) {
-                inputs.settings.csm.shadow_size.max(1)
+            let csm = &inputs.settings.csm;
+            let target_shadow = if inputs.draws_sun_shadows() {
+                self.sunless_frames = 0;
+                csm.shadow_size.max(1)
             } else {
-                1
+                self.sunless_frames = self.sunless_frames.saturating_add(1);
+                let keep = inputs.settings.stage_enabled(crate::STAGE_CSM)
+                    && self.sunless_frames <= csm.keep_frames;
+                if keep { self.shadow_targets.size } else { 1 }
             };
             if self.shadow_targets.size != target_shadow {
                 self.shadow_targets = ShadowTargets::new(&self.device, target_shadow);

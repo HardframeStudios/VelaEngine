@@ -199,7 +199,7 @@ same bytes as before, except with `--profile astc`.
 - Timings and the statistics of culling, occlusion and clouds go on after a frame that was not
   submitted. One dropped encoder used to stop them for good.
 - Volumetric fog goes on from the last frame that was submitted when one was dropped. When that was
-  the very first one, the fog used to be too thin for many frames.
+  the very first one, the fog used to be wrong for many frames.
 - Exposure, TAA and motion blur go on from the last frame that was submitted when one was dropped,
   and not from a picture that nobody had drawn.
 - Shadows of the sun and of lamps are drawn again after a frame that was not submitted. The

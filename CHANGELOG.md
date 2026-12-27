@@ -189,6 +189,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Exposure, TAA and motion blur go on from the last frame that was submitted when one was dropped,
+  and not from a picture that nobody had drawn.
 - Shadows of the sun and of lamps are drawn again after a frame that was not submitted. The
   layers that it had drawn used to count as done, and the shadow stayed where it was.
 - Instances that moved in a frame that was not submitted are drawn where they are. With sparse

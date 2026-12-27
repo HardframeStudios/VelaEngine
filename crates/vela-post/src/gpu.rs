@@ -4,7 +4,7 @@ use crate::{
     graph::{Pipelines, Targets, Topology},
 };
 use glam::{Mat4, Vec2, Vec3};
-use vela_shader::{PipelineSet, Retired};
+use vela_shader::{Journal, PipelineSet, Retired, Submission};
 use wgpu as w;
 
 #[derive(Clone, Copy)]
@@ -39,6 +39,16 @@ pub struct PostProcessor {
     pub time: f32,
     /// Takes targets that others replace. A `LightingPipeline` sets it to its own.
     pub retired: Retired,
+    /// Frames on their way that wrote the history, and what was before each.
+    pub frames: Journal<PostPast>,
+}
+
+/// The history that a frame of a [`PostProcessor`] finds.
+#[derive(Clone, Copy)]
+pub struct PostPast {
+    pub previous: Option<PostFrame>,
+    /// [`PostProcessor::meter_valid`].
+    pub metered: bool,
 }
 
 impl PostProcessor {
@@ -59,6 +69,7 @@ impl PostProcessor {
             frame_index: 0,
             time: 0.,
             retired: Retired::default(),
+            frames: Journal::default(),
         }
     }
 
@@ -82,6 +93,21 @@ impl PostProcessor {
     pub fn reset_history(&mut self) {
         self.previous = None;
         self.meter_valid = false;
+        self.frames.0.clear();
+    }
+
+    /// Go back to the history before the frames whose encoder was dropped.
+    pub fn undo_dropped(&mut self) {
+        while let Some(past) = self.frames.take_last_dropped() {
+            self.frame_index = self.frame_index.wrapping_sub(1);
+            self.previous = past.previous;
+            self.meter_valid = past.metered;
+        }
+        // Others were recorded after this one, and read what it never wrote.
+        while self.frames.take_dropped().is_some() {
+            self.previous = None;
+            self.meter_valid = false;
+        }
     }
 
     /// Size of scene color, depth, visibility and external motion. Use this
@@ -334,8 +360,10 @@ impl PostProcessor {
             topology.render_extent = [render_size.width, render_size.height];
         }
         topology.export_motion &= inputs.velocity.is_none();
+        self.undo_dropped();
         let device = &self.pipelines.device;
         let targets = self.targets.get_or_insert_with(|| {
+            self.frames.0.clear();
             self.meter_valid = false;
             self.previous = None;
             Targets::new(device, topology)
@@ -349,6 +377,7 @@ impl PostProcessor {
             let old = (self.retired.is_on()).then(|| targets.views().cloned().collect::<Vec<_>>());
             if !targets.reconfigure(device, topology) {
                 self.previous = None;
+                (self.frames.0.iter_mut()).for_each(|(_, past)| past.previous = None);
             }
             for old in old.iter().flatten() {
                 if targets.views().all(|view| view != old) {
@@ -424,6 +453,11 @@ impl PostProcessor {
         if topology.meter && self.meter_valid {
             uniform.rates[3] = 2.;
         }
+        let past = PostPast {
+            previous: self.previous,
+            metered: self.meter_valid,
+        };
+        self.frames.note(&Submission::of(encoder), past);
         self.meter_valid = topology.meter;
         uniform.motion_ids = range;
         if deformation.is_some() {

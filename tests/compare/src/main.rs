@@ -163,7 +163,9 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
         };
         let pair = judge.time(a).zip(judge.time(b));
         judged.push(pair.ok_or_else(|| nothing_to_judge(example, options, [(old, a), (new, b)]))?);
-        cpu.extend(a.cpu.zip(b.cpu));
+        // The medians only if both print them: a last frame is not compared with a median.
+        let medians = a.cpu_median.zip(b.cpu_median);
+        cpu.extend(medians.or_else(|| a.cpu.zip(b.cpu)));
         let settled = Verdict::of(&judged).is_some_and(|verdict| verdict.settled());
         if settled || (judged.len() >= MIN_PAIRS && start.elapsed() >= limit) {
             break;

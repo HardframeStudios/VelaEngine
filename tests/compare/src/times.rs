@@ -7,6 +7,8 @@ const FRAMES: [&str; 2] = ["wall_ms", "frame_ms"];
 pub struct Times {
     /// Not every example prints it.
     pub cpu: Option<f64>,
+    /// The median over the frames of the run. Older revisions print the last frame only.
+    pub cpu_median: Option<f64>,
     pub gpu: Option<f64>,
     pub frame: Option<f64>,
     /// The one that `--metric` asks for.
@@ -23,6 +25,7 @@ impl Times {
         };
         Self {
             cpu: last("cpu "),
+            cpu_median: named(said, "cpu_median"),
             gpu: last("gpu ").or_else(|| last("lighting_chain=")),
             frame: said
                 .lines()

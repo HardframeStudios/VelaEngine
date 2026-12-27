@@ -135,7 +135,8 @@ pub struct SpotLight {
     pub intensity: f32,
     /// Maximum range in meters (`0.0` = automatic energy-based cutoff for froxel culling).
     pub distance: f32,
-    /// Outer cone half-angle in radians (clamped to `(0.02, PI / 2 - 0.01)`).
+    /// Outer cone half-angle in radians (clamped to `(0.02, PI / 2 - 0.01)`). Above 1.3 the shadow
+    /// takes six slots of `LocalShadowConfig::budget` instead of one.
     pub angle: f32,
     /// Soft cone edge fraction in `[0, 1]` (`0` = sharp edge, `1` = full inner falloff).
     pub penumbra: f32,

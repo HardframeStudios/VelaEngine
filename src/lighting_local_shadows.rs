@@ -48,12 +48,30 @@ pub struct ShadowLightCandidate {
     pub kind: ShadowLightKind,
 }
 
+/// Widest half-angle of a spot, in radians, that one shadow map covers. A wider cone gets the
+/// six faces of a point light: the texels of one map grow with the tangent, and its normal
+/// offset lifts receivers out of the map before the cone ends.
+pub const MAX_SPOT_MAP_ANGLE: f32 = 1.3;
+
 impl ShadowLightCandidate {
+    /// Slots for all the light of this lamp. A wide spot takes one where six are not free.
     #[inline]
     pub fn slot_count(&self) -> usize {
         match self.kind {
+            ShadowLightKind::Spot { outer_angle, .. } if outer_angle > MAX_SPOT_MAP_ANGLE => 6,
             ShadowLightKind::Spot { .. } | ShadowLightKind::RectArea { .. } => 1,
             ShadowLightKind::Point { .. } => 6,
+        }
+    }
+
+    /// Slots to give this lamp when `free` are left: all, or one map for a spot, else none.
+    #[inline]
+    pub fn slots_within(&self, free: usize) -> Option<usize> {
+        let all = self.slot_count();
+        if all <= free {
+            Some(all)
+        } else {
+            (free > 0 && matches!(self.kind, ShadowLightKind::Spot { .. })).then_some(1)
         }
     }
 }
@@ -106,8 +124,10 @@ pub struct LocalShadowExtractState {
     pub last_origin_generation: u64,
     pub last_owners: Vec<(u64, u32, usize)>,
     pub ranked: Vec<(f32, usize)>,
-    pub assigned: Vec<(usize, usize)>,
-    pub pending: Vec<usize>,
+    /// Candidate, first slot and number of slots.
+    pub assigned: Vec<(usize, usize, usize)>,
+    /// Candidate and number of slots.
+    pub pending: Vec<(usize, usize)>,
     pub cull_bits: Vec<u64>,
     /// Slots whose `slot_cache` entry describes depth that is planned but not encoded yet.
     pub unconfirmed: u32,
@@ -274,7 +294,7 @@ impl LocalShadowExtractState {
         self.ranked.clear();
         self.ranked.reserve(candidates.len());
         for (i, c) in candidates.iter().enumerate() {
-            if c.slot_count() > budget {
+            if c.slots_within(budget).is_none() {
                 continue;
             }
             let d2 = c.world_pos.distance_squared(eye).max(1.0);
@@ -296,10 +316,9 @@ impl LocalShadowExtractState {
         let mut remaining_budget = budget;
 
         for &(_, ci) in &self.ranked {
-            let need = candidates[ci].slot_count();
-            if need > remaining_budget {
+            let Some(need) = candidates[ci].slots_within(remaining_budget) else {
                 continue;
-            }
+            };
             // Reserve by rank before considering placement. A retained dim
             // light must not consume a brighter newcomer's pending slot.
             remaining_budget -= need;
@@ -316,30 +335,29 @@ impl LocalShadowExtractState {
                     for s in &mut slot_used[base..base + need] {
                         *s = true;
                     }
-                    self.assigned.push((ci, base));
+                    self.assigned.push((ci, base, need));
                     continue;
                 }
             }
-            self.pending.push(ci);
+            self.pending.push((ci, need));
         }
 
-        for (index, &ci) in self.pending.iter().enumerate() {
-            let need = candidates[ci].slot_count();
+        for (index, &(ci, need)) in self.pending.iter().enumerate() {
             if let Some(base) = (0..=budget - need).find(|&b| (b..b + need).all(|s| !slot_used[s]))
             {
                 for s in &mut slot_used[base..base + need] {
                     *s = true;
                 }
-                self.assigned.push((ci, base));
+                self.assigned.push((ci, base, need));
             } else {
-                // Fragmentation only: a point light needs six consecutive
-                // faces. Pack the already selected lights, not lower ranks.
+                // Fragmentation only: a point light or a wide spot needs six
+                // consecutive faces. Pack the already selected lights, not lower ranks.
                 self.assigned
-                    .extend(self.pending[index..].iter().map(|&i| (i, 0)));
+                    .extend(self.pending[index..].iter().map(|&(i, need)| (i, 0, need)));
                 let mut cursor = 0;
-                for (i, base) in &mut self.assigned {
+                for (_, base, need) in &mut self.assigned {
                     *base = cursor;
-                    cursor += candidates[*i].slot_count();
+                    cursor += *need;
                 }
                 slot_used.fill(false);
                 slot_used[..cursor].fill(true);
@@ -360,12 +378,15 @@ impl LocalShadowExtractState {
         let budget_u32 = budget as u32;
 
         for idx in 0..self.assigned.len() {
-            let (ci, base_slot) = self.assigned[idx];
+            let (ci, base_slot, need) = self.assigned[idx];
             let cand = candidates[ci];
-            let need = cand.slot_count();
             self.last_owners.push((cand.key_id, base_slot as u32, need));
             if let Some(gpu_light) = local_lights.get_mut(cand.light_index) {
-                gpu_light.set_shadow_slot(Some(base_slot as u32));
+                if need > 1 {
+                    gpu_light.set_shadow_cube(base_slot as u32);
+                } else {
+                    gpu_light.set_shadow_slot(Some(base_slot as u32));
+                }
             }
             max_slot_end = max_slot_end.max(base_slot + need);
 
@@ -377,7 +398,7 @@ impl LocalShadowExtractState {
                         dir,
                         outer_angle,
                         radius,
-                    } => {
+                    } if need == 1 => {
                         let d = dir.normalize_or(Vec3::NEG_Y);
                         let up = if d.y.abs() < 0.99 { Vec3::Y } else { Vec3::Z };
                         let fov = (2.0 * outer_angle).clamp(0.05, 2.85);
@@ -404,7 +425,8 @@ impl LocalShadowExtractState {
                         let far = (radius + back).max(near + 0.1);
                         (apex, d, up, fov, near, far)
                     }
-                    ShadowLightKind::Point { pos, radius } => {
+                    ShadowLightKind::Point { pos, radius }
+                    | ShadowLightKind::Spot { pos, radius, .. } => {
                         let (d, up) = (face_dir, face_up);
                         let fov = std::f32::consts::FRAC_PI_2;
                         let near = (radius * near_fraction).clamp(min_near, max_near);

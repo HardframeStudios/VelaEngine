@@ -10,17 +10,6 @@ layout(std140, set = 0, binding = 21) uniform LocalShadows {
     LocalShadowSlot slots[32];
 } local_shadows;
 
-uint local_point_shadow_face(vec3 dir) {
-    vec3 a = abs(dir);
-    if (a.x >= a.y && a.x >= a.z) {
-        return (dir.x >= 0.0) ? 0u : 1u;
-    }
-    if (a.y >= a.z) {
-        return (dir.y >= 0.0) ? 2u : 3u;
-    }
-    return (dir.z >= 0.0) ? 4u : 5u;
-}
-
 // `normal` is that of the triangle, not of its shading: it tells how depth changes along the map.
 float local_shadow_visibility(uint slot_idx, vec3 world_pos, vec3 normal) {
     if (slot_idx >= local_shadows.counts.x || slot_idx >= 32u) {

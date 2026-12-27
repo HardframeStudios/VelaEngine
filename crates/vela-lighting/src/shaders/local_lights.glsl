@@ -174,10 +174,7 @@ uint eval_clustered_local_lights(
 #ifdef VELA_LOCAL_SHADOWS
             uint slot_p1 = uint(light.attenuation.y + 0.5);
             if (slot_p1 != 0u) {
-                uint slot_idx = slot_p1 - 1u;
-                if (!is_spot) {
-                    slot_idx = slot_idx + local_point_shadow_face(p - light.world_pos_radius.xyz);
-                }
+                uint slot_idx = local_shadow_slot_at(slot_p1, p - light.world_pos_radius.xyz);
                 vis = local_shadow_visibility(slot_idx, p, face_n);
             }
 #endif

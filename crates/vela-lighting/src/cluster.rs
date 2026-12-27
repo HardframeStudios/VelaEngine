@@ -214,9 +214,16 @@ impl GpuLocalLight {
         self.attenuation[1] = slot.map_or(0.0, |s| (s + 1) as f32);
     }
 
+    /// Take six slots from `first` on, one per face of a cube, instead of a single map.
+    #[inline]
+    pub fn set_shadow_cube(&mut self, first: u32) {
+        self.attenuation[1] = (first + 1) as f32 + SHADOW_CUBE;
+    }
+
+    /// The shadow slot, or the first of six.
     #[inline]
     pub fn shadow_slot(&self) -> Option<u32> {
-        let v = self.attenuation[1];
+        let v = self.attenuation[1] % SHADOW_CUBE;
         if v >= 0.5 {
             Some((v + 0.5) as u32 - 1)
         } else {
@@ -224,6 +231,10 @@ impl GpuLocalLight {
         }
     }
 }
+
+/// Added to the slot of a light whose shadow is six faces. More than [`MAX_LOCAL_SHADOWS`]; the
+/// same number is in `local_shadow_slot.glsl`.
+pub const SHADOW_CUBE: f32 = 64.0;
 
 /// Maximum simultaneous local shadow slots (`Depth32Float` 2D array with static/movable layers).
 pub const MAX_LOCAL_SHADOWS: usize = 32;

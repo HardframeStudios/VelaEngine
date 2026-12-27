@@ -60,26 +60,12 @@ layout(std140, set = 0, binding = 6) uniform LocalShadows {
     LocalShadowSlot slots[32];
 } local_shadows;
 
-uint vol_local_point_face(vec3 dir) {
-    vec3 a = abs(dir);
-    if (a.x >= a.y && a.x >= a.z) {
-        return (dir.x >= 0.0) ? 0u : 1u;
-    }
-    if (a.y >= a.z) {
-        return (dir.y >= 0.0) ? 2u : 3u;
-    }
-    return (dir.z >= 0.0) ? 4u : 5u;
-}
-
 float vol_local_shadow(GpuLocalLight light, vec3 world_pos) {
     uint slot_p1 = uint(light.attenuation.y + 0.5);
     if (slot_p1 == 0u) {
         return 1.0;
     }
-    uint slot_idx = slot_p1 - 1u;
-    if (light.spot_dir_cos.w >= -2.5 && light.spot_dir_cos.w <= -1.5) {
-        slot_idx = slot_idx + vol_local_point_face(world_pos - light.world_pos_radius.xyz);
-    }
+    uint slot_idx = local_shadow_slot_at(slot_p1, world_pos - light.world_pos_radius.xyz);
     if (slot_idx >= local_shadows.counts.x || slot_idx >= 32u) {
         return 1.0;
     }

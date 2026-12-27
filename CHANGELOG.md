@@ -122,6 +122,10 @@ same bytes as before, except with `--profile astc`.
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
+- A shadowed `SpotLight` with a half-angle above 1.3 rad (74 degrees) is dark behind what stands
+  in its way over the whole cone: it takes six shadow slots, like a point light. Before, its one
+  map ended before the cone did and light went through walls there. Where six slots are not free
+  it still gets that one map: raise `local_shadows.budget`.
 - Shadows of spot, point and area lights no longer vanish with distance from the lamp. At 10 m
   only what stood 0.5 to 1 m off a surface cast one; now a few shadow texels are enough, and a
   shadow starts at the foot of what casts it. Froxel fog and god rays follow the same rule.

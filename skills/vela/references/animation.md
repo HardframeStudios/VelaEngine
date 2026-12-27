@@ -44,12 +44,17 @@ let mut palette = BonePalette::new(asset.skins[0].joints.len());
 
 // Per frame (advance mixer even when culled; call BonePalette::update once per displayed frame):
 let due = mixer.update(dt, AnimationLod::default())?;
-palette.update(&asset.skins[0], due.then_some(&mixer.pose), Mat4::IDENTITY)?;
-if due { gpu_skin.prepare(&mut scene, &[actor], &palette, prim.weights(&mixer.pose))?; }
+let mut posed = palette.update(&asset.skins[0], due.then_some(&mixer.pose), Mat4::IDENTITY);
+if due { posed = posed.and_then(|()| gpu_skin.prepare(&mut scene, &[actor], &palette, prim.weights(&mixer.pose)).map(drop)); }
+// One bad skeleton must not cost the frame: print its error once (`told: bool` per actor), never `?`. It keeps its last pose.
+let mut note = |error| if !std::mem::replace(&mut told, true) { eprintln!("actor: {error}") };
+if let Err(error) = posed { note(error); }
 pipe.capture_view(&mut scene, camera, &target)?;
 pipe.render_captured_with(&queue, &mut scene, camera, &target, |pipe, enc| {
     let gpu = vela::gpu::lock_scene(&pipe.scene_gpu);
-    gpu_skin.dispatch(&device, &queue, &mut enc.begin_compute_pass(&Default::default()), &gpu.pool).map_err(Into::into)
+    // `Err` from this hook returns from `render` before anything is drawn.
+    if let Err(error) = gpu_skin.dispatch(&device, &queue, &mut enc.begin_compute_pass(&Default::default()), &gpu.pool) { note(error); }
+    Ok(())
 }, |_| {})?;
 ```
 

@@ -15,6 +15,8 @@ pub mod feedback;
 mod live;
 #[path = "garden_sim/report.rs"]
 pub mod report;
+#[path = "animation/skin_errors.rs"]
+pub mod skin_errors;
 use anyhow::{Context, Result};
 use std::{f32::consts::TAU, sync::Arc, time::Instant};
 use vela::{
@@ -324,6 +326,7 @@ pub fn main() -> Result<()> {
     let n = g.vertices().len();
     let weights = offset..offset + morphs.deltas.len() / n;
     let mut followers = Vec::with_capacity(3);
+    let mut errors = skin_errors::SkinErrors::default();
     let mut gpu_skin = GpuSkin::new(
         &device,
         Arc::new(SkinningPipeline::new(&device)),
@@ -386,7 +389,7 @@ pub fn main() -> Result<()> {
             mixer.play(surge.clone(), 0.35);
         }
         mixer.update(1. / 60., AnimationLod::default())?;
-        palette.update(&skin, Some(&mixer.pose), Mat4::IDENTITY)?;
+        let posed = palette.update(&skin, Some(&mixer.pose), Mat4::IDENTITY);
         if tip
             .attached(&mixer.pose, joints - 1, model)
             .and_then(|b| marker.contact_box(b))
@@ -395,20 +398,22 @@ pub fn main() -> Result<()> {
             contacts += 1;
         }
         let current = &mixer.pose.weights[weights.clone()];
-        gpu_skin.prepare(&mut scene, &followers, &palette, current)?;
+        let posed = posed.and_then(|_| gpu_skin.prepare(&mut scene, &followers, &palette, current));
+        errors.note("the reef", posed.map(|_| ()));
         let mut dispatch = |shared: &gpu::SharedGpuScene, encoder: &mut w::CommandEncoder| {
-            gpu_skin.dispatch(
+            let sent = gpu_skin.dispatch(
                 &device,
                 &queue,
                 &mut encoder.begin_compute_pass(&Default::default()),
                 &gpu::lock_scene(shared).pool,
-            )
+            );
+            errors.note("the reef", sent);
         };
         if let Some((renderer, depth)) = &mut basic {
             list.capture(&mut scene, camera, width, height)?;
             renderer.prepare(&queue, &list, Light::from_scene(&scene), None)?;
             let mut encoder = device.create_command_encoder(&Default::default());
-            dispatch(&renderer.scene_gpu, &mut encoder)?;
+            dispatch(&renderer.scene_gpu, &mut encoder);
             renderer.draw(&mut gpu::begin_pass(
                 &mut encoder,
                 &view,
@@ -425,7 +430,10 @@ pub fn main() -> Result<()> {
                 &mut scene,
                 camera,
                 &view,
-                |pipe, encoder| dispatch(&pipe.scene_gpu, encoder).map_err(Into::into),
+                |pipe, encoder| {
+                    dispatch(&pipe.scene_gpu, encoder);
+                    Ok(())
+                },
                 |_| {},
             )?;
         }
@@ -441,6 +449,7 @@ pub fn main() -> Result<()> {
         }
     }
     device.poll(w::PollType::wait_indefinitely())?;
+    errors.finish()?;
     let wall_ms = start.elapsed().as_secs_f64() * 1000. / frames as f64;
     #[cfg(feature = "taa")]
     if let Some(pipe) = temporal {

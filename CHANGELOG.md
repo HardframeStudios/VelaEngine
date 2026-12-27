@@ -113,9 +113,9 @@ same bytes as before, except with `--profile astc`.
 
 - `ArticulatedBody` without damping flies and bounces the same at any `dt`. At 30 Hz a throw at
   6 m/s fell 10 cm short, and a ball with restitution 1 came back up to 20 % too high. A body
-  that spins no longer gains speed in the air. A doll with loose joints can still gain energy
-  when it lands, less than before: at 30 Hz with any restitution, at 60 Hz with 0.5, at 240 Hz
-  only with 1. A doll at rest at 30 Hz lies up to 7 mm deeper in the floor.
+  that spins no longer gains speed in the air. A doll of several links can still gain energy
+  when it lands, less than before: with restitution 1 at any rate, with 0.5 and loose joints at
+  30 and 60 Hz, with 0.05 and loose joints at 30 Hz. A doll at rest at 30 Hz lies up to 7 mm deeper in the floor.
   `ArticulatedContact` has a new field, `push_bias`; `ArticulatedBody::contact_speed` is new too.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of

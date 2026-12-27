@@ -1,5 +1,6 @@
 //! GPU render targets, shadow map texture arrays, and 1x1 neutral fallback resources.
 
+use crate::gpu_pyramid::{DepthPyramid, PyramidPipeline};
 use std::sync::atomic::{AtomicU64, Ordering};
 use vela_shader::Retired;
 use wgpu as w;
@@ -164,6 +165,8 @@ pub struct ScreenTargets {
     /// Third colour of the prepass, made by the first frame with baked light.
     #[cfg(feature = "baked-light")]
     pub baked_view: Option<w::TextureView>,
+    /// Farthest depths for occlusion culling and fog, see [`Self::depth_pyramid`].
+    pub pyramid: Option<DepthPyramid>,
     /// Takes what others replace, see [`LitRenderer::free_replaced`].
     pub retired: Retired,
 }
@@ -213,6 +216,26 @@ impl ScreenTargets {
         if let Some(view) = &self.baked_view {
             self.retired.retire_after_next(view);
         }
+        if let Some(pyramid) = &self.pyramid {
+            pyramid.retire();
+        }
+    }
+
+    /// The pyramid of this screen, with its levels. The first call makes it.
+    pub fn depth_pyramid(
+        &mut self,
+        device: &w::Device,
+        pipeline: &PyramidPipeline,
+    ) -> &mut DepthPyramid {
+        let size = [self.width, self.height];
+        let pyramid = self
+            .pyramid
+            .get_or_insert_with(|| DepthPyramid::with_pipeline(pipeline.clone()));
+        if pyramid.source != size || pyramid.texture.is_none() {
+            pyramid.retired = self.retired.clone();
+            pyramid.resize(device, size);
+        }
+        pyramid
     }
 
     #[cfg(feature = "hdr")]
@@ -491,6 +514,7 @@ impl ScreenTargets {
             contact_view,
             #[cfg(feature = "baked-light")]
             baked_view: None,
+            pyramid: None,
             retired: Retired::default(),
         }
     }

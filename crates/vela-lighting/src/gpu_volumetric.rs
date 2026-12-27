@@ -8,7 +8,7 @@ use crate::{
     STAGE_VOLUMETRICS,
     gpu::LitRenderer,
     gpu_layouts::{FrameInputs, LitFrameUniform, uniform_buffer},
-    gpu_pyramid::{DepthPyramid, halved},
+    gpu_pyramid::halved,
     volumetric::PrecomputedPhase,
     volumetric_layouts::{
         FogUniformInput, GpuFogUniform, GpuFogVolume, GpuFroxelUniform, GpuGodRayUniform,
@@ -192,8 +192,6 @@ pub struct VolumetricGpuState {
     pub froxel_alloc: [u32; 3],
     pub froxel_active_dims: [u32; 4],
     pub ping: usize,
-    pub vol_pyramid: DepthPyramid,
-    pub vol_pyramid_full_view: Option<w::TextureView>,
     pub prev_clip: Mat4,
     pub history_valid: bool,
     pub god_rays_bgl: w::BindGroupLayout,
@@ -349,8 +347,6 @@ impl VolumetricGpuState {
             froxel_alloc: [1, 1, 1],
             froxel_active_dims: [1, 1, 1, 4],
             ping: 0,
-            vol_pyramid: DepthPyramid::new(device),
-            vol_pyramid_full_view: None,
             prev_clip: Mat4::IDENTITY,
             history_valid: false,
             god_rays_bgl,
@@ -380,13 +376,6 @@ impl VolumetricGpuState {
         self.god_rays_view.as_ref().unwrap_or(&self.dummy_2d_view)
     }
 
-    pub fn half_depth_view(&self) -> &w::TextureView {
-        self.vol_pyramid
-            .levels
-            .first()
-            .unwrap_or(&self.dummy_r32_view)
-    }
-
     /// Ensure volumetric buffers/textures cover current frame dimensions (dynamic-resolution safe).
     /// Returns `true` if any texture/buffer was reallocated and bind groups must be rebuilt.
     pub fn ensure_resources(
@@ -394,7 +383,6 @@ impl VolumetricGpuState {
         device: &w::Device,
         inputs: &FrameInputs<'_>,
         active_mask: u32,
-        shared_pyramid: bool,
     ) -> bool {
         let mut dirty = false;
         let vol_mask = active_mask & STAGE_VOLUMETRICS;
@@ -421,17 +409,6 @@ impl VolumetricGpuState {
                 u64::from(self.lfv_tiles_cap) * 4,
             );
             dirty = true;
-        }
-
-        let need_pyramid = !shared_pyramid && (vol_mask & (STAGE_GOD_RAYS | STAGE_FROXEL_FOG)) != 0;
-        if need_pyramid {
-            let extent = [inputs.width.max(1), inputs.height.max(1)];
-            if self.vol_pyramid.source != extent || self.vol_pyramid.texture.is_none() {
-                self.history_valid = false;
-                self.vol_pyramid.resize(device, extent);
-                self.vol_pyramid_full_view = self.vol_pyramid.full_view.clone();
-                dirty = true;
-            }
         }
 
         if (vol_mask & STAGE_GOD_RAYS) != 0 {
@@ -493,11 +470,7 @@ impl LitRenderer {
             &self.fallback.dummy_indices,
         );
 
-        let occ_half = self
-            .occlusion
-            .as_ref()
-            .and_then(|o| o.pyramid.levels.first());
-        let half_depth = occ_half.unwrap_or_else(|| self.volumetric.half_depth_view());
+        let half_depth = &self.half_depth_view().clone();
         if let Some(gr_out) = self.volumetric.god_rays_view.as_ref() {
             self.volumetric.god_rays_bg =
                 Some(self.device.create_bind_group(&w::BindGroupDescriptor {
@@ -559,10 +532,10 @@ impl LitRenderer {
         }
 
         let hiz_full = self
-            .occlusion
+            .screen
+            .pyramid
             .as_ref()
-            .and_then(|o| o.pyramid.full_view.as_ref())
-            .or(self.volumetric.vol_pyramid_full_view.as_ref())
+            .and_then(|pyramid| pyramid.full_view.as_ref())
             .unwrap_or(&self.volumetric.dummy_r32_view);
         if let (Some(current), Some(sv), Some(iv)) = (
             self.volumetric.scatter_current.as_ref(),
@@ -804,12 +777,8 @@ impl LitRenderer {
 
         if (vol_mask & STAGE_FROXEL_FOG) != 0 {
             let jitter = froxel_jitter(self.frame_index);
-            let pyramid = self
-                .occlusion
-                .as_ref()
-                .map_or(&self.volumetric.vol_pyramid, |o| &o.pyramid);
-            let hiz_mip = (froxel_dims[3].saturating_sub(1))
-                .min(pyramid.levels.len().saturating_sub(1) as u32);
+            let levels = self.screen.pyramid.as_ref().map_or(0, |p| p.levels.len());
+            let hiz_mip = (froxel_dims[3].saturating_sub(1)).min(levels.saturating_sub(1) as u32);
             let key = FroxelHistoryKey {
                 camera: *cam,
                 fog: s.fog,
@@ -909,6 +878,9 @@ impl LitRenderer {
         if vol_mask == 0 {
             return;
         }
+        let Some(pyramid) = &mut self.screen.pyramid else {
+            return;
+        };
 
         // Late visibility draws can change depth after occlusion. Reduce the
         // final depth only as far as the active volume passes sample it, in
@@ -938,11 +910,7 @@ impl LitRenderer {
                 timestamp_writes: ts,
             });
             let volumetric = &mut self.volumetric;
-            let pyr = self
-                .occlusion
-                .as_mut()
-                .map_or(&mut volumetric.vol_pyramid, |o| &mut o.pyramid);
-            pyr.build_levels_in(
+            pyramid.build_levels_in(
                 &self.device,
                 &mut pass,
                 source,
@@ -976,11 +944,7 @@ impl LitRenderer {
                 timestamp_writes: ts,
             });
             let volumetric = &mut self.volumetric;
-            let pyr = self
-                .occlusion
-                .as_mut()
-                .map_or(&mut volumetric.vol_pyramid, |o| &mut o.pyramid);
-            pyr.build_levels_in(&self.device, &mut pass, source, clip, pyramid_levels);
+            pyramid.build_levels_in(&self.device, &mut pass, source, clip, pyramid_levels);
             if let Some(bg) = volumetric.god_rays_bg.as_ref() {
                 pass.set_pipeline(&volumetric.god_rays_pipeline);
                 pass.set_bind_group(0, bg, &[]);

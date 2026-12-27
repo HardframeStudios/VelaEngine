@@ -594,11 +594,8 @@ impl LightingPipeline {
         };
         self.renderer.frame_cam = frame_cam;
 
-        if occ_active
-            && let Some(occ) = &mut self.renderer.occlusion
-            && (occ.pyramid.source != extent || occ.pyramid.texture.is_none())
-        {
-            occ.pyramid.resize(&device, extent);
+        if occ_active {
+            self.renderer.depth_pyramid();
         }
 
         let (cluster_budget, color_budget) = if self.reserve_dag_leaves {
@@ -624,11 +621,7 @@ impl LightingPipeline {
                 },
                 frame_counter: gpu.pool.streamer.frame_counter as u32,
             };
-            let pyr_ref = if occ_active {
-                self.renderer.occlusion.as_ref().map(|o| &o.pyramid)
-            } else {
-                None
-            };
+            let pyr_ref = self.renderer.screen.pyramid.as_ref().filter(|_| occ_active);
             gpu::GpuClusterCuller::prepare_geometry_slot(
                 &mut self.renderer.culler.main_clusters,
                 &device,
@@ -709,11 +702,7 @@ impl LightingPipeline {
             } else {
                 None
             };
-            let pyr_ref = if occ_active {
-                self.renderer.occlusion.as_ref().map(|o| &o.pyramid)
-            } else {
-                None
-            };
+            let pyr_ref = self.renderer.screen.pyramid.as_ref().filter(|_| occ_active);
             self.renderer.culler.prepare_whole_instances(
                 &device,
                 queue,
@@ -734,7 +723,12 @@ impl LightingPipeline {
                             boxes,
                             count,
                         });
-                occlusion.prepare(&device, queue, candidates, (self.frame_clip, extent));
+                let screen = &mut self.renderer.screen;
+                let candidates = candidates.filter(|c| c.count > 0).map(|c| {
+                    let pyramid = screen.depth_pyramid(&device, &self.renderer.pyramid_pipeline);
+                    (c, &*pyramid)
+                });
+                occlusion.prepare(&device, queue, candidates, self.frame_clip);
             }
         }
         self.sync_shadow_cache(extracted);

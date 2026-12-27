@@ -64,6 +64,12 @@ same bytes as before, except with `--profile astc`.
   - `renderer.baked`: `BakedState::target` → `renderer.screen.baked_view`, without the generation.
     `BakedState::prepass()` returns the bind group alone, `BakedState::target(&screen)` the view.
     `BakedState::bind` takes `&mut ScreenTargets`.
+  - `renderer.occlusion.pyramid` and `renderer.volumetric.vol_pyramid` →
+    `renderer.screen.pyramid`, one for both, `None` until occlusion culling or fog needs it.
+    `ScreenTargets::depth_pyramid` makes it. `volumetric.vol_pyramid_full_view` →
+    `screen.pyramid.full_view`, `VolumetricGpuState::half_depth_view` →
+    `LitRenderer::half_depth_view`. `Occlusion::prepare` takes the pyramid with the candidates,
+    and `VolumetricGpuState::ensure_resources` no longer asks whether it is shared.
 - The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.
   `terrain` holds 64 MiB less.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what

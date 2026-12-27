@@ -51,6 +51,8 @@ pub struct LitRenderer {
     #[cfg(feature = "csm")]
     pub sunless_frames: u32,
     pub screen: ScreenTargets,
+    /// Of [`ScreenTargets::pyramid`].
+    pub pyramid_pipeline: PyramidPipeline,
     pub fallback: FallbackResources,
     pub shadow_sampler: w::Sampler,
     #[cfg(feature = "ibl")]
@@ -684,7 +686,7 @@ impl LitRenderer {
                 lfv_tiles: &volumetric.lfv_tiles,
                 froxel_lut: volumetric.froxel_lut_view(),
                 god_rays_view: volumetric.god_rays_view(),
-                half_depth_view: volumetric.half_depth_view(),
+                half_depth_view: &volumetric.dummy_r32_view,
             })
         };
 
@@ -720,6 +722,7 @@ impl LitRenderer {
             #[cfg(feature = "csm")]
             sunless_frames: 0,
             screen,
+            pyramid_pipeline: PyramidPipeline::new(device),
             fallback,
             shadow_sampler,
             linear_sampler,

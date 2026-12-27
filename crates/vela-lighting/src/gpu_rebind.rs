@@ -65,18 +65,35 @@ impl LitRenderer {
             lfv_tiles: &self.volumetric.lfv_tiles,
             froxel_lut: self.volumetric.froxel_lut_view(),
             god_rays_view: self.volumetric.god_rays_view(),
-            half_depth_view: self
-                .occlusion
-                .as_ref()
-                .and_then(|o| o.pyramid.levels.first())
-                .unwrap_or_else(|| self.volumetric.half_depth_view()),
+            half_depth_view: self.half_depth_view(),
         }
+    }
+
+    /// The first level of the pyramid of the screen, for fog.
+    pub fn half_depth_view(&self) -> &w::TextureView {
+        let levels = self.screen.pyramid.as_ref().map(|p| &p.levels);
+        levels
+            .and_then(|levels| levels.first())
+            .unwrap_or(&self.volumetric.dummy_r32_view)
+    }
+
+    /// See [`ScreenTargets::depth_pyramid`].
+    pub fn depth_pyramid(&mut self) -> &mut DepthPyramid {
+        self.screen
+            .depth_pyramid(&self.device, &self.pyramid_pipeline)
     }
 
     /// Screen targets of another size in place of these. [`Self::rebuild_bind_groups`] is next.
     pub fn renew_screen(&mut self, width: u32, height: u32, gtao_downsample: u32) {
         let mut screen = ScreenTargets::new(&self.device, width, height, gtao_downsample);
         screen.retired = self.retired.clone();
+        if let Some(pyramid) = self.screen.pyramid.take() {
+            // The groups made next bind it, so it needs its new levels now.
+            let resized = pyramid.source != [screen.width, screen.height];
+            self.volumetric.history_valid &= !resized || self.occlusion.is_some();
+            screen.pyramid = Some(pyramid);
+            screen.depth_pyramid(&self.device, &self.pyramid_pipeline);
+        }
         self.screen.retire();
         self.screen = screen;
         // The next transparent surface makes it again. Until then it would keep the old screen.
@@ -249,7 +266,6 @@ impl LitRenderer {
         let retired = &self.retired;
         self.screen.retired = retired.clone();
         self.volumetric.retired = retired.clone();
-        self.volumetric.vol_pyramid.retired = retired.clone();
         #[cfg(feature = "local-shadows")]
         {
             self.local_shadows.retired = retired.clone();
@@ -272,7 +288,7 @@ impl LitRenderer {
         if self.retired.is_on() {
             self.screen.retired = self.retired.clone();
             if let Some(occlusion) = &mut self.occlusion {
-                occlusion.pyramid.retired = self.retired.clone();
+                occlusion.retired = self.retired.clone();
             }
         }
         let w = inputs.width.max(1);
@@ -447,20 +463,23 @@ impl LitRenderer {
         }
 
         let vol_mask = inputs.settings.stages & LightingSettings::compiled_stage_mask();
-        let shared_pyr = self.occlusion.is_some();
-        if let Some(occ) = &mut self.occlusion {
-            let ext = [w, h];
-            let fog = (vol_mask & (crate::STAGE_GOD_RAYS | crate::STAGE_FROXEL_FOG)) != 0;
-            // The groups made below bind a pyramid that is there, with fog or without.
-            let made = occ.pyramid.texture.is_some();
-            if (fog && !made) || (made && occ.pyramid.source != ext) {
-                occ.pyramid.resize(&self.device, ext);
-                dirty = true;
-            }
+        let fog = (vol_mask & (crate::STAGE_GOD_RAYS | crate::STAGE_FROXEL_FOG)) != 0;
+        let foggy = fog
+            || self.volumetric.god_rays_tex.is_some()
+            || self.volumetric.integrated_tex.is_some();
+        if fog && self.screen.pyramid.is_none() {
+            self.depth_pyramid();
+            dirty = true;
+        } else if !foggy
+            && self.occlusion.is_none()
+            && let Some(unused) = self.screen.pyramid.take()
+        {
+            unused.retire();
+            dirty = true;
         }
         if self
             .volumetric
-            .ensure_resources(&self.device, inputs, vol_mask, shared_pyr)
+            .ensure_resources(&self.device, inputs, vol_mask)
         {
             dirty = true;
         }

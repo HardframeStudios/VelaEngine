@@ -121,6 +121,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Light maps on clustered meshes show when nothing else in the scene has baked light. Until then
+  such a scene was drawn without it.
 - In a browser, buffers and textures that the engine replaces give their memory back after the
   last frame that uses them. They used to wait for the garbage collector, so that the old and
   the new scene, or every size of a window that is dragged, lay in memory side by side. Your

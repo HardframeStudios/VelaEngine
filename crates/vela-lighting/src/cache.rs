@@ -28,6 +28,14 @@ pub struct CascadeCacheConfig {
     pub far_movable_cadence: u8,
     /// First cascade index eligible for staggered far movable updates (default `2` -> cascades 2 and 3).
     pub far_movable_start_cascade: u8,
+    /// Bake non-static casters that are currently at rest into rebuilding static cascade pages
+    /// (default `true`). Disable in scenes with sliding animation radii (e.g. distance-faded wind)
+    /// so waking casters never invalidate cached static pages.
+    pub settle_resting: bool,
+    /// Frames to pause resting-caster baking on a cascade after repeated settled-caster evictions
+    /// (thrashing protection, default `60`; `0` disables automatic cooldown). Single stop-start
+    /// casters still re-bake on the very next rebuild.
+    pub settle_thrash_cooldown: u32,
 }
 
 impl Default for CascadeCacheConfig {
@@ -41,6 +49,8 @@ impl Default for CascadeCacheConfig {
             sun_cone: f32::INFINITY,
             far_movable_cadence: 2,
             far_movable_start_cascade: 2,
+            settle_resting: true,
+            settle_thrash_cooldown: 60,
         }
     }
 }
@@ -57,6 +67,7 @@ pub struct CascadeCacheEntry {
     pub shadow_size: u32,
     pub shadow_layers: u32,
     pub caster_back_distance: f32,
+    pub lod_scale: f32,
     pub cached_slice: CascadeSlice,
 }
 
@@ -71,6 +82,7 @@ impl Default for CascadeCacheEntry {
             shadow_size: 0,
             shadow_layers: 0,
             caster_back_distance: 0.0,
+            lod_scale: 1.0,
             cached_slice: CascadeSlice::default(),
         }
     }
@@ -121,6 +133,20 @@ impl ShadowCache {
             e.static_valid = false;
             e.pending_valid = false;
             e.composite_clean = false;
+        }
+    }
+
+    /// Invalidate only cascades marked in `affected_mask` and advance `static_revision` on
+    /// unaffected still-valid cascades so distant static edits/streaming never thrash near pages.
+    pub fn advance_unaffected_revision(&mut self, affected_mask: u8, old_rev: u64, new_rev: u64) {
+        for (i, entry) in self.entries.iter_mut().enumerate() {
+            if (affected_mask & (1u8 << i)) != 0 {
+                entry.static_valid = false;
+                entry.pending_valid = false;
+                entry.composite_clean = false;
+            } else if entry.static_valid && entry.static_revision == old_rev {
+                entry.static_revision = new_rev;
+            }
         }
     }
 
@@ -203,6 +229,7 @@ impl ShadowCache {
                 && entry.shadow_size == csm_cfg.shadow_size
                 && entry.shadow_layers == csm_cfg.shadow_layers
                 && (entry.caster_back_distance - csm_cfg.caster_back_distance).abs() <= 1e-3
+                && (entry.lod_scale - csm_cfg.lod_scale).abs() <= 1e-4
                 && entry.cached_slice.radius <= max_cached_radius
                 && (entry.sun_direction == sun
                     || (entry.sun_direction.dot(sun) >= cache_cfg.sun_cos_epsilon
@@ -268,6 +295,7 @@ impl ShadowCache {
                 entry.shadow_size = csm_cfg.shadow_size;
                 entry.shadow_layers = csm_cfg.shadow_layers;
                 entry.caster_back_distance = csm_cfg.caster_back_distance;
+                entry.lod_scale = csm_cfg.lod_scale;
                 entry.cached_slice = padded;
                 cascades.slices[i] = padded;
                 plan.rebuild_static_mask |= 1u8 << i;
@@ -387,4 +415,284 @@ pub fn slice_contained_in_cache(
     let z_ok = live_center_ls.z - live_radius >= cached.min_z_ls
         && live_center_ls.z + live_radius + live_back <= cached.max_z_ls;
     dx + live_radius <= cached.radius && dy + live_radius <= cached.radius && z_ok
+}
+
+/// Contiguous SoA world-space bounding boxes tested against cached shadow cascades.
+#[derive(Clone, Copy)]
+pub struct BoxStreams<'a> {
+    pub cx: &'a [f32],
+    pub cy: &'a [f32],
+    pub cz: &'a [f32],
+    pub hx: &'a [f32],
+    pub hy: &'a [f32],
+    pub hz: &'a [f32],
+}
+
+/// Scalar light-space AABB vs cached cascade slice overlap test.
+#[inline]
+pub fn slice_overlaps_box(slice: &CascadeSlice, center: Vec3, half: Vec3) -> bool {
+    let bx = slice.basis.x_axis;
+    let by = slice.basis.y_axis;
+    let bz = slice.basis.z_axis;
+    let lx = bx.dot(center);
+    let ly = by.dot(center);
+    let lz = bz.dot(center);
+    let rx = bx.abs().dot(half);
+    let ry = by.abs().dot(half);
+    let rz = bz.abs().dot(half);
+    (lx - slice.center_ls.x).abs() <= slice.radius + rx
+        && (ly - slice.center_ls.y).abs() <= slice.radius + ry
+        && lz + rz >= slice.min_z_ls
+        && lz - rz <= slice.max_z_ls
+}
+
+/// SIMD 4-wide test returning `true` as soon as any box in `boxes` overlaps `slice`'s cached
+/// light-space ortho volume. Non-finite (`NaN`) hidden boxes evaluate to `false`.
+pub fn slice_overlaps_any_box_simd(slice: &CascadeSlice, boxes: BoxStreams<'_>) -> bool {
+    let n = boxes
+        .cx
+        .len()
+        .min(boxes.cy.len())
+        .min(boxes.cz.len())
+        .min(boxes.hx.len())
+        .min(boxes.hy.len())
+        .min(boxes.hz.len());
+    if n == 0 {
+        return false;
+    }
+    let bx = slice.basis.x_axis;
+    let by = slice.basis.y_axis;
+    let bz = slice.basis.z_axis;
+    let abx = bx.abs();
+    let aby = by.abs();
+    let abz = bz.abs();
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: `aarch64` mandates NEON; `i + 4 <= n` guarantees every 4-lane load is in bounds.
+        unsafe {
+            let v_bxx = vdupq_n_f32(bx.x);
+            let v_bxy = vdupq_n_f32(bx.y);
+            let v_bxz = vdupq_n_f32(bx.z);
+            let v_byx = vdupq_n_f32(by.x);
+            let v_byy = vdupq_n_f32(by.y);
+            let v_byz = vdupq_n_f32(by.z);
+            let v_bzx = vdupq_n_f32(bz.x);
+            let v_bzy = vdupq_n_f32(bz.y);
+            let v_bzz = vdupq_n_f32(bz.z);
+            let v_abxx = vdupq_n_f32(abx.x);
+            let v_abxy = vdupq_n_f32(abx.y);
+            let v_abxz = vdupq_n_f32(abx.z);
+            let v_abyx = vdupq_n_f32(aby.x);
+            let v_abyy = vdupq_n_f32(aby.y);
+            let v_abyz = vdupq_n_f32(aby.z);
+            let v_abzx = vdupq_n_f32(abz.x);
+            let v_abzy = vdupq_n_f32(abz.y);
+            let v_abzz = vdupq_n_f32(abz.z);
+            let v_clx = vdupq_n_f32(slice.center_ls.x);
+            let v_cly = vdupq_n_f32(slice.center_ls.y);
+            let v_rad = vdupq_n_f32(slice.radius);
+            let v_minz = vdupq_n_f32(slice.min_z_ls);
+            let v_maxz = vdupq_n_f32(slice.max_z_ls);
+
+            while i + 4 <= n {
+                let cx = vld1q_f32(boxes.cx.as_ptr().add(i));
+                let cy = vld1q_f32(boxes.cy.as_ptr().add(i));
+                let cz = vld1q_f32(boxes.cz.as_ptr().add(i));
+                let hx = vld1q_f32(boxes.hx.as_ptr().add(i));
+                let hy = vld1q_f32(boxes.hy.as_ptr().add(i));
+                let hz = vld1q_f32(boxes.hz.as_ptr().add(i));
+
+                let lx = vfmaq_f32(vfmaq_f32(vmulq_f32(v_bxx, cx), v_bxy, cy), v_bxz, cz);
+                let rx = vfmaq_f32(vfmaq_f32(vmulq_f32(v_abxx, hx), v_abxy, hy), v_abxz, hz);
+                let ok_x = vcleq_f32(vabdq_f32(lx, v_clx), vaddq_f32(v_rad, rx));
+
+                let ly = vfmaq_f32(vfmaq_f32(vmulq_f32(v_byx, cx), v_byy, cy), v_byz, cz);
+                let ry = vfmaq_f32(vfmaq_f32(vmulq_f32(v_abyx, hx), v_abyy, hy), v_abyz, hz);
+                let ok_y = vcleq_f32(vabdq_f32(ly, v_cly), vaddq_f32(v_rad, ry));
+
+                let lz = vfmaq_f32(vfmaq_f32(vmulq_f32(v_bzx, cx), v_bzy, cy), v_bzz, cz);
+                let rz = vfmaq_f32(vfmaq_f32(vmulq_f32(v_abzx, hx), v_abzy, hy), v_abzz, hz);
+                let ok_z0 = vcgeq_f32(vaddq_f32(lz, rz), v_minz);
+                let ok_z1 = vcleq_f32(vsubq_f32(lz, rz), v_maxz);
+
+                let hit = vandq_u32(vandq_u32(ok_x, ok_y), vandq_u32(ok_z0, ok_z1));
+                if vmaxvq_u32(hit) != 0 {
+                    return true;
+                }
+                i += 4;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: `x86_64` mandates SSE2; `i + 4 <= n` guarantees every 4-lane unaligned load is in bounds.
+        unsafe {
+            let v_bxx = _mm_set1_ps(bx.x);
+            let v_bxy = _mm_set1_ps(bx.y);
+            let v_bxz = _mm_set1_ps(bx.z);
+            let v_byx = _mm_set1_ps(by.x);
+            let v_byy = _mm_set1_ps(by.y);
+            let v_byz = _mm_set1_ps(by.z);
+            let v_bzx = _mm_set1_ps(bz.x);
+            let v_bzy = _mm_set1_ps(bz.y);
+            let v_bzz = _mm_set1_ps(bz.z);
+            let v_abxx = _mm_set1_ps(abx.x);
+            let v_abxy = _mm_set1_ps(abx.y);
+            let v_abxz = _mm_set1_ps(abx.z);
+            let v_abyx = _mm_set1_ps(aby.x);
+            let v_abyy = _mm_set1_ps(aby.y);
+            let v_abyz = _mm_set1_ps(aby.z);
+            let v_abzx = _mm_set1_ps(abz.x);
+            let v_abzy = _mm_set1_ps(abz.y);
+            let v_abzz = _mm_set1_ps(abz.z);
+            let v_clx = _mm_set1_ps(slice.center_ls.x);
+            let v_cly = _mm_set1_ps(slice.center_ls.y);
+            let v_rad = _mm_set1_ps(slice.radius);
+            let v_minz = _mm_set1_ps(slice.min_z_ls);
+            let v_maxz = _mm_set1_ps(slice.max_z_ls);
+            let abs_mask = _mm_castsi128_ps(_mm_set1_epi32(0x7FFF_FFFFu32 as i32));
+
+            while i + 4 <= n {
+                let cx = _mm_loadu_ps(boxes.cx.as_ptr().add(i));
+                let cy = _mm_loadu_ps(boxes.cy.as_ptr().add(i));
+                let cz = _mm_loadu_ps(boxes.cz.as_ptr().add(i));
+                let hx = _mm_loadu_ps(boxes.hx.as_ptr().add(i));
+                let hy = _mm_loadu_ps(boxes.hy.as_ptr().add(i));
+                let hz = _mm_loadu_ps(boxes.hz.as_ptr().add(i));
+
+                let lx = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(v_bxx, cx), _mm_mul_ps(v_bxy, cy)),
+                    _mm_mul_ps(v_bxz, cz),
+                );
+                let rx = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(v_abxx, hx), _mm_mul_ps(v_abxy, hy)),
+                    _mm_mul_ps(v_abxz, hz),
+                );
+                let dx = _mm_and_ps(_mm_sub_ps(lx, v_clx), abs_mask);
+                let ok_x = _mm_cmple_ps(dx, _mm_add_ps(v_rad, rx));
+
+                let ly = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(v_byx, cx), _mm_mul_ps(v_byy, cy)),
+                    _mm_mul_ps(v_byz, cz),
+                );
+                let ry = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(v_abyx, hx), _mm_mul_ps(v_abyy, hy)),
+                    _mm_mul_ps(v_abyz, hz),
+                );
+                let dy = _mm_and_ps(_mm_sub_ps(ly, v_cly), abs_mask);
+                let ok_y = _mm_cmple_ps(dy, _mm_add_ps(v_rad, ry));
+
+                let lz = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(v_bzx, cx), _mm_mul_ps(v_bzy, cy)),
+                    _mm_mul_ps(v_bzz, cz),
+                );
+                let rz = _mm_add_ps(
+                    _mm_add_ps(_mm_mul_ps(v_abzx, hx), _mm_mul_ps(v_abzy, hy)),
+                    _mm_mul_ps(v_abzz, hz),
+                );
+                let ok_z0 = _mm_cmpge_ps(_mm_add_ps(lz, rz), v_minz);
+                let ok_z1 = _mm_cmple_ps(_mm_sub_ps(lz, rz), v_maxz);
+
+                let hit = _mm_and_ps(_mm_and_ps(ok_x, ok_y), _mm_and_ps(ok_z0, ok_z1));
+                if _mm_movemask_ps(hit) != 0 {
+                    return true;
+                }
+                i += 4;
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        // SAFETY: `simd128` is enabled; `i + 4 <= n` guarantees every `v128_load` is in bounds.
+        unsafe {
+            let v_bxx = f32x4_splat(bx.x);
+            let v_bxy = f32x4_splat(bx.y);
+            let v_bxz = f32x4_splat(bx.z);
+            let v_byx = f32x4_splat(by.x);
+            let v_byy = f32x4_splat(by.y);
+            let v_byz = f32x4_splat(by.z);
+            let v_bzx = f32x4_splat(bz.x);
+            let v_bzy = f32x4_splat(bz.y);
+            let v_bzz = f32x4_splat(bz.z);
+            let v_abxx = f32x4_splat(abx.x);
+            let v_abxy = f32x4_splat(abx.y);
+            let v_abxz = f32x4_splat(abx.z);
+            let v_abyx = f32x4_splat(aby.x);
+            let v_abyy = f32x4_splat(aby.y);
+            let v_abyz = f32x4_splat(aby.z);
+            let v_abzx = f32x4_splat(abz.x);
+            let v_abzy = f32x4_splat(abz.y);
+            let v_abzz = f32x4_splat(abz.z);
+            let v_clx = f32x4_splat(slice.center_ls.x);
+            let v_cly = f32x4_splat(slice.center_ls.y);
+            let v_rad = f32x4_splat(slice.radius);
+            let v_minz = f32x4_splat(slice.min_z_ls);
+            let v_maxz = f32x4_splat(slice.max_z_ls);
+
+            while i + 4 <= n {
+                let cx = v128_load(boxes.cx.as_ptr().add(i).cast());
+                let cy = v128_load(boxes.cy.as_ptr().add(i).cast());
+                let cz = v128_load(boxes.cz.as_ptr().add(i).cast());
+                let hx = v128_load(boxes.hx.as_ptr().add(i).cast());
+                let hy = v128_load(boxes.hy.as_ptr().add(i).cast());
+                let hz = v128_load(boxes.hz.as_ptr().add(i).cast());
+
+                let lx = f32x4_add(
+                    f32x4_add(f32x4_mul(v_bxx, cx), f32x4_mul(v_bxy, cy)),
+                    f32x4_mul(v_bxz, cz),
+                );
+                let rx = f32x4_add(
+                    f32x4_add(f32x4_mul(v_abxx, hx), f32x4_mul(v_abxy, hy)),
+                    f32x4_mul(v_abxz, hz),
+                );
+                let ok_x = f32x4_le(f32x4_abs(f32x4_sub(lx, v_clx)), f32x4_add(v_rad, rx));
+
+                let ly = f32x4_add(
+                    f32x4_add(f32x4_mul(v_byx, cx), f32x4_mul(v_byy, cy)),
+                    f32x4_mul(v_byz, cz),
+                );
+                let ry = f32x4_add(
+                    f32x4_add(f32x4_mul(v_abyx, hx), f32x4_mul(v_abyy, hy)),
+                    f32x4_mul(v_abyz, hz),
+                );
+                let ok_y = f32x4_le(f32x4_abs(f32x4_sub(ly, v_cly)), f32x4_add(v_rad, ry));
+
+                let lz = f32x4_add(
+                    f32x4_add(f32x4_mul(v_bzx, cx), f32x4_mul(v_bzy, cy)),
+                    f32x4_mul(v_bzz, cz),
+                );
+                let rz = f32x4_add(
+                    f32x4_add(f32x4_mul(v_abzx, hx), f32x4_mul(v_abzy, hy)),
+                    f32x4_mul(v_abzz, hz),
+                );
+                let ok_z0 = f32x4_ge(f32x4_add(lz, rz), v_minz);
+                let ok_z1 = f32x4_le(f32x4_sub(lz, rz), v_maxz);
+
+                let hit = v128_and(v128_and(ok_x, ok_y), v128_and(ok_z0, ok_z1));
+                if v128_any_true(hit) {
+                    return true;
+                }
+                i += 4;
+            }
+        }
+    }
+
+    while i < n {
+        if slice_overlaps_box(
+            slice,
+            Vec3::new(boxes.cx[i], boxes.cy[i], boxes.cz[i]),
+            Vec3::new(boxes.hx[i], boxes.hy[i], boxes.hz[i]),
+        ) {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }

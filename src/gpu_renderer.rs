@@ -164,7 +164,12 @@ impl Renderer {
             includes,
             crate::shader::scene_contract(),
         )?;
-        Self::with_compiled_shader(device, format, shadow_size, &compiled)
+        Ok(Self::with_shader(
+            device,
+            format,
+            shadow_size,
+            &compiled.wgsl,
+        ))
     }
     /// Compile a Three.js-style TSL [`NodeMaterial`] against [`scene_contract`] and construct a renderer.
     pub fn with_node_material(
@@ -174,7 +179,12 @@ impl Renderer {
         material: &NodeMaterial,
     ) -> Result<Self, ShaderError> {
         let compiled = material.compile()?;
-        Self::with_compiled_shader(device, format, shadow_size, &compiled)
+        Ok(Self::with_shader(
+            device,
+            format,
+            shadow_size,
+            &compiled.wgsl,
+        ))
     }
     /// Supply both a custom WGSL shader and a shared [`SharedGpuScene`] (checked module, text not
     /// validated first, as in [`Self::with_shader`]).
@@ -432,6 +442,15 @@ impl Renderer {
         #[cfg(feature = "pbr")]
         if let Some(pbr) = &mut self.pbr {
             gpu.pool.enable_uvs(&self.device, queue);
+            #[cfg(feature = "instance-uv-phase")]
+            pbr.sync_with_format(
+                &self.device,
+                queue,
+                &self.main,
+                self.surface_format,
+                &view.table,
+            );
+            #[cfg(not(feature = "instance-uv-phase"))]
             pbr.sync(&self.device, queue, &self.main, &view.table);
         }
         if self.bound_instances != gpu.instances.generation {
@@ -467,18 +486,7 @@ impl Renderer {
         if let Some(pbr) = &mut self.pbr
             && !pbr.blended.is_empty()
         {
-            let options = pbr.options();
-            pbr.blend_pipeline.get_or_insert_with(|| {
-                scene_pipeline(
-                    &self.device,
-                    &pbr.shader,
-                    Some(self.surface_format),
-                    true,
-                    Some(&pbr.layout),
-                    true,
-                    options,
-                )
-            });
+            pbr.ensure_blend_pipeline(&self.device, self.surface_format);
         }
         let mut data = [[0_f32; 4]; 14];
         data[..4].copy_from_slice(&view.view_projection().to_cols_array_2d());
@@ -527,7 +535,15 @@ impl Renderer {
             depth_stencil_attachment: Some(depth_attachment(&self.map)),
             ..Default::default()
         });
-        pass.set_pipeline(&self.shadow);
+        #[cfg(all(feature = "pbr", feature = "instance-uv-phase"))]
+        let shadow_pipe = self
+            .pbr
+            .as_deref()
+            .and_then(|pbr| pbr.phase_shadow_pipeline())
+            .unwrap_or(&self.shadow);
+        #[cfg(not(all(feature = "pbr", feature = "instance-uv-phase")))]
+        let shadow_pipe = &self.shadow;
+        pass.set_pipeline(shadow_pipe);
         pass.set_bind_group(0, &self.shadow_group, &[]);
         let gpu = lock_scene(&self.scene_gpu);
         if let Some(done) = when_done([gpu.pool.retired.hold()]) {
@@ -548,7 +564,15 @@ impl Renderer {
 
     /// Draw solids and cutouts before other depth-writing passes.
     pub fn draw_opaque(&self, pass: &mut w::RenderPass<'_>) {
-        pass.set_pipeline(&self.main);
+        #[cfg(all(feature = "pbr", feature = "instance-uv-phase"))]
+        let main_pipe = self
+            .pbr
+            .as_deref()
+            .and_then(|pbr| pbr.phase_main_pipeline())
+            .unwrap_or(&self.main);
+        #[cfg(not(all(feature = "pbr", feature = "instance-uv-phase")))]
+        let main_pipe = &self.main;
+        pass.set_pipeline(main_pipe);
         pass.set_bind_group(0, &self.group, &[]);
         let gpu = lock_scene(&self.scene_gpu);
         if let Some(done) = when_done([gpu.pool.retired.hold()]) {
@@ -800,29 +824,44 @@ pub fn pipeline_with_uv(
     )
 }
 
-/// Explicit layouts let the PBR coverage, opaque and blend passes share the
-/// same material group. The legacy shaders retain automatic layout inference.
-pub fn scene_pipeline(
+/// Parameters for [`scene_pipeline_with`], supporting optional vertex/fragment override
+/// constants and custom blend states (e.g. premultiplied forward glass or UV phase).
+pub struct ScenePipelineSpec<'a> {
+    pub format: Option<w::TextureFormat>,
+    pub textured: bool,
+    pub layout: Option<&'a w::PipelineLayout>,
+    pub blend: Option<w::BlendState>,
+    pub vertex_options: w::PipelineCompilationOptions<'static>,
+    pub fragment_options: w::PipelineCompilationOptions<'static>,
+}
+
+/// Build a forward scene or shadow pipeline from a typed [`ScenePipelineSpec`].
+pub fn scene_pipeline_with(
     device: &w::Device,
     shader: &w::ShaderModule,
-    format: Option<w::TextureFormat>,
-    textured: bool,
-    layout: Option<&w::PipelineLayout>,
-    blend: bool,
-    options: w::PipelineCompilationOptions<'static>,
+    spec: ScenePipelineSpec<'_>,
 ) -> w::RenderPipeline {
-    let targets = [format.map(|format| w::ColorTargetState {
+    let is_blend = spec.blend.is_some();
+    let targets = [spec.format.map(|format| w::ColorTargetState {
         format,
-        blend: blend.then_some(w::BlendState::ALPHA_BLENDING),
+        blend: spec.blend,
         write_mask: w::ColorWrites::ALL,
     })];
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some(if blend { "vela blend" } else { "vela opaque" }),
-        layout,
+        label: Some(if is_blend {
+            "vela blend"
+        } else {
+            "vela opaque"
+        }),
+        layout: spec.layout,
         vertex: w::VertexState {
             module: shader,
-            entry_point: Some(if format.is_some() { "vertex" } else { "depth" }),
-            compilation_options: FAST_PIPELINE_OPTIONS,
+            entry_point: Some(if spec.format.is_some() {
+                "vertex"
+            } else {
+                "depth"
+            }),
+            compilation_options: spec.vertex_options,
             buffers: &[
                 Some(w::VertexBufferLayout {
                     array_stride: size_of::<Vertex>() as u64,
@@ -839,32 +878,57 @@ pub fn scene_pipeline(
                     step_mode: w::VertexStepMode::Vertex,
                     attributes: &w::vertex_attr_array![3 => Float32x2],
                 }),
-            ][..if textured { 3 } else { 2 }],
+            ][..if spec.textured { 3 } else { 2 }],
         },
         primitive: Default::default(),
         depth_stencil: Some(w::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(!blend),
+            depth_write_enabled: Some(!is_blend),
             depth_compare: Some(w::CompareFunction::Greater),
             stencil: Default::default(),
             bias: Default::default(),
         }),
         multisample: Default::default(),
-        fragment: (format.is_some() || (textured && layout.is_some())).then_some(
+        fragment: (spec.format.is_some() || (spec.textured && spec.layout.is_some())).then_some(
             w::FragmentState {
                 module: shader,
-                entry_point: Some(if format.is_some() {
+                entry_point: Some(if spec.format.is_some() {
                     "fragment"
                 } else {
                     "coverage"
                 }),
-                compilation_options: options,
-                targets: if format.is_some() { &targets } else { &[] },
+                compilation_options: spec.fragment_options,
+                targets: if spec.format.is_some() { &targets } else { &[] },
             },
         ),
         multiview_mask: None,
         cache: vela_shader::pipeline_cache!(device),
     })
+}
+
+/// Explicit layouts let the PBR coverage, opaque and blend passes share the
+/// same material group. The legacy shaders retain automatic layout inference.
+pub fn scene_pipeline(
+    device: &w::Device,
+    shader: &w::ShaderModule,
+    format: Option<w::TextureFormat>,
+    textured: bool,
+    layout: Option<&w::PipelineLayout>,
+    blend: bool,
+    options: w::PipelineCompilationOptions<'static>,
+) -> w::RenderPipeline {
+    scene_pipeline_with(
+        device,
+        shader,
+        ScenePipelineSpec {
+            format,
+            textured,
+            layout,
+            blend: blend.then_some(w::BlendState::ALPHA_BLENDING),
+            vertex_options: FAST_PIPELINE_OPTIONS,
+            fragment_options: options,
+        },
+    )
 }
 
 /// Select a cross-platform surface present mode (`Fifo` with vsync, `Immediate`/`Mailbox`/`AutoNoVsync` unlocked).

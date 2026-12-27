@@ -330,14 +330,7 @@ impl GeometryPool {
             && !self.payload_fits(limits, need)
         {
             // Without its first cut the mesh stops the whole frame. That outranks any detail.
-            self.streamer.rank_leaves();
-            let request = PageRequest {
-                need,
-                asset: usize::MAX,
-                score: u64::MAX,
-                ..Default::default()
-            };
-            made_room = self.make_room(queue, limits, request).unwrap_or(0);
+            made_room = self.make_first_room(queue, limits, need);
         }
         let [clusters, verts, tris] = need;
         self.cluster_slab().check(device, clusters)?;
@@ -457,6 +450,7 @@ impl GeometryPool {
         slot.dag_leaf_tris = dag.leaf_triangles;
 
         // Register in streamer (replacing any stale entry for the same key).
+        self.streamer.last_entry = Some(self.streamer.frame_counter);
         self.streamer.light.moves += 1;
         self.streamer.assets.retain(|a| a.key != geometry.key());
         self.streamer.assets.push(StreamedAsset {
@@ -556,6 +550,7 @@ impl GeometryPool {
             return;
         };
 
+        self.streamer.keep_cuts(cached);
         let mut uploaded_bytes = 0u64;
         let mut evicted_count = 0u32;
         let mut requested_count = 0u32;
@@ -731,6 +726,7 @@ impl GeometryPool {
                                 bytemuck::bytes_of(&(self.streamer.frame_counter as u32)),
                             );
                             self.streamer.assets[ai].groups[gid] = alloc;
+                            self.streamer.last_entry = Some(self.streamer.frame_counter);
                             self.streamer.assets[ai].record_change(
                                 self.streamer.frame_counter,
                                 gid,
@@ -836,6 +832,7 @@ impl GeometryPool {
         evict_dag_group(self, queue, res_off, v_gid, &mut alloc);
         self.streamer.assets[v_ai].groups[v_gid] = alloc;
         self.streamer.assets[v_ai].record_change(self.streamer.frame_counter, v_gid, false);
+        self.streamer.exits += 1;
         self.streamer
             .light
             .changed(self.streamer.assets[v_ai].key, v_gid);

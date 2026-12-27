@@ -108,6 +108,10 @@ pub struct InstanceTable {
     pub hz: Vec<f32>,
     /// `Instance::new(world, material)` of every row, ready to copy.
     pub instances: Vec<Instance>,
+    /// Packed `unorm16x2` per-row UV phases. Stays empty (zero bytes) when no `InstancedMesh`
+    /// defines per-instance UV phases.
+    #[cfg(feature = "instance-uv-phase")]
+    pub uv_phases: Vec<u32>,
     /// Per-row sides: `1` = two-sided (default), `0` = single-sided with backface culling,
     /// [`MIRRORED`] = single-sided under a transform that turns the winding over.
     pub double_sided: Vec<u8>,
@@ -166,6 +170,8 @@ impl InstanceTable {
             hy: Vec::with_capacity(rows),
             hz: Vec::with_capacity(rows),
             instances: Vec::with_capacity(rows),
+            #[cfg(feature = "instance-uv-phase")]
+            uv_phases: Vec::new(),
             double_sided: Vec::with_capacity(rows),
             kind: Vec::with_capacity(rows),
             lod_scale: Vec::with_capacity(rows),
@@ -349,6 +355,8 @@ impl InstanceTable {
             self.resize(0);
             self.base_mesh_rows = 0;
             self.instanced_epoch = 0;
+            #[cfg(feature = "instance-uv-phase")]
+            self.uv_phases.clear();
             self.any_clustered = false;
             self.any_lod = false;
             self.incremental_move_sync = false;
@@ -411,6 +419,8 @@ impl InstanceTable {
         };
         self.base_mesh_rows = self.len();
         self.instanced_epoch = 0;
+        #[cfg(feature = "instance-uv-phase")]
+        self.uv_phases.clear();
         self.stamp(scene, meshes.epoch);
         self.refreshed
     }
@@ -485,12 +495,30 @@ impl InstanceTable {
             (any_clustered, any_lod) =
                 part.fill(meshes, &graph.worlds, &graph.inherited, &mut self.kinds);
         }
+        #[cfg(feature = "instance-uv-phase")]
+        let has_uv_phases =
+            instanced.is_some_and(|col| col.values.iter().any(|im| im.uv_phases.is_some()));
+        #[cfg(feature = "instance-uv-phase")]
+        if has_uv_phases {
+            self.uv_phases.clear();
+            self.uv_phases.resize(total, 0);
+        } else {
+            self.uv_phases.clear();
+        }
         let mut cursor = base_rows;
         let mut skipped = self.left_out.skipped.iter().copied().peekable();
         if let Some(col) = instanced {
             for (im_row, (&id, im)) in col.ids.iter().zip(&col.values).enumerate() {
                 if skipped.next_if_eq(&(im_row as u32)).is_some() {
                     continue;
+                }
+                #[cfg(feature = "instance-uv-phase")]
+                if has_uv_phases && let Some(phases) = &im.uv_phases {
+                    let count = im.transforms.len().min(phases.len());
+                    crate::simd::pack::pack_uv_phases_unorm16x2(
+                        &mut self.uv_phases[cursor..cursor + count],
+                        &phases[..count],
+                    );
                 }
                 let slot = id.index();
                 let visible = graph.inherited.get(slot).is_some_and(|&v| v != 0);

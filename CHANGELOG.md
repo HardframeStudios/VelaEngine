@@ -129,6 +129,10 @@ same bytes as before, except with `--profile astc`.
   when it lands, less than before: with restitution 1 at any rate, with 0.5 and loose joints at
   30 and 60 Hz, with 0.05 and loose joints at 30 Hz. A doll at rest at 30 Hz lies up to 7 mm deeper in the floor.
   `ArticulatedContact` has a new field, `push_bias`; `ArticulatedBody::contact_speed` is new too.
+- A fall along a wall or down a steep slope is the same at any `dt` too: only what friction can
+  hold a body on counts as support (`articulated::carries`). Along a smooth wall a body fell
+  16 cm too far in the first second at 30 Hz. In a ditch without any friction a body at rest
+  now trembles by up to 1 cm at 30 Hz and 3 mm at 60 Hz, before 2 mm and 1 mm.
 - `ArticulatedConfig::angular_damping` is a rate in 1/s, the same for a link of any size. The
   torque took the mass in place of the moment of inertia: the old default of 0.08 slowed the
   spin of balls of 0.5, 0.15 and 0.05 m by 0.8, 8.9 and 80 per second, and one of 0.03 m sped

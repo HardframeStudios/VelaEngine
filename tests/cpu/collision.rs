@@ -12,7 +12,12 @@ fn transformed_mesh_rejects_box_false_positives_and_preserves_triangle_ids() -> 
     )?;
     let world =
         Affine3A::from_scale_rotation_translation(Vec3::new(2., 3., 0.25), Quat::IDENTITY, Vec3::Z);
-    for geometry in [mesh.clustered(1)?, mesh] {
+    let geometries = [
+        #[cfg(feature = "virtual-geometry")]
+        mesh.clustered(1)?,
+        mesh,
+    ];
+    for geometry in geometries {
         let sphere = Sphere {
             center: Vec3::new(0.5, 0.5, 1.25),
             radius: 0.5,

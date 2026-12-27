@@ -13,6 +13,10 @@ pub struct ReceiverFootprint {
     pub planes: [Vec4; 6],
     pub sun_dot: [f32; 6],
     pub filter: f32,
+    /// World-space PCSS filter padding included in `planes` (excluding normal bias and reuse margin).
+    pub filter_world: f32,
+    /// Tangent of the sun angular radius for exact cone-swept separation (`f32::INFINITY` disables).
+    pub sun_cone: f32,
     /// Half-open raster bounds, in shadow texels, with and without reuse padding.
     pub scissor: [u32; 4],
     pub required: [u32; 4],
@@ -33,6 +37,19 @@ impl ReceiverFootprint {
         slice: &CascadeSlice,
         cfg: &CascadeConfig,
         margin: f32,
+    ) -> Option<Self> {
+        Self::with_cone(cam, slice, cfg, margin, f32::INFINITY)
+    }
+
+    /// Like [`Self::with_margin`], also recording `sun_cone = tan(angular_radius)` so [`Self::sweep`]
+    /// reports the true minimum blocker-to-receiver travel distance instead of subtracting the
+    /// worst-case filter halo from every plane.
+    pub fn with_cone(
+        cam: &CameraSliceInput,
+        slice: &CascadeSlice,
+        cfg: &CascadeConfig,
+        margin: f32,
+        sun_cone: f32,
     ) -> Option<Self> {
         if !cfg.receiver_culling {
             return None;
@@ -69,10 +86,12 @@ impl ReceiverFootprint {
         // Bound forward_lit's distance/texel normal offset, sun offset,
         // PCSS search/filter, bilinear neighbours and edge rounding.
         let texel = slice.texel_size;
+        let filter_world = cfg.filter_radius() * texel;
         let filter = (cfg.normal_bias * farthest.sqrt() / projection.x_axis.x.abs().max(1e-6))
             .max(0.0002)
             .max(cfg.texel_normal_bias * texel)
-            + (cfg.filter_radius() + 2.) * texel;
+            + filter_world
+            + 2. * texel;
         let pad = filter + margin.max(0.) * slice.radius;
         let size = cfg.shadow_size.max(1) as f32;
         let rect = |margin: f32| {
@@ -106,6 +125,8 @@ impl ReceiverFootprint {
             planes,
             sun_dot,
             filter,
+            filter_world,
+            sun_cone: sun_cone.max(0.0),
             scissor,
             required: rect(filter),
             raster_axes: [slice.view_projection.row(0), slice.view_projection.row(1)],
@@ -127,6 +148,8 @@ impl ReceiverFootprint {
     pub fn sweep(&self, center: Vec3, half: Vec3) -> Option<f32> {
         let mut enter = 0.0f32;
         let mut exit = f32::INFINITY;
+        let mut tight_enter = 0.0f32;
+        let has_cone = self.sun_cone.is_finite() && self.filter_world > 0.0;
         for (plane, rate) in self.planes.iter().zip(self.sun_dot) {
             let n = plane.truncate();
             let dist = n.dot(center) + plane.w + n.abs().dot(half);
@@ -140,8 +163,19 @@ impl ReceiverFootprint {
             if enter > exit {
                 return None;
             }
+            if has_cone {
+                let tight_dist = dist - self.filter_world;
+                if tight_dist < 0. {
+                    let cone_rate = rate - self.sun_cone;
+                    if cone_rate < 0. {
+                        tight_enter = tight_enter.max(tight_dist / cone_rate);
+                    } else {
+                        tight_enter = f32::INFINITY;
+                    }
+                }
+            }
         }
-        Some(enter)
+        Some(tight_enter.max(enter))
     }
 
     /// Test the selected cut, not the union of every LOD. Transform the

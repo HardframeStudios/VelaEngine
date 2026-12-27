@@ -126,6 +126,7 @@ same bytes as before, except with `--profile astc`.
   frame, and `GpuSkin::prepare` with an unchanged pose no longer counts as an edit of the mesh. A
   compute pass of your own that writes the pooled vertices of a `GpuSkin` has to call
   `slot.pose.renew()`, see `PoseRevision`.
+- The shadow of a lamp follows a movable mesh that gets another `material_id`, such as a cutout.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.

@@ -337,6 +337,9 @@ pub struct RenderList {
     pub cloud_objects: Vec<Object>,
     /// Geometry key to batch index.
     pub groups: KeyMap<usize>,
+    /// Batch of every mesh kind while casters are extracted. See
+    /// [`RenderList::extract_casters_from_table`].
+    pub kind_batches: Vec<u32>,
     /// (batch, mesh column row) of every accepted mesh.
     pub visible: Vec<(usize, usize)>,
     /// World boxes and packed instances of every mesh row.

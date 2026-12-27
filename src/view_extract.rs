@@ -333,21 +333,28 @@ impl RenderList {
         self.visible.reserve(found);
         let base = table.base_mesh_rows;
         let mask = std::mem::take(&mut self.mask);
-        let mut last = (usize::MAX, 0usize);
+        // Whether a mesh casts, and in which batch, is decided once for its kind.
+        const UNSEEN: u32 = u32::MAX;
+        const CASTS_NOT: u32 = u32::MAX - 1;
+        let mut kinds = std::mem::take(&mut self.kind_batches);
+        kinds.clear();
+        kinds.resize(table.kinds.kinds.len(), UNSEEN);
         simd::for_each_bit(&mask, |row| {
-            // The blank kind of an unwritten row casts nothing.
-            let kind = &table.kinds.kinds[table.kind[row] as usize];
-            let casts = kind.cast_shadows && kind.layers & shadow_layers != 0;
-            let Some(level) = kind.levels.first().filter(|_| casts) else {
-                return;
-            };
-            let g = &level.geometry;
-            let key = g.key();
-            let batch = if last.0 == key {
-                last.1
-            } else {
+            let index = table.kind[row] as usize;
+            if kinds[index] >= CASTS_NOT {
+                if kinds[index] == CASTS_NOT {
+                    return;
+                }
+                // The blank kind of an unwritten row has no levels.
+                let kind = &table.kinds.kinds[index];
+                let casts = kind.cast_shadows && kind.layers & shadow_layers != 0;
+                let Some(level) = kind.levels.first().filter(|_| casts) else {
+                    kinds[index] = CASTS_NOT;
+                    return;
+                };
+                let g = &level.geometry;
                 let batches = &mut self.batches;
-                let b = *self.groups.entry(key).or_insert_with(|| {
+                let batch = *self.groups.entry(g.key()).or_insert_with(|| {
                     batches.push(Batch {
                         geometry: g.clone(),
                         instances: 0..0,
@@ -355,13 +362,14 @@ impl RenderList {
                     });
                     batches.len() - 1
                 });
-                last = (key, b);
-                b
-            };
+                kinds[index] = batch as u32;
+            }
+            let batch = kinds[index] as usize;
             self.batches[batch].instances.end += 1;
             self.visible.push((batch, row));
         });
         self.mask = mask;
+        self.kind_batches = kinds;
         let mut offset = 0u32;
         for b in &mut self.batches {
             let count = b.instances.end;

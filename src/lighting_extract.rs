@@ -158,6 +158,16 @@ pub struct SceneLightingExtractor {
     /// A set bit is omitted from the cascade's movable redraw until its pose changes.
     /// Empty when the page holds none.
     pub settled_pages: [Vec<u64>; 4],
+    /// Per-cascade bitsets of static casters drawn into that static page for per-cascade invalidation.
+    pub static_pages: [Vec<u64>; 4],
+    /// Per-cascade frames remaining before resting non-static casters may be baked again.
+    pub settle_cooldown: [u32; 4],
+    /// Per-cascade recent settled-eviction window (detects repeated thrashing vs single wakeups).
+    pub settle_evict_window: [u32; 4],
+    /// Per-cascade exponential backoff multiplier (`1..=8`) for repeated thrash evictions.
+    pub settle_backoff: [u32; 4],
+    /// Configurable thrash cooldown copied from `CascadeCacheConfig::settle_thrash_cooldown`.
+    pub settle_thrash_cooldown: u32,
     /// Bitset of mesh rows that moved since the last extraction (see [`Self::mark_moved`]).
     pub moved_bits: Vec<u64>,
     /// Words of `moved_bits` that may be non-zero.
@@ -242,6 +252,9 @@ impl SceneLightingExtractor {
     /// Force static shadow cache invalidation (e.g. after bulk world rebuild).
     pub fn invalidate_static_shadows(&mut self) {
         self.static_revision = self.static_revision.wrapping_add(1);
+        for page in &mut self.static_pages {
+            page.clear();
+        }
         #[cfg(feature = "shadow-cache")]
         self.shadow_cache.invalidate();
     }
@@ -385,10 +398,19 @@ impl SceneLightingExtractor {
                     }
                 }
                 if static_mutated {
-                    self.static_revision = self.static_revision.wrapping_add(1);
-                    // On log overflow A -> B -> A must not reuse B's depth
-                    // just because the last full digest still describes A.
-                    self.static_digest_stale = true;
+                    if let Some(t) = synced {
+                        let dirty = if t.refreshed > 0 { &t.dirty[..] } else { &[] };
+                        let rows = dirty.iter().chain(r0.iter()).chain(r1.iter()).copied();
+                        self.bump_static_revision_for_rows(scene, table, rebuild_movables, rows);
+                    } else {
+                        let moved = moved_slices
+                            .into_iter()
+                            .flatten()
+                            .filter_map(|&slot| meshes.sparse.get(slot as usize).copied())
+                            .filter(|&row| row != VACANT);
+                        let rows = moved.chain(r0.iter().chain(r1.iter()).copied());
+                        self.bump_static_revision_for_rows(scene, table, rebuild_movables, rows);
+                    }
                 }
                 self.last_graph_epoch = scene.graph.epoch;
                 self.last_mesh_epoch = mesh_epoch;
@@ -481,9 +503,12 @@ impl SceneLightingExtractor {
     ) {
         let cam = camera_slice_from_view(view);
         #[cfg(feature = "csm")]
-        if self.shadow_lod_fade != view.fade_width() {
-            self.shadow_lod_fade = view.fade_width();
-            self.invalidate_static_shadows();
+        {
+            let want_fade = view.fade_width() * settings.csm.lod_fade_scale.clamp(0.0, 1.0);
+            if self.shadow_lod_fade != want_fade {
+                self.shadow_lod_fade = want_fade;
+                self.invalidate_static_shadows();
+            }
         }
         let static_rev = self.refresh_static_revision_with_table(scene, Some(&view.table));
         let _ = (cam, static_rev, width, height, sun, settings);
@@ -586,6 +611,20 @@ impl SceneLightingExtractor {
         self.telemetry.active_cascades = count as u32;
 
         #[cfg(feature = "shadow-cache")]
+        {
+            self.settle_thrash_cooldown = settings.cache.settle_thrash_cooldown;
+            for c in 0..4 {
+                self.settle_cooldown[c] = self.settle_cooldown[c].saturating_sub(1);
+                self.settle_evict_window[c] = self.settle_evict_window[c].saturating_sub(1);
+                if self.settle_evict_window[c] == 0 {
+                    self.settle_backoff[c] = 1;
+                }
+            }
+            if !settings.cache.settle_resting {
+                self.drop_settled_shadows();
+            }
+        }
+        #[cfg(feature = "shadow-cache")]
         let (caching_active, rebuild_static_mask) = {
             let mut cache_cfg = settings.cache;
             cache_cfg.sun_cone = sun.angular_radius(settings.fog.sun_angular_radius).tan();
@@ -603,6 +642,13 @@ impl SceneLightingExtractor {
             self.telemetry.cache_misses_frame = plan.frame_misses;
             self.telemetry.cache_hits_total = self.shadow_cache.total_hits;
             self.telemetry.cache_misses_total = self.shadow_cache.total_misses;
+            for c in 0..count {
+                if (plan.rebuild_static_mask & (1u8 << c)) != 0
+                    && (!settings.cache.settle_resting || self.settle_cooldown[c] > 0)
+                {
+                    self.settled_pages[c].clear();
+                }
+            }
             (plan.caching_active, plan.rebuild_static_mask)
         };
         #[cfg(not(feature = "shadow-cache"))]
@@ -634,7 +680,7 @@ impl SceneLightingExtractor {
                 ..settings.csm
             };
             self.receivers[i] =
-                super::receivers::ReceiverFootprint::with_margin(cam, slice, &filtered, guard);
+                super::receivers::ReceiverFootprint::with_cone(cam, slice, &filtered, guard, cone);
             self.static_lists[i].clear();
             self.movable_lists[i].clear();
             self.combined_lists[i].clear();
@@ -656,7 +702,7 @@ impl SceneLightingExtractor {
         let receivers = self.receivers;
         let caster_lods: [_; csm::MAX_CASCADES] = std::array::from_fn(|i| casters::ShadowLod {
             receivers: receivers[i].as_ref(),
-            error: set.movable_slices[i].lod_error(i),
+            error: set.movable_slices[i].lod_error_scaled(i, settings.csm.lod_scale),
             penumbra: penumbra_lod * cone,
             max_penumbra_error: penumbra_lod * reaches[i],
             width: self.shadow_lod_fade,
@@ -708,7 +754,7 @@ impl SceneLightingExtractor {
                     (
                         casters::ShadowLod {
                             receivers: None,
-                            error: page.lod_error(c),
+                            error: page.lod_error_scaled(c, settings.csm.lod_scale),
                             ..live_lod
                         },
                         page.texel_size,
@@ -721,6 +767,10 @@ impl SceneLightingExtractor {
                 } else {
                     0.0
                 };
+                #[cfg(feature = "shadow-cache")]
+                let can_settle = settings.cache.settle_resting && self.settle_cooldown[c] == 0;
+                #[cfg(not(feature = "shadow-cache"))]
+                let can_settle = false;
                 let (statics, movables, combined) = (
                     &mut self.static_lists[c],
                     &mut self.movable_lists[c],
@@ -737,7 +787,8 @@ impl SceneLightingExtractor {
                         .get(row >> 6)
                         .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
                     let baked = (row < base_rows && kind.static_caster && !kind.deformable)
-                        || (static_pass
+                        || (can_settle
+                            && static_pass
                             && !kind.deformable
                             && table.instanced_meta.is_empty()
                             && row < base_rows
@@ -768,6 +819,12 @@ impl SceneLightingExtractor {
             if static_pass {
                 for i in (0..count).filter(|i| rebuild_static_mask & (1u8 << i) != 0) {
                     self.static_lists[i].finalize();
+                    #[cfg(feature = "shadow-cache")]
+                    self.remember_baked_page_with_settle(
+                        i,
+                        settings.cache.settle_resting && self.settle_cooldown[i] == 0,
+                    );
+                    #[cfg(not(feature = "shadow-cache"))]
                     self.remember_baked_page(i);
                 }
             }

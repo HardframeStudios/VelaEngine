@@ -237,13 +237,24 @@ pub fn headless<P: Preview>(
     let mut physics = Vec::with_capacity(frames as usize);
     let mut wall = Vec::with_capacity(frames as usize);
     let mut pairs = 0u64;
+    // Cold draw (frame 0 draw + device poll, which may include driver/pipeline/cache work),
+    // kept separate from the warm `wall_ms` / `wall_p95_ms` statistics.
+    let mut first_draw_ms = 0.0_f64;
     for i in 0..frames + warmup {
         let start = Instant::now();
         let dt = demo.fixed();
         demo.draw(&view, dt)?;
         demo.device().poll(w::PollType::wait_indefinitely())?;
+        let elapsed_ms = if i == 0 || i >= warmup {
+            start.elapsed().as_secs_f64() * 1000.
+        } else {
+            0.0
+        };
+        if i == 0 {
+            first_draw_ms = elapsed_ms;
+        }
         if i >= warmup {
-            wall.push(start.elapsed().as_secs_f64() * 1000.);
+            wall.push(elapsed_ms);
             let (ms, count) = demo.sample()?;
             pairs += count as u64;
             physics.push(ms);
@@ -274,6 +285,7 @@ pub fn headless<P: Preview>(
         "resolution": size,
         "frames": frames,
         "warmup": warmup,
+        "first_draw_ms": first_draw_ms,
         "pairs": pairs as f64 / f64::from(frames),
         "simulation_ms": simulation_ms,
         "simulation_p95_ms": simulation_p95_ms,

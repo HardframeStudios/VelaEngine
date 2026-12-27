@@ -125,6 +125,8 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- The highlight of a `RectAreaLight` follows GGX: at its peak it was up to 30 % too dark on rough
+  surfaces and up to 90 % too bright at grazing views, and is now within 10 %.
 
 ### Added
 

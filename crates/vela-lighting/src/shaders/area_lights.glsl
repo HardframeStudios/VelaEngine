@@ -1,6 +1,6 @@
 #pragma once
 // Pure-ALU analytic rectangular area light evaluation (Stokes diffuse +
-// dominant-frame diagonal GGX LTC specular, zero LUT textures).
+// GGX LTC specular with a fitted matrix, zero LUT textures).
 
 vec3 rect_integrate_edge(vec3 v1, vec3 v2) {
     float x = clamp(dot(v1, v2), -0.999999, 0.999999);
@@ -134,17 +134,20 @@ BrdfSplit eval_rect_area_light(
     diff_poly[5] = vec3(0.0);
     float diff_lobe = rect_eval_poly_z(diff_poly, n_local);
 
-    // 2. Pure-ALU dominant-frame diagonal GGX LTC specular integral.
+    // 2. Pure-ALU GGX LTC specular integral: turn the lobe to its dominant direction, scale it
+    // along both axes and skew it. The five constants are fitted to the integral of the GGX lobe
+    // over rectangles above, beside and in front of the receiver. For an emitter of 1 x 1 m at
+    // 1.5 m the peak is within 10 % of it for a roughness of 0.2 to 1 and views up to 80 degrees.
     float a = rough * rough;
     float a2 = a * a;
-    float dom = max(0.0, 1.0 - a2 * (1.85 + 0.65 * (1.0 - nv)));
-    dom = dom * dom;
-    float th = acos_fast(nv) * dom;
+    float gloss = 1.0 - a2;
+    float graze = 1.0 - nv;
+    float th = acos_fast(nv) * gloss * sqrt(gloss) * (1.0 - 0.59 * a * graze * graze);
     float ct = cos(th);
     float st = sin(th);
-    float sx = min(1.35, 2.0 * a / (1.0 + 0.45 * a2));
-    float sy_scale = nv + (1.0 - nv) * (a2 * (1.6 - 0.6 * a));
-    float sy = max(0.006, sx * min(1.0, sy_scale));
+    float sx = 2.0 * a / (1.0 + a2 * (0.83 - 0.25 * graze));
+    float sy = max(0.006, sx * (nv + 1.1 * a * graze));
+    float skew = 1.43 * a * gloss * gloss * (1.0 - nv * nv);
     float inv_sx = 1.0 / max(sx, 0.008);
     float inv_sy = 1.0 / sy;
 
@@ -154,11 +157,8 @@ BrdfSplit eval_rect_area_light(
             spec_src[i] = vec3(0.0);
         } else {
             vec3 q = local_poly[i];
-            spec_src[i] = vec3(
-                (ct * q.x + st * q.z) * inv_sx,
-                q.y * inv_sy,
-                -st * q.x + ct * q.z
-            );
+            float along = (ct * q.x + st * q.z) * inv_sx;
+            spec_src[i] = vec3(along, q.y * inv_sy, -st * q.x + ct * q.z + skew * along);
         }
     }
 

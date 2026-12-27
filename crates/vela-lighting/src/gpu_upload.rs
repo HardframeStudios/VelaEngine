@@ -379,7 +379,7 @@ impl LitRenderer {
             };
             queue.write_buffer(&self.prepass_uniform, 0, bytemuck::bytes_of(&pu));
             let edge_aa = u32::from(self.vis_resolve.edge_aa);
-            #[cfg(any(feature = "hdr-transparency", feature = "transmission"))]
+            #[cfg(feature = "hdr")]
             let edge_aa =
                 if s.hdr.linear_output && s.hdr.edge_aa && s.debug_view == crate::DebugView::Lit {
                     2

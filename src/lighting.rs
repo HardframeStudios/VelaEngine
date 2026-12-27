@@ -986,4 +986,4 @@ pub mod clouds;
 #[path = "lighting_hdr.rs"]
 pub mod hdr_target;
 #[cfg(all(feature = "gpu", feature = "hdr"))]
-pub use hdr_target::HdrTarget;
+pub use hdr_target::{ComputeHook, FramePasses, HdrTarget, PassHook};

@@ -1,6 +1,9 @@
 //! GPU render targets, shadow map texture arrays, and 1x1 neutral fallback resources.
 
-use crate::gpu_pyramid::{DepthPyramid, PyramidPipeline};
+use crate::{
+    gpu_fog_targets::FogTargets,
+    gpu_pyramid::{DepthPyramid, PyramidPipeline},
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use vela_shader::Retired;
 use wgpu as w;
@@ -167,6 +170,8 @@ pub struct ScreenTargets {
     pub baked_view: Option<w::TextureView>,
     /// Farthest depths for occlusion culling and fog, see [`Self::depth_pyramid`].
     pub pyramid: Option<DepthPyramid>,
+    /// Shafts and froxels with their history. Empty until a frame with fog.
+    pub fog: FogTargets,
     /// Takes what others replace, see [`LitRenderer::free_replaced`].
     pub retired: Retired,
 }
@@ -219,6 +224,7 @@ impl ScreenTargets {
         if let Some(pyramid) = &self.pyramid {
             pyramid.retire();
         }
+        self.fog.retire(&self.retired);
     }
 
     /// The pyramid of this screen, with its levels. The first call makes it.
@@ -515,6 +521,7 @@ impl ScreenTargets {
             #[cfg(feature = "baked-light")]
             baked_view: None,
             pyramid: None,
+            fog: FogTargets::default(),
             retired: Retired::default(),
         }
     }

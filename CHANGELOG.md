@@ -70,6 +70,13 @@ same bytes as before, except with `--profile astc`.
     `screen.pyramid.full_view`, `VolumetricGpuState::half_depth_view` →
     `LitRenderer::half_depth_view`. `Occlusion::prepare` takes the pyramid with the candidates,
     and `VolumetricGpuState::ensure_resources` no longer asks whether it is shared.
+  - `renderer.volumetric` → `renderer.screen.fog`, whose parts are `None` until a frame needs
+    them. `god_rays_tex`, `god_rays_view`, `god_rays_size` → `god_rays.{texture, view, size}`.
+    `scatter_current`, `scatter_history`, `scatter_views`, `integrated_tex`, `integrated_view`,
+    `froxel_alloc` → `froxels.{current, history, history_views, integrated, integrated_view,
+    size}`. `ping`, `prev_clip`, `history_key` and `history_valid` → the same names in `froxels`:
+    each picture has a history of its own. `VolumetricGpuState::froxel_lut_view`,
+    `god_rays_view` and `ensure_resources` take the `FogTargets`.
 - The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.
   `terrain` holds 64 MiB less.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what

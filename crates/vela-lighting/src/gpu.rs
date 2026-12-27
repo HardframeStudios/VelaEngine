@@ -5,6 +5,7 @@
 #[cfg(feature = "baked-light")]
 pub use crate::gpu_baked::{BakedInputs, BakedState};
 pub use crate::gpu_cull::*;
+pub use crate::gpu_fog_targets::*;
 pub use crate::gpu_layouts::*;
 pub use crate::gpu_occlusion::*;
 pub use crate::gpu_prewarm::*;
@@ -684,8 +685,8 @@ impl LitRenderer {
                 fog_uniform: &volumetric.fog_ubo,
                 lfv_instances: &volumetric.lfv_instances,
                 lfv_tiles: &volumetric.lfv_tiles,
-                froxel_lut: volumetric.froxel_lut_view(),
-                god_rays_view: volumetric.god_rays_view(),
+                froxel_lut: &volumetric.dummy_3d_view,
+                god_rays_view: &volumetric.dummy_2d_view,
                 half_depth_view: &volumetric.dummy_r32_view,
             })
         };

@@ -63,8 +63,8 @@ impl LitRenderer {
             fog_uniform: &self.volumetric.fog_ubo,
             lfv_instances: &self.volumetric.lfv_instances,
             lfv_tiles: &self.volumetric.lfv_tiles,
-            froxel_lut: self.volumetric.froxel_lut_view(),
-            god_rays_view: self.volumetric.god_rays_view(),
+            froxel_lut: self.volumetric.froxel_lut_view(&self.screen.fog),
+            god_rays_view: self.volumetric.god_rays_view(&self.screen.fog),
             half_depth_view: self.half_depth_view(),
         }
     }
@@ -87,10 +87,14 @@ impl LitRenderer {
     pub fn renew_screen(&mut self, width: u32, height: u32, gtao_downsample: u32) {
         let mut screen = ScreenTargets::new(&self.device, width, height, gtao_downsample);
         screen.retired = self.retired.clone();
+        // The grid of froxels often stays the same at a slightly different size.
+        screen.fog = std::mem::take(&mut self.screen.fog);
         if let Some(pyramid) = self.screen.pyramid.take() {
             // The groups made next bind it, so it needs its new levels now.
             let resized = pyramid.source != [screen.width, screen.height];
-            self.volumetric.history_valid &= !resized || self.occlusion.is_some();
+            if resized && self.occlusion.is_none() {
+                screen.fog.forget_history();
+            }
             screen.pyramid = Some(pyramid);
             screen.depth_pyramid(&self.device, &self.pyramid_pipeline);
         }
@@ -464,13 +468,11 @@ impl LitRenderer {
 
         let vol_mask = inputs.settings.stages & LightingSettings::compiled_stage_mask();
         let fog = (vol_mask & (crate::STAGE_GOD_RAYS | crate::STAGE_FROXEL_FOG)) != 0;
-        let foggy = fog
-            || self.volumetric.god_rays_tex.is_some()
-            || self.volumetric.integrated_tex.is_some();
         if fog && self.screen.pyramid.is_none() {
             self.depth_pyramid();
             dirty = true;
-        } else if !foggy
+        } else if !fog
+            && self.screen.fog.is_empty()
             && self.occlusion.is_none()
             && let Some(unused) = self.screen.pyramid.take()
         {
@@ -479,7 +481,7 @@ impl LitRenderer {
         }
         if self
             .volumetric
-            .ensure_resources(&self.device, inputs, vol_mask)
+            .ensure_resources(&self.device, inputs, vol_mask, &mut self.screen.fog)
         {
             dirty = true;
         }

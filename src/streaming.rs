@@ -201,6 +201,14 @@ impl CachedCut<'_> {
     }
 }
 
+/// A [`CachedCut`] kept between frames, for a hierarchy that comes after
+/// [`GeometryPool::tick_streaming_with`] and needs room.
+#[derive(Clone, Debug, Default)]
+pub struct KeptCut {
+    pub since: u64,
+    pub min_errors: Vec<(usize, f32)>,
+}
+
 /// Overflow virtual slab allocated when resident virtual pages exceed one `max_slab_bytes` buffer.
 pub struct VirtualSlab {
     pub clusters: w::Buffer,
@@ -271,6 +279,8 @@ pub struct VirtualStreamer {
     /// Copies of the free lists for [`Self::plan_room`].
     pub room_scratch: [SlabRoom; 3],
     pub light: PageLight,
+    /// The cached views of the frame, see [`Self::keep_cuts`].
+    pub kept_cuts: Vec<KeptCut>,
 }
 
 impl VirtualStreamer {
@@ -300,6 +310,7 @@ impl VirtualStreamer {
             clean_scratch: Vec::with_capacity(256),
             room_scratch: Default::default(),
             light: PageLight::default(),
+            kept_cuts: Vec::with_capacity(4),
         }
     }
 
@@ -319,9 +330,29 @@ impl VirtualStreamer {
         (1 << 63) | (u64::from(u16::MAX - depth) << 32) | u64::from(priority)
     }
 
-    /// [`Self::rank_leaves_with`] when no view is cached.
+    /// Remember the cached views of this frame for [`Self::rank_leaves`]. One that was not drawn
+    /// again is there already.
+    pub fn keep_cuts(&mut self, cached: &[CachedCut<'_>]) {
+        self.kept_cuts.resize_with(cached.len(), KeptCut::default);
+        for (kept, cut) in self.kept_cuts.iter_mut().zip(cached) {
+            if kept.since != cut.since || kept.min_errors.len() != cut.min_errors.len() {
+                kept.since = cut.since;
+                kept.min_errors.clear();
+                kept.min_errors.extend_from_slice(cut.min_errors);
+            }
+        }
+    }
+
+    /// [`Self::rank_leaves_with`] the views of [`Self::keep_cuts`].
     pub fn rank_leaves(&mut self) {
-        self.rank_leaves_with(&[]);
+        let kept = std::mem::take(&mut self.kept_cuts);
+        let mut cuts = Vec::with_capacity(kept.len());
+        cuts.extend(kept.iter().map(|cut| CachedCut {
+            since: cut.since,
+            min_errors: &cut.min_errors,
+        }));
+        self.rank_leaves_with(&cuts);
+        self.kept_cuts = kept;
     }
 
     /// Build once on first pressure. Newly uploaded groups cannot themselves

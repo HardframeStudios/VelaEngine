@@ -157,7 +157,13 @@ void main() {
 #endif
     uint wrap = mat_wrap(mat);
     vec4 color = base_sample_uv(mat.layers.x, wrap, pbr_uv, dx, dy);
-    float opacity = coverage_alpha(mat, color.a);
+    float cover = coverage_alpha(mat, color.a);
+    float opacity = 1.0;
+    if ((mat.layers.x >> 30u) == 3u) {
+        // Glass: its opacity does not dim what it reflects, the alpha of the map does.
+        cover = color.a;
+        opacity = mat.factors.z;
+    }
     base_color *= color.rgb;
 #else
     vec3 raw_ng = cross(dFdx(v_p), dFdy(v_p));
@@ -204,13 +210,30 @@ void main() {
     vec3 f = mix(f0, vec3(1.0), pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0));
     vec3 albedo = base_color * (1.0 - metal);
     BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
-    vec3 direct = (energy.diffuse / 3.14159265 + f * energy.gain * d * smith) * frame.radiance.rgb * nl * visibility(v_p, n, nl);
+    float sun_vis = visibility(v_p, n, nl);
+    vec3 direct = (energy.diffuse / 3.14159265 + f * energy.gain * d * smith) * frame.radiance.rgb * nl * sun_vis;
     vec3 r_dir = reflect(-v, n);
     vec3 hemi_diff = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5);
     vec3 hemi_spec = mix(frame.ground.rgb, frame.sky.rgb, specular_sky_weight(n.y, r_dir.y, rough));
     vec3 ambient = hemi_diff * energy.diffuse + hemi_spec * energy.specular;
 #ifdef VELA_PBR
-    o_color = vec4(tonemap(emission + ambient * ao + direct), opacity);
+    vec3 whole = emission + ambient * ao + direct;
+    // Glass keeps what it mirrors, its opacity dims the rest. The reflection of a metal is its
+    // colour and fades with it. Without `Glass` the opacity is 1 and `cover` alone fades.
+    vec3 body = emission + (hemi_diff * ao + frame.radiance.rgb * nl * sun_vis / 3.14159265) * energy.diffuse;
+    vec3 kept = whole - body * (1.0 - opacity);
+    vec3 seen = tonemap(kept);
+    // Light adds up before the tone curve, blending adds after it. This much of what is behind
+    // makes the sum right before black and before a radiance of 1, and close between them.
+    vec3 lit = tonemap(kept + (1.0 - opacity) * (1.0 - energy.specular));
+    vec3 share = (lit - seen) / tonemap(vec3(1.0));
+    // Blending has one share for all channels. The colour makes up for that, exactly before a
+    // middle grey, or tinted glass takes on too much of its tint.
+    float behind = dot(share, vec3(1.0 / 3.0));
+    seen = max(seen + (share - behind) * 0.4, vec3(0.0));
+    vec3 color_out = mix(seen, tonemap(whole) * opacity, metal);
+    // Multiplied by the coverage here and not by the blending, which would dim the reflection.
+    o_color = vec4(color_out * cover, cover * (1.0 - mix(behind, 1.0 - opacity, metal)));
 #else
     o_color = vec4(tonemap(v_glow.rgb + ambient + direct), 1.0);
 #endif

@@ -781,7 +781,8 @@ pub fn pipeline_with_uv(
 }
 
 /// Explicit layouts let the PBR coverage, opaque and blend passes share the
-/// same material group. The legacy shaders retain automatic layout inference.
+/// same material group. The legacy shaders retain automatic layout inference. With `blend` the
+/// shader returns its colour multiplied by its alpha.
 pub fn scene_pipeline(
     device: &w::Device,
     shader: &w::ShaderModule,
@@ -793,7 +794,7 @@ pub fn scene_pipeline(
 ) -> w::RenderPipeline {
     let targets = [format.map(|format| w::ColorTargetState {
         format,
-        blend: blend.then_some(w::BlendState::ALPHA_BLENDING),
+        blend: blend.then_some(w::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
         write_mask: w::ColorWrites::ALL,
     })];
     device.create_render_pipeline(&w::RenderPipelineDescriptor {

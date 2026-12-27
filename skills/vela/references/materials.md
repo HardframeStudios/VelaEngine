@@ -10,8 +10,8 @@ Features: `textures`, `texture-rgba8`/`profile-{bc,astc,etc2}`, `pbr`, `advanced
 - **`hdr-transparency` downgrade trap:** without feature `hdr-transparency` (OFF in `default`), `pipe.set_materials(table)` silently converts `AlphaMode::Blend` and `AlphaMode::Glass` entries into `AlphaMode::Mask(0.5)`.
 - **`Blend` vs `Glass` (`PbrMaterial::opacity` = `o`, base-map alpha = `c`):**
   - `Blend` fades the whole surface (including reflection) by `c * o` (glTF `BLEND`): `o = 0` disappears.
-  - `Glass` in `LightingPipeline` preserves dielectric reflection: `out = c*(o*diffuse + reflection) + (1 - c*(1 - (1-o)*(1-R)))*behind` (`R` ≈ 0.04 head-on); metals fade like `Blend`. Windows: `alpha: Glass, opacity: 0.05..0.2, metalness: 0, roughness < 0.1` with IBL or SSR; hide the mesh to remove it.
-  - Both are sorted, depth-write off, no shadows. `gpu::Renderer` draws `Glass` as `Blend`. In `.vela`, `asset::Surface::alpha = 3` (never emitted by glTF import).
+  - `Glass` preserves dielectric reflection: `out = c*(o*diffuse + reflection) + (1 - c*(1 - (1-o)*(1-R)))*behind` (`R` ≈ 0.04 head-on); metals fade like `Blend`. Windows: `alpha: Glass, opacity: 0.05..0.2, metalness: 0, roughness < 0.1` with IBL or SSR; hide the mesh to remove it.
+  - Both are sorted, depth-write off, no shadows. `gpu::Renderer` blends after its tone curve, so its glass is close to that formula, not equal (most off where strong tint meets a bright background); `gpu::scene_pipeline(.., blend = true)` takes premultiplied colour. In `.vela`, `asset::Surface::alpha = 3` (never emitted by glTF import).
 - **`PbrMaterial::wrap: [Wrap; 2]`** (`with_wrap(u, v)` = `Wrap::{Repeat, Mirror, Clamp}`) applies to all maps of the material, including cutout shadows and parallax (minified maps blur slightly at seams).
   - First table with a non-`Repeat` wrap rebuilds map-sampling pipelines: call `lighting.renderer.set_map_wraps(true)` before `frame_pipelines` to precompile.
   - `gpu::Renderer` locks wrap support once in `with_materials`: later `set_material` returns `false` for a mode absent from that table. `set_sampler` mirror/clamp overrides the whole table.

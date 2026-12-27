@@ -11,6 +11,7 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- `gpu::scene_pipeline` with `blend` takes a colour that the shader has multiplied by its alpha.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.
@@ -125,6 +126,8 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- `AlphaMode::Glass` in `gpu::Renderer` keeps the reflection and the highlight of clear glass, as
+  in `LightingPipeline`. It was drawn as `Blend`, which dimmed both by the opacity.
 
 ### Added
 

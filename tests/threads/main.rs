@@ -1,8 +1,8 @@
 //! Tests of the worker pool and of background loading, one at a time.
 //!
-//! The process has one pool. A second parallel job started while it is busy
-//! runs inline, so beside other tests these would pass without using a thread,
-//! and a page read in the background could miss its deadline.
+//! The process has one pool, and jobs started side by side share its helpers.
+//! Beside other tests these could find no helper free and pass without using a
+//! thread, and a page read in the background could miss its deadline.
 // One scene drives every subsystem, so the tracer needs all of them compiled in.
 #[cfg(all(
     feature = "animation-blending",

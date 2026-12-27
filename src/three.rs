@@ -331,6 +331,9 @@ pub struct InstancedMesh {
     pub mesh: Mesh,
     pub transforms: Vec<Affine3A>,
     pub colors: Option<Vec<Vec3>>,
+    /// Optional per-instance UV translation (repeat-addressed) for repeated PBR stock.
+    #[cfg(feature = "instance-uv-phase")]
+    pub uv_phases: Option<Vec<glam::Vec2>>,
 }
 
 impl InstancedMesh {
@@ -339,6 +342,8 @@ impl InstancedMesh {
             mesh: Mesh::new(geometry, material),
             transforms: vec![Affine3A::IDENTITY; count],
             colors: None,
+            #[cfg(feature = "instance-uv-phase")]
+            uv_phases: None,
         }
     }
 
@@ -381,6 +386,44 @@ impl InstancedMesh {
 
     pub fn color_at(&self, index: usize) -> Option<Vec3> {
         self.colors.as_ref()?.get(index).copied()
+    }
+
+    /// Set the per-instance UV phase translation of instance `index` (lazily allocates the phase
+    /// buffer). Leave `phase.x == 0.0` to keep U fixed (e.g. stains near walls) while shifting V.
+    #[cfg(feature = "instance-uv-phase")]
+    pub fn set_uv_phase_at(&mut self, index: usize, phase: impl Into<glam::Vec2>) -> bool {
+        if index >= self.transforms.len() {
+            return false;
+        }
+        let len = self.transforms.len();
+        let phases = self
+            .uv_phases
+            .get_or_insert_with(|| vec![glam::Vec2::ZERO; len]);
+        if phases.len() < len {
+            phases.resize(len, glam::Vec2::ZERO);
+        }
+        phases[index] = phase.into();
+        true
+    }
+
+    /// Return the explicit per-instance UV phase for `index`, if set.
+    #[cfg(feature = "instance-uv-phase")]
+    pub fn uv_phase_at(&self, index: usize) -> Option<glam::Vec2> {
+        self.uv_phases.as_ref()?.get(index).copied()
+    }
+
+    /// Return the effective CPU-side UV phase for `index` (`Vec2::ZERO` when absent),
+    /// matching the GPU repeat-addressed translation for OBJ/asset exporters.
+    #[cfg(feature = "instance-uv-phase")]
+    pub fn effective_uv_phase_at(&self, index: usize) -> glam::Vec2 {
+        self.uv_phase_at(index).unwrap_or(glam::Vec2::ZERO)
+    }
+
+    /// Return the GPU-packed `unorm16x2` UV phase word for `index`.
+    #[cfg(feature = "instance-uv-phase")]
+    pub fn packed_uv_phase_at(&self, index: usize) -> u32 {
+        self.uv_phase_at(index)
+            .map_or(0, crate::simd::pack::pack_uv_phase)
     }
 }
 

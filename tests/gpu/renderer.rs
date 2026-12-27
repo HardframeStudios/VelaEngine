@@ -420,6 +420,7 @@ fn one_call_render_agrees_on_every_backend() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "virtual-geometry")]
 #[test]
 fn cluster_draws_render_the_same_frame_as_the_whole_mesh() -> Result<()> {
     let Some(lease) = support::lease() else {
@@ -960,6 +961,7 @@ fn shared_gpu_scene_uploads_geometry_and_instances_once_across_renderers() -> Re
     Ok(())
 }
 
+#[cfg(feature = "virtual-geometry")]
 #[test]
 fn geometry_pool_reuses_freed_holes_without_repacking() -> Result<()> {
     let Some(lease) = support::lease() else {
@@ -1001,6 +1003,7 @@ fn geometry_pool_reuses_freed_holes_without_repacking() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "virtual-geometry")]
 #[test]
 fn pool_repack_sizes_mixed_dag_and_flat_clusters_safely() -> Result<()> {
     use vela::gpu::GeometryPool;
@@ -1869,40 +1872,43 @@ fn renderer_render_auto_shadows_and_sphere_cloud() -> Result<()> {
         "expected shadowed floor pixels to darken significantly, got {darker_pixels}"
     );
 
-    // Add a bright cyan SphereCloud to the same scene — `Renderer::render` must draw it automatically.
-    let cloud = SphereCloud::from_spheres(vec![CloudSphere::new(
-        Vec3::ZERO,
-        0.9,
-        Material {
-            color: Vec3::new(0.1, 0.95, 0.95),
-            roughness: 0.35,
-            metalness: 0.0,
-            emissive: Vec3::new(0.2, 1.5, 1.5),
-        },
-    )]);
-    scene.add("cloud").at(2.5, 1.2, 0.5).with(cloud);
-    let tex_cloud = make_tex();
-    let view_cloud = tex_cloud.create_view(&Default::default());
-    renderer.render(&queue, &mut scene, cam, &view_cloud)?;
-    device.poll(w::PollType::wait_indefinitely())?;
-    let px_cloud = read_pixels(&device, &queue, &tex_cloud)?;
-    let cyan_changed = px_shd
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .zip(px_cloud.as_chunks::<4>().0)
-        .filter(|(before, after)| {
-            after[1].saturating_sub(before[1]) > 40 && after[2].saturating_sub(before[2]) > 40
-        })
-        .count();
-    assert!(
-        cyan_changed >= 20,
-        "expected SphereCloud pixels in Renderer::render output, got {cyan_changed}"
-    );
+    #[cfg(feature = "clouds")]
+    {
+        // Add a bright cyan SphereCloud to the same scene — `Renderer::render` must draw it automatically.
+        let cloud = SphereCloud::from_spheres(vec![CloudSphere::new(
+            Vec3::ZERO,
+            0.9,
+            Material {
+                color: Vec3::new(0.1, 0.95, 0.95),
+                roughness: 0.35,
+                metalness: 0.0,
+                emissive: Vec3::new(0.2, 1.5, 1.5),
+            },
+        )]);
+        scene.add("cloud").at(2.5, 1.2, 0.5).with(cloud);
+        let tex_cloud = make_tex();
+        let view_cloud = tex_cloud.create_view(&Default::default());
+        renderer.render(&queue, &mut scene, cam, &view_cloud)?;
+        device.poll(w::PollType::wait_indefinitely())?;
+        let px_cloud = read_pixels(&device, &queue, &tex_cloud)?;
+        let cyan_changed = px_shd
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(px_cloud.as_chunks::<4>().0)
+            .filter(|(before, after)| {
+                after[1].saturating_sub(before[1]) > 40 && after[2].saturating_sub(before[2]) > 40
+            })
+            .count();
+        assert!(
+            cyan_changed >= 20,
+            "expected SphereCloud pixels in Renderer::render output, got {cyan_changed}"
+        );
+    }
     Ok(())
 }
 
-#[cfg(feature = "lighting")]
+#[cfg(all(feature = "lighting", feature = "clouds"))]
 #[test]
 fn lighting_pipeline_renders_instanced_mesh_and_sphere_cloud() -> Result<()> {
     let Some(lease) = support::lease() else {
@@ -1994,7 +2000,7 @@ fn lighting_pipeline_renders_instanced_mesh_and_sphere_cloud() -> Result<()> {
     Ok(())
 }
 
-#[cfg(all(feature = "software", feature = "hud"))]
+#[cfg(all(feature = "software", feature = "hud", feature = "clouds"))]
 #[test]
 fn software_and_gpu_cloud_macro_shading_agree_and_hud_draws_without_depth() -> Result<()> {
     let Some(lease) = support::lease() else {

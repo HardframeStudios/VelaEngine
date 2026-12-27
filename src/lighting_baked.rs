@@ -20,7 +20,11 @@ use crate::{
     three::InstancedMesh,
     view::InstanceTable,
 };
-use std::{collections::HashMap, ops::Range, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range,
+    sync::Arc,
+};
 
 /// Layers and weights that the objects of a group share. A component of any object.
 ///
@@ -72,8 +76,9 @@ impl BakedLight {
     }
 }
 
-/// Why a frame with baked light cannot be drawn.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Why there is no baked light. [`Self::NeedsHdr`] and [`Self::Map`] stop the frame. With any
+/// other the object it is about takes the live light, see [`BakedScene::wrong`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BakedLightError {
     /// Baked light needs `STAGE_HDR` and `HdrConfig::enabled`: the forward pass does not know it.
     NeedsHdr,
@@ -181,7 +186,12 @@ pub struct BakedScene {
     pub version: u64,
     /// Incremented when only weights change.
     pub weights_version: u64,
+    /// The first of [`Self::wrong`].
     pub error: Option<BakedLightError>,
+    /// Why objects are drawn without their baked light, each reason once. The others have theirs.
+    pub wrong: Vec<BakedLightError>,
+    /// Those of [`Self::wrong`] that [`Self::take_wrong`] has returned.
+    pub told: HashSet<BakedLightError>,
 }
 
 impl BakedScene {
@@ -191,6 +201,7 @@ impl BakedScene {
         let Some(lights) = lights.filter(|lights| !lights.ids.is_empty()) else {
             if self.stamp.take().is_some() {
                 self.clear();
+                self.told.clear();
                 self.version += 1;
             }
             return;
@@ -209,8 +220,8 @@ impl BakedScene {
                 return;
             }
             if let Some(groups) = groups
-                && self.error.is_none()
                 && self.follow_weights(groups)
+                && self.stay_wrong(groups, lights)
             {
                 self.groups_epoch = groups_epoch;
                 self.weights_version += 1;
@@ -219,9 +230,6 @@ impl BakedScene {
         }
         self.clear();
         self.error = self.rebuild(scene, table, lights).err();
-        if self.error.is_some() {
-            self.records.clear();
-        }
         self.stamp = Some(stamp);
         self.groups_epoch = groups_epoch;
         self.version += 1;
@@ -234,6 +242,29 @@ impl BakedScene {
         self.cluster_light.clear();
         self.paged_levels = 0;
         self.error = None;
+        self.wrong.clear();
+    }
+
+    /// What is wrong and no earlier call has returned. A mistake that comes back after it was
+    /// put right is new.
+    pub fn take_wrong(&mut self) -> Vec<BakedLightError> {
+        let (wrong, told) = (&self.wrong, &mut self.told);
+        wrong.iter().copied().filter(|e| told.insert(*e)).collect()
+    }
+
+    /// Whether no change of a group, apart from those that [`Self::follow_weights`] sees, has
+    /// put anything right.
+    pub fn stay_wrong(&self, groups: &Column<BakedGroup>, lights: &Column<BakedLight>) -> bool {
+        self.wrong.iter().all(|error| match *error {
+            BakedLightError::Group(id) => {
+                let lit = lights.get(id);
+                lit.is_some_and(|lit| groups.get(lit.group).is_none())
+            }
+            BakedLightError::Layers(id) => groups
+                .get(id)
+                .is_some_and(|group| group.active.replaced(&group.light.layers).is_err()),
+            _ => true,
+        })
     }
 
     /// Take over new weights. `false` when a group changed in any other way.
@@ -251,6 +282,8 @@ impl BakedScene {
         })
     }
 
+    /// Light of every object. One that is wrong gets none and an entry in [`Self::wrong`]. The
+    /// first of them is returned after all others are in place.
     pub fn rebuild(
         &mut self,
         scene: &Scene,
@@ -263,8 +296,8 @@ impl BakedScene {
         if let Some(meshes) = scene.components.get::<Mesh>() {
             for (&id, lit) in lights.ids.iter().zip(&lights.values) {
                 if let Some(row) = meshes.index(id).filter(|&row| row < table.base_mesh_rows) {
-                    let group = self.group(scene, &mut known, id, lit)?;
-                    self.add(id, lit, group, &meshes.values[row], row..row + 1)?;
+                    let object = (id, lit, &meshes.values[row], row..row + 1);
+                    self.add_or_skip(scene, &mut known, object);
                 }
             }
         }
@@ -276,11 +309,36 @@ impl BakedScene {
             if let Some(lit) = lights.get(id)
                 && let Some(instanced) = scene.get::<InstancedMesh>(id)
             {
-                let group = self.group(scene, &mut known, id, lit)?;
-                self.add(id, lit, group, &instanced.mesh, rows)?;
+                let object = (id, lit, &instanced.mesh, rows);
+                self.add_or_skip(scene, &mut known, object);
             }
         }
-        Ok(())
+        let mut seen = HashSet::new();
+        self.wrong.retain(|error| seen.insert(*error));
+        self.told.retain(|error| seen.contains(error));
+        self.wrong.first().copied().map_or(Ok(()), Err)
+    }
+
+    /// [`Self::add`], leaving nothing behind of an object that is wrong.
+    pub fn add_or_skip(
+        &mut self,
+        scene: &Scene,
+        known: &mut HashMap<Object, usize>,
+        (id, lit, mesh, rows): (Object, &BakedLight, &Mesh, Range<usize>),
+    ) {
+        let (records, levels) = (self.records.len(), self.levels.len());
+        let paged = self.paged_levels;
+        let added = self.group(scene, known, id, lit).and_then(|group| {
+            let mapped = self.groups[group].mapped;
+            self.add(id, lit, group, mesh, rows)
+                .inspect_err(|_| self.groups[group].mapped = mapped)
+        });
+        if let Err(error) = added {
+            self.wrong.push(error);
+            self.records.truncate(records);
+            self.levels.truncate(levels);
+            self.paged_levels = paged;
+        }
     }
 
     /// The index of the group of `lit`, added when it is new.

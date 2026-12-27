@@ -7,7 +7,10 @@ use super::{
     baked_gpu::{HeldPlane, MapOf, Pins, Plane},
 };
 #[cfg(feature = "baked-light")]
-use crate::asset::light::{LightGroup, MAX_ACTIVE_LAYERS};
+use crate::{
+    asset::light::{LightGroup, MAX_ACTIVE_LAYERS},
+    scene::Object,
+};
 use crate::{
     geometry::{Geometry, Mesh},
     gpu::{GeometryPool, PoolReserve, lock_scene, wgpu as w},
@@ -17,7 +20,7 @@ use crate::{
 };
 use std::collections::VecDeque;
 #[cfg(feature = "baked-light")]
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 /// What [`LightingPipeline::prepare_ahead`] did, and what is left for the next calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,6 +99,10 @@ pub struct SceneAhead {
     pub planes: VecDeque<Plane>,
     #[cfg(feature = "baked-light")]
     pub pins: Arc<Pins>,
+    /// Mistakes in the baked light of the scene, known before it is drawn. The objects they are
+    /// about are drawn with the live light, so no baked light is sent for them.
+    #[cfg(feature = "baked-light")]
+    pub wrong: Vec<BakedLightError>,
 }
 
 impl SceneAhead {
@@ -107,10 +114,16 @@ impl SceneAhead {
     }
 
     /// Look at the scene again after it has changed, be it meshes or light. Only what is new
-    /// will be sent, and what the scene no longer has loses its hold.
+    /// will be sent, and what the scene no longer has loses its hold. Wrong baked light stops
+    /// nothing, as in a frame: see [`Self::wrong`].
     pub fn follow(&mut self, scene: &Scene) -> Result<(), RenderError> {
         #[cfg(feature = "baked-light")]
-        let (levels, maps) = lit_levels(scene, self.all_layers)?;
+        let LitScene {
+            levels,
+            maps,
+            wrong,
+            ..
+        } = lit_levels(scene, self.all_layers);
         let mut known = KeyMap::<usize>::default();
         let mut found: Vec<AheadGeometry> = Vec::with_capacity(self.geometries.len());
         let single = scene.iter::<Mesh>().map(|(_, mesh)| mesh);
@@ -146,6 +159,7 @@ impl SceneAhead {
                 self.pins.planes().clear();
             }
             self.levels = levels;
+            self.wrong = wrong;
             self.planes.clear();
             *self.pins.maps() = maps;
         }
@@ -229,21 +243,52 @@ pub fn bytes(room: PoolReserve) -> u64 {
         + 4 * (room.indices + room.cluster_verts + room.cluster_tris)
 }
 
-/// The light of every lit level in `scene`, and the maps that belong to it.
+/// The light of a scene as [`lit_levels`] finds it.
 #[cfg(feature = "baked-light")]
-pub fn lit_levels(
-    scene: &Scene,
-    all_layers: bool,
-) -> Result<(Vec<LitLevel>, Vec<MapOf>), BakedLightError> {
-    let mut levels = Vec::new();
-    let mut maps: Vec<MapOf> = Vec::new();
-    let mut clusters = KeyMap::<usize>::default();
+#[derive(Default)]
+pub struct LitScene {
+    pub levels: Vec<LitLevel>,
+    /// The maps that belong to them.
+    pub maps: Vec<MapOf>,
+    /// Why objects have no part in it, each reason once.
+    pub wrong: Vec<BakedLightError>,
+    /// [`ClusterDag::light_vertices`](crate::dag::ClusterDag::light_vertices) by geometry.
+    pub clusters: KeyMap<usize>,
+}
+
+/// The light of every lit level in `scene`, without that of the objects that a frame would
+/// refuse.
+#[cfg(feature = "baked-light")]
+pub fn lit_levels(scene: &Scene, all_layers: bool) -> LitScene {
+    let mut out = LitScene::default();
     for (id, lit) in scene.iter::<BakedLight>() {
         let (mesh, rows) = match (scene.get::<Mesh>(id), scene.get::<InstancedMesh>(id)) {
             (Some(mesh), _) => (mesh, 1),
             (None, Some(many)) => (&many.mesh, many.transforms.len()),
             (None, None) => continue,
         };
+        let (levels, maps) = (out.levels.len(), out.maps.len());
+        if let Err(error) = out.add(scene, all_layers, (id, lit, mesh, rows)) {
+            out.wrong.push(error);
+            out.levels.truncate(levels);
+            out.maps.truncate(maps);
+        }
+    }
+    let mut seen = HashSet::new();
+    out.wrong.retain(|error| seen.insert(*error));
+    out
+}
+
+#[cfg(feature = "baked-light")]
+impl LitScene {
+    /// Add one object, which has so many rows. The rules are those of
+    /// [`BakedScene::add`](super::baked::BakedScene::add).
+    pub fn add(
+        &mut self,
+        scene: &Scene,
+        all_layers: bool,
+        (id, lit, mesh, rows): (Object, &BakedLight, &Mesh, usize),
+    ) -> Result<(), BakedLightError> {
         let group = scene.get::<BakedGroup>(lit.group);
         let group = group.ok_or(BakedLightError::Group(id))?;
         let layers = &group.light.layers;
@@ -273,12 +318,13 @@ pub fn lit_levels(
             }
         }
         for surfaces in lit.surfaces.chunks(each) {
+            let first = self.levels.len();
             let geometries = std::iter::once(&mesh.geometry).chain(mesh.lods().map(|(_, g)| g));
             for (geometry, surface) in geometries.zip(surfaces) {
                 let Some(surface) = surface else { continue };
                 let paged = mesh.use_clusters && geometry.dag().is_some();
                 let clusters = geometry.dag().map(|dag| {
-                    let known = clusters.entry(geometry.key());
+                    let known = self.clusters.entry(geometry.key());
                     *known.or_insert_with(|| dag.light_vertices())
                 });
                 for &set in &sets {
@@ -286,7 +332,7 @@ pub fn lit_levels(
                     let light = (group.level(geometry, (paged, clusters), surface))
                         .ok_or(BakedLightError::Geometry(id))?;
                     let mapped = matches!(light, LevelLight::Mapped { .. });
-                    levels.push(LitLevel {
+                    self.levels.push(LitLevel {
                         geometry: geometry.key(),
                         vertices: geometry.vertices().len(),
                         paged,
@@ -296,15 +342,19 @@ pub fn lit_levels(
                         let holds = |(light, known): &MapOf| {
                             *known == layer && Arc::ptr_eq(light, &group.light)
                         };
-                        if !maps.iter().any(holds) {
-                            maps.push((Arc::clone(&group.light), layer));
+                        if !self.maps.iter().any(holds) {
+                            self.maps.push((Arc::clone(&group.light), layer));
                         }
                     }
                 }
             }
+            let mapped = |level: &LitLevel| matches!(level.light, LevelLight::Mapped { .. });
+            if (self.levels[first..].windows(2)).any(|pair| mapped(&pair[0]) != mapped(&pair[1])) {
+                return Err(BakedLightError::Surfaces(id));
+            }
         }
+        Ok(())
     }
-    Ok((levels, maps))
 }
 
 impl LightingPipeline {

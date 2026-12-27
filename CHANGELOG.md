@@ -19,6 +19,12 @@ same bytes as before, except with `--profile astc`.
   until there may be room: geometry was freed, a buffer grew or the streaming policy changed.
   `prepare_ahead`, `reserve_ahead` and `GeometryPool::ensure` still return the error, and so does
   `render` for the instances of the whole scene and for baked light.
+- Wrong baked light of one object (`BakedLightError::Group`, `Layers`, `Surfaces`, `Geometry`) no
+  longer makes `LightingPipeline::render` and `prepare` return an error in every frame. The object
+  takes the live light, the others keep their baked light, and `take_refused()` returns the
+  mistake once as `Refused::BakedLight`. `BakedScene::wrong` has all of them. `NeedsHdr` and
+  `Map` are still errors, for they are not about one object. `SceneAhead` skips the same objects
+  and names them in `wrong`.
 - A light map that differs from the loaded ones in size, format, mips or encoding is refused with
   `LightMapError::Array`, which names both, and no longer with `LightMapError::Layout`.
 - The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.

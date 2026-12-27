@@ -17,7 +17,7 @@ use vela::{
         },
         lod::LodInstantiateOptions,
     },
-    gpu::{RenderError, wgpu as w},
+    gpu::{Refused, RenderError, wgpu as w},
     lighting::{
         LightingPipeline, STAGE_CLUSTERED_LIGHTS, STAGE_HDR,
         baked::{BakedGroup, BakedLight, BakedLightError},
@@ -637,14 +637,15 @@ fn clusters_of_the_mesh_are_lit() -> Result<()> {
         "pages not counted"
     );
     ensure!(found.x > 1.8 && found.y < 0.2, "{found}");
-    // Without that light the pages would stay dark or take the live light unasked.
+    // Without that light the pages take the live light, and that is told.
     let light = by_vertex(&[DAY], grid.vertices().len(), &[&[Vec3::X * 2.]]);
     let group = b.group(&light, &[(1, 1.)])?;
     b.scene.insert(object, BakedLight::new(group, stream(1)))?;
-    ensure!(matches!(
-        b.draw(),
-        Err(RenderError::BakedLight(BakedLightError::Geometry(id))) if id == object
-    ));
+    let [found, _] = b.shot()?;
+    let told = b.pipe.take_refused();
+    let error = BakedLightError::Geometry(object);
+    ensure!(told == [Refused::BakedLight(error)], "{told:?}");
+    ensure!(found.y > found.x, "{found} is not the live light");
     Ok(())
 }
 
@@ -746,8 +747,20 @@ fn mistakes_have_names() -> Result<()> {
     ];
     for (lit, error) in cases {
         b.scene.insert(panel, lit)?;
-        for _ in 0..2 {
-            ensure!(b.draw() == Err(error.into()), "expected {error}");
+        if matches!(error, BakedLightError::Map { .. }) {
+            for _ in 0..2 {
+                ensure!(b.draw() == Err(error.into()), "expected {error}");
+            }
+        } else {
+            // One wrong object does not stop the frame, and is told once.
+            b.draw()?;
+            let told = b.pipe.take_refused();
+            ensure!(
+                told == [Refused::BakedLight(error)],
+                "{told:?}, not {error}"
+            );
+            b.draw()?;
+            ensure!(b.pipe.take_refused().is_empty(), "{error} told twice");
         }
         // The scene recovers as soon as it is right again.
         b.scene.insert(panel, one(good, stream(1)))?;

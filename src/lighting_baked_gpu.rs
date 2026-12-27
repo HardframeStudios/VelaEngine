@@ -419,9 +419,6 @@ impl BakedLighting {
         if (self.planes.pins.iter()).any(|pins| pins.strong_count() == 0) {
             self.release_dead();
         }
-        if let Some(error) = scene.error {
-            return Err(error.into());
-        }
         if scene.records.is_empty() {
             return Ok(());
         }

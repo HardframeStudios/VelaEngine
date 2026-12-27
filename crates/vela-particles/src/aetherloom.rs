@@ -384,6 +384,10 @@ impl Flight {
         if kicked && !matches!(self.collision, Collision::Ignore) {
             start = *p;
             motion.rewind(&mut start, acceleration);
+            if motion.decay <= 1e-3 {
+                // Drag has erased the velocity, but the way tells it.
+                start.velocity = (p.position - from - acceleration * motion.lift) / motion.travel;
+            }
             kick = start.velocity - before;
         }
         start.position = from;

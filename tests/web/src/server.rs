@@ -11,7 +11,7 @@ use std::{
         mpsc::{Receiver, Sender, channel},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// A verdict is text, a shot is a picture.
@@ -19,6 +19,8 @@ pub const MAX_BODY: usize = 64 * 1024 * 1024;
 /// Between the pieces of a file under `/slow/`.
 pub const SLOW_PIECE: Duration = Duration::from_millis(60);
 pub const SLOW_PIECES: usize = 20;
+/// The last piece of a file under `/held/` waits no longer than this for `/go`.
+pub const HOLD: Duration = Duration::from_secs(30);
 /// So large that a few of them kept in memory cannot be missed.
 pub const HEAVY: usize = 4 * 1024 * 1024;
 
@@ -63,7 +65,8 @@ impl Server {
 
 /// Answer one request. A page posts its verdict to `/`; `/asked` lists the paths requested
 /// so far, and a call posted to `/devtools` goes to Chrome. The same files misbehave under
-/// `/slow/` (come in pieces), `/cut/` (end half way),
+/// `/slow/` (come in pieces), `/held/` (the same, but the last piece waits until the page asks
+/// for `/go`), `/cut/` (end half way),
 /// `/garbage/` (hold something else) and `/heavy/` (the same, but [`HEAVY`]).
 pub fn answer(
     mut stream: TcpStream,
@@ -132,7 +135,7 @@ pub fn answer(
     let mut name = path.trim_start_matches('/');
     let mut trouble = "";
     if let Some((first, rest)) = name.split_once('/')
-        && ["slow", "cut", "garbage", "heavy"].contains(&first)
+        && ["slow", "held", "cut", "garbage", "heavy"].contains(&first)
     {
         (trouble, name) = (first, rest);
     }
@@ -154,9 +157,14 @@ pub fn answer(
             head(&mut stream, kind, body.len())?;
             stream.write_all(&body[..body.len() / 2])
         }
-        "slow" => {
+        "slow" | "held" => {
             head(&mut stream, kind, body.len())?;
-            for piece in body.chunks(body.len().div_ceil(SLOW_PIECES).max(1)) {
+            let pieces = body.chunks(body.len().div_ceil(SLOW_PIECES).max(1));
+            let last = pieces.len().saturating_sub(1);
+            for (at, piece) in pieces.enumerate() {
+                if trouble == "held" && at == last {
+                    wait_for_go(asked);
+                }
                 stream.write_all(piece)?;
                 stream.flush()?;
                 thread::sleep(SLOW_PIECE);
@@ -164,6 +172,19 @@ pub fn answer(
             Ok(())
         }
         _ => send(&mut stream, kind, &body),
+    }
+}
+
+/// Return when the page has asked for `/go`, or after [`HOLD`].
+pub fn wait_for_go(asked: &Mutex<Vec<String>>) {
+    let end = Instant::now() + HOLD;
+    let gone = || {
+        asked
+            .lock()
+            .is_ok_and(|asked| asked.iter().any(|path| path == "/go"))
+    };
+    while !gone() && Instant::now() < end {
+        thread::sleep(SLOW_PIECE);
     }
 }
 

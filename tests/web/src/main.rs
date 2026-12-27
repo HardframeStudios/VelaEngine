@@ -40,6 +40,8 @@ const WASM: &str = "wasm32-unknown-unknown";
 const COST_RUNS: usize = 5;
 /// Longer than the page takes on a loaded machine.
 const VERDICT: Duration = Duration::from_secs(240);
+/// Without a GPU `host-software` got two frames per second and took 410 s, with every step right.
+const SOFTWARE_VERDICT: Duration = Duration::from_secs(600);
 
 fn main() -> ExitCode {
     let mut steps: Vec<String> = env::args().skip(1).collect();
@@ -178,7 +180,7 @@ fn shaders() -> Outcome<String> {
         dir: site.clone(),
         shots: None,
     })?;
-    let said = judge(&server, false, false, &[])?;
+    let said = judge(&server, false, false, &[], VERDICT)?;
     fs::remove_dir_all(site)?;
     Ok(said)
 }
@@ -191,7 +193,7 @@ fn chrome(software: bool) -> Outcome<String> {
         dir: site,
         shots: None,
     })?;
-    judge(&server, software, false, &[])
+    judge(&server, software, false, &[], VERDICT)
 }
 
 /// Every run is a browser that has compiled nothing yet.
@@ -205,7 +207,10 @@ fn costs() -> Outcome<String> {
     })?;
     let mut rows: Vec<(String, Vec<f64>)> = Vec::with_capacity(64);
     for _ in 0..COST_RUNS {
-        for (at, line) in judge(&server, false, true, &[])?.lines().enumerate() {
+        for (at, line) in judge(&server, false, true, &[], VERDICT)?
+            .lines()
+            .enumerate()
+        {
             let (name, ms) = line.rsplit_once('\t').ok_or("a row without a time")?;
             if at == rows.len() {
                 rows.push((name.replace('\t', ": "), Vec::with_capacity(COST_RUNS)));
@@ -225,13 +230,19 @@ fn costs() -> Outcome<String> {
 }
 
 /// Open the page in Chrome and wait for its verdict.
-fn judge(server: &Server, software: bool, cold: bool, flags: &[&str]) -> Outcome<String> {
+fn judge(
+    server: &Server,
+    software: bool,
+    cold: bool,
+    flags: &[&str],
+    limit: Duration,
+) -> Outcome<String> {
     let browser = Browser::open(&server.url, software, cold, flags)?;
     // Fails only the second time.
     let _ = server.tools.set(Arc::clone(&browser.tools));
-    let said = server.verdict.recv_timeout(VERDICT);
+    let said = server.verdict.recv_timeout(limit);
     drop(browser);
-    let said = said.map_err(|_| format!("the page said nothing in {} s", VERDICT.as_secs()))?;
+    let said = said.map_err(|_| format!("the page said nothing in {} s", limit.as_secs()))?;
     let seen = said
         .strip_prefix("ok: ")
         .ok_or_else(|| said.trim_start_matches("FAILED: ").to_owned())?;

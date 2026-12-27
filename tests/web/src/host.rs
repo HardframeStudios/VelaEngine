@@ -1,6 +1,6 @@
 //! `examples/web` on `vela-web`: built, baked, served, and judged by `host.html`.
 use crate::{
-    Outcome, build_page, judge, package, run,
+    Outcome, SOFTWARE_VERDICT, VERDICT, build_page, judge, package, run,
     server::{Server, Site},
     target,
 };
@@ -48,7 +48,8 @@ pub fn check(software: bool) -> Outcome<String> {
         dir,
         shots: Some(shots.clone()),
     })?;
-    let seen = judge(&server, software, false, &[PIXEL_RATIO])?;
+    let limit = if software { SOFTWARE_VERDICT } else { VERDICT };
+    let seen = judge(&server, software, false, &[PIXEL_RATIO], limit)?;
     Ok(format!("{seen}. Pictures: {}", shots.display()))
 }
 

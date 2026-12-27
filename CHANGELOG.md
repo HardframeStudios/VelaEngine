@@ -143,10 +143,12 @@ same bytes as before, except with `--profile astc`.
   before, may slow bodies down but not speed them up, until the links have calmed down.
   - It is on by default. `Dynamics::link_guard` tunes it; `tolerance = f32::INFINITY` and
     `bounce_steps = 0` turn it off. A `Dynamics` literal that names every field needs the new one.
+  - The links guarded after a bounce are the same in any order of `constraints`. To use a
+    `LinkGuard` by hand, call `spread` with the links once a step, then ask `after_bounce`.
   - Even ticks without bounces give the same result as before.
   - `Dynamics::step` with links takes 9 to 10 % longer at uneven ticks, and 24 % longer with
     `swept_constraints = false`, where even ticks also cost up to 2 % more. Scenes without links
-    cost the same.
+    cost the same. Up to 1.6 % more goes to links while bodies with a `restitution` of 1 bounce.
   - At uneven ticks links stretch about 15 % more on average.
   - Known limit: after several pauses of a second or more, each taken as one tick, a rope can
     still gain energy, though far less than before. Limit `dt` or use a fixed step.

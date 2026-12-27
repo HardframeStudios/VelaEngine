@@ -394,15 +394,30 @@ impl LinkGuard {
             *until = self.bounce_until;
         }
     }
-    /// True for a link near a body that bounced a few steps ago. Passes the guard on along it.
-    pub fn after_bounce(&mut self, link: &Distance) -> bool {
-        let Ok([a, b]) = self.body_until.get_disjoint_mut([link.a, link.b]) else {
-            return false;
-        };
-        let until = (*a).max(*b);
-        *a = (*a).max(until.saturating_sub(1));
-        *b = (*b).max(until.saturating_sub(1));
-        self.step < until
+    /// Pass the guard of the bodies that bounced on along `links`, for one step less with each
+    /// link. The order of the links makes no difference.
+    pub fn spread(&mut self, links: &[Distance]) {
+        // Each pass reaches at least one link further, and no guard outlasts more links than this.
+        for _ in 0..self.bounce_steps {
+            let mut spreads = false;
+            for link in links {
+                let Ok([a, b]) = self.body_until.get_disjoint_mut([link.a, link.b]) else {
+                    continue;
+                };
+                let next = (*a).max(*b).saturating_sub(1);
+                spreads |= next > (*a).min(*b);
+                *a = (*a).max(next);
+                *b = (*b).max(next);
+            }
+            if !spreads {
+                break;
+            }
+        }
+    }
+    /// True for a link near a body that bounced a few steps ago, once [`Self::spread`] has run.
+    pub fn after_bounce(&self, link: &Distance) -> bool {
+        let until = |body: usize| self.body_until.get(body).copied().unwrap_or(0);
+        self.step < until(link.a).max(until(link.b))
     }
     /// The least bounce, squared, that starts the guard. None without links: there is nothing to
     /// guard then, so the guard ends.
@@ -571,6 +586,8 @@ impl Dynamics {
         if guard.active {
             guard.group(&self.bodies, &self.constraints);
             guard.count(&self.bodies, -1., |_, _| Vec3::ZERO);
+        } else {
+            guard.spread(&self.constraints);
         }
         for _ in 0..iterations {
             for constraint in &self.constraints {
@@ -603,6 +620,9 @@ impl Dynamics {
         let inv_dt = 1. / dt;
         let guard = &mut self.link_guard;
         guard.pulls.resize(self.bodies.len(), Vec3::ZERO);
+        if !guard.active {
+            guard.spread(&self.constraints);
+        }
         for _ in 0..iterations {
             for constraint in &self.constraints {
                 let guarded = guard.active || guard.after_bounce(constraint);

@@ -94,7 +94,8 @@ layout(std430, set = 0, binding = 7) buffer WorkQueuesBuf {
 //   [31]     dag_reject_count
 //   [32..34] cull_dag_late dispatch (offset 128)
 //   [35]     dag_tile_reject_count
-//   [36..39] dag stats: [early_drawn, late_drawn, candidates, 0] (offset 144)
+//   [36..38] dag stats: [early_drawn, late_drawn, candidates] (offset 144)
+//   [39]     triangles that found no room, of both phases
 //   [40..42] cull_dag_tiles_late dispatch (offset 160)
 //   [43]     dag_late_cand_group_count
 //   [44..46] cut_and_cull_dag_groups_late dispatch (offset 176)
@@ -472,6 +473,8 @@ void cut_group(uint invocation, bool late) {
                 cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job1.w & 2u) << 28u),
                 (cmeta.half_z_tris_flags >> 16u) | coverage
             );
+        } else {
+            atomicAdd(ctrl[39], ((cmeta.half_z_tris_flags >> 16u) & 127u) + 1u);
         }
         if (record_stats) {
             uint stat_idx = late ? 37u : 36u;
@@ -743,6 +746,8 @@ void main() {
             cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((item.x & 0x40000000u) >> 1u),
             cmeta.half_z_tris_flags >> 16u
         );
+    } else {
+        atomicAdd(ctrl[39], ((cmeta.half_z_tris_flags >> 16u) & 127u) + 1u);
     }
     if ((params.state.z & 4u) != 0u) {
         atomicAdd(ctrl[37], 1u);

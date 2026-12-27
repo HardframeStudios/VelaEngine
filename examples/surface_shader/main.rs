@@ -230,9 +230,11 @@ impl Demo {
             paused: self.paused,
         };
         let compile_ms = self.compile_ms;
+        let lost = self.pipe.extractor.telemetry.lost_triangles;
         self.devtools.publish(&target, |frame| {
             frame.sample.wall_ms = dt.as_secs_f64() * 1e3;
             frame.sample.render_ms = gpu_ms.unwrap_or_default();
+            vela::devtools::lost_triangle_metrics(frame, lost);
             frame
                 .metric("Application", "Surface shader")
                 .metric("Function", function)

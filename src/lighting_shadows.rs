@@ -311,6 +311,14 @@ impl LightingPipeline {
                 }
                 if let Some(donor) = (0..slots.len())
                     .filter(|&j| mask & (1 << j) == 0)
+                    // Its buffers still hold a count that nobody has read.
+                    .filter(|&j| {
+                        !self
+                            .renderer
+                            .culler
+                            .lost
+                            .is_unread(gpu::ShadowLayers::Static, j)
+                    })
                     .max_by_key(|&j| slots[j].indices_cap)
                     && slots[donor].indices_cap > slots[i].indices_cap
                 {
@@ -401,6 +409,41 @@ impl LightingPipeline {
                 );
             }
         }
+        self.track_shadow_losses(&ctx.state);
+    }
+
+    /// Have the counts read of the layers that this frame draws and that may not fit whole.
+    pub fn track_shadow_losses(&mut self, state: &CsmFrameState) {
+        let culler = &mut self.renderer.culler;
+        for i in 0..csm::MAX_CASCADES {
+            let shown = i < state.count;
+            for (kind, slot, used, mask) in [
+                (
+                    gpu::ShadowLayers::Static,
+                    &culler.shadow_static_clusters[i],
+                    shown && state.caching,
+                    state.rebuild_mask,
+                ),
+                (
+                    gpu::ShadowLayers::Movable,
+                    &culler.shadow_movable_clusters[i],
+                    shown && state.caching,
+                    state.movable_update_mask,
+                ),
+                (
+                    gpu::ShadowLayers::Combined,
+                    &culler.shadow_combined_clusters[i],
+                    shown && !state.caching,
+                    u8::MAX,
+                ),
+            ] {
+                // A cached layer keeps its count for as long as it is shown.
+                if !used || mask & (1 << i) != 0 {
+                    let may_overflow = used && slot.has_any() && slot.may_overflow;
+                    culler.lost.layer_changed(kind, i, may_overflow);
+                }
+            }
+        }
     }
 }
 
@@ -447,6 +490,8 @@ pub fn prepare_one_shadow_slot(
             total_groups: stream.total_dag_groups,
             max_cut_clusters: stream.max_dag_cut_clusters.min(ctx.cluster_budget),
             max_cut_tris: stream.max_dag_cut_tris.min(ctx.shadow_budget),
+            over_budget: stream.max_dag_cut_clusters > ctx.cluster_budget
+                || stream.max_dag_cut_tris > ctx.shadow_budget,
         },
     );
 }

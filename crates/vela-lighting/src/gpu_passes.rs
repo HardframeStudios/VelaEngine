@@ -169,6 +169,7 @@ impl LitRenderer {
             self.encode_main_gpu_cull_into(encoder, target, main_stream, clear, hdr_on);
         } else {
             self.encode_main_legacy_into(encoder, target, main_stream, clear, hdr_on);
+            self.culler.finish_stats(encoder);
         }
     }
 

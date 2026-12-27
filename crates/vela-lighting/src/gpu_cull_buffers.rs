@@ -5,6 +5,7 @@ use crate::{gpu_coverage::Coverage, gpu_pyramid::DepthPyramid, gpu_targets::DEPT
 use glam::Mat4;
 use wgpu as w;
 
+use super::lost::{SHADOW_SLOTS, STAGED_SHADOW_OFFSET};
 use super::prepare::{
     CLUSTER_PREPARE, DAG_PREPARE, INST_PREPARE, PrepareBuffers, PrepareGroups, PrepareLayouts,
     dispatch_buffer, prepare_group,
@@ -15,7 +16,7 @@ pub const INST_CTRL_BYTES: u64 = if cfg!(feature = "gpu-driven") { 44 } else { 3
 pub const DRAW_BYTES: u64 = if cfg!(feature = "gpu-driven") { 40 } else { 20 };
 pub const CLUSTER_STATS_BYTES: u64 = 4 * 4;
 pub const DAG_STATS_OFFSET: u64 = 36 * 4;
-pub const TOTAL_STATS_BYTES: u64 = CLUSTER_STATS_BYTES + INST_CTRL_BYTES + CLUSTER_STATS_BYTES;
+pub const TOTAL_STATS_BYTES: u64 = STAGED_SHADOW_OFFSET + SHADOW_SLOTS as u64 * 4;
 
 /// Uniform payload matching `DagCullParams` in `dag_cull.glsl`.
 #[repr(C)]
@@ -111,6 +112,8 @@ pub struct GpuDagJobsRef<'a> {
     pub total_groups: u32,
     pub max_cut_clusters: u32,
     pub max_cut_tris: u32,
+    /// The bound of the cut is larger than `max_cut_clusters` or `max_cut_tris`.
+    pub over_budget: bool,
     pub lod_fade: f32,
 }
 
@@ -283,6 +286,8 @@ pub struct ClusterSlotBuffers {
     pub dag_jobs_digest: u64,
     pub dag_jobs_uploaded_words: u32,
     pub has_late: bool,
+    /// The view may draw more than the buffers hold, see [`crate::gpu_cull::lost`].
+    pub may_overflow: bool,
 }
 
 impl ClusterSlotBuffers {
@@ -418,6 +423,7 @@ impl ClusterSlotBuffers {
             dag_jobs_digest: 0,
             dag_jobs_uploaded_words: u32::MAX,
             has_late: with_late,
+            may_overflow: false,
         }
     }
 

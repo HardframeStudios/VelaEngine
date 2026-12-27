@@ -67,7 +67,8 @@ pub struct LightingPipeline {
     /// Bytes written to the instance buffer during the last `prepare`.
     pub uploaded_bytes: u64,
     /// Reserve the full conservative DAG cut bound for each pass, within device limits.
-    /// Useful for dense instancing where fixed scratch budgets can truncate draws.
+    /// Off, fixed scratch budgets can truncate the draws of dense instancing. Either way
+    /// [`LightingTelemetry::lost_triangles`] tells how many triangles had no room.
     pub reserve_dag_leaves: bool,
     #[cfg(feature = "temporal-upscaling")]
     pub texture_gradient_scale: [f32; 2],
@@ -381,6 +382,7 @@ impl LightingPipeline {
     ) -> Result<(), RenderError> {
         extracted.telemetry.timings = self.renderer.poll_timings();
         extracted.telemetry.occlusion = self.renderer.poll_occlusion_stats();
+        extracted.telemetry.lost_triangles = self.renderer.lost_triangles();
         let device = self.renderer.device.clone();
         self.frame_clip = view.view_projection();
 
@@ -657,6 +659,8 @@ impl LightingPipeline {
                     total_groups: self.color.total_dag_groups,
                     max_cut_clusters: self.color.max_dag_cut_clusters.min(cluster_budget),
                     max_cut_tris: self.color.max_dag_cut_tris.min(color_budget),
+                    over_budget: self.color.max_dag_cut_clusters > cluster_budget
+                        || self.color.max_dag_cut_tris > color_budget,
                 },
             );
 
@@ -679,6 +683,7 @@ impl LightingPipeline {
                 });
             } else {
                 let culler = &mut self.renderer.culler;
+                culler.lost.clear_shadows();
                 for slot in (culler.shadow_static_clusters.iter_mut())
                     .chain(&mut culler.shadow_movable_clusters)
                     .chain(&mut culler.shadow_combined_clusters)

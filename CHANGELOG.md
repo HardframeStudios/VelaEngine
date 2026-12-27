@@ -130,6 +130,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `LightingTelemetry::lost_triangles`: how many triangles of clustered meshes the camera and the
+  shadows left out because their buffers were full. DevTools show it when there are any
+  (`devtools::lost_triangle_metrics`). `GpuDagJobsRef` has the new field `over_budget`.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

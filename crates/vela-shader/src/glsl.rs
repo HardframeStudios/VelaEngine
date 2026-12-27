@@ -582,12 +582,18 @@ pub fn reject_lost_glsl(
         return Ok(());
     }
     let lost = glsl_tokens(source, defines).find_map(|token| match token.value {
-        pp_rs::token::TokenValue::Ident(word) => LOST_GLSL.iter().find(|(name, _)| *name == word),
+        pp_rs::token::TokenValue::Ident(word) => LOST_GLSL
+            .iter()
+            .find(|(name, _)| *name == word)
+            .map(|found| (found, token.location.start as usize)),
         _ => None,
     });
-    lost.map_or(Ok(()), |(name, instead)| {
+    lost.map_or(Ok(()), |((name, instead), at)| {
+        let line = source.get(..at).map_or(0, |above| above.matches('\n').count() + 1);
+        let place = source_line(source, line)
+            .map_or_else(String::new, |(file, line)| format!("{file}:{line}: "));
         Err(ShaderError::Validation(format!(
-            "contract `{contract}`, entry point `{entry}`: `{name}` cannot be translated to WGSL; {instead}"
+            "{place}contract `{contract}`, entry point `{entry}`: `{name}` cannot be translated to WGSL; {instead}"
         )))
     })
 }

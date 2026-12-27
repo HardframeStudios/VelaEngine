@@ -73,6 +73,7 @@ impl ArticulatedBody {
                     tangent_impulse: [0.0; 2],
                     push_impulse: 0.0,
                     restitution_bias: 0.0,
+                    push_bias: 0.0,
                     inv_mass_n: 0.0,
                     inv_mass_t1: 0.0,
                     inv_mass_t2: 0.0,
@@ -107,6 +108,7 @@ impl ArticulatedBody {
                     tangent_impulse: [0.0; 2],
                     push_impulse: 0.0,
                     restitution_bias: 0.0,
+                    push_bias: 0.0,
                     inv_mass_n: 0.0,
                     inv_mass_t1: 0.0,
                     inv_mass_t2: 0.0,
@@ -116,10 +118,19 @@ impl ArticulatedBody {
             }
         }
 
+        // Speed of approach, before the forces of this tick change it.
+        for c in 0..self.contacts.len() {
+            self.contacts[c].restitution_bias = self.contact_speed(c);
+        }
+
         // 3. Featherstone ABA forward dynamics (implicit joint damping) -> unconstrained velocity update
         self.compute_aba_with_dt(dt);
         if !self.fixed_base {
+            // `a_local` is the change as seen from the turning axes of the root. Until the pose
+            // moves, `root_vel` stays in the axes of the start of the tick, so add the turn back.
+            let turn = self.root_vel.ang.cross(self.root_vel.lin);
             self.root_vel = self.root_vel.plus(self.links[0].a_local.scale(dt));
+            self.root_vel.lin += turn * dt;
         }
         for l in self.links.iter_mut().skip(1) {
             l.qd += l.qdd * dt;
@@ -127,13 +138,8 @@ impl ArticulatedBody {
         self.update_kinematics();
 
         // 4. Precompute 3×3 Delassus effective inverse masses & initial restitution bias once.
-        let mut needs_push = false;
-        let slop = self.config.slop;
         for c in 0..self.contacts.len() {
             let ct = self.contacts[c];
-            if ct.depth > slop {
-                needs_push = true;
-            }
             let mut k = self.effective_inv_mass_3x3(ct.link_a, ct.point);
             if let Some(lb) = ct.link_b {
                 let k_bb = self.effective_inv_mass_3x3(lb, ct.point);
@@ -147,13 +153,12 @@ impl ArticulatedBody {
             self.contacts[c].inv_mass_n = if kn > 1e-8 { kn.recip() } else { 0.0 };
             self.contacts[c].inv_mass_t1 = if kt1 > 1e-8 { kt1.recip() } else { 0.0 };
             self.contacts[c].inv_mass_t2 = if kt2 > 1e-8 { kt2.recip() } else { 0.0 };
-            let mut v0 = self.point_velocity(ct.link_a, ct.point);
-            if let Some(lb) = ct.link_b {
-                v0 -= self.point_velocity(lb, ct.point);
-            }
-            let vn0 = v0.dot(ct.normal);
-            self.contacts[c].restitution_bias = if vn0 < -0.5 {
-                -ct.restitution * vn0
+            // The body stands where the tick began, so the bounce turns the speed it had there.
+            // What pulls it back acts on the way out. Turning that as well would add energy.
+            let approach = ct.restitution_bias;
+            self.contacts[c].restitution_bias = if approach < -0.5 {
+                let pull = (self.contact_speed(c) - approach).min(0.0);
+                (pull - ct.restitution * approach).max(0.0)
             } else {
                 0.0
             };
@@ -227,12 +232,29 @@ impl ArticulatedBody {
         for l in &mut self.links {
             l.push_vel = SpatialVec::ZERO;
         }
+        // A bounce that keeps the share `e` of the speed keeps `e * e` of the height, measured from
+        // the surface: that share of the depth stays and the rest goes at once.
+        let inv_dt = dt.recip();
+        let baumgarte = self.config.baumgarte.max(0.0);
+        let slop = self.config.slop;
+        let mut needs_push = false;
+        // A body that stands on something does not fall in this tick.
+        let mut stands = false;
+        for ct in &mut self.contacts {
+            let share = if ct.restitution_bias > 0.0 {
+                1.0 - ct.restitution * ct.restitution
+            } else {
+                baumgarte
+            };
+            ct.push_bias = ((ct.depth - slop) * share).max(0.0) * inv_dt;
+            needs_push |= ct.push_bias > 0.0;
+            stands |= ct.link_b.is_none() && ct.normal_impulse > 0.0 && ct.restitution_bias <= 0.0;
+        }
         if needs_push {
-            let baumgarte_inv_dt = self.config.baumgarte.max(0.0) * dt.recip();
             for _ in 0..iters {
                 for c in 0..self.contacts.len() {
                     let ct = self.contacts[c];
-                    let target_push = (ct.depth - slop).max(0.0) * baumgarte_inv_dt;
+                    let target_push = ct.push_bias;
                     if target_push <= 0.0 && ct.push_impulse <= 0.0 {
                         continue;
                     }
@@ -284,8 +306,18 @@ impl ArticulatedBody {
             let w_mat = Mat3A::from_quat(self.root_rot);
             let v_world_lin = Vec3::from(w_mat * total_root.lin);
             let v_world_ang = Vec3::from(w_mat * total_root.ang);
-            self.root_pos += v_world_lin * dt;
+            // The mean velocity of a fall is half a step of gravity behind the final one. Only
+            // gravity counts here: the same for stiff joints would make them swing up.
+            let half_step = if stands {
+                Vec3::ZERO
+            } else {
+                Vec3::from_array(self.config.gravity) * (0.5 * dt)
+            };
+            self.root_pos += (v_world_lin - half_step) * dt;
             self.root_rot = (Quat::from_scaled_axis(v_world_ang * dt) * self.root_rot).normalize();
+            // The velocity does not turn with the body: express it in the new axes.
+            let turn = Mat3A::from_quat(self.root_rot).transpose() * w_mat;
+            self.root_vel = SpatialVec::new(turn * self.root_vel.ang, turn * self.root_vel.lin);
         }
         for i in 1..n {
             let push_qd = self.push_qd[i];
@@ -355,6 +387,17 @@ impl ArticulatedBody {
             }
         }
         self.update_kinematics();
+    }
+
+    /// Speed at which the two sides of a contact move apart, negative while they approach.
+    #[inline]
+    pub fn contact_speed(&self, contact: usize) -> f32 {
+        let ct = &self.contacts[contact];
+        let mut velocity = self.point_velocity(ct.link_a, ct.point);
+        if let Some(other) = ct.link_b {
+            velocity -= self.point_velocity(other, ct.point);
+        }
+        velocity.dot(ct.normal)
     }
 
     /// Exact `O(depth)` cross-link velocity change at `world_point` on `query_link` caused by a

@@ -127,7 +127,7 @@ fn zero_fixed_interval_runs_no_ticks() {
 }
 
 /// Software tiled sphere rasterizer matches exact analytical picking and Reverse-Z depth.
-#[cfg(feature = "software")]
+#[cfg(all(feature = "software", feature = "clouds"))]
 #[test]
 fn sphere_cloud_software_raster_matches_pick() -> anyhow::Result<()> {
     let mut scene = Scene::new();
@@ -236,7 +236,7 @@ fn extract_casters_excludes_non_casting_meshes() -> anyhow::Result<()> {
 }
 
 /// DevTools `Probe::capture_scene` pick closure resolves `SphereCloud` hits (`C-4`).
-#[cfg(feature = "devtools")]
+#[cfg(all(feature = "devtools", feature = "clouds"))]
 #[test]
 fn devtools_probe_pick_returns_sphere_cloud_hit() -> anyhow::Result<()> {
     let mut scene = Scene::new();
@@ -266,7 +266,7 @@ fn devtools_probe_pick_returns_sphere_cloud_hit() -> anyhow::Result<()> {
 
 /// The cloud rasterizer writes through raw pointers. A canvas whose public
 /// buffers no longer cover the frame used to be written out of bounds (SIGSEGV).
-#[cfg(feature = "software")]
+#[cfg(all(feature = "software", feature = "clouds"))]
 #[test]
 fn cloud_raster_rejects_a_canvas_with_resized_buffers() -> anyhow::Result<()> {
     let mut scene = Scene::new();
@@ -299,7 +299,7 @@ fn cloud_raster_rejects_a_canvas_with_resized_buffers() -> anyhow::Result<()> {
 }
 
 /// A panic in one Phase-1 projection worker aborts `PhaseGate` so sibling workers wake cleanly.
-#[cfg(feature = "software")]
+#[cfg(all(feature = "software", feature = "clouds"))]
 #[test]
 fn phase_gate_aborts_cleanly_on_worker_panic() -> anyhow::Result<()> {
     use std::sync::{

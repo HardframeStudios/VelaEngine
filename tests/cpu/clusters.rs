@@ -1,4 +1,6 @@
 //! Contracts of clustered geometry: same triangles, tight boxes, exact culling.
+#![cfg(feature = "virtual-geometry")]
+
 use crate::scene::hills;
 use anyhow::{Context, Result};
 use vela::{prelude::*, simd, view::ClusterDraw};

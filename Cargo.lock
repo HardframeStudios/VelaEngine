@@ -2601,6 +2601,7 @@ dependencies = [
  "font8x8",
  "gilrs",
  "glam",
+ "miniz_oxide 0.9.1",
  "naga",
  "pollster",
  "softbuffer",

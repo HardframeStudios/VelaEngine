@@ -787,6 +787,24 @@ impl ShaderContract {
         out
     }
 
+    /// Parse, validate, and verify that a WGSL source string satisfies this contract, returning
+    /// the validated Naga module so callers can reflect buffer layouts without parsing WGSL twice.
+    #[cfg(feature = "glsl")]
+    pub fn validate_wgsl_module(&self, wgsl: &str) -> Result<naga::Module, ShaderError> {
+        let module = naga::front::wgsl::parse_str(wgsl)
+            .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
+        let mut validator = naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::all(),
+        );
+        let info = validator
+            .validate(&module)
+            .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
+        crate::ir_calls::check_pointer_arguments(&module, wgsl)?;
+        crate::ir_link::validate_contract_with_info(&module, &info, self)?;
+        Ok(module)
+    }
+
     /// Verify that a WGSL source string satisfies this contract.
     ///
     /// When the `glsl` feature is enabled, performs full Naga WGSL parsing, validation,
@@ -796,17 +814,7 @@ impl ShaderContract {
     pub fn validate_wgsl(&self, wgsl: &str) -> Result<(), ShaderError> {
         #[cfg(feature = "glsl")]
         {
-            let module = naga::front::wgsl::parse_str(wgsl)
-                .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
-            let mut validator = naga::valid::Validator::new(
-                naga::valid::ValidationFlags::all(),
-                naga::valid::Capabilities::all(),
-            );
-            let info = validator
-                .validate(&module)
-                .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
-            crate::ir_calls::check_pointer_arguments(&module, wgsl)?;
-            crate::ir_link::validate_contract_with_info(&module, &info, self)
+            self.validate_wgsl_module(wgsl).map(|_| ())
         }
         #[cfg(not(feature = "glsl"))]
         {
@@ -843,13 +851,16 @@ impl CompiledShader {
         wgsl: impl Into<Cow<'static, str>>,
     ) -> Result<Self, ShaderError> {
         let wgsl = wgsl.into();
-        contract.validate_wgsl(&wgsl)?;
         #[cfg(feature = "glsl")]
-        let layouts = naga::front::wgsl::parse_str(&wgsl)
-            .map(|m| crate::reflect::reflect_module_blocks(&m))
-            .unwrap_or_default();
+        let layouts = {
+            let module = contract.validate_wgsl_module(&wgsl)?;
+            crate::reflect::reflect_module_blocks(&module)
+        };
         #[cfg(not(feature = "glsl"))]
-        let layouts = Vec::new();
+        let layouts = {
+            contract.validate_wgsl(&wgsl)?;
+            Vec::new()
+        };
         Ok(Self {
             contract,
             wgsl,
@@ -873,6 +884,12 @@ impl CompiledShader {
         self.block(group, binding)?.member_offset(member)
     }
 
+    /// Look up the byte size of `member` inside the block bound at `(group, binding)`.
+    #[inline]
+    pub fn member_size(&self, group: u32, binding: u32, member: &str) -> Option<u32> {
+        self.block(group, binding)?.member_size(member)
+    }
+
     /// Verify that all `(member_name, expected_byte_offset)` pairs match the reflected layout
     /// at `(group, binding)`, catching field-order swaps even when total block byte size matches.
     pub fn assert_member_offsets(
@@ -888,6 +905,24 @@ impl CompiledShader {
             )));
         };
         block.assert_offsets(expected)
+    }
+
+    /// Verify that all `(member_name, expected_byte_offset, expected_byte_size)` triples match
+    /// the reflected layout at `(group, binding)`, catching narrowed lanes such as `vec4` -> `vec3`
+    /// even when offsets and total block byte size stay unchanged.
+    pub fn assert_member_layouts(
+        &self,
+        group: u32,
+        binding: u32,
+        expected: &[(&str, u32, u32)],
+    ) -> Result<(), ShaderError> {
+        let Some(block) = self.block(group, binding) else {
+            return Err(ShaderError::ContractMismatch(format!(
+                "contract `{}` has no reflected struct block at @group({group}) @binding({binding})",
+                self.contract.name
+            )));
+        };
+        block.assert_member_layouts(expected)
     }
 
     /// Emit `cargo::rerun-if-changed=` lines for the root file and every `#include`d header.

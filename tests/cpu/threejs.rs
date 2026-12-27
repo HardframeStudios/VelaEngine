@@ -398,33 +398,36 @@ fn geometry_uvs_and_attributes_preserved_across_clustering_and_virtualization() 
     assert_eq!(custom.colors(), Some(colors.as_slice()));
     assert_eq!(custom.tangents(), Some(tangents.as_slice()));
 
-    let clustered = custom.clustered(16)?;
-    assert_eq!(
-        clustered.uvs().context("clustered uvs")?.len(),
-        clustered.vertices().len()
-    );
-    assert_eq!(
-        clustered.colors().context("clustered colors")?.len(),
-        clustered.vertices().len()
-    );
-    assert_eq!(
-        clustered.tangents().context("clustered tangents")?.len(),
-        clustered.vertices().len()
-    );
+    #[cfg(feature = "virtual-geometry")]
+    {
+        let clustered = custom.clustered(16)?;
+        assert_eq!(
+            clustered.uvs().context("clustered uvs")?.len(),
+            clustered.vertices().len()
+        );
+        assert_eq!(
+            clustered.colors().context("clustered colors")?.len(),
+            clustered.vertices().len()
+        );
+        assert_eq!(
+            clustered.tangents().context("clustered tangents")?.len(),
+            clustered.vertices().len()
+        );
 
-    let virtualized = custom.virtualized(16)?;
-    assert_eq!(
-        virtualized.uvs().context("virt uvs")?.len(),
-        virtualized.vertices().len()
-    );
-    assert_eq!(
-        virtualized.colors().context("virt colors")?.len(),
-        virtualized.vertices().len()
-    );
-    assert_eq!(
-        virtualized.tangents().context("virt tangents")?.len(),
-        virtualized.vertices().len()
-    );
+        let virtualized = custom.virtualized(16)?;
+        assert_eq!(
+            virtualized.uvs().context("virt uvs")?.len(),
+            virtualized.vertices().len()
+        );
+        assert_eq!(
+            virtualized.colors().context("virt colors")?.len(),
+            virtualized.vertices().len()
+        );
+        assert_eq!(
+            virtualized.tangents().context("virt tangents")?.len(),
+            virtualized.vertices().len()
+        );
+    }
     Ok(())
 }
 
@@ -608,4 +611,259 @@ fn mesh_distance_screen_culling_and_lod_group() -> Result<()> {
     LodGroup::update_all(&mut scene, cam, 360)?;
     assert!(!scene.is_visible(hi) && !scene.is_visible(lo));
     Ok(())
+}
+
+#[test]
+fn surface_with_uvs_matches_surface_preserves_seams_and_simd_indices() -> Result<()> {
+    use vela::geometry::grid::{
+        all_finite_f32_simd, max_index_simd, push_grid_indices_scalar, push_grid_indices_simd,
+    };
+
+    // 1. SIMD grid index parity across all tail lengths 1..=19.
+    for u in 1u32..=19 {
+        for v in [1u32, 2, 5] {
+            let mut simd = Vec::new();
+            let mut scalar = Vec::new();
+            push_grid_indices_simd(&mut simd, 7, u, v);
+            push_grid_indices_scalar(&mut scalar, 7, u, v);
+            assert_eq!(simd, scalar, "index mismatch at grid {u}x{v}");
+            assert_eq!(
+                max_index_simd(&simd),
+                simd.iter().copied().max().unwrap_or(0)
+            );
+        }
+    }
+    assert!(all_finite_f32_simd(&[0.0, 1.0, -2.5, 42.0, 1e20]));
+    assert!(!all_finite_f32_simd(&[0.0, 1.0, f32::NAN, 4.0, 5.0]));
+    assert!(!all_finite_f32_simd(&[0.0, 1.0, 2.0, 3.0, f32::INFINITY]));
+
+    // 2. Weld bead around a pipe: U repeats 6x around circumference, V spans bead once.
+    // Boundary seam vertices (x == 0 and x == u) share position/normal while U differs by 6.0.
+    let repeats = 6.0_f32;
+    let u_segs = 24u32;
+    let v_segs = 8u32;
+    let pipe_r = 0.08_f32;
+    let bead_r = 0.004_f32;
+    let geom = Geometry::surface_with_uvs(u_segs, v_segs, |u, v| {
+        let theta = if u == 1.0 {
+            0.0
+        } else {
+            u * std::f32::consts::TAU
+        };
+        let (s, c) = theta.sin_cos();
+        let phi = (v - 0.5) * std::f32::consts::PI;
+        let radial = pipe_r + bead_r * phi.cos();
+        let pos = Vec3::new(radial * c, bead_r * phi.sin(), radial * s);
+        let n = Vec3::new(phi.cos() * c, phi.sin(), phi.cos() * s).normalize();
+        (Vertex::new(pos, n), [u * repeats, v])
+    })?;
+    let uvs = geom.uvs().ok_or_else(|| anyhow::anyhow!("missing uvs"))?;
+    assert_eq!(
+        geom.vertices().len(),
+        ((u_segs + 1) * (v_segs + 1)) as usize
+    );
+    assert_eq!(uvs.len(), geom.vertices().len());
+    assert_eq!(geom.indices().len(), (u_segs * v_segs * 6) as usize);
+
+    // Check duplicate boundary seam vertices: coincident pos/normal, U differs by `repeats`.
+    let stride = (u_segs + 1) as usize;
+    for y in 0..=v_segs as usize {
+        let first = y * stride;
+        let last = first + u_segs as usize;
+        assert!(
+            (Vec3::from(geom.vertices()[first].position)
+                - Vec3::from(geom.vertices()[last].position))
+            .length()
+                < 1e-6
+        );
+        assert!(
+            (Vec3::from(geom.vertices()[first].normal) - Vec3::from(geom.vertices()[last].normal))
+                .length()
+                < 1e-6
+        );
+        assert!((uvs[first][0]).abs() < 1e-6);
+        assert!((uvs[last][0] - repeats).abs() < 1e-6);
+    }
+
+    // 3. Rejects non-finite UVs cleanly.
+    let bad = Geometry::surface_with_uvs(2, 2, |u, v| {
+        (Vertex::new(Vec3::new(u, v, 0.0), Vec3::Z), [f32::NAN, v])
+    });
+    assert!(matches!(
+        bad,
+        Err(vela::geometry::GeometryError::InvalidVertex)
+    ));
+    Ok(())
+}
+
+#[test]
+fn beveled_box_is_watertight_continuous_across_uv_seams_and_supports_face_uvs() -> Result<()> {
+    use std::collections::HashMap;
+    use vela::geometry::beveled::{project_beveled_vertices_scalar, project_beveled_vertices_simd};
+
+    // 1. Default 1-segment stock matches 96 vertices, 108 triangles (six 4x4 grids).
+    let rail = Geometry::beveled_box(0.8, 0.06, 0.04, 0.0025)?;
+    assert_eq!(rail.vertices().len(), 96);
+    assert_eq!(rail.indices().len(), 108 * 3);
+    assert_eq!(rail.uvs().map(<[[f32; 2]]>::len), Some(96));
+    assert!((rail.bounds().half_size - Vec3::new(0.4, 0.03, 0.02)).length() < 1e-6);
+
+    // 2. Verify outward winding, non-degenerate triangles, watertightness, and continuous seam normals
+    // across both segments=1 (stack path) and segments=4 (heap path).
+    for (segments, expected_verts, expected_tris) in [(1u32, 96usize, 108usize), (4, 600, 972)] {
+        let world_offset = Vec3::new(1.25, 0.4, -0.3);
+        let stock = Geometry::beveled_box_with_uvs(
+            0.6,
+            0.12,
+            0.05,
+            BeveledBoxOptions::new(0.003).with_segments(segments),
+            |face, local_pos| {
+                let p = local_pos + world_offset;
+                match face {
+                    BoxFace::PosZ | BoxFace::NegZ => [p.x * 2.0, p.y * 2.0],
+                    BoxFace::PosX | BoxFace::NegX => [p.z * 2.0, p.y * 2.0],
+                    BoxFace::PosY | BoxFace::NegY => [p.x * 2.0, p.z * 2.0],
+                }
+            },
+        )?;
+        assert_eq!(stock.vertices().len(), expected_verts);
+        assert_eq!(stock.indices().len(), expected_tris * 3);
+
+        let verts = stock.vertices();
+        let idx = stock.indices();
+        let quant = |p: [f32; 3]| -> [i32; 3] {
+            [
+                (p[0] * 100_000.0).round() as i32,
+                (p[1] * 100_000.0).round() as i32,
+                (p[2] * 100_000.0).round() as i32,
+            ]
+        };
+
+        // Every triangle has positive area and outward CCW winding matching all 3 vertex normals.
+        let mut edges: HashMap<([i32; 3], [i32; 3]), usize> = HashMap::with_capacity(idx.len());
+        for tri in idx.as_chunks::<3>().0 {
+            let a = Vec3::from(verts[tri[0] as usize].position);
+            let b = Vec3::from(verts[tri[1] as usize].position);
+            let c = Vec3::from(verts[tri[2] as usize].position);
+            let face_n = (b - a).cross(c - a);
+            assert!(
+                face_n.length() > 1e-11,
+                "degenerate triangle on beveled box"
+            );
+            for &vi in tri {
+                let vn = Vec3::from(verts[vi as usize].normal);
+                assert!((vn.length() - 1.0).abs() < 1e-5, "non-unit normal: {vn:?}");
+                assert!(
+                    face_n.dot(vn) > 0.0,
+                    "inverted winding: face={face_n:?}, vn={vn:?}"
+                );
+            }
+            let qs = [
+                quant(verts[tri[0] as usize].position),
+                quant(verts[tri[1] as usize].position),
+                quant(verts[tri[2] as usize].position),
+            ];
+            for e in [(qs[0], qs[1]), (qs[1], qs[2]), (qs[2], qs[0])] {
+                let key = if e.0 <= e.1 { (e.0, e.1) } else { (e.1, e.0) };
+                *edges.entry(key).or_insert(0) += 1;
+            }
+        }
+        assert!(
+            edges.values().all(|&count| count == 2),
+            "beveled box must be watertight (every welded edge shared by 2 triangles)"
+        );
+
+        // Coincident vertices across UV seams must have continuous identical normals.
+        let mut normals_by_pos: HashMap<[i32; 3], Vec3> = HashMap::with_capacity(verts.len());
+        let mut shared_seams = 0usize;
+        for v in verts {
+            let key = quant(v.position);
+            let n = Vec3::from(v.normal);
+            if let Some(&prev) = normals_by_pos.get(&key) {
+                assert!(
+                    (prev - n).length() < 1e-5,
+                    "seam normal discontinuity at {key:?}: {prev:?} vs {n:?}"
+                );
+                shared_seams += 1;
+            } else {
+                normals_by_pos.insert(key, n);
+            }
+        }
+        assert!(shared_seams > 0);
+    }
+
+    // 3. Zero bevel produces crisp 24-vertex box using the same callback.
+    let sharp =
+        Geometry::beveled_box_with_uvs(0.5, 0.5, 0.5, BeveledBoxOptions::new(0.0), |_face, p| {
+            [p.x + 0.5, p.y + 0.5]
+        })?;
+    assert_eq!(sharp.vertices().len(), 24);
+    assert_eq!(sharp.indices().len(), 36);
+
+    // 4. SIMD vs scalar bevel projection parity across tail sizes.
+    let px = [0.2, 0.2, -0.2, -0.2, 0.1, 0.0, -0.1];
+    let py = [0.1, -0.1, 0.1, -0.1, 0.1, 0.1, -0.1];
+    let pz = [0.05, 0.05, 0.05, -0.05, 0.05, 0.05, 0.05];
+    let inner = Vec3::new(0.19, 0.09, 0.04);
+    let mut simd_v = vec![Vertex::new(Vec3::ZERO, Vec3::Y); px.len()];
+    let mut scalar_v = vec![Vertex::new(Vec3::ZERO, Vec3::Y); px.len()];
+    project_beveled_vertices_simd(&px, &py, &pz, inner, 0.01, &mut simd_v);
+    project_beveled_vertices_scalar(&px, &py, &pz, inner, 0.01, &mut scalar_v);
+    for (a, b) in simd_v.iter().zip(&scalar_v) {
+        assert!((Vec3::from(a.position) - Vec3::from(b.position)).length() < 1e-6);
+        assert!((Vec3::from(a.normal) - Vec3::from(b.normal)).length() < 1e-6);
+    }
+
+    // 5. Invalid bevel dimensions rejected.
+    assert!(matches!(
+        Geometry::beveled_box(0.1, 0.1, 0.1, 0.05),
+        Err(vela::geometry::GeometryError::InvalidDimension)
+    ));
+    assert!(matches!(
+        Geometry::beveled_box(0.1, 0.1, 0.1, -0.001),
+        Err(vela::geometry::GeometryError::InvalidDimension)
+    ));
+    assert!(matches!(
+        Geometry::beveled_box_with_uvs(
+            0.1,
+            0.1,
+            0.1,
+            BeveledBoxOptions::new(0.003).with_segments(0),
+            |_, _| [0.0, 0.0]
+        ),
+        Err(vela::geometry::GeometryError::InvalidDimension)
+    ));
+    Ok(())
+}
+
+#[test]
+fn simd_uv_phase_packing_matches_scalar_across_edge_values_and_tails() {
+    use vela::simd::pack::{
+        pack_uv_phase, pack_uv_phases_scalar, pack_uv_phases_unorm16x2, unpack_uv_phase,
+    };
+
+    let edge_cases = [
+        Vec2::new(0.0, 0.0),
+        Vec2::new(1.0, 1.0),
+        Vec2::new(-1.0, -0.5),
+        Vec2::new(-1e-8, 0.25),
+        Vec2::new(3.75, -2.3333),
+        Vec2::new(0.0, 0.33333334),
+        Vec2::new(f32::NAN, 0.5),
+        Vec2::new(f32::INFINITY, f32::NEG_INFINITY),
+        Vec2::new(0.99999, 0.00001),
+        Vec2::new(-0.0, 2.0),
+    ];
+    for len in 0..=19 {
+        let src: Vec<Vec2> = (0..len).map(|i| edge_cases[i % edge_cases.len()]).collect();
+        let mut scalar = vec![0u32; len];
+        let mut simd = vec![0u32; len];
+        pack_uv_phases_scalar(&mut scalar, &src);
+        pack_uv_phases_unorm16x2(&mut simd, &src);
+        assert_eq!(simd, scalar, "UV phase SIMD mismatch at len={len}");
+    }
+    let packed = pack_uv_phase(Vec2::new(0.0, 0.5));
+    let unpacked = unpack_uv_phase(packed);
+    assert!(unpacked.x.abs() < 1e-5);
+    assert!((unpacked.y - 0.5).abs() < 1e-4);
 }

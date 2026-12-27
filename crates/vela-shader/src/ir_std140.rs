@@ -19,14 +19,15 @@ pub fn reject_misplaced_std140(
         .global_variables
         .iter()
         .filter(|(_, g)| matches!(g.space, AddressSpace::Storage { .. }))
-        .filter(|(_, g)| std140_layout(&module.types, g.ty).is_some_and(|block| !block.as_placed))
+        .map(|(_, g)| block_type(&module.types, g.ty))
+        .filter(|&ty| std140_layout(&module.types, ty).is_some_and(|block| !block.as_placed))
         .peekable();
     if suspects.peek().is_none() || !source.contains("std140") {
         return Ok(());
     }
     let blocks = std140_blocks(source, defines);
-    for (_, global) in suspects {
-        let name = module.types[global.ty].name.as_deref().unwrap_or("?");
+    for ty in suspects {
+        let name = module.types[ty].name.as_deref().unwrap_or("?");
         // Atomic inference adds the suffix to the types it changes.
         let name = name.strip_suffix("_atomic").unwrap_or(name);
         if let Some((_, at)) = blocks.iter().find(|(block, _)| block == name) {
@@ -37,6 +38,14 @@ pub fn reject_misplaced_std140(
         }
     }
     Ok(())
+}
+
+/// The block itself when `buffer B { … } b[2]` declares several.
+pub fn block_type(types: &UniqueArena<Type>, mut ty: Handle<Type>) -> Handle<Type> {
+    while let TypeInner::Array { base, .. } = types[ty].inner {
+        ty = base;
+    }
+    ty
 }
 
 /// Where `std140` puts a type, against where the module has it.

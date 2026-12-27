@@ -72,6 +72,8 @@ pub struct Slot {
     /// Registered by the first compute dispatch, not by static uploads.
     #[cfg(all(feature = "gpu-skinning", feature = "post"))]
     pub deformation: std::sync::OnceLock<super::GpuRef<super::skinning::PreviousPositions>>,
+    #[cfg(feature = "gpu-skinning")]
+    pub pose: super::skinning::PoseRevision,
     /// Added to every index: pass as `base_vertex` of `draw_indexed`.
     pub base_vertex: u32,
     pub first_index: u32,
@@ -961,9 +963,13 @@ impl GeometryPool {
                     .filter(|_| g.deformable())
                     .map(|(encoder, buffer)| (encoder, &*buffer, slot.base_vertex));
                 self.write_base_from(device, queue, &g, pose)?;
-                #[cfg(all(feature = "gpu-skinning", feature = "post"))]
+                #[cfg(feature = "gpu-skinning")]
                 if let Some(next) = self.slots.get_mut(&g.key()) {
-                    next.deformation = slot.deformation;
+                    next.pose = slot.pose;
+                    #[cfg(feature = "post")]
+                    {
+                        next.deformation = slot.deformation;
+                    }
                 }
             }
             if slot.dag_group_count > 0 {

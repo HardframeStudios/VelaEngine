@@ -113,6 +113,10 @@ same bytes as before, except with `--profile astc`.
   tuned for at a tick of `dt`, set `jump_speed` to `sqrt(jump_speed * max(jump_speed - gravity * dt, 0))`.
   Zero means it did not leave the ground before.
   `last_landing_speed` is the speed at the touch, not at the end of that tick.
+- `Body::sweep_integrated` and `sweep_integrated_with` take `delta` as the mean velocity over
+  the tick times `dt`, `(velocity - acceleration_step * 0.5) * dt`. Code that steps bodies by
+  hand and still passes `velocity * dt` gets lower bounces than before: 1.80 instead of 1.87 m
+  after a fall from 2 m at 30 Hz, 2.01 m with the mean.
 - `Body::velocity` in `Dynamics` is the velocity at the end of the tick. A body that hangs still
   on a link reads half a tick of gravity (0.08 m/s at 60 Hz) instead of zero.
 - The time of `Dynamics::step` changed with it: a body that rolls costs 6 ns more per step with

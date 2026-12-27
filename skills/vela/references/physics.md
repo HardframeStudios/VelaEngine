@@ -88,6 +88,7 @@ sim.step(&space, Vec3::NEG_Y * 19.6, dt, 4);
 
 - **`Body::velocity`:** velocity at the end of the tick. A body hanging still on a link reads `gravity * dt / 2`, not zero: put a sleep threshold above it.
 - **Jump height (`Character`):** `jump_speed² / (2 * gravity)` at any `dt`.
+- **Bodies stepped by hand (`Body::sweep_integrated`):** add the acceleration to `velocity` first, then pass `delta = (velocity - acceleration_step * 0.5) * dt`, not `velocity * dt`.
 
 - **Fracture (`fracture`):** `Voronoi::new(sites, cuts).fracture(aabb, &cuts /* &[Vec4] */, &sites /* &[Vec3] */, |face| ...) -> bool` (extra planes `n.dot(p) <= w`; copy face in callback; outward winding; vol = `Σ a·(b×c)/6`, first moment = `Σ (a·(b×c)/6)*(a+b+c)/4`).
 

@@ -138,7 +138,8 @@ same bytes as before, except with `--profile astc`.
   also when a new hierarchy needs room.
 - Streamed detail follows the camera when a buffer has reached the limit of the device. It used
   to stay where it was loaded first. Pages leave only if the new one then fits in one piece.
-- A hierarchy that arrives while streamed detail fills the buffers takes the place of some of it.
+- A hierarchy that arrives while streamed detail fills the buffers takes the place of some of it,
+  or of all if it needs that much.
   Before, every frame was refused.
 - `vela-bake` replaces its output in one step. An engine that has the old file open keeps
   reading it whole.

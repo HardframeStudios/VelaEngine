@@ -24,6 +24,21 @@ pub use simd::{
 };
 
 /// Reusable lazy static-voxel `PlanePatch` cache with open-addressed hashing and SIMD resolution.
+///
+/// It pays off on flat walls and floors cut into small triangles: their pieces merge, so a sphere
+/// costs the same however fine the mesh is. Elsewhere ask [`SpatialWorld`] directly. Nanoseconds per
+/// [`Self::resolve_sphere`] against a walk of the world, for spheres of 5 cm near a surface:
+///
+/// | Scene | Cache | World | Memory of the cache |
+/// |---|---|---|---|
+/// | Room, 4 cm triangles | 117 | 267 | 0.3 MB |
+/// | Turned room, 4 cm triangles | 131 | 499 | 0.4 MB |
+/// | Room, 10 cm triangles | 117 | 135 | 0.3 MB |
+/// | Room, 1 m triangles | 118 | 62 | 0.3 MB |
+/// | 80 boxes on a floor | 152 | 62 | 0.3 MB |
+/// | Bumpy ground, 4 cm triangles | 416 | 427 | 15.5 MB |
+///
+/// The first visit of a voxel costs 2 to 70 us in the rooms and 150 us on the bumpy ground.
 #[derive(Debug)]
 pub struct PlanePatchCache {
     pub config: PlanePatchConfig,

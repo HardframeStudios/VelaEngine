@@ -539,6 +539,7 @@ impl SceneLightingExtractor {
         self.volumetrics
             .extract(scene, &cam, settings, width, height);
         self.telemetry.visible_fog_volumes = self.volumetrics.visible_volumes;
+        self.telemetry.lost_fog_volumes = self.volumetrics.lost_volumes;
         self.telemetry.active_froxels = self.volumetrics.active_froxels;
     }
 

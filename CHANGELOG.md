@@ -129,6 +129,8 @@ same bytes as before, except with `--profile astc`.
 - Node matrices with a zero axis are imported.
 - On Mesa's software Vulkan driver (llvmpipe) occlusion culling no longer drops objects that show
   through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
+- Local fog volumes behind the camera no longer take the place of visible ones in a scene of more
+  than 256. `LightingTelemetry::lost_fog_volumes` tells how many in view were left out.
 
 ### Added
 

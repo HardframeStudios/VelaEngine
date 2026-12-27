@@ -192,7 +192,7 @@ impl InstanceBuffer {
         Self {
             buffer: Self::storage(device, 1024),
             capacity: 1024,
-            generation: 0,
+            generation: vela_shader::first_generation(),
             table_id: 0,
             scene_id: 0,
             scene_epochs: [0; 3],

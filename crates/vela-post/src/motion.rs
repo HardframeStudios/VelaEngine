@@ -20,7 +20,10 @@ pub struct ObjectMotion<'a> {
 }
 
 pub struct MotionBindings {
+    /// What the passes bind now, see [`Self::follow`].
     pub visibility: w::TextureView,
+    /// One texel without an object, bound while there is no other.
+    pub empty: w::TextureView,
     pub buffer: w::Buffer,
     /// Packed row offsets followed by four aligned columns per moving instance.
     pub words: Vec<[u32; 4]>,
@@ -42,8 +45,10 @@ impl MotionBindings {
             usage: w::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
+        let empty = fallback.create_view(&Default::default());
         Self {
-            visibility: fallback.create_view(&Default::default()),
+            visibility: empty.clone(),
+            empty,
             buffer: Self::allocate(device, 16),
             words: Vec::with_capacity(32),
         }
@@ -56,6 +61,18 @@ impl MotionBindings {
             usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         })
+    }
+
+    /// Bind the visibility texture of this frame, or let go of the last one without any.
+    /// Every frame calls it, also one in which nothing moves: the texture is replaced with the
+    /// screen, and the old one can be destroyed. Returns whether cached bindings changed.
+    pub fn follow(&mut self, visibility: Option<&w::TextureView>) -> bool {
+        let next = visibility.unwrap_or(&self.empty);
+        let changed = self.visibility != *next;
+        if changed {
+            self.visibility = next.clone();
+        }
+        changed
     }
 
     /// Return the inclusive visibility ID range and whether cached bindings changed.
@@ -96,11 +113,7 @@ impl MotionBindings {
         if bytes > cap {
             return ([0; 2], false);
         }
-        let mut changed = false;
-        if self.visibility != *motion.visibility {
-            self.visibility = motion.visibility.clone();
-            changed = true;
-        }
+        let mut changed = self.follow(Some(motion.visibility));
         if bytes > self.buffer.size() {
             self.buffer = Self::allocate(device, bytes.next_power_of_two().min(cap));
             changed = true;

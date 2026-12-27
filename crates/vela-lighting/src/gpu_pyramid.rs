@@ -78,7 +78,7 @@ impl DepthPyramid {
             levels: Vec::with_capacity(16),
             groups: Vec::with_capacity(16),
             cached_first: None,
-            texture_generation: 0,
+            texture_generation: vela_shader::first_generation(),
             source: [0; 2],
             clip: Mat4::IDENTITY,
             view: Mat4::IDENTITY,

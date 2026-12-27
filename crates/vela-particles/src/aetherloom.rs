@@ -535,7 +535,10 @@ impl Flight {
 #[derive(Debug)]
 pub struct Emitter {
     pub pool: Pool,
+    /// Writing `source.origin` jumps there; [`Self::move_to`] leaves an even trail on the way.
     pub source: Source,
+    /// Where the way of [`Self::move_to`] starts. The next step takes it.
+    pub moved_from: Option<Vec3>,
     pub style: Style,
     pub rate: f32,
     pub fraction: f64,
@@ -558,6 +561,7 @@ impl Emitter {
         Self {
             pool: Pool::new(capacity, seed),
             source,
+            moved_from: None,
             style: Style::default(),
             rate: 0.,
             fraction: 0.,
@@ -580,6 +584,15 @@ impl Emitter {
     pub fn on_spawn(mut self, module: Initializer) -> Self {
         self.spawn.push(module);
         self
+    }
+
+    /// Move the source evenly over the next step: each particle of `rate` leaves from where the
+    /// source is at its moment. Of several moves before a step the last sets where it ends. To
+    /// jump after a move in the same step, clear `moved_from` too. Particles do not inherit the
+    /// speed: that is `source.velocity`.
+    pub fn move_to(&mut self, origin: Vec3) {
+        self.moved_from.get_or_insert(self.source.origin);
+        self.source.origin = origin;
     }
 
     pub fn flight(&self, ceiling: f32) -> Flight {
@@ -605,8 +618,8 @@ impl Emitter {
         before
     }
 
-    /// Continuous emission over `dt`. Each particle leaves at its own moment within the tick and
-    /// flies for the rest of it.
+    /// Continuous emission over `dt`. Each particle leaves at its own moment within the tick, from
+    /// where [`Self::move_to`] has the source then, and flies for the rest of it.
     pub fn emit(
         &mut self,
         dt: f32,
@@ -617,6 +630,10 @@ impl Emitter {
         let rate = f64::from(self.rate.max(0.));
         let births = self.fraction + rate * f64::from(dt);
         self.fraction = births.fract();
+        let back = self
+            .moved_from
+            .take()
+            .map(|from| (from - self.source.origin) / dt);
         let flight = self.flight(ceiling);
         let free_flight = self.update.is_empty() && matches!(self.collision, Collision::Ignore);
         let (count, mut born) = (births as usize, 0);
@@ -632,8 +649,17 @@ impl Emitter {
                 self.burst(self.source, count - born, fields);
                 return;
             }
-            self.burst(self.source, n, fields);
+            match self.ring_overwrite {
+                true => self.pool.burst_ring(self.source, n),
+                false => self.pool.burst(self.source, n),
+            };
             let first = self.pool.live.len() - n;
+            if let Some(back) = back {
+                for (i, p) in self.pool.live[first..].iter_mut().enumerate() {
+                    p.position += back * ((births - (born + i + 1) as f64) / rate) as f32;
+                }
+            }
+            self.initialize(n, fields);
             let mut dead = false;
             for i in first..first + n {
                 born += 1;
@@ -680,24 +706,24 @@ impl Emitter {
         if self.ring_overwrite {
             return self.burst_ring(source, count, fields);
         }
-        let first = self.pool.live.len();
         let n = self.pool.burst(source, count);
-        if n != 0 {
-            for init in &self.spawn {
-                init(&mut self.pool.live[first..], fields);
-            }
-        }
+        self.initialize(n, fields);
         n
     }
 
-    pub fn burst_ring(&mut self, source: Source, count: usize, fields: &dyn Fields) -> usize {
-        let n = self.pool.burst_ring(source, count);
+    /// Run the initializers on the last `n` particles.
+    pub fn initialize(&mut self, n: usize, fields: &dyn Fields) {
         if n != 0 {
             let first = self.pool.live.len() - n;
             for init in &self.spawn {
                 init(&mut self.pool.live[first..], fields);
             }
         }
+    }
+
+    pub fn burst_ring(&mut self, source: Source, count: usize, fields: &dyn Fields) -> usize {
+        let n = self.pool.burst_ring(source, count);
+        self.initialize(n, fields);
         n
     }
 }
@@ -752,6 +778,7 @@ impl Aetherloom {
         for e in &mut self.emitters {
             e.pool.reset();
             e.fraction = 0.;
+            e.moved_from = None;
         }
     }
 

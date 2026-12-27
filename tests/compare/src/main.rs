@@ -147,9 +147,10 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
     let mut judged = Vec::with_capacity(expected);
     let mut cpu = Vec::with_capacity(expected);
     // The first run of a build pays for its pipelines and is not counted.
-    let quiet = accepts_no_hud(old)?;
+    // Both draw the panel or neither, or its cost would look like a difference.
+    let quiet = accepts_no_hud(old)? && accepts_no_hud(new)?;
     let first = run(old, options, quiet)?;
-    let second = run(new, options, accepts_no_hud(new)?)?;
+    let second = run(new, options, quiet)?;
     let judge = Judge::of(options, first, second)
         .ok_or_else(|| nothing_to_judge(example, options, [(old, first), (new, second)]))?;
     loop {

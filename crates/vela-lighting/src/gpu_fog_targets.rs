@@ -1,7 +1,7 @@
 //! What fog keeps for the size of a screen.
 use crate::gpu_volumetric::{FroxelHistoryKey, create_froxel_tex};
 use glam::Mat4;
-use vela_shader::Retired;
+use vela_shader::{Journal, Retired};
 use wgpu as w;
 
 /// What fog keeps for one screen, in [`crate::gpu_targets::ScreenTargets::fog`]. Each part is
@@ -33,6 +33,18 @@ pub struct FroxelTargets {
     pub prev_clip: Mat4,
     pub history_key: Option<FroxelHistoryKey>,
     pub history_valid: bool,
+    /// `prev_clip`, `history_key` and `history_valid` before the prepared frame.
+    pub before: FroxelPast,
+    /// Frames on their way that wrote the history, and what was before each.
+    pub frames: Journal<FroxelPast>,
+}
+
+/// The history that a frame finds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FroxelPast {
+    pub clip: Mat4,
+    pub key: Option<FroxelHistoryKey>,
+    pub valid: bool,
 }
 
 impl FroxelTargets {
@@ -53,6 +65,22 @@ impl FroxelTargets {
             prev_clip: Mat4::IDENTITY,
             history_key: None,
             history_valid: false,
+            before: FroxelPast::default(),
+            frames: Journal::default(),
+        }
+    }
+
+    /// Go back to the history before the frames that were dropped.
+    pub fn undo_dropped(&mut self) {
+        while let Some(past) = self.frames.take_last_dropped() {
+            self.ping ^= 1;
+            self.prev_clip = past.clip;
+            self.history_key = past.key;
+            self.history_valid = past.valid;
+        }
+        // Others were recorded after this one, and read what it never wrote.
+        while self.frames.take_dropped().is_some() {
+            self.history_valid = false;
         }
     }
 
@@ -81,6 +109,7 @@ impl FogTargets {
     pub fn forget_history(&mut self) {
         if let Some(froxels) = &mut self.froxels {
             froxels.history_valid = false;
+            froxels.frames.0.clear();
         }
     }
 }

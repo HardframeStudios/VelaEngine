@@ -776,6 +776,7 @@ impl LightingPipeline {
         #[cfg(not(feature = "csm"))]
         let _ = extracted;
         let submission = self.end_holds(&gpu.pool, encoder);
+        self.renderer.submission = Some(submission.clone());
         gpu.instances.flush_scatter(encoder);
         {
             let pool = &gpu.pool;

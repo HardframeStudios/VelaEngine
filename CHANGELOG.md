@@ -121,6 +121,8 @@ same bytes as before, except with `--profile astc`.
 - TSL computes a heavy expression that a loop does not change once, not on every pass: before the
   loop if every run of it needs the value, else at the first use in the loop. A loop without
   passes and a branch in it that is not taken cost nothing.
+- TSL writes float literals with the suffix `f`, so literals among themselves are computed with
+  32 bits like everything else: `float(16777216.0) + float(1.0) - float(16777216.0)` is 0, not 1.
 
 ### Fixed
 

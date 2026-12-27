@@ -1,4 +1,4 @@
-#![cfg(all(feature = "desktop", not(target_arch = "wasm32")))]
+#![cfg(all(feature = "desktop", feature = "input", not(target_arch = "wasm32")))]
 
 use vela::prelude::*;
 

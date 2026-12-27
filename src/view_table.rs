@@ -308,7 +308,11 @@ impl InstanceTable {
     /// Whether the table already mirrors the clean state of `scene`.
     pub fn is_current(&self, scene: &Scene) -> bool {
         let meshes = scene.components.get::<Mesh>();
-        let instanced = scene.components.get::<InstancedMesh>();
+        // As in `sync`: a column that is left empty counts as none.
+        let instanced = scene
+            .components
+            .get::<InstancedMesh>()
+            .filter(|c| !c.ids.is_empty());
         self.scene_id == scene.id.get()
             && self.graph_epoch == scene.graph.epoch
             && self.mesh_epoch == meshes.map_or(0, |m| m.epoch)

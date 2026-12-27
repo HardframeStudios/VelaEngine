@@ -46,6 +46,8 @@ same bytes as before, except with `--profile astc`.
   needs in them: what is drawn from pages takes the live light until something in the pool changes.
   And for the records of the light, which a very large `InstancedMesh` with light of its own for
   every instance can fill: an object without room for its records takes the live light as a whole.
+  `BakedLighting::prepare_pages` returns nothing now, and not a `Result`: a program that calls it
+  drops the `?`. `BakedLighting::pages_full` has the error.
 - Nor does a mesh with a cluster hierarchy without texture coordinates under a material with maps.
   `LightingPipeline` draws the whole mesh, with its maps, as if `Mesh::use_clusters` were off. That
   can be slow: `take_refused()` returns each such mesh and material once as
@@ -233,6 +235,8 @@ same bytes as before, except with `--profile astc`.
   through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
 - Local fog volumes behind the camera no longer take the place of visible ones in a scene of more
   than 256. `LightingTelemetry::lost_fog_volumes` tells how many in view were left out.
+- A scene that has lost its last `InstancedMesh` no longer keeps a second table of its rows for
+  shadows in every frame: `InstanceTable::is_current` was `false` from then on.
 
 ### Added
 

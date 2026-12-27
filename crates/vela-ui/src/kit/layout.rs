@@ -75,6 +75,8 @@ pub struct Tree<M> {
     pub dialog: Option<usize>,
     #[cfg(feature = "editor")]
     pub popup: Option<(usize, Option<usize>, M)>,
+    #[cfg(feature = "editor")]
+    pub popup_focus: Option<M>,
     pub labels: String,
     #[cfg(feature = "charts")]
     pub samples: Vec<f32>,
@@ -93,6 +95,8 @@ impl<M> Tree<M> {
             dialog: None,
             #[cfg(feature = "editor")]
             popup: None,
+            #[cfg(feature = "editor")]
+            popup_focus: None,
             labels: String::with_capacity(bytes),
             #[cfg(feature = "charts")]
             samples: Vec::with_capacity(256),
@@ -105,6 +109,7 @@ impl<M> Tree<M> {
         #[cfg(feature = "editor")]
         {
             self.popup = None;
+            self.popup_focus = None;
         }
         self.labels.clear();
         #[cfg(feature = "charts")]

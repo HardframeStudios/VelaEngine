@@ -50,13 +50,17 @@ impl Page {
 
     /// What the last [`Self::fetch`] came to: `undefined` while it runs. Throws its error.
     pub fn fetched(&self) -> Result<Option<usize>, JsValue> {
+        // Asked again and again: this alone does not wake a court that rests.
+        if self.host.read(|court, _| court.outcome.is_none())? {
+            return Ok(None);
+        }
         let outcome = self.host.with(|court, _| court.outcome.take())?;
         Ok(outcome.transpose()?)
     }
 
     /// Where the visitor's feet are, and where they look: `x, y, z, yaw, pitch`.
     pub fn visitor(&self) -> Result<Vec<f32>, JsValue> {
-        let at = self.host.with(|court, _| {
+        let at = self.host.read(|court, _| {
             let ([x, y, z], walker) = (court.walker.body.feet().into(), &court.walker);
             [x, y, z, walker.yaw, walker.pitch]
         });
@@ -65,12 +69,15 @@ impl Page {
 
     /// Whether the mouse belongs to the court. Escape gives it back.
     pub fn locked(&self) -> Result<bool, JsValue> {
-        Ok(self.host.with(|_, context| context.input.is_locked())?)
+        Ok(self.host.read(|_, context| context.input.is_locked())?)
     }
 
     /// The oldest trouble that was not asked for yet: `lost` while the graphics card is being
     /// replaced, `gone` if that failed, `gpu`, `refused`, or what stopped the court.
     pub fn trouble(&self) -> Result<Option<String>, JsValue> {
+        if self.host.read(|court, _| court.troubles.is_empty())? {
+            return Ok(None);
+        }
         let trouble = self.host.with(|court, _| {
             let first = !court.troubles.is_empty();
             first.then(|| court.troubles.remove(0))
@@ -80,7 +87,7 @@ impl Page {
 
     /// Every time the tab went (`0`) and came back (`1`).
     pub fn visits(&self) -> Result<Vec<u8>, JsValue> {
-        let visits = self.host.with(|court, _| {
+        let visits = self.host.read(|court, _| {
             let visits = court.visits.iter();
             visits.map(|visible| u8::from(*visible)).collect()
         });
@@ -88,7 +95,7 @@ impl Page {
     }
 
     /// Milliseconds to the first frame, frames so far, pipelines that
-    /// frames waited for, and lost graphics cards that were replaced.
+    /// frames waited for, lost graphics cards that were replaced, and `1` while the court rests.
     pub fn stats(&self) -> Result<Vec<f64>, JsValue> {
         let stats = self.host.stats()?;
         Ok([
@@ -99,13 +106,19 @@ impl Page {
             stats.frames as f64,
             stats.stalls as f64,
             f64::from(stats.restores),
+            f64::from(u8::from(stats.resting)),
         ]
         .into())
     }
 
+    /// Draw a frame, also if the court rests.
+    pub fn request(&self) {
+        self.host.request();
+    }
+
     /// Width and height of the picture in pixels, and pixels per CSS pixel.
     pub fn size(&self) -> Result<Vec<f32>, JsValue> {
-        let size = self.host.with(|_, context| {
+        let size = self.host.read(|_, context| {
             let [width, height] = context.gpu.size();
             [width as f32, height as f32, context.pixel_ratio]
         });

@@ -10,8 +10,38 @@ use vela_web::{Context, Event, Frame, Loading, Result, WebApp, WebError, fetch};
 /// One round of the camera, in seconds.
 pub const ROUND: f32 = 40.;
 pub const SKY: Vec3 = Vec3::new(0.32, 0.5, 0.8);
+/// The picture goes on for so many frames and milliseconds after the last change: what the
+/// engine smooths over time and fades has arrived by then.
+pub const SETTLE_FRAMES: u32 = 20;
+pub const SETTLE_MS: f64 = 500.;
 /// Room for the kinds of trouble that wait for the page.
 pub const TROUBLES: usize = 4;
+
+/// How long the picture has been the same, for [`WebApp::rests`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Still {
+    /// All that a picture of the court depends on: where the camera is, how it looks, and how
+    /// large the picture is.
+    pub seen: Option<(Vec3, Quat, [u32; 2])>,
+    pub frames: u32,
+    pub since_ms: f64,
+    pub now_ms: f64,
+}
+
+impl Still {
+    pub fn drawn(&mut self, seen: (Vec3, Quat, [u32; 2]), now_ms: f64) {
+        self.now_ms = now_ms;
+        if self.seen.replace(seen) == Some(seen) {
+            self.frames += 1;
+        } else {
+            (self.frames, self.since_ms) = (0, now_ms);
+        }
+    }
+
+    pub fn settled(&self) -> bool {
+        self.frames >= SETTLE_FRAMES && self.now_ms - self.since_ms >= SETTLE_MS
+    }
+}
 
 pub struct Court {
     pub files: String,
@@ -29,6 +59,8 @@ pub struct Court {
     pub troubles: Vec<WebError>,
     /// The tab went and came: `true` is here again.
     pub visits: Vec<bool>,
+    /// Started anew by whatever the camera does not tell.
+    pub still: Still,
 }
 
 /// Every file is baked once for each family of compressed textures.
@@ -64,6 +96,7 @@ impl Court {
             walker,
             troubles: Vec::with_capacity(TROUBLES),
             visits: Vec::with_capacity(8),
+            still: Still::default(),
         })
     }
 
@@ -97,7 +130,16 @@ impl Court {
 }
 
 impl WebApp for Court {
+    /// Not while the camera moves, nor right after: see [`Still`].
+    fn rests(&mut self, _: &Context) -> bool {
+        self.still.settled()
+    }
+
     fn input(&mut self, _: &mut Context, event: Event) {
+        // A key may take more than one frame to move anything. The mouse passing by does not.
+        if !matches!(event, Event::Cursor(_)) {
+            self.still = Still::default();
+        }
         self.walker.input(event);
     }
 
@@ -112,7 +154,9 @@ impl WebApp for Court {
         }
     }
 
+    /// Also when the statue has come, and on a new device: the picture settles again.
     fn upload(&mut self, context: &mut Context) -> Result<()> {
+        self.still = Still::default();
         let (device, queue) = (&context.gpu.device, &context.gpu.queue);
         let mut table = self
             .court
@@ -145,10 +189,12 @@ impl WebApp for Court {
         if self.walker.walking {
             camera.position = self.walker.eye();
             camera.rotation = self.walker.looks();
-            return Ok(());
+        } else {
+            camera.position = Vec3::new(sin * 9., 6.5, cos * 9.);
+            camera.look_at(Vec3::new(0., 0.6, -1.), Vec3::Y);
         }
-        camera.position = Vec3::new(sin * 9., 6.5, cos * 9.);
-        camera.look_at(Vec3::new(0., 0.6, -1.), Vec3::Y);
+        let seen = (camera.position, camera.rotation, frame.size);
+        self.still.drawn(seen, frame.time_ms);
         Ok(())
     }
 }

@@ -72,8 +72,9 @@ pub enum Module {
     Follow {
         response: f32,
     },
-    /// Called once per tick for all rows, not once per row. Particles born within the tick come one
-    /// by one with what is left of it. Set age to lifetime to kill.
+    /// Called once per tick with all rows that were there at its start, then once more for each
+    /// particle born within it, alone and with what is left of the tick. Do not count ticks here
+    /// or look for neighbours among the rows. Set age to lifetime to kill.
     Custom(fn(&mut [Particle], f32, &dyn Fields)),
 }
 

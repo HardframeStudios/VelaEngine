@@ -116,6 +116,8 @@ same bytes as before, except with `--profile astc`.
   plane were drawn or left out at random.
 - Froxel fog keeps its history under TAA. The jitter of the projection looked like another camera,
   so every frame began anew.
+- A pixel that is not a number, or too bright for its half float, no longer blackens the whole
+  frame through bloom, nor its neighbors through TAA.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

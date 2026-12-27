@@ -574,13 +574,16 @@ const checks = async () => {
   box(401, 267);
   await until('frames again', () => page.stats()[4] > hidden);
 
+  // The court of a pause soon rests: these frames are drawn because the page asks for them.
+  const goes = (what, from) => until(what, () => { page.request(); return page.stats()[4] > from; });
+
   // Failures on the way reach the page, and the picture goes on.
   const errors = {};
   for (const where of ['nothing', 'cut/statue', 'garbage/statue']) {
     const before = page.stats()[4];
     errors[where] = await fails(() => fetched(page, where));
     need(errors[where].url.includes(where) && errors[where].message.includes(where), `${errors[where]} names no file`);
-    await until('frames after an error', () => page.stats()[4] > before + 2);
+    await goes('frames after an error', before + 2);
   }
   same(Object.values(errors).map((error) => error.code), ['http', 'network', 'asset'], 'errors');
 
@@ -591,7 +594,7 @@ const checks = async () => {
   // The end of the file waits for these frames, however long this machine takes to draw them.
   const held = page.stats()[4];
   page.fetch('held/statue');
-  await until('frames during the transfer', () => page.stats()[4] > held + 10);
+  await goes('frames during the transfer', held + 10);
   same(page.fetched() ?? null, null, 'a file that is still on its way');
   await fetch('/go');
   same(await until('held/statue', () => page.fetched()), 3, 'new objects');

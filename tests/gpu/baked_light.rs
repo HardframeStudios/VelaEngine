@@ -747,21 +747,15 @@ fn mistakes_have_names() -> Result<()> {
     ];
     for (lit, error) in cases {
         b.scene.insert(panel, lit)?;
-        if matches!(error, BakedLightError::Map { .. }) {
-            for _ in 0..2 {
-                ensure!(b.draw() == Err(error.into()), "expected {error}");
-            }
-        } else {
-            // One wrong object does not stop the frame, and is told once.
-            b.draw()?;
-            let told = b.pipe.take_refused();
-            ensure!(
-                told == [Refused::BakedLight(error)],
-                "{told:?}, not {error}"
-            );
-            b.draw()?;
-            ensure!(b.pipe.take_refused().is_empty(), "{error} told twice");
-        }
+        // One wrong object does not stop the frame, and is told once.
+        b.draw()?;
+        let told = b.pipe.take_refused();
+        ensure!(
+            told == [Refused::BakedLight(error)],
+            "{told:?}, not {error}"
+        );
+        b.draw()?;
+        ensure!(b.pipe.take_refused().is_empty(), "{error} told twice");
         // The scene recovers as soon as it is right again.
         b.scene.insert(panel, one(good, stream(1)))?;
         b.draw()?;
@@ -876,14 +870,13 @@ fn a_baked_file_is_lit() -> Result<()> {
         b.scene.get_mut::<Mesh>(object).context("mesh")?.material = matte(1.);
     }
     b.scene.transform_mut(b.camera)?.position = Vec3::new(3., 2., 4.);
-    ensure!(
-        b.draw()
-            == Err(RenderError::BakedLight(BakedLightError::Map {
-                group: groups[1],
-                layer: 1
-            })),
-        "drawn without its maps"
-    );
+    b.draw()?;
+    let missing = [1, 2].map(|layer| {
+        let group = groups[1];
+        Refused::BakedLight(BakedLightError::Map { group, layer })
+    });
+    let told = b.pipe.take_refused();
+    ensure!(told == missing, "{told:?}");
     b.load(&light, 1, 4, &[Vec3::X])?;
     b.load(&light, 2, 4, &[Vec3::new(0.5, 0., 1.)])?;
     b.draw()?;

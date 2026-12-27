@@ -363,8 +363,8 @@ impl crate::lighting::LightingPipeline {
             .chain(gpu.pool.take_refused());
         #[cfg(feature = "baked-light")]
         let refused = {
-            let wrong = self.extractor.baked.take_wrong();
-            refused.chain(wrong.into_iter().map(Refused::BakedLight))
+            let wrong = self.extractor.baked.take_wrong().into_iter();
+            refused.chain(wrong.chain(self.baked.live.take()).map(Refused::BakedLight))
         };
         refused.collect()
     }
@@ -389,6 +389,7 @@ impl crate::lighting::LightingPipeline {
                 .baked
                 .wrong
                 .iter()
+                .chain(&self.baked.live.why)
                 .copied()
                 .map(Refused::BakedLight),
         );

@@ -32,9 +32,16 @@ same bytes as before, except with `--profile astc`.
 - Wrong baked light of one object (`BakedLightError::Group`, `Layers`, `Surfaces`, `Geometry`) no
   longer makes `LightingPipeline::render` and `prepare` return an error in every frame. The object
   takes the live light, the others keep their baked light, and `take_refused()` returns the
-  mistake once as `Refused::BakedLight`. `BakedScene::wrong` has all of them. `NeedsHdr` and
-  `Map` are still errors, for they are not about one object. `SceneAhead` skips the same objects
-  and names them in `wrong`.
+  mistake once as `Refused::BakedLight`. `BakedScene::wrong` has all of them. `NeedsHdr`
+  is still an error, for it is not about one object. `SceneAhead` skips the same objects and
+  names them in `wrong`.
+- Nor does a light map that is not loaded (`BakedLightError::Map`). What the group lights by map
+  takes the live light until the map comes, and `take_refused()` returns each missing map once.
+  Still load the map before its layer gets a weight: the change of light is seen.
+  `SceneAhead::missing_maps` names the maps that the first frame will miss.
+- Nor does light by vertex that does not fit into its buffer. The objects whose mesh is on the GPU
+  get room first, in the order of the scene, and the others take the live light.
+  `take_refused()` says how many as `BakedLightError::NoRoom`, again only when more do.
 - A light map that differs from the loaded ones in size, format, mips or encoding is refused with
   `LightMapError::Array`, which names both, and no longer with `LightMapError::Layout`.
 - The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.

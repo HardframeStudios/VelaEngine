@@ -103,6 +103,14 @@ pub struct SceneAhead {
     /// about are drawn with the live light, so no baked light is sent for them.
     #[cfg(feature = "baked-light")]
     pub wrong: Vec<BakedLightError>,
+    /// The groups whose active layers need maps, with the light and the layer.
+    #[cfg(feature = "baked-light")]
+    pub weighed: Vec<(Object, MapOf)>,
+    /// Maps that the first frame would miss, as [`BakedLightError::Map`]: load them, or what
+    /// they light is drawn with the live light until they come. Brought up to date by
+    /// [`LightingPipeline::prepare_ahead`].
+    #[cfg(feature = "baked-light")]
+    pub missing_maps: Vec<BakedLightError>,
 }
 
 impl SceneAhead {
@@ -122,6 +130,7 @@ impl SceneAhead {
             levels,
             maps,
             wrong,
+            weighed,
             ..
         } = lit_levels(scene, self.all_layers);
         let mut known = KeyMap::<usize>::default();
@@ -160,6 +169,7 @@ impl SceneAhead {
             }
             self.levels = levels;
             self.wrong = wrong;
+            self.weighed = weighed;
             self.planes.clear();
             *self.pins.maps() = maps;
         }
@@ -250,6 +260,8 @@ pub struct LitScene {
     pub levels: Vec<LitLevel>,
     /// The maps that belong to them.
     pub maps: Vec<MapOf>,
+    /// Those of the active layers that have a weight, each with one of its groups.
+    pub weighed: Vec<(Object, MapOf)>,
     /// Why objects have no part in it, each reason once.
     pub wrong: Vec<BakedLightError>,
     /// [`ClusterDag::light_vertices`](crate::dag::ClusterDag::light_vertices) by geometry.
@@ -267,11 +279,12 @@ pub fn lit_levels(scene: &Scene, all_layers: bool) -> LitScene {
             (None, Some(many)) => (&many.mesh, many.transforms.len()),
             (None, None) => continue,
         };
-        let (levels, maps) = (out.levels.len(), out.maps.len());
+        let (levels, maps, weighed) = (out.levels.len(), out.maps.len(), out.weighed.len());
         if let Err(error) = out.add(scene, all_layers, (id, lit, mesh, rows)) {
             out.wrong.push(error);
             out.levels.truncate(levels);
             out.maps.truncate(maps);
+            out.weighed.truncate(weighed);
         }
     }
     let mut seen = HashSet::new();
@@ -281,6 +294,19 @@ pub fn lit_levels(scene: &Scene, all_layers: bool) -> LitScene {
 
 #[cfg(feature = "baked-light")]
 impl LitScene {
+    /// Take note of the layers of `group` that have a weight in `active`.
+    pub fn weigh(&mut self, group: &LitGroup, active: &LightGroup) {
+        for (layer, _) in active.layers().filter(|(_, weight)| *weight != 0.) {
+            let same = |(_, (light, known)): &(Object, MapOf)| {
+                *known == layer && Arc::ptr_eq(light, &group.light)
+            };
+            if !self.weighed.iter().any(same) {
+                let map = (Arc::clone(&group.light), layer);
+                self.weighed.push((group.object, map));
+            }
+        }
+    }
+
     /// Add one object, which has so many rows. The rules are those of
     /// [`BakedScene::add`](super::baked::BakedScene::add).
     pub fn add(
@@ -305,6 +331,7 @@ impl LitScene {
             replaced,
             mapped: false,
         };
+        let weights = group.active;
         let mut sets = vec![group.active];
         if all_layers {
             let ids: Vec<u32> = (1..=layers.len() as u32).collect();
@@ -332,6 +359,9 @@ impl LitScene {
                     let light = (group.level(geometry, (paged, clusters), surface))
                         .ok_or(BakedLightError::Geometry(id))?;
                     let mapped = matches!(light, LevelLight::Mapped { .. });
+                    if mapped {
+                        self.weigh(&group, &weights);
+                    }
                     self.levels.push(LitLevel {
                         geometry: geometry.key(),
                         vertices: geometry.vertices().len(),
@@ -404,6 +434,7 @@ impl LightingPipeline {
         }
         #[cfg(feature = "baked-light")]
         {
+            ahead.missing_maps = self.missing_ahead(ahead);
             if ahead.geometries.is_empty() && !ahead.levels.is_empty() {
                 ahead.plan_light(pool);
             }
@@ -464,6 +495,17 @@ impl LightingPipeline {
             self.baked.follow_buffer();
         }
         Ok(())
+    }
+
+    /// The maps that `ahead` needs at once and the pipeline does not have.
+    #[cfg(feature = "baked-light")]
+    pub fn missing_ahead(&self, ahead: &SceneAhead) -> Vec<BakedLightError> {
+        let maps = self.baked.maps.as_ref();
+        let missing = ahead.weighed.iter().filter(|(_, (light, layer))| {
+            maps.is_none_or(|maps| maps.place(light, *layer).is_none())
+        });
+        let name = |&(group, (_, layer)): &(Object, MapOf)| BakedLightError::Map { group, layer };
+        missing.map(name).collect()
     }
 
     /// Whether the table has a material among `ids` that blends.

@@ -76,8 +76,9 @@ impl BakedLight {
     }
 }
 
-/// Why there is no baked light. [`Self::NeedsHdr`] and [`Self::Map`] stop the frame. With any
-/// other the object it is about takes the live light, see [`BakedScene::wrong`].
+/// Why there is no baked light. [`Self::NeedsHdr`] stops the frame. With any other the objects
+/// it is about take the live light, see [`BakedScene::wrong`] and
+/// [`Live`](super::baked_gpu::Live).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BakedLightError {
     /// Baked light needs `STAGE_HDR` and `HdrConfig::enabled`: the forward pass does not know it.
@@ -93,8 +94,16 @@ pub enum BakedLightError {
     /// light UVs. A mesh drawn from pages needs either for its clusters too, see
     /// [`Geometry::virtualized_lit`].
     Geometry(Object),
-    /// This layer of the group has a weight, but no pipeline was given its map.
+    /// This layer of the group has a weight, but the pipeline was not given its map. What the
+    /// group lights by map takes the live light until then.
     Map { group: Object, layer: u32 },
+    /// The light by vertex and the light UVs of the scene, `required` bytes, do not fit into
+    /// `limit`. So many objects go without, those first whose mesh is not on the GPU.
+    NoRoom {
+        objects: usize,
+        required: u64,
+        limit: u64,
+    },
 }
 impl std::fmt::Display for BakedLightError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -108,6 +117,17 @@ impl std::fmt::Display for BakedLightError {
                 write!(
                     f,
                     "light map of layer {layer} in group {group:?} is not loaded"
+                )
+            }
+            Self::NoRoom {
+                objects,
+                required,
+                limit,
+            } => {
+                write!(
+                    f,
+                    "no room for that of {objects} objects: the scene needs {required} bytes, \
+                     the GPU holds {limit}"
                 )
             }
         }
@@ -140,6 +160,7 @@ pub struct LitLevel {
 /// Rows of the instance table with the same light.
 #[derive(Clone)]
 pub struct LitRecord {
+    pub object: Object,
     /// In [`BakedScene::groups`].
     pub group: usize,
     pub rows: Range<usize>,
@@ -423,6 +444,7 @@ impl BakedScene {
             }
             self.groups[group].mapped |= mapped;
             self.records.push(LitRecord {
+                object: id,
                 group,
                 rows: if each {
                     rows.start + i..rows.start + i + 1

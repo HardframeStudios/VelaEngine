@@ -687,9 +687,13 @@ impl ArticulatedBody {
                     let ia_c = l.ia.past_ball(d_inv, kd_dt);
                     let du = d_inv * u_tau;
                     // `pa.ang + I_A.a * du` without the difference of large torques.
-                    let pa_c =
-                        SpatialVec::new(Vec3A::from(tau) - du * kd_dt, l.pa.lin + u_lin * du)
-                            .plus(ia_c.mul_vec(l.c_local));
+                    let lin = l.pa.lin + u_lin * du;
+                    let pa_c = if kd_dt == 0.0 {
+                        SpatialVec::new(Vec3A::from(tau), lin + ia_c.d * l.c_local.lin)
+                    } else {
+                        SpatialVec::new(Vec3A::from(tau) - du * kd_dt, lin)
+                            .plus(ia_c.mul_vec(l.c_local))
+                    };
                     (ia_c, pa_c)
                 }
             };

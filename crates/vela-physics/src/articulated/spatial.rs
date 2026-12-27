@@ -276,11 +276,15 @@ impl SpatialMat {
     /// zero `a` and `b` come out as zeros, not as what rounding leaves of a heavy link.
     #[inline(always)]
     pub fn past_ball(&self, d_inv: Mat3A, hold: f32) -> Self {
+        let d = symmetrize(self.d - self.b.transpose() * d_inv * self.b);
+        if hold == 0.0 {
+            return Self { d, ..Self::ZERO };
+        }
         let held = d_inv * hold;
         Self {
             a: symmetrize(held * self.a),
             b: held * self.b,
-            d: symmetrize(self.d - self.b.transpose() * d_inv * self.b),
+            d,
         }
     }
 

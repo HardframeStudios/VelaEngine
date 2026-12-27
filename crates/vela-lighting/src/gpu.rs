@@ -902,7 +902,7 @@ impl LitRenderer {
             let ds = self.gtao_downsample;
             #[cfg(not(feature = "gtao"))]
             let ds = 2u32;
-            self.screen = ScreenTargets::new(&self.device, w, h, ds);
+            self.renew_screen(w, h, ds);
             dirty = true;
         }
         #[cfg(feature = "mip-blur")]

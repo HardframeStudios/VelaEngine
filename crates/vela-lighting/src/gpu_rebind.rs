@@ -73,6 +73,14 @@ impl LitRenderer {
         }
     }
 
+    /// Screen targets of another size in place of these. [`Self::rebuild_bind_groups`] is next.
+    pub fn renew_screen(&mut self, width: u32, height: u32, gtao_downsample: u32) {
+        let mut screen = ScreenTargets::new(&self.device, width, height, gtao_downsample);
+        screen.retired = self.retired.clone();
+        self.screen.retire();
+        self.screen = screen;
+    }
+
     pub fn rebuild_bind_groups(&mut self) {
         #[cfg(feature = "gtao")]
         {
@@ -275,10 +283,7 @@ impl LitRenderer {
 
         let mut screen_reallocated = false;
         if self.screen.width != w || self.screen.height != h || ds_changed {
-            let mut screen = ScreenTargets::new(&self.device, w, h, ds);
-            screen.retired = self.retired.clone();
-            self.screen.retire();
-            self.screen = screen;
+            self.renew_screen(w, h, ds);
             #[cfg(feature = "gtao")]
             {
                 self.gtao_downsample = ds;

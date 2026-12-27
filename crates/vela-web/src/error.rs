@@ -35,6 +35,8 @@ pub enum WebError {
     },
     /// The browser rejected a GPU command. The picture may be wrong from here on.
     Gpu(String),
+    /// The picture is drawn without this mesh or cloud: the card has no room for it.
+    Refused(vela::gpu::Refused),
     /// The device is gone. The host is opening another one.
     Lost(String),
     /// The host gave up on that: nothing is drawn any more.
@@ -69,6 +71,7 @@ impl WebError {
             #[cfg(feature = "asset")]
             Self::Asset { .. } => "asset",
             Self::Gpu(_) => "gpu",
+            Self::Refused(_) => "refused",
             Self::Lost(_) => "lost",
             Self::Gone(_) => "gone",
             Self::Render(_) => "render",
@@ -117,6 +120,7 @@ impl std::fmt::Display for WebError {
             #[cfg(feature = "asset")]
             Self::Asset { url, error } => write!(f, "{url}: {error}"),
             Self::Gpu(why) => write!(f, "WebGPU: {why}"),
+            Self::Refused(refused) => refused.fmt(f),
             Self::Gone(why) => write!(f, "the graphics card did not come back: {why}"),
             Self::Lost(why) => write!(f, "the graphics card was lost: {why}"),
             Self::Render(why) => write!(f, "cannot draw: {why}"),

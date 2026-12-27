@@ -13,6 +13,7 @@ use crate::{
 };
 use glam::Vec3;
 use std::ops::Range;
+use vela_shader::when_done;
 use w::util::DeviceExt;
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene_pbr.wgsl"));
@@ -185,6 +186,9 @@ impl Renderer {
             return;
         };
         let gpu = lock_scene(&self.scene_gpu);
+        if let Some(done) = when_done([gpu.pool.retired.hold()]) {
+            pass.on_submitted_work_done(done);
+        }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pbr.bind_pass(pass, &gpu.pool);
@@ -192,7 +196,8 @@ impl Renderer {
         pass.set_vertex_buffer(1, rows.slice(..));
         pass.set_index_buffer(gpu.pool.indices.slice(..), w::IndexFormat::Uint32);
         for draw in &pbr.blended {
-            let Some(slot) = gpu.pool.slot(draw.key) else {
+            let slot = gpu.pool.slot(draw.key);
+            let Some(slot) = slot.filter(|slot| slot.index_count != 0) else {
                 continue;
             };
             let indices = draw.indices.clone().unwrap_or(0..slot.index_count);

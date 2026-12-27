@@ -327,6 +327,9 @@ pub struct RenderList {
     pub kind_chunks: Vec<std::sync::Mutex<kinds::KindChunk>>,
     pub objects: Vec<Object>,
     pub batches: Vec<Batch>,
+    /// What the last frame left out because the GPU has no room for it.
+    #[cfg(feature = "gpu")]
+    pub refused: Vec<crate::gpu::Refused>,
     #[cfg(feature = "clouds")]
     pub cloud_batches: Vec<CloudBatch>,
     #[cfg(feature = "clouds")]

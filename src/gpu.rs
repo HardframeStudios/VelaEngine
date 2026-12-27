@@ -82,7 +82,7 @@ impl std::fmt::Display for BufferTooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} bytes exceed GPU buffer limit {}",
+            "{} bytes exceed the limit of {}",
             self.required, self.limit
         )
     }
@@ -210,6 +210,18 @@ pub fn transform_instance_point(inst: &Instance, p: Vec3) -> Vec3 {
     )
 }
 
+/// Flags of a cluster job: which winding in clip space `cluster_compact.glsl` leaves out.
+/// Neither for a two-sided mesh, the positive one where a mirroring transform turned the
+/// front faces over. `sides` is a value of
+/// [`InstanceTable::double_sided`](crate::view::InstanceTable::double_sided).
+pub const fn winding_drops(sides: Option<u8>) -> u32 {
+    match sides {
+        Some(0) => 1 << 31,
+        Some(crate::view::table::MIRRORED) => 1 << 28,
+        _ => 0,
+    }
+}
+
 /// One view's draw calls and its row stream: a `u32` instance row per drawn instance.
 #[derive(Default)]
 pub struct Stream {
@@ -231,6 +243,8 @@ pub struct Stream {
     /// Minimum object-space refinement threshold per orthographic DAG run.
     /// Retained with the rendered cut, not the next frame's caster transforms.
     pub dag_min_errors: Vec<(usize, f32)>,
+    /// [`crate::streaming::VirtualStreamer::frame_counter`] when the cut was resolved.
+    pub resolved_frame: u64,
     pub total_dag_tiles: u32,
     pub total_dag_groups: u32,
     pub max_dag_cut_clusters: u32,
@@ -251,8 +265,9 @@ pub struct Stream {
     pub multi_draw: bool,
 }
 impl Stream {
-    /// Upload `rows` (grouped by `batches`) and pool every batch geometry. Call
-    /// [`Stream::resolve_clusters`] once every stream of the frame is uploaded.
+    /// Upload `rows` (grouped by `batches`) and pool every batch geometry. One that has no room
+    /// is left out, see [`GeometryPool::admit`]. Call [`Stream::resolve_clusters`] once every
+    /// stream of the frame is uploaded.
     pub fn upload(
         &mut self,
         device: &w::Device,
@@ -310,6 +325,7 @@ impl Stream {
             });
         }
         if self.buffer.as_ref().is_none_or(|b| b.size() < size) {
+            self.buffer.iter().for_each(|old| pool.retired.retire(old));
             self.buffer = Some(
                 device.create_buffer(&w::BufferDescriptor {
                     label: Some("vela instance rows"),
@@ -344,18 +360,16 @@ impl Stream {
             }
             // Some instances of one geometry can disable clustering while others
             // use the DAG. CPU cluster runs also read the indexed representation.
-            if !whole.is_empty() || (batch.clustered > 0 && !clusters.is_empty()) {
-                pool.ensure_base(device, queue, &batch.geometry)?;
-            }
-            if !whole.is_empty() {
+            let fits = (whole.is_empty() && (batch.clustered == 0 || clusters.is_empty()))
+                || pool.admit(device, queue, &batch.geometry, true);
+            if fits && !whole.is_empty() {
                 self.draws.push(Draw {
                     key,
                     instances: whole.clone(),
                 });
                 self.draw_bounds.push(local_bounds);
             }
-            if gpu_tail && gpu_culling {
-                pool.ensure(device, queue, &batch.geometry)?;
+            if gpu_tail && gpu_culling && pool.admit(device, queue, &batch.geometry, false) {
                 let tail = whole.end..batch.instances.end;
                 self.clustered_instances.reserve(tail.len());
                 for idx in tail {
@@ -377,8 +391,9 @@ impl Stream {
     pub fn resolve_clusters(&mut self, device: &w::Device, queue: &w::Queue, pool: &GeometryPool) {
         self.resolve_clusters_with(device, queue, pool, &[]);
     }
-    /// Like [`Stream::resolve_clusters`], supplying per-row `double_sided` flags (`1` = two-sided)
-    /// so Stage 3 DAG culling can enable normal-cone backface culling on single-sided meshes.
+    /// Like [`Stream::resolve_clusters`], supplying the per-row flags of
+    /// [`InstanceTable::double_sided`](crate::view::InstanceTable::double_sided) so single-sided
+    /// meshes lose their back faces, by cluster and by triangle.
     pub fn resolve_clusters_with(
         &mut self,
         device: &w::Device,
@@ -415,6 +430,10 @@ impl Stream {
             .features()
             .contains(w::Features::INDIRECT_FIRST_INSTANCE);
         #[cfg(feature = "virtual-geometry")]
+        {
+            self.resolved_frame = pool.streamer.frame_counter;
+        }
+        #[cfg(feature = "virtual-geometry")]
         if self.multi_draw && !self.clustered_instances.is_empty() {
             self.cluster_jobs.reserve(self.clustered_instances.len());
             self.dag_jobs.reserve(self.clustered_instances.len() * 2);
@@ -432,8 +451,7 @@ impl Stream {
                     continue;
                 };
                 if slot.dag_group_count > 0 && slot.dag_tile_count > 0 {
-                    let ds_bit =
-                        u32::from(double_sided.get(row as usize).copied().unwrap_or(1) != 0);
+                    let drops = winding_drops(double_sided.get(row as usize).copied());
                     self.total_dag_tiles = self.total_dag_tiles.saturating_add(slot.dag_tile_count);
                     self.total_dag_groups =
                         self.total_dag_groups.saturating_add(slot.dag_group_count);
@@ -527,18 +545,17 @@ impl Stream {
                         slot.dag_group_offset,
                         slot.residency_offset,
                         slot.dag_group_count,
-                        ds_bit,
+                        drops,
                     ]);
                 } else if slot.cluster_count > 0 {
-                    let ds_bit =
-                        u32::from(double_sided.get(row as usize).copied().unwrap_or(1) != 0);
+                    let drops = winding_drops(double_sided.get(row as usize).copied());
                     self.total_gpu_clusters =
                         self.total_gpu_clusters.saturating_add(slot.cluster_count);
                     self.total_gpu_tris =
                         self.total_gpu_tris.saturating_add(slot.cluster_tri_count);
                     self.cluster_jobs.push([
                         encoded,
-                        slot.cluster_offset | (ds_bit << 31),
+                        slot.cluster_offset | drops,
                         slot.cluster_count,
                         self.total_gpu_clusters,
                     ]);
@@ -550,6 +567,7 @@ impl Stream {
                 .keys
                 .get(c.batch as usize)
                 .and_then(|&key| pool.slot(key))
+                .filter(|slot| slot.index_count != 0)
             else {
                 // An empty draw keeps the arguments aligned with the boxes.
                 self.args.push([0; 5]);
@@ -569,6 +587,9 @@ impl Stream {
         let bytes: &[u8] = bytemuck::cast_slice(&self.args);
         let size = bytes.len() as u64;
         if self.indirect.as_ref().is_none_or(|b| b.size() < size) {
+            self.indirect
+                .iter()
+                .for_each(|old| pool.retired.retire(old));
             self.indirect = Some(device.create_buffer(&w::BufferDescriptor {
                 label: Some("vela cluster draws"),
                 size: size.next_power_of_two(),
@@ -587,6 +608,8 @@ impl Stream {
         let bytes: &[u8] = bytemuck::cast_slice(&self.boxes);
         let size = bytes.len() as u64;
         if self.box_buffer.as_ref().is_none_or(|b| b.size() < size) {
+            let old = self.box_buffer.iter();
+            old.for_each(|old| pool.retired.retire(old));
             self.box_buffer = Some(device.create_buffer(&w::BufferDescriptor {
                 label: Some("vela cluster boxes"),
                 size: size.next_power_of_two(),
@@ -661,6 +684,10 @@ pub use renderer::*;
 #[path = "gpu_adapter.rs"]
 pub mod adapter;
 pub use adapter::{AdapterLack, check_adapter, warn_adapter};
+
+#[path = "gpu_refused.rs"]
+pub mod refused;
+pub use refused::{NoRoom, Refused};
 
 #[path = "gpu_pool.rs"]
 pub mod pool;

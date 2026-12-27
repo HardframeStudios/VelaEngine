@@ -330,7 +330,7 @@ impl LightingPipeline {
     ) -> Result<(), RenderError> {
         #[cfg(not(feature = "post"))]
         let _ = camera;
-        let (list, mut extractor) = (
+        let (mut list, mut extractor) = (
             std::mem::take(&mut self.list),
             std::mem::take(&mut self.extractor),
         );
@@ -390,8 +390,6 @@ impl LightingPipeline {
         #[cfg(feature = "transmission")]
         let settings = self.prepare_optics(scene, settings, light);
         self.sync_shadow_cache(&mut extractor);
-        #[cfg(feature = "post")]
-        let mut list = list;
         let prepared = (|| -> Result<Light, RenderError> {
             let default_r = SunLight::default().source_radius;
             let radius = crate::lights::DirectionalLight::primary_from_scene(scene).map_or(
@@ -488,6 +486,7 @@ impl LightingPipeline {
             list.projection = frame.projection;
             list.clip = frame.projection * frame.view;
         }
+        self.note_refused(&mut list, &mut extractor);
         (self.list, self.extractor) = (list, extractor);
         prepared.map(|_| ()).and(cloud_res)
     }

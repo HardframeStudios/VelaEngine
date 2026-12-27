@@ -177,6 +177,9 @@ pub fn main() -> Result<()> {
         pipe.render_captured(&queue, &mut scene, camera, &view, |_| {})?;
     }
     pipe.render_captured(&queue, &mut scene, camera, &view, |_| {})?;
+    for refused in pipe.take_refused() {
+        eprintln!("{refused}");
+    }
     let mut frame =
         devtools::Probe::default().capture_scene(&scene, Time::default(), camera, &pipe.list)?;
     let mut rgb = Vec::with_capacity((width * height * 3) as usize);

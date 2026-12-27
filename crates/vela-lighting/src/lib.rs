@@ -433,11 +433,23 @@ pub struct OcclusionStats {
     pub skipped: u32,
 }
 
+/// Triangles of clustered meshes that the last sampled frame left out because its buffers were
+/// full. Counted before hidden and tiny ones are dropped where a whole cluster was left out.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LostTriangles {
+    pub camera: u32,
+    /// Over all shadow layers on screen, including those drawn in an earlier frame.
+    pub shadows: u32,
+}
+
 /// Per-frame runtime statistics across all active lighting stages.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LightingTelemetry {
     pub timings: PassTimings,
     pub occlusion: OcclusionStats,
+    pub lost_triangles: LostTriangles,
+    /// Meshes and clouds that are left out because the GPU has no room for them.
+    pub refused: u32,
     pub active_cascades: u32,
     pub cache_hits_frame: u32,
     pub cache_misses_frame: u32,
@@ -454,6 +466,9 @@ pub struct LightingTelemetry {
     pub local_shadow_cache_hits: u32,
     pub grid_cells: u32,
     pub visible_fog_volumes: u32,
+    /// Local fog volumes in view beyond the 256 that a frame draws: the farthest of the lowest
+    /// priority are left out.
+    pub lost_fog_volumes: u32,
     pub active_froxels: u32,
 }
 

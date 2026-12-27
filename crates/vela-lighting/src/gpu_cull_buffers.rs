@@ -3,19 +3,27 @@
 
 use crate::{gpu_coverage::Coverage, gpu_pyramid::DepthPyramid, gpu_targets::DEPTH_FORMAT};
 use glam::Mat4;
+use vela_shader::Retired;
 use wgpu as w;
 
+use super::lost::{SHADOW_SLOTS, STAGED_SHADOW_OFFSET};
 use super::prepare::{
     CLUSTER_PREPARE, DAG_PREPARE, INST_PREPARE, PrepareBuffers, PrepareGroups, PrepareLayouts,
     dispatch_buffer, prepare_group,
 };
 
+/// Usage of buffers that the CPU fills and of those with compacted indices.
+pub const INPUT: w::BufferUsages = w::BufferUsages::STORAGE.union(w::BufferUsages::COPY_DST);
+pub const INDICES: w::BufferUsages = w::BufferUsages::STORAGE.union(w::BufferUsages::INDEX);
 pub const CTRL_BYTES: u64 = 64 * 4;
 pub const INST_CTRL_BYTES: u64 = if cfg!(feature = "gpu-driven") { 44 } else { 32 };
 pub const DRAW_BYTES: u64 = if cfg!(feature = "gpu-driven") { 40 } else { 20 };
 pub const CLUSTER_STATS_BYTES: u64 = 4 * 4;
 pub const DAG_STATS_OFFSET: u64 = 36 * 4;
-pub const TOTAL_STATS_BYTES: u64 = CLUSTER_STATS_BYTES + INST_CTRL_BYTES + CLUSTER_STATS_BYTES;
+pub const TOTAL_STATS_BYTES: u64 = STAGED_SHADOW_OFFSET + SHADOW_SLOTS as u64 * 4;
+/// From this many indices the buffers of a shadow view and of the camera grow in 1/8 steps, not
+/// to a power of two. Below 16 MiB the camera would save little and make new buffers more often.
+pub const FINE_INDICES: [u32; 2] = [65_536, 4 << 20];
 
 /// Uniform payload matching `DagCullParams` in `dag_cull.glsl`.
 #[repr(C)]
@@ -111,6 +119,8 @@ pub struct GpuDagJobsRef<'a> {
     pub total_groups: u32,
     pub max_cut_clusters: u32,
     pub max_cut_tris: u32,
+    /// The bound of the cut is larger than `max_cut_clusters` or `max_cut_tris`.
+    pub over_budget: bool,
     pub lod_fade: f32,
 }
 
@@ -148,6 +158,15 @@ pub struct CullCamera {
 }
 
 impl CullCamera {
+    /// `clip` for triangle compaction, which tells front from back by the winding in clip
+    /// space. A mirrored view turns it over for every instance, so its X is mirrored back.
+    pub fn compact_clip(&self) -> [[f32; 4]; 4] {
+        let view = glam::Mat3::from_mat4(self.view).determinant();
+        let x = (view * self.proj.x_axis.x * self.proj.y_axis.y).signum();
+        self.clip
+            .to_cols_array_2d()
+            .map(|[a, b, c, d]| [a * x, b, c, d])
+    }
     /// Restrict flat and DAG cluster rejection, not the projection used by
     /// triangle compaction: subpixel tests must use the original texel grid.
     pub fn planes(&self) -> [[f32; 4]; 6] {
@@ -283,6 +302,10 @@ pub struct ClusterSlotBuffers {
     pub dag_jobs_digest: u64,
     pub dag_jobs_uploaded_words: u32,
     pub has_late: bool,
+    /// Takes the buffers that others replace.
+    pub retired: Retired,
+    /// The view may draw more than the buffers hold, see [`crate::gpu_cull::lost`].
+    pub may_overflow: bool,
 }
 
 impl ClusterSlotBuffers {
@@ -418,6 +441,8 @@ impl ClusterSlotBuffers {
             dag_jobs_digest: 0,
             dag_jobs_uploaded_words: u32::MAX,
             has_late: with_late,
+            retired: Retired::default(),
+            may_overflow: false,
         }
     }
 
@@ -443,18 +468,19 @@ impl ClusterSlotBuffers {
         let max_bytes = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size);
+        let renew = self.retired.renew(device);
         let mut grew = false;
         if job_vec4s > self.dag_jobs_cap {
             self.dag_jobs_cap = job_vec4s
                 .checked_next_power_of_two()
                 .unwrap_or(job_vec4s)
                 .max(32);
-            self.dag_jobs_buf = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela dag jobs"),
-                size: (u64::from(self.dag_jobs_cap) * 16).min(max_bytes),
-                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            renew.buffer(
+                &mut self.dag_jobs_buf,
+                "vela dag jobs",
+                (u64::from(self.dag_jobs_cap) * 16).min(max_bytes),
+                INPUT,
+            );
             self.dag_jobs_uploaded_words = u32::MAX;
             grew = true;
         }
@@ -493,12 +519,12 @@ impl ClusterSlotBuffers {
             let total_entries = u64::from(self.dag_cand_cap)
                 + u64::from(self.dag_reject_cap)
                 + u64::from(self.dag_tile_reject_cap);
-            self.dag_queues_buf = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela dag queues"),
-                size: (total_entries * 8).min(max_bytes),
-                usage: w::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
+            renew.buffer(
+                &mut self.dag_queues_buf,
+                "vela dag queues",
+                (total_entries * 8).min(max_bytes),
+                w::BufferUsages::STORAGE,
+            );
             grew = true;
         }
         if grew {
@@ -520,12 +546,12 @@ impl ClusterSlotBuffers {
         let mut grew = false;
         if jobs > self.jobs_cap {
             self.jobs_cap = jobs.checked_next_power_of_two().unwrap_or(jobs).max(16);
-            self.jobs_buf = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela cull jobs"),
-                size: (u64::from(self.jobs_cap) * 16).min(max_bytes),
-                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
+            self.retired.renew(device).buffer(
+                &mut self.jobs_buf,
+                "vela cull jobs",
+                (u64::from(self.jobs_cap) * 16).min(max_bytes),
+                INPUT,
+            );
             grew = true;
         }
         let max_vis_fit = ((max_bytes / 16) as u32).min((1u32 << 23) - 1);
@@ -535,57 +561,23 @@ impl ClusterSlotBuffers {
                 .checked_next_power_of_two()
                 .unwrap_or(max_vis_fit)
                 .min(max_vis_fit);
-            self.vis_early = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela vis early"),
-                size: u64::from(self.vis_cap) * 16,
-                usage: w::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            if self.has_late {
-                self.vis_late = device.create_buffer(&w::BufferDescriptor {
-                    label: Some("vela vis late"),
-                    size: u64::from(self.vis_cap) * 16,
-                    usage: w::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                });
-                self.reject_cap = self.vis_cap;
-                self.reject_buf = device.create_buffer(&w::BufferDescriptor {
-                    label: Some("vela reject clusters"),
-                    size: u64::from(self.reject_cap) * 4,
-                    usage: w::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                });
-            }
+            self.renew_visible(device);
             grew = true;
         }
         let max_idx_fit = ((max_bytes / 4) as u32 / 3) * 3;
         let need_idx = (u64::from(total_tris) * 3).min(u64::from(max_idx_fit)) as u32;
         let need_idx = need_idx.max(4096).min(max_idx_fit);
         if need_idx > self.indices_cap {
-            // Shadow views have no late phase. Round large transient draws
-            // to 1/8-power-of-two steps rather than reserving up to 2x.
+            // Round large draws to 1/8-power-of-two steps rather than reserving up to 2x.
             let upper = need_idx.checked_next_power_of_two().unwrap_or(max_idx_fit);
-            self.indices_cap = if !self.has_late && upper >= 65_536 {
+            self.indices_cap = if upper >= FINE_INDICES[usize::from(self.has_late)] {
                 let step = upper / 8;
                 need_idx.div_ceil(step).saturating_mul(step)
             } else {
                 upper
             }
             .min(max_idx_fit);
-            self.indices_early = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela compacted idx early"),
-                size: u64::from(self.indices_cap) * 4,
-                usage: w::BufferUsages::STORAGE | w::BufferUsages::INDEX,
-                mapped_at_creation: false,
-            });
-            if self.has_late {
-                self.indices_late = device.create_buffer(&w::BufferDescriptor {
-                    label: Some("vela compacted idx late"),
-                    size: u64::from(self.indices_cap) * 4,
-                    usage: w::BufferUsages::STORAGE | w::BufferUsages::INDEX,
-                    mapped_at_creation: false,
-                });
-            }
+            self.renew_indices(device);
             grew = true;
         }
         if grew {
@@ -593,52 +585,42 @@ impl ClusterSlotBuffers {
         }
     }
 
+    /// Buffers of `vis_cap` visible and rejected clusters.
+    pub fn renew_visible(&mut self, device: &w::Device) {
+        let renew = self.retired.renew(device);
+        let (records, usage) = (u64::from(self.vis_cap), w::BufferUsages::STORAGE);
+        renew.buffer(&mut self.vis_early, "vela vis early", records * 16, usage);
+        if self.has_late {
+            self.reject_cap = self.vis_cap;
+            renew.buffer(&mut self.vis_late, "vela vis late", records * 16, usage);
+            let rejected = &mut self.reject_buf;
+            renew.buffer(rejected, "vela reject clusters", records * 4, usage);
+        }
+    }
+
+    /// Buffers of `indices_cap` compacted indices.
+    pub fn renew_indices(&mut self, device: &w::Device) {
+        let renew = self.retired.renew(device);
+        let bytes = u64::from(self.indices_cap) * 4;
+        let early = &mut self.indices_early;
+        renew.buffer(early, "vela compacted idx early", bytes, INDICES);
+        if self.has_late {
+            let late = &mut self.indices_late;
+            renew.buffer(late, "vela compacted idx late", bytes, INDICES);
+        }
+    }
+
     /// Release oversized (> 256 KiB) transient cluster/index/queue buffers on idle shadow slots.
     pub fn shrink_to_idle(&mut self, device: &w::Device) {
         let mut shrank = false;
         if u64::from(self.indices_cap) * 4 > 256 * 1024 {
-            let init_idx = 4096u32;
-            self.indices_cap = init_idx;
-            self.indices_early = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela compacted idx early"),
-                size: u64::from(init_idx) * 4,
-                usage: w::BufferUsages::STORAGE | w::BufferUsages::INDEX,
-                mapped_at_creation: false,
-            });
-            if self.has_late {
-                self.indices_late = device.create_buffer(&w::BufferDescriptor {
-                    label: Some("vela compacted idx late"),
-                    size: u64::from(init_idx) * 4,
-                    usage: w::BufferUsages::STORAGE | w::BufferUsages::INDEX,
-                    mapped_at_creation: false,
-                });
-            }
+            self.indices_cap = 4096;
+            self.renew_indices(device);
             shrank = true;
         }
         if u64::from(self.vis_cap) * 16 > 256 * 1024 {
-            let init_vis = 64u32;
-            self.vis_cap = init_vis;
-            self.vis_early = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela vis early"),
-                size: u64::from(init_vis) * 16,
-                usage: w::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            if self.has_late {
-                self.vis_late = device.create_buffer(&w::BufferDescriptor {
-                    label: Some("vela vis late"),
-                    size: u64::from(init_vis) * 16,
-                    usage: w::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                });
-                self.reject_cap = init_vis;
-                self.reject_buf = device.create_buffer(&w::BufferDescriptor {
-                    label: Some("vela reject clusters"),
-                    size: u64::from(init_vis) * 4,
-                    usage: w::BufferUsages::STORAGE,
-                    mapped_at_creation: false,
-                });
-            }
+            self.vis_cap = 64;
+            self.renew_visible(device);
             shrank = true;
         }
         if (u64::from(self.dag_cand_cap)
@@ -650,12 +632,12 @@ impl ClusterSlotBuffers {
             self.dag_cand_cap = 128;
             self.dag_reject_cap = 128;
             self.dag_tile_reject_cap = 64;
-            self.dag_queues_buf = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela dag queues"),
-                size: 320 * 8,
-                usage: w::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
+            self.retired.renew(device).buffer(
+                &mut self.dag_queues_buf,
+                "vela dag queues",
+                320 * 8,
+                w::BufferUsages::STORAGE,
+            );
             shrank = true;
         }
         if shrank {
@@ -698,6 +680,8 @@ pub struct WholeInstSlotBuffers {
     pub active_batches: u32,
     pub solid_batches: u32,
     pub active_instances: u32,
+    /// Takes the buffers that others replace.
+    pub retired: Retired,
 }
 
 impl WholeInstSlotBuffers {
@@ -753,9 +737,7 @@ impl WholeInstSlotBuffers {
                 w::BufferUsages::COPY_DST,
             ),
             #[cfg(feature = "gpu-driven")]
-            counted: device
-                .features()
-                .contains(w::Features::MULTI_DRAW_INDIRECT_COUNT),
+            counted: crate::gpu_passes::counted_draws(device),
             batches_cap: init_b,
             early_draws: storage(
                 "vela whole draws early",
@@ -795,34 +777,36 @@ impl WholeInstSlotBuffers {
             active_batches: 0,
             solid_batches: 0,
             active_instances: 0,
+            retired: Retired::default(),
         }
     }
 
     pub fn ensure_capacity(&mut self, device: &w::Device, batches: u32, rows_total: u32) {
+        let renew = self.retired.renew(device);
         let mut grew = false;
         if batches > self.batches_cap {
             self.batches_cap = batches
                 .checked_next_power_of_two()
                 .unwrap_or(batches)
                 .max(32);
-            self.batches_buf = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela whole batches"),
-                size: u64::from(self.batches_cap) * size_of::<GpuWholeBatch>() as u64,
-                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.early_draws = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela whole draws early"),
-                size: u64::from(self.batches_cap) * DRAW_BYTES,
-                usage: w::BufferUsages::STORAGE | w::BufferUsages::INDIRECT,
-                mapped_at_creation: false,
-            });
-            self.late_draws = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela whole draws late"),
-                size: u64::from(self.batches_cap) * DRAW_BYTES,
-                usage: w::BufferUsages::STORAGE | w::BufferUsages::INDIRECT,
-                mapped_at_creation: false,
-            });
+            renew.buffer(
+                &mut self.batches_buf,
+                "vela whole batches",
+                u64::from(self.batches_cap) * size_of::<GpuWholeBatch>() as u64,
+                INPUT,
+            );
+            renew.buffer(
+                &mut self.early_draws,
+                "vela whole draws early",
+                u64::from(self.batches_cap) * DRAW_BYTES,
+                w::BufferUsages::STORAGE | w::BufferUsages::INDIRECT,
+            );
+            renew.buffer(
+                &mut self.late_draws,
+                "vela whole draws late",
+                u64::from(self.batches_cap) * DRAW_BYTES,
+                w::BufferUsages::STORAGE | w::BufferUsages::INDIRECT,
+            );
             grew = true;
         }
         if rows_total > self.rows_cap {
@@ -830,24 +814,24 @@ impl WholeInstSlotBuffers {
                 .checked_next_power_of_two()
                 .unwrap_or(rows_total)
                 .max(256);
-            self.early_rows = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela whole rows early"),
-                size: u64::from(self.rows_cap) * 4,
-                usage: w::BufferUsages::STORAGE | w::BufferUsages::VERTEX,
-                mapped_at_creation: false,
-            });
-            self.late_rows = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela whole rows late"),
-                size: u64::from(self.rows_cap) * 4,
-                usage: w::BufferUsages::STORAGE | w::BufferUsages::VERTEX,
-                mapped_at_creation: false,
-            });
-            self.reject_insts = device.create_buffer(&w::BufferDescriptor {
-                label: Some("vela reject insts"),
-                size: u64::from(self.rows_cap) * 8,
-                usage: w::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
+            renew.buffer(
+                &mut self.early_rows,
+                "vela whole rows early",
+                u64::from(self.rows_cap) * 4,
+                w::BufferUsages::STORAGE | w::BufferUsages::VERTEX,
+            );
+            renew.buffer(
+                &mut self.late_rows,
+                "vela whole rows late",
+                u64::from(self.rows_cap) * 4,
+                w::BufferUsages::STORAGE | w::BufferUsages::VERTEX,
+            );
+            renew.buffer(
+                &mut self.reject_insts,
+                "vela reject insts",
+                u64::from(self.rows_cap) * 8,
+                w::BufferUsages::STORAGE,
+            );
             grew = true;
         }
         if grew {

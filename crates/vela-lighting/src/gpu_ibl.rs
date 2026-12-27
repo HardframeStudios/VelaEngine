@@ -87,6 +87,9 @@ pub struct Environment {
     /// A bit for every place that holds an environment. Objects of the others get the light of
     /// the hemisphere.
     pub installed: u32,
+    /// Nobody else has the texture: it can be destroyed when others replace it. Not so if the
+    /// caller made it, see [`Self::over`].
+    pub owned: bool,
 }
 
 impl Environment {
@@ -132,7 +135,11 @@ impl Environment {
             view_formats: &[],
             usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::COPY_DST,
         });
-        Self::over(device, &texture)
+        let owned = true;
+        Self {
+            owned,
+            ..Self::over(device, &texture)
+        }
     }
 
     /// Environments over a texture with six layers for each, all of them empty until
@@ -152,6 +159,7 @@ impl Environment {
             },
             places: texture.depth_or_array_layers() / 6,
             installed: 0,
+            owned: false,
         }
     }
 
@@ -306,7 +314,11 @@ impl LitRenderer {
     /// Draw with these environments from now on. They may still be empty: `environment.write`
     /// fills a place at any time, for example when its file arrives.
     pub fn install_environment(&mut self, environment: Environment) {
-        self.environment = environment;
+        let old = std::mem::replace(&mut self.environment, environment);
+        self.retired.retire_after_next(&old.uniform);
+        if old.owned {
+            self.retired.retire_after_next(&old.cube);
+        }
         self.rebuild_bind_groups();
     }
 }

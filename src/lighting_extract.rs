@@ -193,6 +193,9 @@ pub struct SceneLightingExtractor {
     pub receivers: [Option<super::receivers::ReceiverFootprint>; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub shadow_content: (u32, u64),
+    /// What a movable layer holds that is drawn again only if a pose in it has changed.
+    #[cfg(all(feature = "gpu", feature = "csm"))]
+    pub pose_checks: [Option<super::MovableLayer>; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub static_lists: [CasterList; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
@@ -226,6 +229,9 @@ pub struct SceneLightingExtractor {
     pub movable_cascade_mask: u8,
     pub volumetrics: VolumetricExtractState,
     pub telemetry: LightingTelemetry,
+    /// Meshes that found room on the GPU after they had been refused, when shadows were last
+    /// invalidated for it.
+    pub lifted: u64,
 }
 
 include!("lighting_shadow_settle.rs");
@@ -539,6 +545,7 @@ impl SceneLightingExtractor {
         self.volumetrics
             .extract(scene, &cam, settings, width, height);
         self.telemetry.visible_fog_volumes = self.volumetrics.visible_volumes;
+        self.telemetry.lost_fog_volumes = self.volumetrics.lost_volumes;
         self.telemetry.active_froxels = self.volumetrics.active_froxels;
     }
 

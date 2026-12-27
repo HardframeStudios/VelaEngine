@@ -354,6 +354,9 @@ impl Chamber {
                 }
             },
         )?;
+        for refused in pipe.take_refused() {
+            eprintln!("{refused}");
+        }
         if request.is_some()
             || (self.server.is_some()
                 && (self.inspector.recorder.sequence == 0

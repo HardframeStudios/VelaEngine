@@ -33,6 +33,7 @@ pub fn publish(bridge: &mut LiveBridge, paused: bool, snap: &GardenSnapshot<'_>)
         frame.sample.wall_ms = snap.wall_ms;
         frame.sample.extract_ms = snap.extract_ms;
         frame.sample.render_ms = gpu_total.unwrap_or(snap.extract_ms);
+        vela::devtools::lost_triangle_metrics(frame, t.lost_triangles);
         frame
             .metric("Application", "Garden · Wildwood")
             .metric("Debug view", snap.settings.debug_view.label())

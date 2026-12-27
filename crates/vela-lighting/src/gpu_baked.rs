@@ -222,7 +222,10 @@ impl BakedState {
                 BAKED_FORMAT,
                 w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
             );
-            self.target = Some((screen.generation, target.create_view(&Default::default())));
+            let target = (screen.generation, target.create_view(&Default::default()));
+            if let Some((_, old)) = self.target.replace(target) {
+                screen.retired.retire_after_next(&old);
+            }
         }
         let Some((_, target)) = &self.target else {
             return;

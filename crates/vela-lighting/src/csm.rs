@@ -40,6 +40,10 @@ pub struct CascadeConfig {
     pub penumbra_lod: f32,
     /// Render-layer bitmask of meshes allowed to cast sun shadows (default `u32::MAX`).
     pub shadow_layers: u32,
+    /// Frames without sun shadows after which their maps are freed. They are made in the first
+    /// frame that draws them, so a sun that only blinks should not lose them. Disabling
+    /// [`crate::STAGE_CSM`] frees them at once.
+    pub keep_frames: u32,
 }
 
 impl Default for CascadeConfig {
@@ -59,6 +63,7 @@ impl Default for CascadeConfig {
             receiver_culling: true,
             penumbra_lod: 0.25,
             shadow_layers: u32::MAX,
+            keep_frames: 300,
         }
     }
 }

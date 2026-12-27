@@ -13,7 +13,7 @@ Features: `vela::lights` (base); `lighting` (`csm, shadow-cache, hdr, gtao, cont
 ## Invariants & Formulas
 
 - **Clustered shading & stages:** only `LightingPipeline` shades clustered point/spot/area lights (`Canvas`/`gpu::Renderer` use 1 sun + summed hemispheres). `STAGE_ALL` leaves **fog & SSR OFF**; enable bits via `settings.set_stage(bit, true)`.
-- **Shadow caching:** changing `CascadeConfig::shadow_layers` forces a page rebuild even when camera and caster revision are unchanged. Local shadow slots reuse culling only for unchanged, non-deforming caster tables; reallocating the atlas invalidates depth. When driving `SceneLightingExtractor` directly (outside `LightingPipeline`), call `confirm_shadows_rendered(generation)` after encoding or cascade pages and local slots redraw every frame. With two-phase occlusion and fog, refresh the sampled Hi-Z prefix after late draws (same-camera coarse tail stays conservative).
+- **Shadow caching:** changing `CascadeConfig::shadow_layers` forces a page rebuild even when camera and caster revision are unchanged. Local shadow slots reuse culling only for unchanged caster tables, with deforming casters only while their poses are held (`Slot::pose`, see animation.md); reallocating the atlas invalidates depth. When driving `SceneLightingExtractor` directly (outside `LightingPipeline`), call `confirm_shadows_rendered(generation)` after encoding or cascade pages and local slots redraw every frame. With two-phase occlusion and fog, refresh the sampled Hi-Z prefix after late draws (same-camera coarse tail stays conservative).
 - **SSR (`ssr`):** `SsrConfig { distance: 32., thickness: 0.25, max_roughness: 0.5, strength: 1., steps: 24 }` — ray-marches roughness down to `0.005` (no `0.08` SSR cutoff, though direct GGX shading in `forward_lit` clamps roughness to `[0.08, 1.0]`). With `hdr-transparency` + `ssr`, `AlphaMode::{Blend, Glass}` surfaces trace reflections against an automatic HDR snapshot.
 - **HDR Blur Mips (`mip-blur`):** set `pipe.settings.hdr.blur_mips = Some(HdrBlurMips::{Off, AfterOpaque, AfterEffects, Manual})`; calling `pipe.encode_hdr_blur_mips(enc)` mid-`effects` skips a trailing duplicate dispatch. Linear HDR uses `mip_blur_linear_cs` (no alpha premul). Sample `pipe.screen_views().hdr_blur_view` (disjoint mips `1..N`) + `max_blur_lod()` while writing `hdr_view` (mip 0) to avoid wgpu subresource hazards.
 - **Linear-HDR Effects (run inside `render_captured_with_effects`):**
@@ -48,9 +48,10 @@ pipe.settings.csm.shadow_size = 1024;
 scene.add("sun").at(4., 7., 3.).with(DirectionalLight::new(Vec3::new(1.,0.94,0.84), 3.2).with_target(Vec3::ZERO).with_shadows(true));
 scene.add("spot").at(-3., 4., 2.).with(SpotLight::new(Vec3::ONE, 30., 12., 0.5, 0.3).with_target(Vec3::ZERO).with_shadows(true));
 pipe.render(&queue, &mut scene, camera, &target)?;
-let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, local_shadow_slots, local_shadow_renders, local_shadow_cache_hits
+let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, local_shadow_slots, local_shadow_renders, local_shadow_cache_hits, lost_triangles, refused (meshes and clouds without room on the GPU, `render.md`), lost_fog_volumes (more than 256 `LocalFogVolume`s in view)
 ```
 
+- **Sun shadow memory:** the maps take `shadow_size² × 32` bytes (134 MB at 2048) from the first frame with sun until `settings.csm.keep_frames` (300) frames without it. `settings.set_stage(STAGE_CSM, false)` frees them at once. Their size is `settings.csm.shadow_size`, not the argument of `LightingPipeline::new`.
 - **Diagnose:** `pipe.settings.debug_view = DebugView::{Lit, Cascades, CacheStatus, DirectOnly, IndirectOnly, Gtao, BentNormals, ContactShadows, LightClusters, GeometryClusters, FogTransmittance, VolumetricInscatter, LocalFogTiles}`. Return to `Lit` before tuning post-processing.
 - **ScreenViews & reverse-Z sampler:** `pipe.screen_views()` exposes `{ depth_view, vis_view, surface_view, hdr_view, hdr_pyramid_view, hdr_blur_view, hdr_mip_count, width, height, generation, hdr_generation }` (key custom bind groups on `generation`/`hdr_generation`). Use `vela::lighting::gpu::reverse_z_shadow_sampler(&device)` (`CompareFunction::GreaterEqual`) for custom reverse-Z shadow sampling.
 
@@ -85,6 +86,18 @@ scene.get_mut::<BakedGroup>(group).ok_or("group")?.set_weight(1, 0.4);
 - Levels of one mesh must be all-map or all-vertex (`None` = live light). `gpu::Renderer` and `Canvas` ignore baked light.
 - **Virtual geometry:** build with `virtualized_lit` (baked `.vela` files include it) and attach normally. Per-vertex light pages load/evict per group (`max_resident_bytes` counts `4 B * light_verts * active_planes + 12 B/cluster`; weight-0 layers still consume memory). Inspect `pipe.extractor.baked.paged_levels` and `pipe.baked.page_writes`.
 - **`AlphaMode::{Blend, Glass}`** (`hdr-transparency`) draw the source mesh with baked light (with or without `ssr`), no screen AO/contact shadows, and keep the full mesh + light resident.
+- **Next scene without a hitch:** prepare it while the old one is drawn (`examples/baked_light --rooms`):
+  ```rust
+  let mut ahead = SceneAhead::new(&next)?; // lighting::ahead; geometry + LODs always, light with `baked-light`
+  pipe.reserve_ahead(&queue, &mut ahead)?; // optional: buffers grow once, now
+  // Each frame, not between `prepare` and `encode`:
+  let progress = pipe.prepare_ahead(&queue, &mut ahead, 1 << 20)?; // whole meshes and planes, ~bytes per frame
+  if progress.is_done() { scene = next; drop(ahead); } // earlier is allowed: that frame sends the rest
+  ```
+  - A living `SceneAhead` pins its light and maps; dropping it (scene abandoned) frees them. `Err(BufferTooLarge)` names bytes needed; nothing prepared is lost.
+  - Moving a `Mesh` + its light `Arc`s to another scene sends nothing. After changing the prepared scene or its `AssetLight`: `ahead.follow(&next)?`, then `prepare_ahead` again; keep the `Arc`s of unchanged planes. Maps of a replaced asset: `pipe.baked.follow_light(&old, &new)`.
+  - Light maps: call `load_map` for the next scene yourself, one per frame, and raise `map_places` to hold both scenes. All scenes share one array: another size/format is `LightMapError::Array { loaded, given }`.
+  - Known sizes: `pipe.baked.reserve_exact(&device, &queue, bytes)`. Never edit `planes.held`: `pipe.baked.release_dead()`.
 - **Cost & precompile:** zero binding overhead until a baked surface enters view (`pipe.baked.{visible, rebuilds, group_writes, planes.written_bytes}`). Attach the first `BakedLight` before `frame_pipelines(&scene)` so baked-light pipelines compile in place of live-light ones.
 
 ## Offscreen Linear-HDR Camera (PiP Scopes / Monitors)

@@ -162,13 +162,18 @@ impl GpuSkin {
             *b.write().unwrap_or_else(|e| e.into_inner()) = bounds;
         }
         for &id in followers {
-            let mesh = scene.get_mut::<Mesh>(id).ok_or(AnimationError::Mesh)?;
+            let mesh = scene.get::<Mesh>(id).ok_or(AnimationError::Mesh)?;
             let mut b = bounds;
             if let Some(levels) = &mesh.levels {
                 for l in levels.iter() {
                     b = b.union(l.geometry.bounds());
                 }
             }
+            // Any edit of a mesh makes the shadows of the scene new.
+            if mesh.bounds == b {
+                continue;
+            }
+            let mesh = scene.get_mut::<Mesh>(id).ok_or(AnimationError::Mesh)?;
             mesh.bounds = b;
             mesh.radius = b.half_size.length();
             mesh.sphere = crate::simd::BoundingSphere::new(b.center, mesh.radius);

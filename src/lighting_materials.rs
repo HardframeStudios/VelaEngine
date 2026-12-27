@@ -8,6 +8,8 @@ use crate::{
     texture::{MaterialTable, Texture, TextureError},
     view::RenderList,
 };
+#[cfg(feature = "hdr-transparency")]
+use vela_shader::when_done;
 
 pub struct LightingMaterials {
     pub table: Option<MaterialTable>,
@@ -135,6 +137,7 @@ impl LightingMaterials {
         let rows = &view.table;
         let bytes = rows.len() as u64 * 4;
         if bytes > self.ids.size() {
+            renderer.retired.retire_after_next(&self.ids);
             self.ids = GeometryPool::storage_buffer(
                 device,
                 "vela material ids",
@@ -222,8 +225,8 @@ impl LightingMaterials {
                     });
                 }
             }
-            if start != self.blended.len() {
-                pool.ensure_base(device, queue, &batch.geometry)?;
+            if start != self.blended.len() && !pool.admit(device, queue, &batch.geometry, true) {
+                self.blended.truncate(start);
             }
         }
         if !self.blended.is_empty() {
@@ -252,7 +255,9 @@ impl LightingPipeline {
             }
             table
         };
-        self.materials.records = pbr::material_buffer(&self.renderer.device, &table)?;
+        let records = pbr::material_buffer(&self.renderer.device, &table)?;
+        let old = std::mem::replace(&mut self.materials.records, records);
+        self.renderer.retired.retire_after_next(&old);
         #[cfg(feature = "hdr-transparency")]
         {
             self.materials.has_blend = table.entries.iter().any(|m| m.alpha.blends());
@@ -298,6 +303,9 @@ impl LightingPipeline {
         };
         {
             let gpu = lock_scene(&self.scene_gpu);
+            if let Some(done) = when_done(self.holds(&gpu.pool)) {
+                encoder.on_submitted_work_done(done);
+            }
             let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
                 label: Some("vela linear HDR transparency"),
                 timestamp_writes: self

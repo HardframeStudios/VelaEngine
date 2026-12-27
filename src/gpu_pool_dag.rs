@@ -5,13 +5,14 @@
 use crate::{
     dag::{ClusterDag, INVALID_GROUP},
     geometry::Geometry,
-    gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, Slot, w},
+    gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, RangeFreeList, Slot, w},
     streaming::{
-        ResidentGroupAlloc, StreamedAsset, StreamingPolicy, StreamingStats, VirtualSlab,
-        evict_dag_group, group_light_starts, upload_dag_group,
+        CachedCut, PageRequest, ResidentGroupAlloc, StreamedAsset, StreamingPolicy, StreamingStats,
+        VirtualSlab, VirtualStreamer, evict_dag_group, group_light_starts, upload_dag_group,
     },
 };
 use std::sync::Arc;
+use vela_shader::Retired;
 
 /// Size in `vec4u` units of one `GpuDagTile` in `dag_hierarchy` (`4 x vec4u = 64 B`).
 pub const GPU_DAG_TILE_VEC4S: u32 = 4;
@@ -28,9 +29,29 @@ pub struct SlabGrowth<'a> {
     pub len: &'a mut u64,
     pub capacity: &'a mut u64,
     pub generation: &'a mut u64,
+    pub retired: &'a Retired,
 }
 
 impl SlabGrowth<'_> {
+    /// The most elements one binding can hold, or an error if `need` is more.
+    pub fn limit_for(&self, device: &w::Device, need: u64) -> Result<u64, BufferTooLarge> {
+        let limit = (GeometryPool::storage_limit(device) / self.stride).min(self.max_elems);
+        if need > limit {
+            return Err(BufferTooLarge {
+                required: need * self.stride,
+                limit: limit * self.stride,
+            });
+        }
+        Ok(limit)
+    }
+
+    /// Refuse `count` elements that would not fit even if they filled every hole.
+    pub fn check(&self, device: &w::Device, count: u64) -> Result<(), BufferTooLarge> {
+        let holes: u64 = self.free.ranges.iter().map(|&[_, len]| len).sum();
+        self.limit_for(device, *self.len - holes + count)?;
+        Ok(())
+    }
+
     pub fn alloc(
         self,
         device: &w::Device,
@@ -41,13 +62,7 @@ impl SlabGrowth<'_> {
             return Ok(off);
         }
         let need = *self.len + count;
-        let limit = (GeometryPool::storage_limit(device) / self.stride).min(self.max_elems);
-        if need > limit {
-            return Err(BufferTooLarge {
-                required: need * self.stride,
-                limit: limit * self.stride,
-            });
-        }
+        let limit = self.limit_for(device, need)?;
         if need > *self.capacity {
             let cap = need.checked_next_power_of_two().unwrap_or(limit).min(limit);
             let old = std::mem::replace(
@@ -66,6 +81,7 @@ impl SlabGrowth<'_> {
                 enc.copy_buffer_to_buffer(&old, 0, self.buffer, 0, *self.len * self.stride);
                 queue.submit([enc.finish()]);
             }
+            self.retired.retire(&old);
             *self.capacity = cap;
             *self.generation += 1;
         }
@@ -76,33 +92,23 @@ impl SlabGrowth<'_> {
 }
 
 impl GeometryPool {
-    /// Allocate `count` elements in `clusters` (reusing `free_clusters` holes first).
-    pub fn alloc_cluster_range(
-        &mut self,
-        device: &w::Device,
-        queue: &w::Queue,
-        count: u64,
-    ) -> Result<u64, BufferTooLarge> {
+    /// How [`Self::clusters`] is allocated.
+    pub fn cluster_slab(&mut self) -> SlabGrowth<'_> {
         SlabGrowth {
             label: "vela clusters",
             stride: size_of::<GpuClusterMeta>() as u64,
-            max_elems: u64::MAX,
+            max_elems: Self::MAX_CLUSTERS,
             free: &mut self.free_clusters,
             buffer: &mut self.clusters,
             len: &mut self.cluster_len,
             capacity: &mut self.cluster_capacity,
             generation: &mut self.generation,
+            retired: &self.retired,
         }
-        .alloc(device, queue, count)
     }
 
-    /// Allocate `count` `u32` words in `cluster_verts` (reusing `free_cluster_verts` holes first).
-    pub fn alloc_cluster_vert_range(
-        &mut self,
-        device: &w::Device,
-        queue: &w::Queue,
-        count: u64,
-    ) -> Result<u64, BufferTooLarge> {
+    /// How the `u32` words of [`Self::cluster_verts`] are allocated.
+    pub fn cluster_vert_slab(&mut self) -> SlabGrowth<'_> {
         SlabGrowth {
             label: "vela cluster verts",
             stride: 4,
@@ -112,8 +118,43 @@ impl GeometryPool {
             len: &mut self.cluster_vert_len,
             capacity: &mut self.cluster_vert_capacity,
             generation: &mut self.generation,
+            retired: &self.retired,
         }
-        .alloc(device, queue, count)
+    }
+
+    /// How the `u32` words of [`Self::cluster_tris`] are allocated.
+    pub fn cluster_tri_slab(&mut self) -> SlabGrowth<'_> {
+        SlabGrowth {
+            label: "vela cluster tris",
+            stride: 4,
+            max_elems: Self::MAX_CLUSTER_TRIS,
+            free: &mut self.free_cluster_tris,
+            buffer: &mut self.cluster_tris,
+            len: &mut self.cluster_tri_len,
+            capacity: &mut self.cluster_tri_capacity,
+            generation: &mut self.generation,
+            retired: &self.retired,
+        }
+    }
+
+    /// Allocate `count` elements in `clusters` (reusing `free_clusters` holes first).
+    pub fn alloc_cluster_range(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        count: u64,
+    ) -> Result<u64, BufferTooLarge> {
+        self.cluster_slab().alloc(device, queue, count)
+    }
+
+    /// Allocate `count` `u32` words in `cluster_verts` (reusing `free_cluster_verts` holes first).
+    pub fn alloc_cluster_vert_range(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        count: u64,
+    ) -> Result<u64, BufferTooLarge> {
+        self.cluster_vert_slab().alloc(device, queue, count)
     }
 
     /// Allocate `count` `u32` words in `cluster_tris` (reusing `free_cluster_tris` holes first).
@@ -123,18 +164,55 @@ impl GeometryPool {
         queue: &w::Queue,
         count: u64,
     ) -> Result<u64, BufferTooLarge> {
-        SlabGrowth {
-            label: "vela cluster tris",
-            stride: 4,
-            // Visibility records reserve the high bit of the triangle offset for sidedness.
-            max_elems: 1 << 31,
-            free: &mut self.free_cluster_tris,
-            buffer: &mut self.cluster_tris,
-            len: &mut self.cluster_tri_len,
-            capacity: &mut self.cluster_tri_capacity,
-            generation: &mut self.generation,
-        }
-        .alloc(device, queue, count)
+        self.cluster_tri_slab().alloc(device, queue, count)
+    }
+
+    /// Allocate `[clusters, vertex words, triangles]`, all of them or none.
+    pub fn alloc_payload(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        [clusters, verts, tris]: [u64; 3],
+    ) -> Result<[u64; 3], BufferTooLarge> {
+        let c = self.alloc_cluster_range(device, queue, clusters)?;
+        let v = self
+            .alloc_cluster_vert_range(device, queue, verts)
+            .inspect_err(|_| self.free_payload([c, 0, 0], [clusters, 0, 0]))?;
+        let t = self
+            .alloc_cluster_tri_range(device, queue, tris)
+            .inspect_err(|_| self.free_payload([c, v, 0], [clusters, verts, 0]))?;
+        Ok([c, v, t])
+    }
+
+    /// Give back what [`Self::alloc_payload`] took.
+    pub fn free_payload(&mut self, offsets: [u64; 3], lens: [u64; 3]) {
+        self.free_clusters.free(offsets[0], lens[0]);
+        self.free_clusters.trim_tail(&mut self.cluster_len);
+        self.free_cluster_verts.free(offsets[1], lens[1]);
+        self.free_cluster_verts
+            .trim_tail(&mut self.cluster_vert_len);
+        self.free_cluster_tris.free(offsets[2], lens[2]);
+        self.free_cluster_tris.trim_tail(&mut self.cluster_tri_len);
+    }
+
+    /// `[clusters, vertex words, triangles]` of the groups that a DAG starts with.
+    pub fn initial_payload(&self, dag: &ClusterDag) -> [u64; 3] {
+        let count = self.policy.initial_group_count(dag);
+        dag.groups.iter().take(count).fold([0; 3], |[c, v, t], g| {
+            [
+                c + u64::from(g.cluster_count),
+                v + u64::from(self.streamer.light.vertex_words(g)),
+                t + u64::from(g.tri_count),
+            ]
+        })
+    }
+
+    /// Give back the hierarchy and the residency words of a DAG.
+    pub fn free_dag_metadata(&mut self, offsets: [u64; 2], lens: [u64; 2]) {
+        self.free_dag_vec4s.free(offsets[0], lens[0]);
+        self.free_dag_vec4s.trim_tail(&mut self.dag_vec4_len);
+        self.free_residency.free(offsets[1], lens[1]);
+        self.free_residency.trim_tail(&mut self.residency_len);
     }
 
     /// Allocate `vec4_count` `vec4u` slots in `dag_hierarchy` (reusing holes).
@@ -153,6 +231,7 @@ impl GeometryPool {
             len: &mut self.dag_vec4_len,
             capacity: &mut self.dag_vec4_capacity,
             generation: &mut self.generation,
+            retired: &self.retired,
         }
         .alloc(device, queue, vec4_count)
     }
@@ -205,6 +284,7 @@ impl GeometryPool {
                 );
                 queue.submit([enc.finish()]);
             }
+            self.retired.retire(&old);
             self.residency_capacity = cap;
             self.generation += 1;
         }
@@ -242,8 +322,32 @@ impl GeometryPool {
         let tile_vec4s = dag.tiles.len() as u64 * u64::from(GPU_DAG_TILE_VEC4S);
         let group_vec4s = dag.groups.len() as u64 * u64::from(GPU_DAG_GROUP_VEC4S);
         let total_vec4s = tile_vec4s + group_vec4s;
+        // A caller may try again every frame: do not upload or grow anything in vain.
+        let need = self.initial_payload(dag);
+        let limits = self.payload_limits(device);
+        let mut made_room = 0;
+        if matches!(self.policy, StreamingPolicy::Budgeted { .. })
+            && !self.payload_fits(limits, need)
+        {
+            // Without its first cut the mesh stops the whole frame. That outranks any detail.
+            self.streamer.rank_leaves();
+            let request = PageRequest {
+                need,
+                asset: usize::MAX,
+                score: u64::MAX,
+                ..Default::default()
+            };
+            made_room = self.make_room(queue, limits, request).unwrap_or(0);
+        }
+        let [clusters, verts, tris] = need;
+        self.cluster_slab().check(device, clusters)?;
+        self.cluster_vert_slab().check(device, verts)?;
+        self.cluster_tri_slab().check(device, tris)?;
         let hier_off = self.alloc_dag_vec4s(device, queue, total_vec4s)?;
-        let res_off = self.alloc_residency(device, queue, dag.groups.len() as u64)?;
+        let residency = dag.groups.len() as u64;
+        let res_off = self
+            .alloc_residency(device, queue, residency)
+            .inspect_err(|_| self.free_dag_metadata([hier_off, 0], [total_vec4s, 0]))?;
 
         let mut packed = Vec::with_capacity(total_vec4s as usize);
         for t in &dag.tiles {
@@ -307,14 +411,29 @@ impl GeometryPool {
 
         let mut group_allocs = vec![ResidentGroupAlloc::default(); dag.groups.len()];
         let upload_count = self.policy.initial_group_count(dag);
-        for (gid, dst) in group_allocs.iter_mut().enumerate().take(upload_count) {
+        for gid in 0..upload_count {
             let lit = (geometry.key(), &**dag);
-            let alloc = upload_dag_group(self, device, queue, lit, res_off as u32, gid)?;
-            self.streamer.resident_bytes = self
-                .streamer
-                .resident_bytes
-                .saturating_add(alloc.payload_bytes);
-            *dst = alloc;
+            match upload_dag_group(self, device, queue, lit, res_off as u32, gid) {
+                Ok(alloc) => {
+                    self.streamer.resident_bytes = self
+                        .streamer
+                        .resident_bytes
+                        .saturating_add(alloc.payload_bytes);
+                    group_allocs[gid] = alloc;
+                }
+                // The holes add up but are too small. Keep nothing.
+                Err(error) => {
+                    for (gid, alloc) in group_allocs.iter_mut().enumerate().take(gid) {
+                        self.streamer.resident_bytes = self
+                            .streamer
+                            .resident_bytes
+                            .saturating_sub(alloc.payload_bytes);
+                        evict_dag_group(self, queue, res_off as u32, gid, alloc);
+                    }
+                    self.free_dag_metadata([hier_off, res_off], [total_vec4s, residency]);
+                    return Err(error);
+                }
+            }
         }
         // Increment parent active_child_refs for eagerly uploaded groups.
         if upload_count > 1 {
@@ -365,7 +484,7 @@ impl GeometryPool {
         // Its fallback root outranks every refinement. Only a set of pinned
         // roots larger than the cap can exceed the requested payload budget.
         let stats = self.streamer.latest_stats;
-        let mut evicted = stats.evicted_groups_frame;
+        let mut evicted = stats.evicted_groups_frame + made_room;
         if let StreamingPolicy::Budgeted {
             max_resident_bytes, ..
         } = self.policy
@@ -392,6 +511,7 @@ impl GeometryPool {
     }
 
     pub fn refresh_streaming_stats(&mut self, uploaded: u64, evicted: u32, requested: u32) {
+        let refused = self.streamer.latest_stats.refused_groups_frame;
         let mut res_g = 0u32;
         let mut tot_g = 0u32;
         for a in &self.streamer.assets {
@@ -405,6 +525,7 @@ impl GeometryPool {
             uploaded_bytes_frame: uploaded,
             evicted_groups_frame: evicted,
             requested_groups_frame: requested,
+            refused_groups_frame: refused,
             slab_count: 1 + self.streamer.overflow_slabs.len() as u32,
         };
     }
@@ -412,8 +533,19 @@ impl GeometryPool {
     /// Process completed async GPU residency readback, admit top-down parent-first groups
     /// within `upload_bytes_per_frame`, and evict coldest leaf groups above `max_resident_bytes`.
     pub fn tick_streaming(&mut self, device: &w::Device, queue: &w::Queue) {
+        self.tick_streaming_with(device, queue, &[]);
+    }
+
+    /// [`Self::tick_streaming`], keeping the pages of `cached` views as if they were asked for.
+    pub fn tick_streaming_with(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        cached: &[CachedCut<'_>],
+    ) {
         self.streamer.frame_counter = self.streamer.frame_counter.wrapping_add(1);
         self.streamer.frame_stamp = (self.streamer.frame_stamp % 32767) + 1;
+        self.streamer.latest_stats.refused_groups_frame = 0;
 
         let StreamingPolicy::Budgeted {
             upload_bytes_per_frame,
@@ -476,7 +608,11 @@ impl GeometryPool {
 
                 let strict = self.uses_strict_budget();
                 let budget = upload_bytes_per_frame.max(u64::from(!strict));
+                let limits = self.payload_limits(device);
                 let mut ranked = false;
+                let mut refused_count = 0;
+                // The last request that found no room, as (score, need, missing bytes).
+                let mut refused: Option<(u64, [u64; 3], u64)> = None;
                 for &(_, inverse_priority, ai, req_gid) in &reqs {
                     if uploaded_bytes >= budget {
                         break;
@@ -500,6 +636,7 @@ impl GeometryPool {
                     }
                     // Sort chain coarse-to-fine (lower gid = coarser!).
                     chain.sort_unstable();
+                    let mut no_room = false;
 
                     for &gid in &chain {
                         if self.streamer.assets[ai].groups[gid].resident {
@@ -516,50 +653,62 @@ impl GeometryPool {
                         if !parents_ready {
                             continue;
                         }
-                        let need_bytes = {
+                        let (need_bytes, need) = {
                             let asset = &self.streamer.assets[ai];
-                            self.streamer.light.page_bytes(asset.key, &asset.dag, gid)
+                            let light = &self.streamer.light;
+                            let g = &asset.dag.groups[gid];
+                            (
+                                light.page_bytes(asset.key, &asset.dag, gid),
+                                [g.cluster_count.into(), light.vertex_words(g), g.tri_count]
+                                    .map(u64::from),
+                            )
                         };
                         if (strict || uploaded_bytes > 0) && uploaded_bytes + need_bytes > budget {
                             break;
                         }
 
-                        let group = &self.streamer.assets[ai].dag.groups[gid];
-                        let gid_parents = group.parents;
-                        let gid_pcnt = group.parent_count as usize;
-                        let depth = self.streamer.assets[ai].dag.max_lod - group.lod_level;
                         let missing = if max_resident_bytes == 0 {
                             0
                         } else {
                             (self.streamer.resident_bytes + need_bytes)
                                 .saturating_sub(max_resident_bytes)
                         };
-                        if missing > 0 {
-                            if !ranked {
-                                self.streamer.rank_leaves();
+                        if missing > 0 || !self.payload_fits(limits, need) {
+                            let group = self.streamer.assets[ai].dag.groups[gid];
+                            let depth = self.streamer.assets[ai].dag.max_lod - group.lod_level;
+                            let score = VirtualStreamer::retention_score(
+                                depth,
+                                u32::from(u16::MAX - inverse_priority),
+                            );
+                            // Less wanted and no smaller than one refused before.
+                            let hopeless = refused.is_some_and(|(s, n, m)| {
+                                score <= s
+                                    && missing >= m
+                                    && need.iter().zip(n).all(|(a, b)| *a >= b)
+                            });
+                            if !hopeless && !ranked {
+                                self.streamer.rank_leaves_with(cached);
                                 ranked = true;
                             }
-                            if !self.streamer.plan_evictions(
+                            let request = PageRequest {
+                                need,
                                 missing,
-                                ai,
-                                &gid_parents[..gid_pcnt],
-                                depth,
-                                u16::MAX - inverse_priority,
-                            ) {
+                                asset: ai,
+                                parents: &group.parents[..group.parent_count as usize],
+                                score,
+                            };
+                            // Keep drawing the parent if nothing less wanted makes room.
+                            let Some(evicted) = (!hopeless)
+                                .then(|| self.make_room(queue, limits, request))
+                                .flatten()
+                            else {
+                                if !hopeless {
+                                    refused = Some((score, need, missing));
+                                }
+                                no_room = true;
                                 continue;
-                            }
-                        }
-                        while let Some((v_ai, v_gid)) = self.streamer.victims.pop() {
-                            self.evict_leaf(queue, v_ai, v_gid);
-                            evicted_count += 1;
-                        }
-
-                        // Pinned roots and ancestors can leave no legal victim.
-                        // Keep drawing the parent instead of overrunning the cap.
-                        if max_resident_bytes > 0
-                            && self.streamer.resident_bytes + need_bytes > max_resident_bytes
-                        {
-                            continue;
+                            };
+                            evicted_count += evicted;
                         }
                         let dag = Arc::clone(&self.streamer.assets[ai].dag);
                         let res_off = self.streamer.assets[ai].residency_offset;
@@ -597,13 +746,72 @@ impl GeometryPool {
                             }
                         }
                     }
+                    refused_count += u32::from(no_room);
                 }
+                self.streamer.latest_stats.refused_groups_frame = refused_count;
                 self.streamer.ancestor_chain = chain;
                 self.streamer.ancestor_stack = stack;
                 self.streamer.req_scratch = reqs;
             }
         }
         self.refresh_streaming_stats(uploaded_bytes, evicted_count, requested_count);
+    }
+
+    /// The most clusters, vertex words and triangles that the device lets the buffers hold.
+    pub fn payload_limits(&self, device: &w::Device) -> [u64; 3] {
+        let bytes = Self::storage_limit(device);
+        [
+            (bytes / Self::CLUSTER_BYTES).min(Self::MAX_CLUSTERS),
+            (bytes / 4).min(Self::MAX_CLUSTER_VERT_WORDS),
+            (bytes / 4).min(Self::MAX_CLUSTER_TRIS),
+        ]
+    }
+
+    /// Whether [`Self::alloc_payload`] finds room, growing the buffers up to `limits` if needed.
+    pub fn payload_fits(&self, limits: [u64; 3], need: [u64; 3]) -> bool {
+        self.payload_slabs()
+            .into_iter()
+            .zip(limits.into_iter().zip(need))
+            .all(|((free, len), (limit, n))| {
+                len + n <= limit || n == 0 || free.ranges.iter().any(|r| r[1] >= n)
+            })
+    }
+
+    /// Holes and cursors of clusters, vertex words and triangles.
+    pub fn payload_slabs(&self) -> [(&RangeFreeList, u64); 3] {
+        [
+            (&self.free_clusters, self.cluster_len),
+            (&self.free_cluster_verts, self.cluster_vert_len),
+            (&self.free_cluster_tris, self.cluster_tri_len),
+        ]
+    }
+
+    /// Evict the leaves of the last ranking that a request may displace, if that is enough for it.
+    /// Returns how many left, or `None` and leaves all of them alone.
+    pub fn make_room(
+        &mut self,
+        queue: &w::Queue,
+        limits: [u64; 3],
+        mut request: PageRequest<'_>,
+    ) -> Option<u32> {
+        let mut room = std::mem::take(&mut self.streamer.room_scratch);
+        if self.payload_fits(limits, request.need) {
+            // Only the budget is in the way: any leaves will do.
+            request.need = [0; 3];
+        } else {
+            for ((room, (free, len)), limit) in
+                room.iter_mut().zip(self.payload_slabs()).zip(limits)
+            {
+                room.copy_from(free, len, limit);
+            }
+        }
+        let found = self.streamer.plan_room(request, &mut room);
+        self.streamer.room_scratch = room;
+        let count = self.streamer.victims.len() as u32;
+        while let Some((ai, gid)) = self.streamer.victims.pop() {
+            self.evict_leaf(queue, ai, gid);
+        }
+        found.then_some(count)
     }
 
     /// Release a resident non-root leaf, updating its parents and shadow dependencies.
@@ -639,6 +847,17 @@ impl GeometryPool {
             }
         }
         self.streamer.resident_bytes = self.streamer.resident_bytes.saturating_sub(freed_bytes);
+    }
+
+    /// Resident payload that [`Self::trim_resident_bytes`] never evicts: the initial cuts.
+    pub fn pinned_bytes(&self) -> u64 {
+        self.streamer
+            .assets
+            .iter()
+            .flat_map(|a| a.groups.iter().take(a.dag.pinned_group_count()))
+            .filter(|g| g.resident)
+            .map(|g| g.payload_bytes)
+            .sum()
     }
 
     /// Trim all assets in one LRU pass. A parent enters the heap only when

@@ -146,6 +146,20 @@ pub struct FrameInputs<'a> {
     pub local_lights: &'a [GpuLocalLight],
 }
 
+impl FrameInputs<'_> {
+    /// Whether this frame draws the shadow maps of the sun: it shines, or a debug view shows them.
+    #[cfg(feature = "csm")]
+    pub fn draws_sun_shadows(&self) -> bool {
+        self.settings.stage_enabled(crate::STAGE_CSM)
+            && self.cascades.is_some()
+            && (self.sun.radiance.max_element() > 1e-6
+                || matches!(
+                    self.settings.debug_view,
+                    crate::DebugView::Cascades | crate::DebugView::CacheStatus
+                ))
+    }
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct LitFrameUniform {

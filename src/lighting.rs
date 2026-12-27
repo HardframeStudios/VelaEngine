@@ -67,7 +67,8 @@ pub struct LightingPipeline {
     /// Bytes written to the instance buffer during the last `prepare`.
     pub uploaded_bytes: u64,
     /// Reserve the full conservative DAG cut bound for each pass, within device limits.
-    /// Useful for dense instancing where fixed scratch budgets can truncate draws.
+    /// Off, fixed scratch budgets can truncate the draws of dense instancing. Either way
+    /// [`LightingTelemetry::lost_triangles`] tells how many triangles had no room.
     pub reserve_dag_leaves: bool,
     #[cfg(feature = "temporal-upscaling")]
     pub texture_gradient_scale: [f32; 2],
@@ -139,6 +140,9 @@ pub struct LightingPipeline {
     pub deferred: prewarm::Deferred,
     /// View-projection of the view of the last `prepare`.
     pub frame_clip: glam::Mat4,
+    /// See [`sharing`]. Set it before the first frame.
+    pub frees_replaced: bool,
+    pub prepared: sharing::Holds,
 }
 
 #[cfg(feature = "gpu")]
@@ -260,24 +264,9 @@ impl LightingPipeline {
             optics: optics::SceneOptics::default(),
             deferred: prewarm::Deferred::default(),
             frame_clip: glam::Mat4::IDENTITY,
+            frees_replaced: vela_shader::Retired::NEEDED,
+            prepared: Default::default(),
         }
-    }
-
-    /// Attach an externally owned [`SharedGpuScene`] so geometry and instances upload once.
-    pub fn share_gpu_scene(&mut self, scene_gpu: SharedGpuScene) {
-        self.scene_gpu = scene_gpu;
-        self.bound_instances = u64::MAX;
-    }
-
-    /// True when the GPU device supports GPU-driven cluster culling and whole-instance occlusion.
-    pub fn supports_gpu_cull(&self) -> bool {
-        self.renderer.supports_gpu_cull
-    }
-
-    /// Bind a custom `D2Array` texture view of spotlight cookie/gobo projection maps.
-    #[cfg(feature = "spot-cookies")]
-    pub fn set_spot_cookies(&mut self, view: Option<w::TextureView>) {
-        self.renderer.set_spot_cookies(view);
     }
 
     /// Draw the scene into `target` through every stage enabled in `settings` and
@@ -381,16 +370,22 @@ impl LightingPipeline {
     ) -> Result<(), RenderError> {
         extracted.telemetry.timings = self.renderer.poll_timings();
         extracted.telemetry.occlusion = self.renderer.poll_occlusion_stats();
+        extracted.telemetry.lost_triangles = self.renderer.lost_triangles();
         let device = self.renderer.device.clone();
         self.frame_clip = view.view_projection();
 
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
+        self.begin_holds(&mut gpu);
         gpu.pool.release_dead();
         #[cfg(feature = "baked-light")]
         self.baked
             .prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked)?;
-        gpu.pool.tick_streaming(&device, queue);
+        #[cfg(feature = "shadow-cache")]
+        let cached = shadows::cached_shadow_cuts(&self.static_streams, &extracted.shadow_cache);
+        #[cfg(not(feature = "shadow-cache"))]
+        let cached = [];
+        gpu.pool.tick_streaming_with(&device, queue, &cached);
         gpu.instances
             .upload_scattered(&device, queue, &view.table)?;
         self.uploaded_bytes = gpu.instances.uploaded_bytes;
@@ -579,6 +574,7 @@ impl LightingPipeline {
             (&extracted.baked, view),
             &settings,
         )?;
+        self.prepared = self.holds(&gpu.pool);
 
         let hdr_on = cfg!(feature = "hdr") && (self.renderer.active_stages & STAGE_HDR) != 0;
         let occ_active =
@@ -657,6 +653,8 @@ impl LightingPipeline {
                     total_groups: self.color.total_dag_groups,
                     max_cut_clusters: self.color.max_dag_cut_clusters.min(cluster_budget),
                     max_cut_tris: self.color.max_dag_cut_tris.min(color_budget),
+                    over_budget: self.color.max_dag_cut_clusters > cluster_budget
+                        || self.color.max_dag_cut_tris > color_budget,
                 },
             );
 
@@ -679,6 +677,7 @@ impl LightingPipeline {
                 });
             } else {
                 let culler = &mut self.renderer.culler;
+                culler.lost.clear_shadows();
                 for slot in (culler.shadow_static_clusters.iter_mut())
                     .chain(&mut culler.shadow_movable_clusters)
                     .chain(&mut culler.shadow_combined_clusters)
@@ -775,9 +774,12 @@ impl LightingPipeline {
         let mut gpu = lock_scene(&shared);
         #[cfg(not(feature = "csm"))]
         let _ = extracted;
+        self.end_holds(&gpu.pool, encoder);
         gpu.instances.flush_scatter(encoder);
         {
             let pool = &gpu.pool;
+            #[cfg(feature = "csm")]
+            self.settle_poses(extracted, pool);
             #[cfg(feature = "advanced-lighting")]
             let Some(group) = &self.materials.group else {
                 return;
@@ -970,8 +972,14 @@ impl LightingPipeline {
 }
 
 #[cfg(feature = "gpu")]
+#[path = "lighting_ahead.rs"]
+pub mod ahead;
+#[cfg(feature = "gpu")]
 #[path = "lighting_prewarm.rs"]
 pub mod prewarm;
+#[cfg(feature = "gpu")]
+#[path = "lighting_sharing.rs"]
+pub mod sharing;
 #[cfg(feature = "gpu")]
 #[path = "lighting_stream.rs"]
 pub mod stream;

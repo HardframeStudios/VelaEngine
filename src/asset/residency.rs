@@ -13,6 +13,7 @@ use std::{cmp::Reverse, collections::HashMap, sync::Arc};
 use wgpu as w;
 
 pub mod handoff;
+pub mod meshes;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResourceBudget {
@@ -50,6 +51,8 @@ impl ResourceBudget {
 #[derive(Default, Clone, Copy, Debug)]
 pub struct ResourceStats {
     pub created: usize,
+    /// Requested this frame and skipped: images ([`Entry::error`]), geometry
+    /// ([`ResidencyManager::rejected`]) and instance pages (`InstanceStream::failed`).
     pub failed: usize,
     pub geometry_bytes: u64,
     /// Includes partially uploaded allocations and old versions during replacement.
@@ -306,6 +309,9 @@ pub struct ResidencyManager {
     pub sequence: u64,
     /// Fixed geometry payload: indexed ranges, flat clusters and DAG metadata.
     pub flat_bytes: u64,
+    /// Geometry ([`crate::geometry::Geometry::key`]) that no later frame can admit under
+    /// this budget, and why. Cleared by [`Self::begin_frame`].
+    pub rejected: Vec<(usize, BufferTooLarge)>,
     #[cfg(feature = "range-streaming")]
     pub pages: super::ranges::PageCache,
     #[cfg(feature = "pbr")]
@@ -333,6 +339,7 @@ impl ResidencyManager {
             generation: 0,
             sequence: 0,
             flat_bytes: 0,
+            rejected: Vec::with_capacity(8),
             #[cfg(feature = "range-streaming")]
             pages: super::ranges::PageCache::new(32 << 20),
             #[cfg(feature = "pbr")]
@@ -345,6 +352,7 @@ impl ResidencyManager {
         #[cfg(feature = "range-streaming")]
         self.pages.poll();
         self.stats = ResourceStats::default();
+        self.rejected.clear();
         pool.release_dead();
         pool.strict_budget = true;
         pool.policy = StreamingPolicy::Budgeted {
@@ -380,77 +388,6 @@ impl ResidencyManager {
             .saturating_sub(self.stats.geometry_uploaded)
             .saturating_sub(self.stats.instance_uploaded)
             .saturating_sub(self.stats.texture_uploaded)
-    }
-
-    /// Admit native flat meshlets before instantiating their nodes. Each flat
-    /// mesh is atomic. False means retry next frame; oversized meshes return
-    /// the minimum required cap instead of bypassing the upload limit.
-    pub fn prepare_geometry(
-        &mut self,
-        pool: &mut GeometryPool,
-        asset: &CachedAsset,
-    ) -> Result<bool, BufferTooLarge> {
-        self.prepare_meshes(pool, &asset.geometries)
-    }
-    /// Upload only the LOD cuts selected by the existing visibility pass.
-    pub fn prepare_meshes<'a>(
-        &mut self,
-        pool: &mut GeometryPool,
-        meshes: impl IntoIterator<Item = &'a crate::geometry::Geometry>,
-    ) -> Result<bool, BufferTooLarge> {
-        if pool.uvs.is_none() {
-            let backfill = pool
-                .slots
-                .values()
-                .map(|s| u64::from(s.vertex_count) * 8)
-                .sum::<u64>();
-            let limit = self.budget.upload_bytes_per_frame;
-            if backfill > limit {
-                return Err(BufferTooLarge {
-                    required: backfill,
-                    limit,
-                });
-            }
-            if backfill > self.remaining_upload() {
-                return Ok(false);
-            }
-            pool.enable_uvs(&self.device, &self.queue);
-            self.stats.geometry_uploaded += backfill;
-        }
-        for g in meshes {
-            if pool.slot(g.key()).is_some_and(|s| s.index_count != 0) {
-                continue;
-            }
-            let bytes = g.vertices().len() as u64 * (GeometryPool::VERTEX_BYTES + 8)
-                + g.indices().len() as u64 * 4
-                + g.clusters().filter(|c| c.dag.is_none()).map_or(0, |c| {
-                    c.gpu_clusters.len() as u64 * GeometryPool::CLUSTER_BYTES
-                        + (c.local_verts.len() + c.local_tris.len()) as u64 * 4
-                });
-            let limit = self.budget.upload_bytes_per_frame;
-            if bytes > limit {
-                return Err(BufferTooLarge {
-                    required: bytes,
-                    limit,
-                });
-            }
-            if bytes > self.remaining_upload() {
-                return Ok(false);
-            }
-            self.trim_geometry(pool, self.flat_bytes + bytes);
-            let required = self.stats.geometry_bytes + bytes;
-            if required > self.budget.geometry_bytes {
-                return Err(BufferTooLarge {
-                    required,
-                    limit: self.budget.geometry_bytes,
-                });
-            }
-            pool.ensure_base(&self.device, &self.queue, g)?;
-            self.flat_bytes += bytes;
-            self.stats.geometry_uploaded += bytes;
-            self.stats.geometry_bytes = required;
-        }
-        Ok(true)
     }
 
     /// Request the projected longest side in pixels. Higher priority wins;

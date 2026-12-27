@@ -11,11 +11,13 @@
   #cover[hidden] { display: none; }
   #bar { position: fixed; right: 12px; bottom: 12px; display: flex; gap: 8px; align-items: center; }
   #hint { position: fixed; left: 12px; bottom: 16px; margin: 0; opacity: .85; text-shadow: 0 1px 3px #000; }
+  #notes { position: fixed; left: 12px; top: 12px; margin: 0; white-space: pre-line; text-shadow: 0 1px 3px #000; }
   button { font: inherit; padding: 6px 12px; }
 </style>
 <canvas id="view"></canvas>
 <div id="cover">Loading the court…</div>
 <p id="hint">Click to look around, W A S D to walk, Esc to let the mouse go</p>
+<p id="notes"></p>
 <div id="bar">
   <output id="said"></output>
   <button id="statue">Bring the statue</button>
@@ -27,6 +29,11 @@ const at = (id) => document.getElementById(id);
 const words = {
   'no-webgpu': 'This browser cannot show the court: it has no WebGPU. Try a current Chrome, Edge or Safari.',
   'no-adapter': 'The browser found no graphics card it can use.',
+};
+// The picture goes on after these.
+const notes = {
+  gpu: 'The graphics card refused something. The console says what.',
+  refused: 'Something did not fit on the graphics card and is not drawn. The console says what.',
 };
 let page;
 const load = async (name) => {
@@ -50,12 +57,17 @@ try {
   // For the console: `await court.tool('scene', '{}')`.
   globalThis.court = page;
   at('cover').hidden = true;
+  const left = new Set();
   setInterval(() => {
-    let trouble;
-    try { trouble = page.trouble(); } catch { return; } // The host is busy: a new card is on its way.
-    if (trouble === 'lost') at('said').textContent = 'The graphics card started over';
-    else if (trouble === 'gpu') at('said').textContent = 'The graphics card refused something. The console says what';
-    else if (trouble) [at('cover').hidden, at('cover').textContent] = [false, 'The picture stopped. Reload the page.'];
+    const troubles = [];
+    // The host is busy: a new card is on its way.
+    try { for (let one; (one = page.trouble());) troubles.push(one); } catch {}
+    for (const trouble of troubles) {
+      if (trouble === 'lost') at('said').textContent = 'The graphics card started over';
+      else if (notes[trouble]) left.add(notes[trouble]);
+      else [at('cover').hidden, at('cover').textContent] = [false, 'The picture stopped. Reload the page.'];
+    }
+    at('notes').textContent = [...left].join('\n');
   }, 500);
   if (matchMedia('(pointer: coarse)').matches) at('hint').textContent = 'Left thumb walks, right thumb looks';
 } catch (error) {

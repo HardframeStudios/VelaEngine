@@ -149,6 +149,22 @@ impl FogVolumeTileCuller {
         self.tile_masks.resize(total_tiles, [0u64; 4]);
     }
 
+    /// Whether the bounding sphere of `volume` reaches into the view given to
+    /// [`Self::prepare_frustum`].
+    pub fn in_view(&self, camera: &CameraSliceInput, volume: &ExtractedFogVolume) -> bool {
+        let c = camera.view.transform_point3(volume.center_world);
+        let r = volume.bounding_radius;
+        let near = camera.near.max(1e-4);
+        let far = camera.far.max(near + 1.0);
+        // The planes point right and down: the first of each bounds from below, the last from above.
+        let [x, y] = [&self.planes_x, &self.planes_y].map(|planes| {
+            let side = |p: &Vec4| c.dot(p.truncate()) + p.w;
+            planes.first().is_none_or(|p| side(p) >= -r)
+                && planes.last().is_none_or(|p| side(p) <= r)
+        });
+        x && y && -c.z + r >= near && -c.z - r <= far
+    }
+
     /// Transform sorted volumes into SoA view-space spheres (`<= MAX_LOCAL_FOG_VOLUMES`).
     pub fn load_volumes(
         &mut self,

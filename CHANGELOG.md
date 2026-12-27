@@ -11,6 +11,18 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- `render` and `prepare` of `LightingPipeline` and `gpu::Renderer` return `Ok` where a mesh or
+  cloud does not fit into a buffer of the GPU, and draw everything else. Until then they returned
+  `RenderError::Buffer` in every frame and drew nothing. `take_refused()` returns each such mesh
+  and cloud once, with the size that it needs; print it. DevTools warns of it by itself, and a web
+  page gets `WebError::Refused`, code `refused`, after which the picture goes on. Another try waits
+  until there may be room: geometry was freed, a buffer grew or the streaming policy changed.
+  `prepare_ahead`, `reserve_ahead` and `GeometryPool::ensure` still return the error, and so does
+  `render` for the instances of the whole scene and for baked light.
+- A light map that differs from the loaded ones in size, format, mips or encoding is refused with
+  `LightMapError::Array`, which names both, and no longer with `LightMapError::Layout`.
+- The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.
+  `terrain` holds 64 MiB less.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.
@@ -33,6 +45,14 @@ same bytes as before, except with `--profile astc`.
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
+- `ResidencyManager::stream_instances` returns `Ok`, no longer `Err`, when a page cannot be
+  read. Check `ResourceStats::failed`, which counts such pages now, and
+  `InstanceStream::failed`, which names them.
+- `prepare_view`, `prepare_geometry` and `prepare_meshes` still return `BufferTooLarge` for
+  geometry that cannot fit the budget, but only after they prepared everything else.
+  `ResidencyManager::rejected` names all of it, and `ResourceStats::failed` counts it.
+- `vela-bake` warns of more than 256 maps in one texture array, which `--strict` refuses, and
+  fails at more than 2048, which the engine cannot load.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a
@@ -125,6 +145,46 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Light maps on clustered meshes show when nothing else in the scene has baked light. Until then
+  such a scene was drawn without it.
+- In a browser, buffers and textures that the engine replaces give their memory back after the
+  last frame that uses them. They used to wait for the garbage collector, so that the old and
+  the new scene, or every size of a window that is dragged, lay in memory side by side. Your
+  clones of such a resource become invalid: watch the generations. `frees_replaced = false` of
+  `LightingPipeline` and `gpu::Renderer` before the first frame turns it off, and native
+  programs can turn it on.
+- `LitRenderer::occlusion` that is removed and made again, and a pipeline that takes another
+  scene with `share_gpu_scene`, could go on culling with the depth or the buffers of before: the
+  picture was wrong, and black in a browser. The generations of pools, instance buffers and depth
+  pyramids no longer start from zero, so that no two of them share a number.
+- One mesh above the budget stopped the meshes and textures after it from loading, and one
+  unreadable instance page hid all the others.
+- Geometry that cannot fit into `geometry_bytes` no longer evicts the streamed detail of
+  other meshes every frame.
+- A cluster hierarchy that does not fit into the buffers of the device gives back what it took.
+  Trying again every frame used to fill them until no other one fitted.
+- `GeometryPool::write_base` and `write_base_from` give back what they took when a mesh does not
+  fit as a whole.
+- A hierarchy too large for the buffers is refused before any of it is uploaded, and the buffers
+  no longer grow for it. `BufferTooLarge::required` is then the size of all of it.
+- When there is no room to put baked light into the pages of a hierarchy, every frame says so
+  until there is. Only the first one did, and the light never came.
+- Clouds stay whole after a frame that was refused for its size or number of clouds. Most of
+  them could vanish until the next change of size.
+- With a small `max_resident_bytes` detail came and went every few frames under a camera at rest,
+  and cached shadows were drawn again each time. Pages in a cached shadow now count as wanted.
+- Streamed detail follows the camera when a buffer has reached the limit of the device. It used
+  to stay where it was loaded first. Pages leave only if the new one then fits in one piece.
+- A hierarchy that arrives while streamed detail fills the buffers takes the place of some of it.
+  Before, every frame was refused.
+- `vela-bake` replaces its output in one step. An engine that has the old file open keeps
+  reading it whole.
+- Single-sided meshes with clusters or a DAG are drawn, and cast their shadow, under a transform
+  that mirrors them (a negative scale on one or three axes), and stay in view of a camera that
+  does. Rows of `InstanceTable::double_sided` now also hold `MIRRORED`. A geometry pool takes
+  at most 2^28 cluster triangles (1 GiB) and reports `BufferTooLarge` above.
+- Triangle colliders of a mirrored mesh face outwards: a sphere no longer falls through such a
+  floor in `PlanePatchCache`. The picked normal in DevTools points outwards too.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
@@ -136,6 +196,14 @@ same bytes as before, except with `--profile astc`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
+- A skinned character that stands still no longer draws its cascade and lamp shadow layers in every
+  frame, and `GpuSkin::prepare` with an unchanged pose no longer counts as an edit of the mesh. A
+  compute pass of your own that writes the pooled vertices of a `GpuSkin` has to call
+  `slot.pose.renew()`, see `PoseRevision`.
+- The shadow maps of the sun, 134 MB at the default size, take memory only while the sun shines.
+  The first frame with sun makes them, and `CascadeConfig::keep_frames` (300) frames without it
+  free them.
+- Ambient occlusion and contact shadows that are switched off take no textures, 19 MB at 1920×1080.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
@@ -172,9 +240,28 @@ same bytes as before, except with `--profile astc`.
   is `app_surface`. Expanded sources carry comments `//@line` for that.
 - A GLSL header with `#pragma once` that is first included under an `#if` stays available to entry
   points that skip that block. `#  include` and `# pragma once` with spaces work.
+- On Mesa's software Vulkan driver (llvmpipe) occlusion culling no longer drops objects that show
+  through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
+- Local fog volumes behind the camera no longer take the place of visible ones in a scene of more
+  than 256. `LightingTelemetry::lost_fog_volumes` tells how many in view were left out.
 
 ### Added
 
+- `lighting::ahead::SceneAhead` and `LightingPipeline::prepare_ahead`: bring the next scene to
+  the GPU in portions while another one is drawn, geometry with all its levels, light by vertex
+  and light UVs. What is prepared keeps its place while the `SceneAhead` lives, and what does
+  not fit is an error that says how much is needed. Parts can move from scene to scene and an
+  `AssetLight` can be replaced: only what is new is sent. `reserve_ahead` makes room once.
+- `BakedLighting::reserve_exact`, `release_dead` and `follow_light`: the buffer of the light at
+  its known size, giving up light nobody has any longer, and keeping the light maps when their
+  asset is replaced. `baked_light --rooms` changes between two scenes and shows the frame times.
+- `GeometryPool::reserve_exact`: `reserve` without rounding up to a power of two, for a scene
+  that does not grow.
+- `vela_shader::Retired`: a list that destroys what was put into it once no command encoder
+  uses it any longer. `Environment::owned` says whether the renderer may do that.
+- `LightingTelemetry::lost_triangles`: how many triangles of clustered meshes the camera and the
+  shadows left out because their buffers were full. DevTools show it when there are any
+  (`devtools::lost_triangle_metrics`). `GpuDagJobsRef` has the new field `over_budget`.
 - `gpu::check_adapter` says what a graphics card lacks of the needs that the shaders of the
   engine have, and which Cargo features bring those needs. `gpu::request_device` still opens
   the device and says it once, to the standard error output and to DevTools. A refused shader

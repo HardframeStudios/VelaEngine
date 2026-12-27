@@ -68,10 +68,13 @@ impl Page {
         Ok(self.host.with(|_, context| context.input.is_locked())?)
     }
 
-    /// The last trouble while running, once: `lost` while the graphics card is being
-    /// replaced, `gone` if that failed, `gpu`, or what stopped the court.
+    /// The oldest trouble that was not asked for yet: `lost` while the graphics card is being
+    /// replaced, `gone` if that failed, `gpu`, `refused`, or what stopped the court.
     pub fn trouble(&self) -> Result<Option<String>, JsValue> {
-        let trouble = self.host.with(|court, _| court.trouble.take())?;
+        let trouble = self.host.with(|court, _| {
+            let first = !court.troubles.is_empty();
+            first.then(|| court.troubles.remove(0))
+        })?;
         Ok(trouble.map(|error| error.code().into()))
     }
 

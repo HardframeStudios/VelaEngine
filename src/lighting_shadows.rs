@@ -10,6 +10,10 @@ use crate::{
     view::{RenderList, lod::ROW_MASK},
 };
 
+#[path = "lighting_pose.rs"]
+pub mod pose;
+pub use pose::pose_digest;
+
 /// Identity of a movable depth layer. Even during a stagger interval we
 /// must never sample previously rasterized depth with a different projection.
 #[derive(Clone, Copy, Default)]
@@ -19,6 +23,8 @@ pub struct MovableLayer {
     pub coverage: Option<super::receivers::ReceiverFootprint>,
     pub min_far_texels: f32,
     pub clustered: bool,
+    /// [`pose_digest`] of the casters drawn.
+    pub pose: Option<u64>,
 }
 
 impl MovableLayer {
@@ -79,6 +85,7 @@ impl LightingPipeline {
         settings: &LightingSettings,
     ) -> Result<CsmFrameState, BufferTooLarge> {
         self.shadow_frame_parity = self.shadow_frame_parity.wrapping_add(1);
+        extracted.pose_checks = Default::default();
         let Some(cascades) = &extracted.cascades else {
             self.movable_update_mask = 0;
             return Ok(CsmFrameState {
@@ -133,14 +140,10 @@ impl LightingPipeline {
                     coverage: extracted.receivers[i],
                     min_far_texels: settings.csm.min_far_caster_texels,
                     clustered: settings.clustered_shadows,
+                    pose: None,
                 };
-                let previous = &self.movable_layers[i];
-                let changed = next.content.0 == 0
-                    || next.content != previous.content
-                    || extracted.movable_lists[i]
-                        .batches
-                        .iter()
-                        .any(|b| b.geometry.deformable());
+                let previous = self.movable_layers[i];
+                let changed = next.content.0 == 0 || next.content != previous.content;
                 let scheduled = cadence <= 1
                     || i < start_c
                     || (self.shadow_frame_parity as usize + i).is_multiple_of(cadence as usize);
@@ -150,10 +153,18 @@ impl LightingPipeline {
                     || !previous.covers(&next)
                     || shadow_page_state(pool, &self.movable_streams[i], extracted.shadow_lod_fade)
                         != ShadowPageState::Stable;
-                if due {
+                // The compute hook has yet to run: `settle_poses` drops the update of a held pose.
+                let posable = !due
+                    && scheduled
+                    && (extracted.movable_lists[i].batches.iter()).any(|b| b.geometry.deformable());
+                if due || posable {
                     // Only encode() can validate this pending layer, including
                     // a transition to an empty layer (no depth pass needed).
-                    self.movable_layer_valid[i] = false;
+                    if posable && self.movable_layer_nonempty[i] {
+                        extracted.pose_checks[i] = Some(previous);
+                    } else {
+                        self.movable_layer_valid[i] = false;
+                    }
                     self.movable_layers[i] = next;
                     movable_update_mask |= bit;
                     let list = &extracted.movable_lists[i];
@@ -311,6 +322,14 @@ impl LightingPipeline {
                 }
                 if let Some(donor) = (0..slots.len())
                     .filter(|&j| mask & (1 << j) == 0)
+                    // Its buffers still hold a count that nobody has read.
+                    .filter(|&j| {
+                        !self
+                            .renderer
+                            .culler
+                            .lost
+                            .is_unread(gpu::ShadowLayers::Static, j)
+                    })
                     .max_by_key(|&j| slots[j].indices_cap)
                     && slots[donor].indices_cap > slots[i].indices_cap
                 {
@@ -401,6 +420,41 @@ impl LightingPipeline {
                 );
             }
         }
+        self.track_shadow_losses(&ctx.state);
+    }
+
+    /// Have the counts read of the layers that this frame draws and that may not fit whole.
+    pub fn track_shadow_losses(&mut self, state: &CsmFrameState) {
+        let culler = &mut self.renderer.culler;
+        for i in 0..csm::MAX_CASCADES {
+            let shown = i < state.count;
+            for (kind, slot, used, mask) in [
+                (
+                    gpu::ShadowLayers::Static,
+                    &culler.shadow_static_clusters[i],
+                    shown && state.caching,
+                    state.rebuild_mask,
+                ),
+                (
+                    gpu::ShadowLayers::Movable,
+                    &culler.shadow_movable_clusters[i],
+                    shown && state.caching,
+                    state.movable_update_mask,
+                ),
+                (
+                    gpu::ShadowLayers::Combined,
+                    &culler.shadow_combined_clusters[i],
+                    shown && !state.caching,
+                    u8::MAX,
+                ),
+            ] {
+                // A cached layer keeps its count for as long as it is shown.
+                if !used || mask & (1 << i) != 0 {
+                    let may_overflow = used && slot.has_any() && slot.may_overflow;
+                    culler.lost.layer_changed(kind, i, may_overflow);
+                }
+            }
+        }
     }
 }
 
@@ -447,8 +501,26 @@ pub fn prepare_one_shadow_slot(
             total_groups: stream.total_dag_groups,
             max_cut_clusters: stream.max_dag_cut_clusters.min(ctx.cluster_budget),
             max_cut_tris: stream.max_dag_cut_tris.min(ctx.shadow_budget),
+            over_budget: stream.max_dag_cut_clusters > ctx.cluster_budget
+                || stream.max_dag_cut_tris > ctx.shadow_budget,
         },
     );
+}
+
+/// The cuts in the static layers that are reused as they are.
+#[cfg(feature = "shadow-cache")]
+pub fn cached_shadow_cuts<'a>(
+    streams: &'a [Stream; csm::MAX_CASCADES],
+    cache: &vela_lighting::cache::ShadowCache,
+) -> [crate::streaming::CachedCut<'a>; csm::MAX_CASCADES] {
+    use crate::streaming::CachedCut;
+    std::array::from_fn(|i| match cache.entries[i].static_valid {
+        true => CachedCut {
+            since: streams[i].resolved_frame,
+            min_errors: &streams[i].dag_min_errors,
+        },
+        false => CachedCut::default(),
+    })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

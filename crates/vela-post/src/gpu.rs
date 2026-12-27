@@ -4,7 +4,7 @@ use crate::{
     graph::{Pipelines, Targets, Topology},
 };
 use glam::{Mat4, Vec2, Vec3};
-use vela_shader::PipelineSet;
+use vela_shader::{PipelineSet, Retired};
 use wgpu as w;
 
 #[derive(Clone, Copy)]
@@ -37,6 +37,8 @@ pub struct PostProcessor {
     pub meter_valid: bool,
     pub frame_index: u32,
     pub time: f32,
+    /// Takes targets that others replace. A `LightingPipeline` sets it to its own.
+    pub retired: Retired,
 }
 
 impl PostProcessor {
@@ -56,6 +58,15 @@ impl PostProcessor {
             meter_valid: false,
             frame_index: 0,
             time: 0.,
+            retired: Retired::default(),
+        }
+    }
+
+    /// The next frame makes targets anew.
+    pub fn drop_targets(&mut self) {
+        if let Some(targets) = self.targets.take() {
+            let views = targets.views();
+            views.for_each(|view| self.retired.retire_after_next(view));
         }
     }
 
@@ -100,7 +111,7 @@ impl PostProcessor {
         self.pipelines.custom = wgsl
             .map(|src| self.pipelines.custom_tonemap_wgsl(src))
             .transpose()?;
-        self.targets = None;
+        self.drop_targets();
         self.reset_history();
         Ok(self)
     }
@@ -109,7 +120,7 @@ impl PostProcessor {
     /// pre-tonemap pass without requiring runtime `glsl`. `None` removes the hook.
     pub fn set_pre_tonemap_module(&mut self, module: Option<&w::ShaderModule>) -> &mut Self {
         self.pipelines.custom = module.map(|m| self.pipelines.custom_tonemap_module(m));
-        self.targets = None;
+        self.drop_targets();
         self.reset_history();
         self
     }
@@ -179,7 +190,7 @@ impl PostProcessor {
         if module.is_none() {
             self.pipelines.custom_user_group = None;
         }
-        self.targets = None;
+        self.drop_targets();
         self.reset_history();
         self
     }
@@ -209,7 +220,7 @@ impl PostProcessor {
             .map(|body| self.pipelines.custom_tonemap(body))
             .transpose()?;
         self.pipelines.custom_user_group = None;
-        self.targets = None;
+        self.drop_targets();
         self.reset_history();
         Ok(self)
     }
@@ -334,8 +345,16 @@ impl PostProcessor {
         let tracked = targets.topology.tracks_motion();
         #[cfg(feature = "temporal-upscaling")]
         let prior_upscaled = targets.topology.render_extent != targets.topology.extent;
-        if targets.topology != topology && !targets.reconfigure(device, topology) {
-            self.previous = None;
+        if targets.topology != topology {
+            let old = (self.retired.is_on()).then(|| targets.views().cloned().collect::<Vec<_>>());
+            if !targets.reconfigure(device, topology) {
+                self.previous = None;
+            }
+            for old in old.iter().flatten() {
+                if targets.views().all(|view| view != old) {
+                    self.retired.retire_after_next(old);
+                }
+            }
         }
         let index = self.frame_index as usize & 1;
         let dt = frame.delta_seconds.clamp(0., 0.5);
@@ -348,14 +367,18 @@ impl PostProcessor {
         let generate =
             tracked && previous.is_some() && inputs.velocity.is_none() && topology.tracks_motion();
         let deformation = deformation.filter(|_| cfg!(feature = "deformation") && generate);
+        let bindings = &mut self.pipelines.motion;
+        let followed = bindings.follow(objects.map(|motion| motion.visibility));
+        let buffer = self.retired.is_on().then(|| bindings.buffer.clone());
         let (range, rebind) = objects
             .filter(|_| generate)
             .map_or(([0; 2], false), |motion| {
-                self.pipelines
-                    .motion
-                    .upload(&self.pipelines.device, queue, motion)
+                bindings.upload(&self.pipelines.device, queue, motion)
             });
-        if rebind {
+        if let Some(old) = buffer.filter(|old| *old != bindings.buffer) {
+            self.retired.retire_after_next(&old);
+        }
+        if followed || rebind {
             targets.plans = Default::default();
         }
         let moving = topology.blur
@@ -383,6 +406,10 @@ impl PostProcessor {
             .as_ref()
             .is_none_or(|plan| !plan.matches(inputs))
         {
+            // The others would keep the images of another screen until their turn comes.
+            for plan in targets.plans.iter_mut().flatten() {
+                plan.take_if(|plan| !plan.reads(inputs));
+            }
             targets.plans[index][slot] = Some(targets.plan(&self.pipelines, inputs, index, moving));
         }
         let mut uniform = FrameUniform::new(

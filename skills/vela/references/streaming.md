@@ -6,7 +6,9 @@ Features: `asset-cache` (`ResourceCache`/`CachedAsset`/`SharedImage`), `async-as
 
 - Keep `AssetHandle` alive while using the asset (dropping all handles cancels work and releases CPU cache). `loader.invalidate(path)` reloads changed files; `ResourceCache::prune()` drops dead entries.
 - `ResourceBudget.texture_bytes` must include `manager.display_bytes` or `update()` returns `TextureError::InvalidSize`.
-- Do not draw when `prepare_view` returns `Ok(false)` (budget deferred): call `queue.submit([])` and retry next frame. A single mesh exceeding `upload_bytes_per_frame`/`geometry_bytes` returns `Err(BufferTooLarge { required, limit })`.
+- Do not draw when `prepare_view` returns `Ok(false)` (budget deferred): call `queue.submit([])` and retry next frame. `Err(BufferTooLarge { required, limit })` means a mesh cannot fit into `upload_bytes_per_frame`, or into `geometry_bytes` beside what is loaded; the rest of the view is still prepared. `manager.rejected` lists each as `(Geometry::key(), error)`: raise the budget or stop drawing them.
+- Budgeted hierarchies: `pool.streamer.latest_stats.refused_groups_frame` counts wanted groups that found no room. Their parents are drawn. If it stays above 0 under a camera at rest, raise `max_resident_bytes` (or `geometry_bytes`), unless a buffer is at `max_storage_buffer_binding_size`.
+- Images and instance pages that cannot be read never return `Err`: they are skipped, so check `stats.failed` every frame. Reasons: `manager.entries` (`Entry::error`), `stream.failed` (offset → `io::ErrorKind`). Replace a file in use by rename, never in place, then `loader.invalidate(path)`.
 - Drop the `gpu::lock_scene` guard **before** `set_materials` or `render_captured`. Rebind materials/environment only when `manager.generation` changes.
 
 ## Setup & Frame Loop
@@ -41,6 +43,6 @@ if manager.generation != last_gen {
 pipe.render_captured(&queue, &mut scene, camera, &target, |_| {})?;
 ```
 
-- **`InstanceStream` (`range-streaming`):** `let mut stream = InstanceStream::new(&device, source, page_bytes /* % 4 == 0 */, cap)?;` → `stream.request(offset, prio)?;` → `manager.stream_instances(&mut stream, allowance)?;` before `update`.
+- **`InstanceStream` (`range-streaming`):** `let mut stream = InstanceStream::new(&device, source, page_bytes /* % 4 == 0 */, cap)?;` → `stream.request(offset, prio)?;` → `manager.stream_instances(&mut stream, allowance)?;` before `update`; draw `stream.active`.
 - **Standalone DAG budget:** `gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` (coarse cut pinned first, `ADMISSION_FRAMES = 8`). Per-vertex baked light counts in `max_resident_bytes` and loads/evicts with its `BakedGroup`.
 - **Diagnostics:** `stats` (`ResourceStats`), `gpu.pool.streaming_stats()`, `pipe.supports_gpu_cull()`.

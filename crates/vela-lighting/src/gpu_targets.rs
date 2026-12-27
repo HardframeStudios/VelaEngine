@@ -1,6 +1,7 @@
 //! GPU render targets, shadow map texture arrays, and 1x1 neutral fallback resources.
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use vela_shader::Retired;
 use wgpu as w;
 
 pub static NEXT_SHADOW_GEN: AtomicU64 = AtomicU64::new(1);
@@ -160,6 +161,8 @@ pub struct ScreenTargets {
     pub contact_texture: w::Texture,
     #[cfg(feature = "contact-shadows")]
     pub contact_view: w::TextureView,
+    /// Takes what others replace, see [`LitRenderer::free_replaced`].
+    pub retired: Retired,
 }
 
 /// See [`ScreenTargets::prepass_colors`].
@@ -179,6 +182,32 @@ impl<'a> std::ops::Deref for PrepassColors<'a> {
 }
 
 impl ScreenTargets {
+    /// Hand all textures over to [`Self::retired`].
+    pub fn retire(&self) {
+        let textures = [
+            &self.depth_texture,
+            #[cfg(feature = "hdr")]
+            &self.vis_texture,
+            #[cfg(feature = "materials")]
+            self.surface_view.texture(),
+            #[cfg(feature = "hdr")]
+            &self.hdr_texture,
+            #[cfg(feature = "gtao")]
+            &self.gtao_raw_texture,
+            #[cfg(feature = "gtao")]
+            &self.gtao_filtered_texture,
+            #[cfg(feature = "contact-shadows")]
+            &self.contact_texture,
+        ];
+        for texture in textures {
+            self.retired.retire_after_next(texture);
+        }
+        #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+        if let Some((texture, _)) = &self.hdr_snapshot {
+            self.retired.retire_after_next(texture);
+        }
+    }
+
     #[cfg(feature = "hdr")]
     pub fn hdr_color(device: &w::Device, width: u32, height: u32) -> w::Texture {
         create_2d(
@@ -236,6 +265,7 @@ impl ScreenTargets {
         {
             return false;
         }
+        self.retired.retire_after_next(&self.hdr_texture);
         self.hdr_texture = Self::hdr_color(device, w, h);
         self.hdr_view = self.hdr_texture.create_view(&w::TextureViewDescriptor {
             mip_level_count: Some(1),
@@ -266,7 +296,9 @@ impl ScreenTargets {
                 w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING,
             );
             let view = tex.create_view(&Default::default());
-            self.hdr_snapshot = Some((tex, view));
+            if let Some((old, _)) = self.hdr_snapshot.replace((tex, view)) {
+                self.retired.retire_after_next(&old);
+            }
             self.hdr_snapshot_generation = NEXT_HDR_GEN.fetch_add(1, Ordering::Relaxed);
         }
         if let Some((tex, _)) = &self.hdr_snapshot {
@@ -307,10 +339,54 @@ impl ScreenTargets {
         }
     }
 
-    pub fn new(device: &w::Device, width: u32, height: u32, gtao_downsample: u32) -> Self {
+    /// Give the textures of ambient occlusion their size, one texel where the stage is off.
+    /// Returns true if the bind groups need the new views.
+    #[cfg(feature = "gtao")]
+    pub fn set_gtao(&mut self, device: &w::Device, enabled: bool, downsample: u32) -> bool {
+        let (raw, full) = if enabled {
+            let ds = downsample.clamp(1, 2);
+            let raw = [self.width.div_ceil(ds), self.height.div_ceil(ds)];
+            (raw, [self.width, self.height])
+        } else {
+            ([1, 1], [1, 1])
+        };
+        let filtered = &self.gtao_filtered_texture;
+        if [self.gtao_width, self.gtao_height] == raw
+            && [filtered.width(), filtered.height()] == full
+        {
+            return false;
+        }
+        for old in [&self.gtao_raw_texture, filtered] {
+            self.retired.retire_after_next(old);
+        }
+        [self.gtao_width, self.gtao_height] = raw;
+        (self.gtao_raw_texture, self.gtao_raw_view) =
+            occlusion_target(device, "vela-lighting gtao raw", raw);
+        (self.gtao_filtered_texture, self.gtao_filtered_view) =
+            occlusion_target(device, "vela-lighting gtao filtered", full);
+        true
+    }
+
+    /// [`Self::set_gtao`] for contact shadows.
+    #[cfg(feature = "contact-shadows")]
+    pub fn set_contact(&mut self, device: &w::Device, enabled: bool) -> bool {
+        let size = if enabled {
+            [self.width, self.height]
+        } else {
+            [1, 1]
+        };
+        if [self.contact_texture.width(), self.contact_texture.height()] == size {
+            return false;
+        }
+        self.retired.retire_after_next(&self.contact_texture);
+        (self.contact_texture, self.contact_view) =
+            occlusion_target(device, "vela-lighting contact shadows", size);
+        true
+    }
+
+    pub fn new(device: &w::Device, width: u32, height: u32, _gtao_downsample: u32) -> Self {
         let width = width.max(1);
         let height = height.max(1);
-        let _ = gtao_downsample;
 
         let depth_texture = create_2d(
             device,
@@ -343,46 +419,18 @@ impl ScreenTargets {
             (vt, vv, ht, hv, hpv)
         };
 
+        // Their first frame gives the two their size, see `set_gtao` and `set_contact`.
         #[cfg(feature = "gtao")]
-        let (
-            gtao_width,
-            gtao_height,
-            gtao_raw_texture,
-            gtao_raw_view,
-            gtao_filtered_texture,
-            gtao_filtered_view,
-        ) = {
-            let ds = gtao_downsample.clamp(1, 2);
-            let gw = width.div_ceil(ds).max(1);
-            let gh = height.div_ceil(ds).max(1);
-            let usage = w::TextureUsages::STORAGE_BINDING | w::TextureUsages::TEXTURE_BINDING;
-            let raw = create_2d(device, "vela-lighting gtao raw", gw, gh, AO_FORMAT, usage);
-            let raw_v = raw.create_view(&Default::default());
-            let flt = create_2d(
-                device,
-                "vela-lighting gtao filtered",
-                width,
-                height,
-                AO_FORMAT,
-                usage,
-            );
-            let flt_v = flt.create_view(&Default::default());
-            (gw, gh, raw, raw_v, flt, flt_v)
-        };
-
+        let [
+            (gtao_raw_texture, gtao_raw_view),
+            (gtao_filtered_texture, gtao_filtered_view),
+        ] = [
+            occlusion_target(device, "vela-lighting gtao raw", [1, 1]),
+            occlusion_target(device, "vela-lighting gtao filtered", [1, 1]),
+        ];
         #[cfg(feature = "contact-shadows")]
-        let (contact_texture, contact_view) = {
-            let ct = create_2d(
-                device,
-                "vela-lighting contact shadows",
-                width,
-                height,
-                AO_FORMAT,
-                w::TextureUsages::STORAGE_BINDING | w::TextureUsages::TEXTURE_BINDING,
-            );
-            let cv = ct.create_view(&Default::default());
-            (ct, cv)
-        };
+        let (contact_texture, contact_view) =
+            occlusion_target(device, "vela-lighting contact shadows", [1, 1]);
 
         Self {
             width,
@@ -419,9 +467,9 @@ impl ScreenTargets {
             #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
             hdr_snapshot_generation: 0,
             #[cfg(feature = "gtao")]
-            gtao_width,
+            gtao_width: 1,
             #[cfg(feature = "gtao")]
-            gtao_height,
+            gtao_height: 1,
             #[cfg(feature = "gtao")]
             gtao_raw_texture,
             #[cfg(feature = "gtao")]
@@ -434,8 +482,22 @@ impl ScreenTargets {
             contact_texture,
             #[cfg(feature = "contact-shadows")]
             contact_view,
+            retired: Retired::default(),
         }
     }
+}
+
+/// A texture that ambient occlusion or contact shadows compute.
+#[cfg(any(feature = "gtao", feature = "contact-shadows"))]
+pub fn occlusion_target(
+    device: &w::Device,
+    label: &str,
+    [width, height]: [u32; 2],
+) -> (w::Texture, w::TextureView) {
+    let usage = w::TextureUsages::STORAGE_BINDING | w::TextureUsages::TEXTURE_BINDING;
+    let texture = create_2d(device, label, width, height, AO_FORMAT, usage);
+    let view = texture.create_view(&Default::default());
+    (texture, view)
 }
 
 /// Neutral 1x1 fallback textures & minimal dummy buffers for disabled stages.

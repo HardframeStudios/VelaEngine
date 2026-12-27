@@ -10,6 +10,8 @@ use vela_web::{Context, Event, Frame, Loading, Result, WebApp, WebError, fetch};
 /// One round of the camera, in seconds.
 pub const ROUND: f32 = 40.;
 pub const SKY: Vec3 = Vec3::new(0.32, 0.5, 0.8);
+/// Room for the kinds of trouble that wait for the page.
+pub const TROUBLES: usize = 4;
 
 pub struct Court {
     pub files: String,
@@ -23,8 +25,8 @@ pub struct Court {
     /// Of the camera that circles the court until somebody walks.
     pub angle: f32,
     pub walker: Walker,
-    /// The last thing that went wrong, for the page.
-    pub trouble: Option<WebError>,
+    /// What went wrong and the page has not asked for yet, one of each [`WebError::code`].
+    pub troubles: Vec<WebError>,
     /// The tab went and came: `true` is here again.
     pub visits: Vec<bool>,
 }
@@ -60,7 +62,7 @@ impl Court {
             outcome: None,
             angle: 0.,
             walker,
-            trouble: None,
+            troubles: Vec::with_capacity(TROUBLES),
             visits: Vec::with_capacity(8),
         })
     }
@@ -105,7 +107,9 @@ impl WebApp for Court {
 
     fn error(&mut self, _: &mut Context, error: &WebError) {
         error.log();
-        self.trouble = Some(error.clone());
+        if self.troubles.iter().all(|one| one.code() != error.code()) {
+            self.troubles.push(error.clone());
+        }
     }
 
     fn upload(&mut self, context: &mut Context) -> Result<()> {

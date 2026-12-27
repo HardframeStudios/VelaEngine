@@ -136,12 +136,16 @@ impl GeometryPool {
         if light.enabled && light.planes == planes {
             return Ok(());
         }
-        light.planes = planes;
+        let before = std::mem::replace(&mut light.planes, planes);
         if !std::mem::replace(&mut light.enabled, true) {
-            return match self.streamer.assets.is_empty() {
-                true => Ok(()),
-                false => self.repack(device, queue, [0; 5]),
-            };
+            if self.streamer.assets.is_empty() {
+                return Ok(());
+            }
+            // Refused before anything moved: the pages are still without light, so ask again.
+            return self.repack(device, queue, [0; 5]).inspect_err(|_| {
+                self.streamer.light.enabled = false;
+                self.streamer.light.planes = before;
+            });
         }
         let streamer = &mut self.streamer;
         streamer.resident_bytes = 0;

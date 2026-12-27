@@ -106,6 +106,11 @@ impl DeformationHistory {
         stream: &Stream,
         active: bool,
     ) -> Option<&w::TextureView> {
+        // Also in a frame without deformation: they hold the visibility texture of the screen.
+        let left = |r: &mut Resources| r.screen_generation != renderer.screen.generation;
+        if let Some(old) = self.resources.take_if(left) {
+            renderer.retired.retire_after_next(&old.target);
+        }
         let next = NEXT_DISPATCH.load(Ordering::Relaxed);
         let first = std::mem::replace(&mut self.next, next);
         if !active || next == first {
@@ -134,12 +139,8 @@ impl DeformationHistory {
             .pipeline
             .get_or_init(|| DeformationPipeline::new(device));
         let instances = &gpu.instances.buffer;
-        if self
-            .resources
-            .as_ref()
-            .is_some_and(|r| r.screen_generation != screen.generation || r.instances != *instances)
-        {
-            self.resources = None;
+        if let Some(old) = self.resources.take_if(|r| r.instances != *instances) {
+            renderer.retired.retire_after_next(&old.target);
         }
         let resources = self.resources.get_or_insert_with(|| Resources {
             screen_generation: screen.generation,

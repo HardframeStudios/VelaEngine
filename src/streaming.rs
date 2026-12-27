@@ -15,6 +15,9 @@ use std::sync::{
 #[path = "streaming_light.rs"]
 pub mod light;
 pub use light::{PAGE_LIGHT_WORDS, PageLight, group_light_starts, light_page};
+#[path = "streaming_room.rs"]
+pub mod room;
+pub use room::{PageRequest, SlabRoom};
 
 /// Controls how [`crate::dag::ClusterDag`] groups are uploaded and evicted in [`GeometryPool`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +52,9 @@ pub struct StreamingStats {
     pub uploaded_bytes_frame: u64,
     pub evicted_groups_frame: u32,
     pub requested_groups_frame: u32,
+    /// Requested groups that found no room, neither free nor held by less wanted ones. Their
+    /// parents are drawn instead. A steady value means that the budget or a buffer is too small.
+    pub refused_groups_frame: u32,
     pub slab_count: u32,
 }
 
@@ -176,6 +182,25 @@ impl StreamedAsset {
     }
 }
 
+/// A view that was drawn once and stays on screen, such as a cached shadow cascade. It asks for
+/// no pages while it is reused, yet losing one of them draws it again.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CachedCut<'a> {
+    /// [`VirtualStreamer::frame_counter`] when it was drawn.
+    pub since: u64,
+    /// `(geometry key, object-space error)`: it shows no change below that error.
+    pub min_errors: &'a [(usize, f32)],
+}
+
+impl CachedCut<'_> {
+    pub fn min_error(&self, key: usize) -> Option<f32> {
+        self.min_errors
+            .iter()
+            .filter_map(|&(k, error)| (k == key).then_some(error))
+            .reduce(f32::min)
+    }
+}
+
 /// Overflow virtual slab allocated when resident virtual pages exceed one `max_slab_bytes` buffer.
 pub struct VirtualSlab {
     pub clusters: w::Buffer,
@@ -239,6 +264,8 @@ pub struct VirtualStreamer {
     pub ancestor_stack: Vec<usize>,
     /// Reused zero words for newly registered DAGs.
     pub clean_scratch: Vec<u32>,
+    /// Copies of the free lists for [`Self::plan_room`].
+    pub room_scratch: [SlabRoom; 3],
     pub light: PageLight,
 }
 
@@ -265,6 +292,7 @@ impl VirtualStreamer {
             ancestor_chain: Vec::with_capacity(32),
             ancestor_stack: Vec::with_capacity(32),
             clean_scratch: Vec::with_capacity(256),
+            room_scratch: Default::default(),
             light: PageLight::default(),
         }
     }
@@ -285,77 +313,73 @@ impl VirtualStreamer {
         (1 << 63) | (u64::from(u16::MAX - depth) << 32) | u64::from(priority)
     }
 
+    /// [`Self::rank_leaves_with`] when no view is cached.
+    pub fn rank_leaves(&mut self) {
+        self.rank_leaves_with(&[]);
+    }
+
     /// Build once on first pressure. Newly uploaded groups cannot themselves
     /// be evicted until a later readback, even if the frame has budget left.
-    pub fn rank_leaves(&mut self) {
-        self.evict_scratch.clear();
+    ///
+    /// A page of a cached view counts as visible although that view no longer asks for it.
+    /// Otherwise a camera that wants more than fits evicts it, the view is drawn again, asks
+    /// for the page, and so on for as long as the camera rests.
+    pub fn rank_leaves_with(&mut self, cached: &[CachedCut<'_>]) {
+        let mut ranked = std::mem::take(&mut self.evict_scratch);
+        ranked.clear();
         for (ai, asset) in self.assets.iter().enumerate() {
+            let cut = |c: &CachedCut<'_>| Some((c.since, c.min_error(asset.key)?));
             for (gid, alloc) in asset
                 .groups
                 .iter()
                 .enumerate()
                 .skip(asset.dag.pinned_group_count())
             {
-                if !alloc.resident
-                    || alloc.active_child_refs != 0
-                    || alloc.priority == 0 && alloc.last_used_frame == self.frame_counter
-                {
+                if !self.is_evictable(alloc) {
                     continue;
                 }
-                let score = if self.frame_counter.wrapping_sub(alloc.last_used_frame) <= 1 {
-                    let depth = asset.dag.max_lod - asset.dag.groups[gid].lod_level;
+                let group = &asset.dag.groups[gid];
+                let hot = self.frame_counter.wrapping_sub(alloc.last_used_frame) <= 1;
+                // The same scale as the demand of the shader: 64 at the threshold.
+                let priority = cached
+                    .iter()
+                    .filter_map(cut)
+                    .filter(|&(since, error)| {
+                        alloc.last_used_frame >= since && group.error >= error
+                    })
+                    .map(|(_, error)| (group.error / error * 64.).min(65535.) as u32)
+                    .chain(hot.then_some(u32::from(alloc.priority)))
+                    .max();
+                let score = priority.map_or(alloc.last_used_frame, |priority| {
+                    let depth = asset.dag.max_lod - group.lod_level;
                     // Require a 25% improvement to displace visible detail.
-                    let priority = u32::from(alloc.priority);
                     Self::retention_score(depth, priority + priority / 4)
-                } else {
-                    alloc.last_used_frame
-                };
-                self.evict_scratch.push((score, ai, gid));
+                });
+                ranked.push((score, ai, gid));
             }
         }
-        self.evict_scratch.sort_unstable_by(|a, b| b.cmp(a));
+        ranked.sort_unstable_by(|a, b| b.cmp(a));
+        self.evict_scratch = ranked;
     }
 
     /// Reserve enough eligible bytes before evicting anything. An oversize
-    /// request must not degrade the current cut. Recheck child counts:
-    /// a leaf in the snapshot may have gained children earlier in this tick.
+    /// request must not degrade the current cut. [`Self::plan_room`] also minds the buffers.
     pub fn plan_evictions(
         &mut self,
-        mut missing: u64,
+        missing: u64,
         asset: usize,
         parents: &[u32],
         depth: u16,
         priority: u16,
     ) -> bool {
-        self.victims.clear();
-        let limit = Self::retention_score(depth, u32::from(priority));
-        let protected = |ai, gid: usize| ai == asset && parents.contains(&(gid as u32));
-        let mut start = self.evict_scratch.len();
-        for &(score, ai, gid) in self.evict_scratch.iter().rev() {
-            if score >= limit {
-                break;
-            }
-            start -= 1;
-            let leaf = &self.assets[ai].groups[gid];
-            if leaf.active_child_refs == 0 && !protected(ai, gid) {
-                missing = missing.saturating_sub(leaf.payload_bytes);
-                if missing == 0 {
-                    break;
-                }
-            }
-        }
-        if missing > 0 {
-            return false;
-        }
-        for (_, ai, gid) in self
-            .evict_scratch
-            .extract_if(start.., |&mut (_, ai, gid)| !protected(ai, gid))
-        {
-            if self.assets[ai].groups[gid].active_child_refs == 0 {
-                self.victims.push((ai, gid));
-            }
-        }
-        true
+        let request = PageRequest {
+            need: [0; 3],
+            missing,
+            asset,
+            parents,
+            score: Self::retention_score(depth, u32::from(priority)),
+        };
+        self.plan_room(request, &mut Default::default())
     }
 
     /// Record async GPU -> CPU copy of just the demand plane (`4 B/group`).
@@ -446,22 +470,7 @@ pub fn upload_dag_group(
     let v_cnt = u64::from(pool.streamer.light.vertex_words(g));
     let t_cnt = u64::from(g.tri_count);
 
-    let c_off = pool.alloc_cluster_range(device, queue, c_cnt)?;
-    let v_off = pool
-        .alloc_cluster_vert_range(device, queue, v_cnt)
-        .inspect_err(|_| {
-            pool.free_clusters.free(c_off, c_cnt);
-            pool.free_clusters.trim_tail(&mut pool.cluster_len);
-        })?;
-    let t_off = pool
-        .alloc_cluster_tri_range(device, queue, t_cnt)
-        .inspect_err(|_| {
-            pool.free_clusters.free(c_off, c_cnt);
-            pool.free_clusters.trim_tail(&mut pool.cluster_len);
-            pool.free_cluster_verts.free(v_off, v_cnt);
-            pool.free_cluster_verts
-                .trim_tail(&mut pool.cluster_vert_len);
-        })?;
+    let [c_off, v_off, t_off] = pool.alloc_payload(device, queue, [c_cnt, v_cnt, t_cnt])?;
 
     // Upload self-contained vertex words and packed triangles for this group.
     let vw_s = g.vert_word_offset as usize;
@@ -510,8 +519,8 @@ pub fn upload_dag_group(
         let format = format | if dc.packed_uvs() { FULL_VERT_FLAG } else { 0 };
         let vert_off_u = (v_off as u32 + rel_v) | format;
         let tri_off_u = t_off as u32 + rel_t;
-        // Word offsets use at most 30 bits in a 4 GiB storage binding.
-        // Bit 31 remains the double-sided flag in the visible-cluster list.
+        // `MAX_CLUSTER_TRIS` leaves the four high bits to flags; the other three
+        // join in the visible-cluster list.
         #[cfg(feature = "textured-geometry")]
         let tri_off_u = tri_off_u | (u32::from(dc.has_uvs()) << 30);
         let gen_err = if dc.generating_group != INVALID_GROUP {
@@ -585,17 +594,9 @@ pub fn evict_dag_group(
         u64::from(residency_offset + local_gid as u32) * 4,
         bytemuck::bytes_of(&zero),
     );
-    pool.free_clusters.free(
-        u64::from(alloc.cluster_offset),
-        u64::from(alloc.cluster_count),
+    pool.free_payload(
+        [alloc.cluster_offset, alloc.vert_offset, alloc.tri_offset].map(u64::from),
+        [alloc.cluster_count, alloc.vert_count, alloc.tri_count].map(u64::from),
     );
-    pool.free_clusters.trim_tail(&mut pool.cluster_len);
-    pool.free_cluster_verts
-        .free(u64::from(alloc.vert_offset), u64::from(alloc.vert_count));
-    pool.free_cluster_verts
-        .trim_tail(&mut pool.cluster_vert_len);
-    pool.free_cluster_tris
-        .free(u64::from(alloc.tri_offset), u64::from(alloc.tri_count));
-    pool.free_cluster_tris.trim_tail(&mut pool.cluster_tri_len);
     alloc.resident = false;
 }

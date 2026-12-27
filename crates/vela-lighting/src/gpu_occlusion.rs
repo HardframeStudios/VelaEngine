@@ -159,6 +159,8 @@ impl Occlusion {
         };
         if self.draws.is_none() || self.capacity < candidates.count {
             self.capacity = candidates.count.next_power_of_two().max(256);
+            let old = self.draws.iter().flatten();
+            old.for_each(|old| self.pyramid.retired.retire_after_next(old));
             self.draws = Some([0, 1].map(|_| {
                 device.create_buffer(&w::BufferDescriptor {
                     label: Some("vela-lighting occlusion draws"),

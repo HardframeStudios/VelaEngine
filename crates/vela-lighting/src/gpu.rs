@@ -29,7 +29,7 @@ use crate::{gpu_targets::HDR_FORMAT, gpu_vis::VisResolveState};
     feature = "clustered-lights"
 ))]
 use vela_shader::LazyCompute;
-use vela_shader::{LazyPipeline, LazyRender};
+use vela_shader::{LazyPipeline, LazyRender, Retired};
 use wgpu as w;
 
 /// World-to-unit spheres in light space; last column carries optical depth
@@ -47,6 +47,9 @@ pub struct LitRenderer {
     pub device: w::Device,
     pub surface_format: w::TextureFormat,
     pub shadow_targets: ShadowTargets,
+    /// Frames in a row that drew no sun shadows, see [`crate::csm::CascadeConfig::keep_frames`].
+    #[cfg(feature = "csm")]
+    pub sunless_frames: u32,
     pub screen: ScreenTargets,
     pub fallback: FallbackResources,
     pub shadow_sampler: w::Sampler,
@@ -192,6 +195,8 @@ pub struct LitRenderer {
     /// See [`Self::set_surface_shader`].
     #[cfg(feature = "surface-shader")]
     pub surface: Option<crate::gpu_surface::SurfaceState>,
+    /// Takes what others replace, see [`Self::free_replaced`].
+    pub retired: Retired,
 }
 
 impl LitRenderer {
@@ -214,20 +219,18 @@ impl LitRenderer {
 
     /// Without building pipelines. Compile [`Self::frame_pipelines`] before the first
     /// frame, or the frame stops at each one it meets.
+    ///
+    /// The shadow size is not read: the first frame with sun shadows makes their maps, of the
+    /// size in `settings.csm.shadow_size`.
     pub fn deferred(
         device: &w::Device,
         queue: &w::Queue,
         surface_format: w::TextureFormat,
         width: u32,
         height: u32,
-        shadow_size: u32,
+        _shadow_size: u32,
     ) -> Self {
-        let shadow_size = if cfg!(feature = "csm") {
-            shadow_size.max(1)
-        } else {
-            1
-        };
-        let shadow_targets = ShadowTargets::new(device, shadow_size);
+        let shadow_targets = ShadowTargets::new(device, 1);
         let screen = ScreenTargets::new(device, width, height, 2);
         let fallback = FallbackResources::new(device, queue);
         let shadow_sampler = crate::gpu_targets::reverse_z_shadow_sampler(device);
@@ -714,6 +717,8 @@ impl LitRenderer {
             device: device.clone(),
             surface_format,
             shadow_targets,
+            #[cfg(feature = "csm")]
+            sunless_frames: 0,
             screen,
             fallback,
             shadow_sampler,
@@ -854,6 +859,7 @@ impl LitRenderer {
             baked: std::sync::OnceLock::new(),
             #[cfg(feature = "surface-shader")]
             surface: None,
+            retired: Retired::default(),
         }
     }
 
@@ -867,8 +873,15 @@ impl LitRenderer {
             .map_or_else(PassTimings::default, StageTimers::poll)
     }
 
+    /// What the last [`Self::poll_occlusion_stats`] found missing from the picture.
+    pub fn lost_triangles(&self) -> crate::LostTriangles {
+        self.culler.lost.total()
+    }
+
     pub fn poll_occlusion_stats(&mut self) -> OcclusionStats {
         if self.used_legacy_occlusion {
+            // Shadow layers are drawn from clusters all the same.
+            self.culler.poll_stats();
             self.occlusion
                 .as_mut()
                 .map_or_else(OcclusionStats::default, Occlusion::poll_stats)
@@ -892,7 +905,7 @@ impl LitRenderer {
             let ds = self.gtao_downsample;
             #[cfg(not(feature = "gtao"))]
             let ds = 2u32;
-            self.screen = ScreenTargets::new(&self.device, w, h, ds);
+            self.renew_screen(w, h, ds);
             dirty = true;
         }
         #[cfg(feature = "mip-blur")]

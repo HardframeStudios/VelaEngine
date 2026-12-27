@@ -17,6 +17,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let compiled = vela_shader::glsl::compile_preprocessed(source, contracts::post_contract())?;
         compiled.emit_rerun_if_changed();
         compiled.write_to_out_dir("post")?;
+        let mut needs = vela_shader::ShaderNeeds::default();
+        needs.add(&compiled, |_| &["post"])?;
+        needs.write_to_out_dir()?;
     }
     Ok(())
 }

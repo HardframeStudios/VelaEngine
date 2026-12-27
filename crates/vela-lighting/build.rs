@@ -18,45 +18,56 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "gpu")]
     {
         let all = contracts::all_lighting_contracts();
-        compile("forward_lit", &all)?;
+        let mut needs = vela_shader::ShaderNeeds::default();
+        compile(&mut needs, "forward_lit", &all, BASE)?;
         #[cfg(feature = "mip-blur")]
-        compile("mip_blur", &all)?;
+        compile(&mut needs, "mip_blur", &all, &[])?;
         #[cfg(feature = "crawlers")]
-        compile("crawlers_hdr", &all)?;
+        compile(&mut needs, "crawlers_hdr", &all, &[])?;
         #[cfg(feature = "hdr-water")]
-        compile("water_hdr", &all)?;
+        compile(&mut needs, "water_hdr", &all, &[])?;
         #[cfg(feature = "decals")]
-        compile("decals_hdr", &all)?;
+        compile(&mut needs, "decals_hdr", &all, &[])?;
         #[cfg(feature = "hdr-liquid")]
-        compile("liquid_hdr", &all)?;
-        compile("depth_pyramid", &all)?;
-        compile("occlusion", &all)?;
-        compile("cluster_cull", &all)?;
-        compile("dag_cull", &all)?;
-        compile("cluster_compact", &all)?;
-        compile("instance_cull", &all)?;
+        compile(&mut needs, "liquid_hdr", &all, &[])?;
+        compile(&mut needs, "depth_pyramid", &all, BASE)?;
+        compile(&mut needs, "occlusion", &all, BASE)?;
+        compile(&mut needs, "cluster_cull", &all, BASE)?;
+        compile(&mut needs, "dag_cull", &all, BASE)?;
+        compile(&mut needs, "cluster_compact", &all, BASE)?;
+        compile(&mut needs, "instance_cull", &all, BASE)?;
         #[cfg(feature = "csm")]
-        compile("shadow_depth", &all)?;
+        compile(&mut needs, "shadow_depth", &all, &[])?;
         #[cfg(feature = "hdr")]
         {
-            compile("prepass", &all)?;
-            compile("tonemap", &all)?;
+            compile(&mut needs, "prepass", &all, &["hdr"])?;
+            compile(&mut needs, "tonemap", &all, &[])?;
         }
         #[cfg(feature = "baked-light")]
         {
             println!("cargo::rerun-if-changed=src/baked_contracts.rs");
             let baked = [(true, "VELA_BAKED")];
-            compile_as("prepass", baked_contracts::prepass_baked_contract(), &baked)?;
             compile_as(
+                &mut needs,
+                "prepass",
+                baked_contracts::prepass_baked_contract(),
+                &baked,
+                &["baked-light"],
+            )?;
+            compile_as(
+                &mut needs,
                 "forward_lit",
                 baked_contracts::vis_resolve_baked_contract(),
                 &baked,
+                &["baked-light"],
             )?;
             #[cfg(feature = "hdr-transparency")]
             compile_as(
+                &mut needs,
                 "forward_lit",
                 baked_contracts::blend_baked_contract(),
                 &baked,
+                &["baked-light"],
             )?;
         }
         #[cfg(all(feature = "surface-shader", feature = "glsl"))]
@@ -66,40 +77,55 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::fs::write(out, source)?;
         }
         #[cfg(feature = "gtao")]
-        compile("gtao", &all)?;
+        compile(&mut needs, "gtao", &all, &[])?;
         #[cfg(feature = "contact-shadows")]
-        compile("contact_shadows", &all)?;
+        compile(&mut needs, "contact_shadows", &all, &[])?;
         #[cfg(feature = "clustered-lights")]
-        compile("light_grid", &all)?;
+        compile(&mut needs, "light_grid", &all, &[])?;
         #[cfg(feature = "volumetric-fog")]
         {
-            compile("god_rays", &all)?;
-            compile("froxel_scatter", &all)?;
-            compile("froxel_integrate", &all)?;
+            compile(&mut needs, "god_rays", &all, &[])?;
+            compile(&mut needs, "froxel_scatter", &all, &[])?;
+            compile(&mut needs, "froxel_integrate", &all, &[])?;
         }
+        needs.write_to_out_dir()?;
     }
     Ok(())
 }
 
+/// The Cargo features of the engine that bring the passes of any lighting.
+#[cfg(feature = "gpu")]
+const BASE: &[&str] = match (cfg!(feature = "csm"), cfg!(feature = "hdr")) {
+    (true, true) => &["csm", "hdr"],
+    (true, false) => &["csm"],
+    _ => &["hdr"],
+};
+
+/// `features` are the Cargo features of the engine that bring a shader. They matter only if
+/// it needs what some devices lack, and then the build asks for them.
 #[cfg(feature = "gpu")]
 fn compile(
+    needs: &mut vela_shader::ShaderNeeds,
     name: &str,
     all: &[vela_shader::ShaderContract],
+    features: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let contract = all
         .iter()
         .find(|c| c.name == name)
         .cloned()
         .ok_or_else(|| format!("missing ShaderContract for `{name}`"))?;
-    compile_as(name, contract, &[])
+    compile_as(needs, name, contract, &[], features)
 }
 
 /// Compile `file` with more defines into the WGSL named by `contract`.
 #[cfg(feature = "gpu")]
 fn compile_as(
+    needs: &mut vela_shader::ShaderNeeds,
     file: &str,
     contract: vela_shader::ShaderContract,
     more: &[(bool, &str)],
+    features: &[&str],
 ) -> Result<(), Box<dyn std::error::Error>> {
     let name = contract.name.clone();
     let mut source = vela_shader::preprocess_file(format!("src/shaders/{file}.glsl"))?;
@@ -112,5 +138,13 @@ fn compile_as(
     compiled
         .write_to_out_dir(&name)
         .map_err(|error| format!("WGSL write ({name}): {error}"))?;
+    needs.add(&compiled, |need| {
+        // Environments are the only cube arrays, whatever shader reads them.
+        if cfg!(feature = "ibl") && need == vela_shader::ShaderFeatures::CUBE_ARRAY_TEXTURES {
+            &["ibl"]
+        } else {
+            features
+        }
+    })?;
     Ok(())
 }

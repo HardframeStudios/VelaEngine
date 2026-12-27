@@ -46,6 +46,18 @@ macro_rules! names {
                 })+
                 set
             }
+
+            /// What shaders may use on a device of `adapter`. It is the adapter that tells
+            /// whether anything of [`Self::DEFAULT`] is missing, a device does not.
+            #[cfg(feature = "wgpu")]
+            pub fn from_adapter(adapter: &wgpu::Adapter) -> Self {
+                let given = adapter.get_downlevel_capabilities().flags;
+                let mut set = Self::from_wgpu(adapter.features()).difference(Self::DEFAULT);
+                $(if given.contains(wgpu::DownlevelFlags::$downlevel) {
+                    set = set.union(Self::$downlevel);
+                })+
+                set
+            }
         }
     };
 }
@@ -110,6 +122,22 @@ impl ShaderFeatures {
     #[inline]
     pub const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
+    }
+
+    #[inline]
+    pub const fn difference(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    #[inline]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Each feature of the set by itself.
+    pub fn iter(self) -> impl Iterator<Item = Self> {
+        let names = Self::NAMES.iter().map(|(one, _)| *one);
+        names.filter(move |one| self.contains(*one))
     }
 }
 
@@ -265,6 +293,22 @@ impl ShaderFeatures {
                     )
             })
             .collect()
+    }
+
+    /// Those of these features that `wgsl` cannot do without. None if it is wrong on any device.
+    pub fn used_by(self, wgsl: &str) -> Self {
+        let every = Capabilities::all();
+        let Ok((module, _)) = parse_wgsl(wgsl, every) else {
+            return Self::NONE;
+        };
+        let refused =
+            |without: Self| validate(&module, every.difference(without.capabilities())).is_err();
+        if !refused(self) {
+            return Self::NONE;
+        }
+        self.iter()
+            .filter(|one| refused(*one))
+            .fold(Self::NONE, Self::union)
     }
 
     /// Run `check` with what these features allow. If it fails for want of a feature, the

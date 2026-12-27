@@ -49,6 +49,7 @@ pub mod ir_shadow;
 #[cfg(feature = "glsl")]
 pub mod ir_std140;
 pub mod material;
+pub mod needs;
 #[cfg(feature = "wgpu")]
 pub mod pipeline;
 #[cfg(all(feature = "wgpu", target_arch = "wasm32"))]
@@ -76,6 +77,9 @@ pub use glsl::{
     shared_include_dir,
 };
 pub use material::{MaterialContext, NodeMaterial, VertexContext, scene_contract};
+pub use needs::ShaderNeed;
+#[cfg(feature = "glsl")]
+pub use needs::ShaderNeeds;
 #[cfg(feature = "wgpu")]
 pub use pipeline::{AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineKind, PipelineSet};
 pub use reflect::{ReflectedBlock, ReflectedMember};

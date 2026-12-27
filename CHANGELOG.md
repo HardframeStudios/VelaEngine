@@ -108,9 +108,15 @@ same bytes as before, except with `--profile astc`.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
+- `workers::PoolState` has a list `jobs` in place of `job`, a panic stays with its `PoolJob`,
+  and `dispatch` takes no `busy` flag. `BusyGuard` and `noop_job` are gone. The `parallel_*`
+  functions and `WorkerPool` are as they were.
 
 ### Fixed
 
+- A long job of `workers` no longer stays on the thread that called it when another thread,
+  a frame for instance, uses the pool at that moment: every caller has a job of its own, and
+  helpers go from one to the next.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

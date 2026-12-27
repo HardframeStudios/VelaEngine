@@ -356,6 +356,9 @@ impl ScreenTargets {
         {
             return false;
         }
+        for old in [&self.gtao_raw_texture, filtered] {
+            self.retired.retire_after_next(old);
+        }
         [self.gtao_width, self.gtao_height] = raw;
         (self.gtao_raw_texture, self.gtao_raw_view) =
             occlusion_target(device, "vela-lighting gtao raw", raw);
@@ -375,6 +378,7 @@ impl ScreenTargets {
         if [self.contact_texture.width(), self.contact_texture.height()] == size {
             return false;
         }
+        self.retired.retire_after_next(&self.contact_texture);
         (self.contact_texture, self.contact_view) =
             occlusion_target(device, "vela-lighting contact shadows", size);
         true

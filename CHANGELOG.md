@@ -177,7 +177,8 @@ same bytes as before, except with `--profile astc`.
 
 - `gpu::check_adapter` says what a graphics card lacks of the needs that the shaders of the
   engine have, and which Cargo features bring those needs. `gpu::request_device` still opens
-  the device and says it once, to the standard error output and to DevTools.
+  the device and says it once, to the standard error output and to DevTools. A refused shader
+  of the engine names what is missing in its panic.
 - `CompiledShader::try_create_shader_module` returns an error where a device refuses a shader and
   `create_shader_module` panics. The hooks of `PostProcessor` use it.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one

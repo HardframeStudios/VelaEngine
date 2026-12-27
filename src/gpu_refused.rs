@@ -1,4 +1,6 @@
 //! Meshes, instances and clouds that the GPU has no room for. The picture is drawn without them.
+#[cfg(feature = "clouds")]
+use crate::gpu::CloudRenderer;
 #[cfg(feature = "virtual-geometry")]
 use crate::streaming::StreamingPolicy;
 use crate::{
@@ -20,6 +22,8 @@ pub enum Refused {
     /// All instances of an `InstancedMesh`, or the last `Mesh` objects of a scene with more of
     /// them than the instance buffer holds.
     Instances(NoRows),
+    /// All clouds of one shape. The object is the first of them.
+    Clouds(NoRows),
     /// The object of the error is drawn with the live light, for its baked light is wrong.
     #[cfg(feature = "baked-light")]
     BakedLight(crate::lighting::baked::BakedLightError),
@@ -31,6 +35,15 @@ impl std::fmt::Display for Refused {
             Self::Clusters(room) => ("the cluster hierarchy of a mesh", room, "vertices"),
             Self::Cloud(room) => ("a cloud", room, "spheres"),
             Self::Instances(rows) => return rows.fmt(f),
+            Self::Clouds(NoRows {
+                rows, free, limit, ..
+            }) => {
+                return write!(
+                    f,
+                    "{rows} clouds of one shape are not drawn: the GPU has room for {limit}, \
+                     {free} of them free; use fewer SphereCloud objects"
+                );
+            }
             #[cfg(feature = "baked-light")]
             Self::BakedLight(error) => return write!(f, "drawn without baked light: {error}"),
         };
@@ -280,6 +293,10 @@ impl RenderList {
     /// `prepare` returns an error for one that holds too much.
     pub fn fit_device(&mut self, device: &w::Device) {
         self.table.row_limit = Some(InstanceBuffer::max_rows(device));
+        #[cfg(feature = "clouds")]
+        {
+            self.cloud_rows.limit = Some(CloudRenderer::max_instances(device));
+        }
     }
 
     /// Begin [`Self::refused`] with what found no rows.
@@ -287,6 +304,19 @@ impl RenderList {
         self.refused.clear();
         let left = self.table.left_out.objects.iter().copied();
         self.refused.extend(left.map(Refused::Instances));
+        #[cfg(feature = "clouds")]
+        {
+            let left = self.cloud_rows.left_out.objects.iter().copied();
+            self.refused.extend(left.map(Refused::Clouds));
+        }
+    }
+
+    /// What no earlier call has returned of [`Self::note_rows`].
+    pub fn take_rows(&mut self) -> impl Iterator<Item = Refused> {
+        let rows = self.table.left_out.take().map(Refused::Instances);
+        #[cfg(feature = "clouds")]
+        let rows = rows.chain(self.cloud_rows.left_out.take().map(Refused::Clouds));
+        rows
     }
 }
 
@@ -299,9 +329,8 @@ impl Renderer {
         let clouds = self.cloud.iter_mut().flat_map(|c| c.refused.take());
         #[cfg(not(feature = "clouds"))]
         let clouds = std::iter::empty();
-        let rows = self.list.table.left_out.take().map(Refused::Instances);
         clouds
-            .chain(rows)
+            .chain(self.list.take_rows())
             .chain(lock_scene(&self.scene_gpu).pool.take_refused())
             .collect()
     }
@@ -329,8 +358,9 @@ impl crate::lighting::LightingPipeline {
         let clouds = std::iter::empty();
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
-        let rows = self.list.table.left_out.take().map(Refused::Instances);
-        let refused = clouds.chain(rows).chain(gpu.pool.take_refused());
+        let refused = clouds
+            .chain(self.list.take_rows())
+            .chain(gpu.pool.take_refused());
         #[cfg(feature = "baked-light")]
         let refused = {
             let wrong = self.extractor.baked.take_wrong();

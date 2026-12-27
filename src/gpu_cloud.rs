@@ -240,6 +240,15 @@ impl CloudRenderer {
         }
     }
 
+    /// How many clouds the instance buffer of `device` can hold.
+    pub fn max_instances(device: &w::Device) -> usize {
+        let limits = device.limits();
+        let bytes = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        (bytes / size_of::<CloudInstance>() as u64).min(u64::from(u32::MAX)) as usize
+    }
+
     /// Resize screen/instance/uniform/capacity buffers as needed, bumping `generation` on reallocation.
     pub fn ensure_resources(
         &mut self,
@@ -309,7 +318,12 @@ impl CloudRenderer {
         }
         let need_inst = instances.max(1);
         if need_inst > self.instance_capacity {
-            let cap = need_inst.next_power_of_two();
+            let most = Self::max_instances(&self.device) as u32;
+            let cap = need_inst
+                .checked_next_power_of_two()
+                .unwrap_or(most)
+                .min(most)
+                .max(need_inst);
             let bytes = u64::from(cap) * size_of::<CloudInstance>() as u64;
             if bytes > limit {
                 return Err(BufferTooLarge {
@@ -324,7 +338,12 @@ impl CloudRenderer {
         let need_batches = batches.max(1);
         if need_batches > self.uniform_capacity {
             let ulimit = limits.max_buffer_size.min(u64::from(u32::MAX) + 1);
-            let cap = need_batches.next_power_of_two();
+            let most = (ulimit / u64::from(self.uniform_stride)) as u32;
+            let cap = need_batches
+                .checked_next_power_of_two()
+                .unwrap_or(most)
+                .min(most)
+                .max(need_batches);
             let bytes = u64::from(cap) * u64::from(self.uniform_stride);
             if bytes > ulimit {
                 return Err(BufferTooLarge {

@@ -444,7 +444,7 @@ pub fn refused_warnings<'a>(
     view.refused.iter().filter_map(move |refused| {
         let room = match refused {
             Refused::Mesh(room) | Refused::Clusters(room) | Refused::Cloud(room) => room,
-            Refused::Instances(rows) => {
+            Refused::Instances(rows) | Refused::Clouds(rows) => {
                 return Some(match rows.object {
                     Some(id) => format!("{} · {refused}", id.debug_id()),
                     None => refused.to_string(),

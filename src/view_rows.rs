@@ -3,12 +3,16 @@
 //! The choice depends on the scene and the limit alone, never on a camera or on earlier
 //! frames, so views, shadows and culling, which all read the table, agree on it.
 use super::InstanceTable;
+#[cfg(feature = "clouds")]
+use crate::cloud::SphereCloud;
 use crate::{
     geometry::Mesh,
     scene::{Object, Scene},
     store::Column,
     three::InstancedMesh,
 };
+#[cfg(feature = "clouds")]
+use std::collections::{HashMap, HashSet};
 
 /// Objects without rows: the picture is drawn without them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -201,5 +205,62 @@ impl InstanceTable {
         left.lifted += u64::from(meshes - plan.base < before);
         self.plan = plan;
         plan
+    }
+}
+
+/// The clouds of a scene that a list may hold. All clouds of one shape have a place or none.
+#[cfg(feature = "clouds")]
+#[derive(Clone, Debug, Default)]
+pub struct CloudRows {
+    /// The most clouds that the list may have. `None`: as many as the scene needs.
+    pub limit: Option<usize>,
+    /// The keys of shapes without a place.
+    pub refused: HashSet<usize>,
+    /// Each with its first cloud as the object.
+    pub left_out: LeftOut,
+}
+#[cfg(feature = "clouds")]
+impl CloudRows {
+    /// Nothing is left out any longer.
+    pub fn clear(&mut self) {
+        self.refused.clear();
+        self.left_out.objects.clear();
+        self.left_out.told.clear();
+    }
+
+    /// Give out the places in the order in which the shapes come in the scene, whatever a
+    /// camera sees of them. Hidden and empty clouds need none.
+    pub fn plan(&mut self, scene: &Scene, clouds: &Column<SphereCloud>) {
+        self.refused.clear();
+        self.left_out.objects.clear();
+        if let Some(limit) = self.limit.filter(|&limit| clouds.ids.len() > limit) {
+            let mut places = HashMap::with_capacity(16);
+            let mut shapes: Vec<(usize, Object, usize)> = Vec::with_capacity(16);
+            for (&id, cloud) in clouds.ids.iter().zip(&clouds.values) {
+                if cloud.spheres().is_empty() || scene.slot_visible_world(id).is_none() {
+                    continue;
+                }
+                let place = *places.entry(cloud.key()).or_insert_with(|| {
+                    shapes.push((cloud.key(), id, 0));
+                    shapes.len() - 1
+                });
+                shapes[place].2 += 1;
+            }
+            let mut free = limit;
+            for (key, object, rows) in shapes {
+                if rows <= free {
+                    free -= rows;
+                    continue;
+                }
+                self.refused.insert(key);
+                self.left_out.objects.push(NoRows {
+                    object: Some(object),
+                    rows,
+                    free,
+                    limit,
+                });
+            }
+        }
+        self.left_out.forget();
     }
 }

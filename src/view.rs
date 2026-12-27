@@ -375,6 +375,9 @@ pub struct RenderList {
     /// (cloud_batch, cloud column row) of every accepted cloud instance.
     #[cfg(feature = "clouds")]
     pub cloud_visible: Vec<(usize, usize)>,
+    /// Which clouds the list may hold.
+    #[cfg(feature = "clouds")]
+    pub cloud_rows: rows::CloudRows,
     pub stats: ViewStats,
     /// CPU extraction time in milliseconds for the most recent `extract_filtered` call.
     pub extract_ms: f64,

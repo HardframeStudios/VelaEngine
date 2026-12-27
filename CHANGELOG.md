@@ -25,6 +25,10 @@ same bytes as before, except with `--profile astc`.
   `InstancedMesh` objects take room only while there is enough for everything. Which objects are
   left out depends on the scene alone, not on the camera. `take_refused()` names each once as
   `Refused::Instances`. Call `RenderList::fit_device` for a list that you capture yourself.
+- And with more clouds than their buffer holds, 4 million with 128 MiB: all clouds of one shape
+  are drawn or none, in the order of the scene. `take_refused()` has the shapes that are left out
+  as `Refused::Clouds`. The buffer grows to its limit now and not only to the last power of two
+  below it.
 - Wrong baked light of one object (`BakedLightError::Group`, `Layers`, `Surfaces`, `Geometry`) no
   longer makes `LightingPipeline::render` and `prepare` return an error in every frame. The object
   takes the live light, the others keep their baked light, and `take_refused()` returns the

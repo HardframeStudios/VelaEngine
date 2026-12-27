@@ -4,7 +4,10 @@
 use crate::{
     contract::{CompiledShader, ShaderContract, Stage},
     error::ShaderError,
+    glsl_arrays::rewrite_arrays,
+    glsl_effects::{Forms, rewrite_effects},
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
+    ir_atomic_parts::split_atomic_accesses,
     ir_calls::lower_partial_pointer_arguments,
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
     ir_shadow::reject_shadow_levels,
@@ -13,6 +16,7 @@ use crate::{
 use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
+    fmt::Write as _,
     path::{Path, PathBuf},
 };
 
@@ -67,6 +71,11 @@ pub fn inject_glsl_atomic_stubs(source: &str) -> Cow<'_, str> {
         out.push('\n');
     }
     out.push_str(GLSL_ATOMIC_STUBS);
+    // The lines below keep the numbers that they have in their file.
+    let next = source[..insert_at].matches('\n').count() + 1;
+    if let Some((name, line)) = source_line(source, next) {
+        push_line_mark(&mut out, name, line);
+    }
     out.push_str(&source[insert_at..]);
     Cow::Owned(out)
 }
@@ -111,7 +120,12 @@ pub enum IncludeSource<'a> {
 /// Stateful `#include` expander avoiding reallocations and duplicate `#pragma once` headers.
 pub struct Preprocessor<'a> {
     pub source: IncludeSource<'a>,
+    /// Headers with `#pragma once` that every entry point has already.
     pub once_guards: HashSet<String>,
+    /// Headers with `#pragma once` first included under a condition, with the number of their guard.
+    pub conditional_guards: HashMap<String, usize>,
+    /// Open `#if` blocks around the current line, those of the including files too.
+    pub conditions: usize,
     pub active_stack: Vec<String>,
     pub included_files: Vec<PathBuf>,
     pub output: String,
@@ -123,6 +137,8 @@ impl<'a> Preprocessor<'a> {
         Self {
             source,
             once_guards: HashSet::with_capacity(8),
+            conditional_guards: HashMap::new(),
+            conditions: 0,
             active_stack: Vec::with_capacity(8),
             included_files: Vec::with_capacity(8),
             output: String::with_capacity(initial_cap),
@@ -136,20 +152,31 @@ impl<'a> Preprocessor<'a> {
         base_dir: Option<&Path>,
         src: &str,
     ) -> Result<(), ShaderError> {
-        if self.active_stack.iter().any(|k| k == key) {
-            return Err(ShaderError::IncludeCycle(key.to_string()));
-        }
         if self.once_guards.contains(key) {
             return Ok(());
         }
+        if self.active_stack.iter().any(|k| k == key) {
+            // The guard of a header that includes itself has its macro by now.
+            return if self.conditional_guards.contains_key(key) {
+                Ok(())
+            } else {
+                Err(ShaderError::IncludeCycle(key.to_string()))
+            };
+        }
         self.active_stack.push(key.to_string());
+        let name = Path::new(key)
+            .file_name()
+            .map_or(Cow::Borrowed(key), |name| name.to_string_lossy());
+        let outside = self.conditions;
+        let mut guarded = false;
+        self.mark_line(&name, 1);
 
         // Naga evaluates macro conditions per entry. Only fold literal false
         // branches here, so disabled includes never touch the filesystem.
         let mut disabled = 0usize;
         let mut block_comment = false;
         let mut code = String::with_capacity(128);
-        for line in src.lines() {
+        for (index, line) in src.lines().enumerate() {
             code.clear();
             let mut tail = line;
             while !tail.is_empty() {
@@ -209,28 +236,70 @@ impl<'a> Preprocessor<'a> {
             {
                 disabled = 1;
             }
-            if trimmed == "#pragma once" {
-                self.once_guards.insert(key.to_string());
+            if directive.starts_with("if") {
+                self.conditions += 1;
+            } else if directive.starts_with("endif") {
+                self.conditions = self.conditions.saturating_sub(1);
+            }
+            if directive
+                .strip_prefix("pragma")
+                .is_some_and(|pragma| pragma.trim() == "once")
+            {
+                // An entry point that skips the block of this `#include` still needs the next one.
+                let next = self.conditional_guards.len();
+                let guard = match self.conditional_guards.get(key) {
+                    Some(&guard) => Some(guard),
+                    None => (outside != 0).then_some(next),
+                };
+                if outside == 0 {
+                    self.once_guards.insert(key.to_string());
+                }
+                if let Some(guard) = guard.filter(|_| !guarded) {
+                    guarded = true;
+                    self.conditional_guards.insert(key.to_string(), guard);
+                    let _ = writeln!(
+                        self.output,
+                        "#ifndef VELA_ONCE_{guard}\n#define VELA_ONCE_{guard}"
+                    );
+                }
+                self.mark_line(&name, index + 2);
                 continue;
             }
-            if trimmed.starts_with("#version ") {
+            if directive.starts_with("version ") {
                 if !self.version_emitted {
+                    // It stays the first line, so that text can be put right after it.
+                    let mut before = self.output.lines();
+                    if before.all(|l| l.trim().is_empty() || l.starts_with(LINE_MARK)) {
+                        self.output.clear();
+                    }
                     self.output.push_str(trimmed);
                     self.output.push('\n');
                     self.version_emitted = true;
                 }
+                self.mark_line(&name, index + 2);
                 continue;
             }
             if let Some(inc) = parse_include_directive(trimmed) {
-                self.expand_include(inc, base_dir)?;
+                self.expand_include(inc, base_dir)
+                    .map_err(|error| included_at(error, &name, index + 1))?;
+                self.mark_line(&name, index + 2);
                 continue;
             }
             self.output.push_str(&code);
             self.output.push('\n');
         }
 
+        if guarded {
+            self.output.push_str("#endif\n");
+        }
+        self.conditions = outside;
         self.active_stack.pop();
         Ok(())
+    }
+
+    /// Note that the next line of the output is `line` of the file `name`, for [`source_line`].
+    pub fn mark_line(&mut self, name: &str, line: usize) {
+        push_line_mark(&mut self.output, name, line);
     }
 
     pub fn expand_include(
@@ -292,9 +361,59 @@ impl<'a> Preprocessor<'a> {
     }
 }
 
+/// Comment in an expanded source that names the file and the number of the next line.
+pub const LINE_MARK: &str = "//@line ";
+
+pub fn push_line_mark(source: &mut String, name: &str, line: usize) {
+    let _ = writeln!(source, "{LINE_MARK}{line} {name}");
+}
+
+/// The file and the line that `line` (from 1) of an expanded `source` comes from.
+pub fn source_line(source: &str, line: usize) -> Option<(&str, usize)> {
+    let mut found = None;
+    for (index, text) in source.lines().take(line.saturating_sub(1)).enumerate() {
+        if let Some((number, name)) = text
+            .strip_prefix(LINE_MARK)
+            .and_then(|mark| mark.split_once(' '))
+        {
+            found = Some((name, number.parse::<usize>().ok()?, index + 2));
+        }
+    }
+    found.map(|(name, number, first)| (name, number + line - first))
+}
+
+/// The errors of the front end, each with its file and line, then with the text around it.
+pub fn emit_glsl_errors(errors: &naga::front::glsl::ParseErrors, source: &str) -> String {
+    let mut out = String::with_capacity(256);
+    for error in &errors.errors {
+        if let Some(at) = error.location(source)
+            && let Some((name, line)) = source_line(source, at.line_number as usize)
+        {
+            let _ = writeln!(out, "{name}:{line}: {}", error.kind);
+        }
+    }
+    out.push_str(&errors.emit_to_string(source));
+    out
+}
+
+/// Add the line of the `#include` to the error of a header that is not there.
+pub fn included_at(error: ShaderError, name: &str, line: usize) -> ShaderError {
+    let from = |text: String| format!("{text}, included from {name}:{line}");
+    match error {
+        ShaderError::Io { path, message } => ShaderError::Io {
+            path,
+            message: from(message),
+        },
+        ShaderError::MissingInclude(path) => ShaderError::MissingInclude(from(path)),
+        ShaderError::IncludeCycle(path) => ShaderError::IncludeCycle(from(path)),
+        error => error,
+    }
+}
+
 /// Extract `file.glsl` from `#include "file.glsl"`.
 pub fn parse_include_directive(trimmed: &str) -> Option<&str> {
-    let rest = trimmed.strip_prefix("#include")?.trim();
+    let directive = trimmed.strip_prefix('#')?.trim_start();
+    let rest = directive.strip_prefix("include")?.trim();
     let inner = rest.strip_prefix('"')?.strip_suffix('"')?;
     (!inner.is_empty()).then_some(inner)
 }
@@ -417,6 +536,14 @@ pub fn glsl_tokens<'a>(
     source: &'a str,
     defines: &naga::FastHashMap<String, String>,
 ) -> impl Iterator<Item = pp_rs::token::Token> + 'a {
+    glsl_token_results(source, defines).map_while(Result::ok)
+}
+
+/// Tokens of any source, after macros and `#if`.
+pub fn glsl_token_results<'a>(
+    source: &'a str,
+    defines: &naga::FastHashMap<String, String>,
+) -> pp_rs::pp::Preprocessor<'a> {
     let mut tokens = pp_rs::pp::Preprocessor::new(source);
     for (name, value) in defines {
         // A definition with an error has already failed in the front end.
@@ -424,7 +551,7 @@ pub fn glsl_tokens<'a>(
             break;
         }
     }
-    tokens.map_while(Result::ok)
+    tokens
 }
 
 /// GLSL that the front end (`naga` 30) takes and that does not reach the WGSL, with a way around:
@@ -481,6 +608,7 @@ pub fn compile_preprocessed(
     }
 
     let source = inject_glsl_atomic_stubs(&pp.source);
+    let forms = Forms::new(&source);
     let mut frontend = naga::front::glsl::Frontend::default();
     let mut parsed = Vec::with_capacity(contract.entry_points.len());
 
@@ -494,23 +622,43 @@ pub fn compile_preprocessed(
             opts.defines.insert(k, v);
         }
 
-        let mut module =
+        let mut parse = |source: &str| {
             frontend
-                .parse(&opts, &source)
+                .parse(&opts, source)
                 .map_err(|errors| ShaderError::GlslParse {
                     entry: ep_spec.name.to_string(),
                     errors: if pp.included_files.is_empty() {
-                        errors.emit_to_string(&source)
+                        emit_glsl_errors(&errors, source)
                     } else {
                         format!(
                             "expanded from {:?}:\n{}",
                             pp.included_files,
-                            errors.emit_to_string(&source)
+                            emit_glsl_errors(&errors, source)
                         )
                     },
-                })?;
+                })
+        };
+        let arranged = if forms.arrays {
+            rewrite_arrays(&source, &opts.defines)?
+        } else {
+            None
+        };
+        let mut module = match &arranged {
+            None => parse(&source)?,
+            Some(arranged) => match parse(arranged) {
+                Ok(module) => module,
+                // An error in the source as written has places that its author knows.
+                Err(error) => return Err(parse(&source).err().unwrap_or(error)),
+            },
+        };
+        let source = arranged.as_deref().unwrap_or(&source);
+        let rewritten = rewrite_effects(&module, source, &opts.defines, &forms)?;
+        if let Some(rewritten) = &rewritten {
+            module = parse(rewritten)?;
+        }
+        let source = rewritten.as_deref().unwrap_or(source);
 
-        reject_lost_glsl(&source, &opts.defines, &contract.name, &ep_spec.name)?;
+        reject_lost_glsl(source, &opts.defines, &contract.name, &ep_spec.name)?;
         if module.entry_points.is_empty() {
             return Err(ShaderError::ContractMismatch(format!(
                 "GLSL source for contract `{}` produced no entry point for `{}`",
@@ -529,12 +677,13 @@ pub fn compile_preprocessed(
             }
         }
 
-        reject_shadow_levels(&module, &source, &opts.defines)?;
+        reject_shadow_levels(&module, source, &opts.defines)?;
         lower_glsl_atomic_stubs(&mut module)?;
         upgrade_glsl_atomics(&mut module, &contract)?;
+        split_atomic_accesses(&mut module)?;
         lower_partial_pointer_arguments(&mut module);
         normalize_glsl_ir(&mut module, ep_spec, &contract)?;
-        reject_misplaced_std140(&module, &source, &opts.defines)?;
+        reject_misplaced_std140(&module, source, &opts.defines)?;
         parsed.push((ep_spec, module));
     }
 

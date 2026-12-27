@@ -12,7 +12,9 @@ layout(std140, set = 0, binding = 19) uniform Environments {
 };
 bool environment_installed(uint id) {
     // The sine and cosine of a real angle are never both zero.
-    return id < uint(ENVIRONMENTS) && (probes[id].params.x != 0.0 || probes[id].params.y != 0.0);
+    // Both sides of `&&` are read and this module has no bounds checks, so the index stays inside.
+    vec4 params = probes[min(id, uint(ENVIRONMENTS) - 1u)].params;
+    return id < uint(ENVIRONMENTS) && (params.x != 0.0 || params.y != 0.0);
 }
 vec3 environment_direction(uint id, vec3 d) {
     vec2 yaw = probes[id].params.xy;

@@ -154,8 +154,24 @@ same bytes as before, except with `--profile astc`.
   - `gl_CullDistance`: move the vertices of the primitive out of view;
   - `early_fragment_tests`: leave it out if the shader has no side effects, or write WGSL with
     `@early_depth_test(force)` and allow `ShaderFeatures::SHADER_EARLY_DEPTH_TEST`.
+- An `Instance` written by hand that names an environment past the last one no longer makes the
+  shader read outside of the block of environments.
+- In GLSL the right side of `&&` and `||` no longer runs its calls, atomics and `k++` when the
+  left side decides. `continue` in a `do … while` goes to the condition instead of past it, and
+  `d[k++] += 3`, `atomicAdd(d[k++], v)` and an `out` argument `d[k++]` evaluate the index once.
+  Where a call cannot be put right, as `f(k, d[k++])`, it is an error that names the call.
+- `float a[2][3]` in GLSL is two arrays of three, as the language says, and no longer three of
+  two. In a buffer or a uniform block this moves the elements: a program that wrote its data
+  the other way round to match has to change. `float a[2], b;` no longer makes `b` an array.
 - An atomic function in GLSL makes atomic only the member it is applied to, not the whole
   buffer, so a counter in front of an array works without `storage_atomic`.
+- A `shared` struct with an atomic member compiles in GLSL, and so do copies of a struct or an
+  array with an atomic inside, one member at a time. As the argument of a function it is an error.
+- An error in GLSL starts with its file and line, `lighting.glsl:120: ...`, behind an `#include` as
+  well, and a missing header names the line that asks for it. The code of `SurfaceShader::compile`
+  is `app_surface`. Expanded sources carry comments `//@line` for that.
+- A GLSL header with `#pragma once` that is first included under an `#if` stays available to entry
+  points that skip that block. `#  include` and `# pragma once` with spaces work.
 
 ### Added
 

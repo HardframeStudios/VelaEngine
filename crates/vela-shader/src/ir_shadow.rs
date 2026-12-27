@@ -70,7 +70,9 @@ pub fn shadow_level(tokens: &[Token], at: usize) -> Option<usize> {
         word(tokens, at)?,
         "textureLod" | "textureLodOffset" | "textureProjLod" | "textureProjLodOffset"
     );
-    let shadow = word(tokens, at + 2)?.ends_with("Shadow");
+    // `textureLod((sampler2DShadow(…)), …)` is the same call.
+    let sampler = (at + 2..).find(|&i| punct(tokens, i) != Some(Punct::LeftParen))?;
+    let shadow = word(tokens, sampler)?.ends_with("Shadow");
     if !with_level || !shadow {
         return None;
     }

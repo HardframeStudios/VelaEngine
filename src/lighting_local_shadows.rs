@@ -200,7 +200,7 @@ impl Default for LocalShadowExtractState {
             last_scene_id: None,
             last_origin_generation: 0,
             last_owners: Vec::new(),
-            resting: Vec::with_capacity(MAX_LOCAL_SHADOWS),
+            resting: Vec::new(),
             ranked: Vec::new(),
             selected: Vec::new(),
             spare_waits: Vec::new(),
@@ -343,6 +343,10 @@ impl LocalShadowExtractState {
             let slots = &mut self.slot_cache[first..first + count];
             for (map, slot) in maps.iter_mut().zip(slots) {
                 *map = slot.take();
+            }
+            // Lamps at rest share no slot, so one allocation holds as many as there can be.
+            if self.resting.capacity() == 0 {
+                self.resting.reserve_exact(MAX_LOCAL_SHADOWS);
             }
             self.resting.push(RestingLamp {
                 key_id,

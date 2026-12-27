@@ -44,6 +44,7 @@ let dag = terrain.virtualized_fast(128)?; // fast QEM-only, or .virtualized(128)
 // LodGroup::new(r).add_level(0., vec![hi]).add_level(25., vec![lo]).with_max_distance(100.);
 // LodGroup::update_all(&mut scene, cam, h)?;
 // Pre-size GPU pool from baked asset: gpu.pool.reserve(&device, &queue, asset.pool_reserve_hint())?;
+// Rounds up to a power of two. For a scene that does not grow: gpu.pool.reserve_exact(.., same hint)?;
 ```
 
 - **Hi-Z occlusion culling:** enabled by default on GPU-cull adapters; manually opt in with `pipe.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device))` (needs HDR prepass; shares the Hi-Z depth pyramid with volumetrics).

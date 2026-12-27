@@ -158,6 +158,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `GeometryPool::reserve_exact`: `reserve` without rounding up to a power of two, for a scene
+  that does not grow.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

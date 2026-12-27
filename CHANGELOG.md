@@ -144,6 +144,7 @@ same bytes as before, except with `--profile astc`.
   joint acceleration off by more than 10 %, now none. On `Revolute` joints with parallel axes
   5046 are left of 12 192: a link about a million times easier to turn than its neighbours
   turns too slowly.
+- `SpatialInertia::capsule_y` is right for a radius of a millimetre and less.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

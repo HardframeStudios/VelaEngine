@@ -125,14 +125,15 @@ impl PoolState {
     }
 }
 
-/// A helper that works or is about to look for work.
+/// A helper that works, or was notified and is about to look for work.
 pub const AWAKE: u8 = 0;
 /// A helper that waits for its `cvar_start`.
 pub const ASLEEP: u8 = 1;
 /// A helper that waits and that a caller is about to notify.
 pub const CHOSEN: u8 = 2;
-/// A helper that was notified and is not up yet: it will look for work.
-pub const WOKEN: u8 = 3;
+/// A helper inside of a background task, which may take longer than any job.
+#[cfg(feature = "async-asset")]
+pub const AWAY: u8 = 3;
 
 /// Shared synchronization primitives for [`WorkerPool`].
 pub struct PoolShared {
@@ -140,9 +141,9 @@ pub struct PoolShared {
     /// One wakeup per selected helper, indexed by `wid - 1`. A short view
     /// job should not wake the full pool and contend for the job lock.
     pub cvar_start: Box<[Condvar]>,
-    /// [`AWAKE`], [`ASLEEP`], [`CHOSEN`] or [`WOKEN`] for each helper. A helper falls asleep
-    /// and is chosen under the state mutex, so one that is chosen does wait for its
-    /// `cvar_start`. Every store is `Release`: a caller that notifies reads without the mutex.
+    /// [`AWAKE`], [`ASLEEP`], [`CHOSEN`] or `AWAY` for each helper. A helper falls asleep and
+    /// is chosen under the state mutex, so one that is chosen does wait for its `cvar_start`.
+    /// Every store is `Release`: a caller that notifies reads without the mutex.
     pub sleeping: Box<[AtomicU8]>,
     pub cvar_done: Condvar,
 }
@@ -215,6 +216,7 @@ pub unsafe fn helper_loop(wid: usize, shared: Arc<PoolShared>) {
                 && let Some(task) = st.background.pop_front()
             {
                 st.background_active += 1;
+                shared.sleeping[wid - 1].store(AWAY, Ordering::Release);
                 // Owned tasks never participate in the scoped job's barrier.
                 // Check for a new foreground job before taking another task.
                 drop(st);
@@ -223,6 +225,7 @@ pub unsafe fn helper_loop(wid: usize, shared: Arc<PoolShared>) {
                 }
                 st = lock_state(&shared);
                 st.background_active -= 1;
+                shared.sleeping[wid - 1].store(AWAKE, Ordering::Release);
                 continue;
             }
             if st.shutdown {
@@ -336,7 +339,7 @@ impl WorkerPool {
                 // first. With none asleep, the next helper to finish takes the task.
                 let asleep = |helper: &AtomicU8| helper.load(Ordering::Relaxed) == ASLEEP;
                 if let Some(index) = queue.sleeping.iter().rposition(asleep) {
-                    queue.sleeping[index].store(WOKEN, Ordering::Release);
+                    queue.sleeping[index].store(AWAKE, Ordering::Release);
                     queue.cvar_start[index].notify_one();
                 }
                 true
@@ -418,9 +421,10 @@ pub unsafe fn dispatch(
                     chosen += 1;
                     wanted -= 1;
                 }
-                // Left from a job that ended before they were up. To wake others in their place
-                // would cost each short job of a busy machine some microseconds.
-                WOKEN if alone => wanted -= 1,
+                // Between two jobs, or on its way up from a job that is over: it comes without
+                // a call. To wake another in its place would cost a short job a microsecond,
+                // and several on a busy machine.
+                AWAKE | CHOSEN if alone => wanted -= 1,
                 _ => {}
             }
         }
@@ -435,7 +439,7 @@ pub unsafe fn dispatch(
             break;
         }
         if helper
-            .compare_exchange(CHOSEN, WOKEN, Ordering::AcqRel, Ordering::Acquire)
+            .compare_exchange(CHOSEN, AWAKE, Ordering::AcqRel, Ordering::Acquire)
             .is_ok()
         {
             start.notify_one();

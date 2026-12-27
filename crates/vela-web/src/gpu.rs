@@ -2,14 +2,14 @@
 use crate::{Options, Result, WebError, dom};
 use js_sys::Reflect;
 use std::{rc::Rc, sync::Arc};
-use vela::gpu::{device_descriptor, wgpu as w};
+use vela::gpu::{device_descriptor, warn_adapter, wgpu as w};
 use wasm_bindgen::{JsCast, JsValue};
 use web_sys::HtmlCanvasElement;
 
 /// What a device reported by itself.
 #[derive(Debug, Default)]
 pub struct Signals {
-    /// Errors since the last frame.
+    /// Errors since the last frame. What the adapter lacks is there from the start.
     pub errors: Vec<String>,
     /// Why the device is gone: the driver was reset, the GPU process died, the card left.
     pub lost: Option<String>,
@@ -94,7 +94,10 @@ impl Gpu {
             .request_device(&descriptor)
             .await
             .map_err(|error| WebError::NoDevice(error.to_string()))?;
-        let reports = Reports::default();
+        let reports = Reports::new(std::sync::Mutex::new(Signals {
+            errors: warn_adapter(&adapter),
+            lost: None,
+        }));
         let sink = Arc::clone(&reports);
         device.on_uncaptured_error(Arc::new(move |error: w::Error| {
             if let Ok(mut reports) = sink.lock() {

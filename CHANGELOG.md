@@ -114,6 +114,9 @@ same bytes as before, except with `--profile astc`.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
+- TAA smooths the edges of what moves. An edge now follows the nearest surface next to it and
+  finds that surface in the history at any texel around; before, moving edges came out rougher
+  than without TAA. Where a velocity texture is given, edges take the velocity of that surface.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.

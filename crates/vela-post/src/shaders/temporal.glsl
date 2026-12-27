@@ -167,57 +167,91 @@ vec3 moving_history(vec2 uv) {
     return max(vec3(0.0), c/(mid.x+mid.y-mid.x*mid.y));
 }
 
+// The surfaces around a texel. A resolved edge moves with the nearest one.
+struct Outline {
+    Raster front; // texel of the nearest surface
+    float closest;
+    float farthest;
+};
+// Adds the four diagonal neighbors, or the four along the axes. The diagonal ones alone
+// find every edge but that of a feature one texel in size.
+void widen(inout Outline o, ivec2 pixel, bool axes) {
+    for (int i=0; i<4; ++i) {
+        ivec2 q = ivec2((i&1)*2-1,(i&2)-1);
+        if (axes) { q = ivec2(q.x+q.y,q.x-q.y)/2; }
+        q = clamp(pixel+q,ivec2(0),ivec2(o.front.size)-1);
+        float d = texelFetch(depth_tex,q,0).r;
+        o.farthest = min(o.farthest,d);
+        if (d > o.closest) { o.closest = d; o.front.pixel = q; }
+    }
+}
+bool on_screen(vec4 prev) {
+    return prev.w > 0.0 && all(greaterThanEqual(prev.xyz,vec3(0.0))) &&
+           all(lessThan(prev.xy,vec2(1.0))) && prev.z <= 1.001;
+}
+// Where the raster sample that lies at `uv` of the history was taken.
+ivec2 history_texel(vec2 uv, Raster r) {
+    vec2 jittered = uv + f.prior.xy - (r.scaled ? vec2(0.0) : f.temporal.xy);
+    return clamp(ivec2(jittered*f.size.xy),ivec2(0),ivec2(f.size.xy)-1);
+}
+// Follows the nearest surface of an edge, if the history has it. Which side of the edge
+// a texel holds changes with the jitter, so any texel around may be the one that saw it.
+// Sets `lost` if it is not there and the other side moves apart from it: what the history
+// has at that other place is then the surface which just left.
+bool follow_front(inout vec4 prev, inout Outline o, vec2 uv, out bool lost) {
+    lost = false;
+    if (depth_match(o.closest,o.farthest,f.optics.yz)) { return false; }
+    o.front.uv = (vec2(o.front.pixel)+0.5)/o.front.size;
+    vec4 front = reproject(uv,o.closest,o.front);
+    vec2 apart = (front.xy-prev.xy)*f.size.xy;
+    lost = dot(apart,apart) > 0.01;
+    if (!on_screen(front)) { return false; }
+    ivec2 origin = history_texel(front.xy,o.front);
+    for (int i=0; i<9; ++i) {
+        int k = (i+4)%9; // the middle first
+        ivec2 q = clamp(origin+ivec2(k%3-1,k/3-1),ivec2(0),ivec2(f.size.xy)-1);
+        float d = texelFetch(aux_tex,q,0).a;
+        if (depth_match(d*d,front.z,f.prior.zw)) { prev = front; lost = false; return true; }
+    }
+    return false;
+}
+
 vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
     ivec2 pixel = r.pixel;
     vec3 center = texelFetch(source_tex,pixel,0).rgb;
     float encoded_z = sqrt(z);
-    if (f.clock.w == 0.0 || prev.w <= 0.0 || any(lessThan(prev.xyz,vec3(0.0))) ||
-        any(greaterThanEqual(prev.xy,vec2(1.0))) || prev.z > 1.001) {
+    bool edge = false;
+    bool consistent = false;
+    bool lost;
+    vec4 nearest = vec4(0.0);
+    if (f.clock.w != 0.0) {
+        Outline o = Outline(r,z,z);
+        widen(o,pixel,false);
+        edge = follow_front(prev,o,uv,lost);
+        if (!edge && !lost) {
+            // Alpha stores sqrt(reverse Z), extending half-float range at distance.
+            // Never accept a bilinear depth synthesized between unrelated surfaces.
+            if (on_screen(prev)) {
+                nearest = texelFetch(aux_tex,history_texel(prev.xy,r),0);
+                consistent = depth_match(nearest.a*nearest.a,prev.z,f.prior.zw);
+            }
+            if (!consistent) {
+                widen(o,pixel,true);
+                edge = follow_front(prev,o,uv,lost);
+            }
+        }
+    }
+    if (!edge && !consistent) {
         return vec4(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45),encoded_z);
     }
     vec4 hist = textureLod(sampler2D(aux_tex,bilinear),prev.xy,0.0);
     float motion = length((prev.xy-uv)*f.size.xy);
-    // Alpha stores sqrt(reverse Z), extending half-float range at distance.
-    // Never accept a bilinear depth synthesized between unrelated surfaces.
-    vec2 sample_uv = prev.xy + f.prior.xy - (r.scaled ? vec2(0.0) : f.temporal.xy);
-    ivec2 old_pixel = clamp(ivec2(sample_uv*f.size.xy),ivec2(0),ivec2(f.size.xy)-1);
-    vec4 nearest = texelFetch(aux_tex,old_pixel,0);
-    bool consistent = depth_match(nearest.a*nearest.a,prev.z,f.prior.zw);
-    if (!consistent) {
-        // A jittered silhouette may exchange foreground/background samples.
-        // Only search on a real edge, and never override external velocity.
-        float closest = z;
-        float farthest = z;
-        Raster edge = r;
-        if (f.shutter.w != 1.0 && any(notEqual(f.temporal.xy,f.prior.xy))) {
-            for (int i=0; i<9; ++i) {
-                ivec2 q = clamp(pixel + ivec2(i%3-1,i/3-1),ivec2(0),ivec2(r.size)-1);
-                float d = texelFetch(depth_tex,q,0).r;
-                farthest = min(farthest,d);
-                if (d > closest) { closest = d; edge.pixel = q; }
-            }
-        }
-        bool coverage = false;
-        if (!depth_match(closest,farthest,f.optics.yz)) {
-            edge.uv = (vec2(edge.pixel)+0.5)/r.size;
-            vec4 front = project_surface(uv,closest,edge);
-            if (front.w > 0.0 && front.z > 0.0 && front.z <= 1.001 &&
-                all(greaterThanEqual(front.xy,vec2(0.0))) && all(lessThan(front.xy,vec2(1.0)))) {
-                ivec2 origin = ivec2(front.xy*f.size.xy);
-                for (int i=0; i<9; ++i) {
-                    ivec2 q = clamp(origin + ivec2(i%3-1,i/3-1),ivec2(0),ivec2(f.size.xy)-1);
-                    float d = texelFetch(aux_tex,q,0).a;
-                    if (depth_match(d*d,front.z,f.prior.zw)) { coverage = true; break; }
-                }
-                hist = textureLod(sampler2D(aux_tex,bilinear),front.xy,0.0);
-                motion = length((front.xy-uv)*f.size.xy);
-            }
-        }
-        if (!coverage) { return vec4(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45),encoded_z); }
-    } else if (motion >= 0.5 && !depth_match(hist.a*hist.a,prev.z,f.prior.zw)) {
-        hist = nearest;
-    } else if (motion > 0.01 && depth_match(hist.a*hist.a,prev.z,f.prior.zw)) {
+    // The history of an edge is already the blend of its two sides, so it is filtered whole.
+    bool filtered = edge || depth_match(hist.a*hist.a,prev.z,f.prior.zw);
+    if (filtered && motion > 0.01) {
         hist.rgb = moving_history(prev.xy);
+    } else if (!filtered && motion >= 0.5) {
+        hist = nearest;
     }
 
     // Clip to the box along the color vector, preserving hue.

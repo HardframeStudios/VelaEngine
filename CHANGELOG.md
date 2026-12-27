@@ -11,6 +11,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.
+  `terrain` holds 64 MiB less.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.

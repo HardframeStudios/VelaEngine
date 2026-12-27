@@ -17,6 +17,9 @@ pub const DRAW_BYTES: u64 = if cfg!(feature = "gpu-driven") { 40 } else { 20 };
 pub const CLUSTER_STATS_BYTES: u64 = 4 * 4;
 pub const DAG_STATS_OFFSET: u64 = 36 * 4;
 pub const TOTAL_STATS_BYTES: u64 = STAGED_SHADOW_OFFSET + SHADOW_SLOTS as u64 * 4;
+/// From this many indices the buffers of a shadow view and of the camera grow in 1/8 steps, not
+/// to a power of two. Below 16 MiB the camera would save little and make new buffers more often.
+pub const FINE_INDICES: [u32; 2] = [65_536, 4 << 20];
 
 /// Uniform payload matching `DagCullParams` in `dag_cull.glsl`.
 #[repr(C)]
@@ -568,10 +571,9 @@ impl ClusterSlotBuffers {
         let need_idx = (u64::from(total_tris) * 3).min(u64::from(max_idx_fit)) as u32;
         let need_idx = need_idx.max(4096).min(max_idx_fit);
         if need_idx > self.indices_cap {
-            // Shadow views have no late phase. Round large transient draws
-            // to 1/8-power-of-two steps rather than reserving up to 2x.
+            // Round large draws to 1/8-power-of-two steps rather than reserving up to 2x.
             let upper = need_idx.checked_next_power_of_two().unwrap_or(max_idx_fit);
-            self.indices_cap = if !self.has_late && upper >= 65_536 {
+            self.indices_cap = if upper >= FINE_INDICES[usize::from(self.has_late)] {
                 let step = upper / 8;
                 need_idx.div_ceil(step).saturating_mul(step)
             } else {

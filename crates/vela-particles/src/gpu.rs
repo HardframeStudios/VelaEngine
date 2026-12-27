@@ -172,7 +172,8 @@ pub struct Particles {
     pub draw_group: w::BindGroup,
     pub emitter: Emitter,
     /// Seconds simulated since the emitter last ran with `emitting`, as the bits of an `f32`.
-    /// Infinite once a pass has put every particle to rest. After writing `states` yourself store 0.
+    /// Infinite while no particle lives: at first, after a reset, and once a pass has put the last
+    /// one to rest. After writing `states` yourself store 0.
     pub idle: AtomicU32,
 }
 impl Particles {
@@ -231,10 +232,10 @@ impl Particles {
             update_group,
             draw_group,
             emitter,
-            idle: AtomicU32::new(0),
+            idle: AtomicU32::new(f32::INFINITY.to_bits()),
         })
     }
-    /// Whether the emitter has been off for so long that no particle is left:
+    /// Whether no particle is left, or none was born since the start or a reset:
     /// [`Self::simulate`], until it is on again, and [`Self::draw`] then record nothing.
     pub fn all_dead(&self) -> bool {
         f32::from_bits(self.idle.load(Relaxed)) == f32::INFINITY
@@ -242,6 +243,7 @@ impl Particles {
     /// Discard old world-space particles on a cut or floating-origin reset.
     pub fn reset(&self, encoder: &mut w::CommandEncoder) {
         encoder.clear_buffer(&self.states, 0, None);
+        self.idle.store(f32::INFINITY.to_bits(), Relaxed);
     }
     /// Submit before updating the same emitter again. `clip` is column-major.
     pub fn simulate(

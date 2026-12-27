@@ -111,6 +111,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Glass, polished metal and liquids reflect an environment as sharply as their roughness asks.
+  Below 0.08 the reflection was that of 0.08. The highlights of lights keep that limit. Pictures
+  change where a scene has an environment (`ibl`) and a material smoother than 0.08; without TAA
+  its small curved parts shimmer more.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

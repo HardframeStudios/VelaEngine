@@ -20,7 +20,7 @@ pub struct HdrLiquidConfig {
     pub scatter: [f32; 3],
     /// Index of refraction (`1.333` for water/blood).
     pub ior: f32,
-    /// Surface microfacet roughness (`0.08..=1.0`).
+    /// Surface microfacet roughness (`0.0..=1.0`). The highlights of lights use at least `0.08`.
     pub roughness: f32,
     /// Specular highlight multiplier.
     pub specular_boost: f32,

@@ -147,6 +147,13 @@ same bytes as before, except with `--profile astc`.
   it read other bytes than GLSL says. Declare it `std430`, or pad the struct.
 - `textureLod` of a shadow sampler with a level other than the constant 0 is an error: WGSL
   compares depth at level 0 only, and the level was dropped.
+- `gl_ClipDistance`, `gl_CullDistance` and `early_fragment_tests` in GLSL are an error. The first
+  two became a plain output at location 0 and the third was dropped, without a word. In place of
+  - `gl_ClipDistance`: pass the distance to the fragment shader and `discard` by it, or write WGSL
+    with `@builtin(clip_distances)` and allow `ShaderFeatures::CLIP_DISTANCES`;
+  - `gl_CullDistance`: move the vertices of the primitive out of view;
+  - `early_fragment_tests`: leave it out if the shader has no side effects, or write WGSL with
+    `@early_depth_test(force)` and allow `ShaderFeatures::SHADER_EARLY_DEPTH_TEST`.
 - An atomic function in GLSL makes atomic only the member it is applied to, not the whole
   buffer, so a counter in front of an array works without `storage_atomic`.
 

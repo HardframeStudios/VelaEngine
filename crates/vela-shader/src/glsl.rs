@@ -427,6 +427,44 @@ pub fn glsl_tokens<'a>(
     tokens.map_while(Result::ok)
 }
 
+/// GLSL that the front end (`naga` 30) takes and that does not reach the WGSL, with a way around:
+/// a declared `gl_ClipDistance` became a plain output at location 0, `early_fragment_tests` was gone.
+pub const LOST_GLSL: [(&str, &str); 3] = [
+    (
+        "gl_ClipDistance",
+        "pass the distance to the fragment shader and `discard` by it, or write WGSL with `@builtin(clip_distances)`",
+    ),
+    (
+        "gl_CullDistance",
+        "move the vertices of the primitive out of view; WGSL has nothing like it",
+    ),
+    (
+        "early_fragment_tests",
+        "leave it out if the shader has no side effects, or write WGSL with `@early_depth_test(force)`",
+    ),
+];
+
+/// Refuse [`LOST_GLSL`] in an entry point of a source that the front end has accepted.
+pub fn reject_lost_glsl(
+    source: &str,
+    defines: &naga::FastHashMap<String, String>,
+    contract: &str,
+    entry: &str,
+) -> Result<(), ShaderError> {
+    if !LOST_GLSL.iter().any(|(name, _)| source.contains(name)) {
+        return Ok(());
+    }
+    let lost = glsl_tokens(source, defines).find_map(|token| match token.value {
+        pp_rs::token::TokenValue::Ident(word) => LOST_GLSL.iter().find(|(name, _)| *name == word),
+        _ => None,
+    });
+    lost.map_or(Ok(()), |(name, instead)| {
+        Err(ShaderError::Validation(format!(
+            "contract `{contract}`, entry point `{entry}`: `{name}` cannot be translated to WGSL; {instead}"
+        )))
+    })
+}
+
 /// Compile an already-preprocessed GLSL source for every entry point declared in `contract`,
 /// upgrade GLSL atomics, copy partial `inout` arguments through temporaries, normalize depth
 /// comparison & invariant position, link into one
@@ -472,6 +510,7 @@ pub fn compile_preprocessed(
                     },
                 })?;
 
+        reject_lost_glsl(&source, &opts.defines, &contract.name, &ep_spec.name)?;
         if module.entry_points.is_empty() {
             return Err(ShaderError::ContractMismatch(format!(
                 "GLSL source for contract `{}` produced no entry point for `{}`",

@@ -19,6 +19,7 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 - **Atomics in structs:** `atomicAdd(t.p, 1u)` works on members of `buffer` and `shared` structs, and `S c = t;` copies member by member, not as one step. Pass members, not such a struct, to a function.
 - **Side effects:** `&&`, `||`, `do … while` with `continue`, and `d[k++] += v` run as GLSL says. A pure right side of `&&` is still evaluated: in a trusted module (`create_trusted_shader_module`) guard a buffer index with a nested `if` or `min`, not with `i < n && d[i] …`. An `out` argument whose index has a side effect that another argument depends on is a compile error.
 - **Unit-test runtime shaders:** `compile_glsl_str` is unchecked by `cargo check`; add a `#[test]` calling `compile_glsl_str` for every runtime shader.
+- **GLSL errors:** the first lines are `file.glsl:line: message` in the source as written; line numbers below them count the expanded text.
 - **Shadow hazard & dynamic offsets:** do not bind a depth target as sampled in the pass writing it; pass one offset per dynamic binding in ascending binding order (including `0`).
 - **Runtime compile cost (`glsl` enabled):** `NodeMaterial::compile()` and `CompiledShader::from_wgsl()` perform an extra WGSL parse to populate `CompiledShader::layouts` — prefer `build.rs` or cache compiled shaders outside hot loops.
 

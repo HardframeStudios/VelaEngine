@@ -146,6 +146,11 @@ same bytes as before, except with `--profile astc`.
   buffer, so a counter in front of an array works without `storage_atomic`.
 - A `shared` struct with an atomic member compiles in GLSL, and so do copies of a struct or an
   array with an atomic inside, one member at a time. As the argument of a function it is an error.
+- An error in GLSL starts with its file and line, `lighting.glsl:120: ...`, behind an `#include` as
+  well, and a missing header names the line that asks for it. The code of `SurfaceShader::compile`
+  is `app_surface`. Expanded sources carry comments `//@line` for that.
+- A GLSL header with `#pragma once` that is first included under an `#if` stays available to entry
+  points that skip that block. `#  include` and `# pragma once` with spaces work.
 
 ### Added
 

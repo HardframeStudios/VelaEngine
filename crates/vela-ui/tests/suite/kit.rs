@@ -749,3 +749,266 @@ fn color_editor_converts_srgb_and_supports_palette_and_cancel_restore() {
     assert_eq!(ed.srgb, [100, 120, 140]);
     assert!(!ed.open);
 }
+
+#[cfg(feature = "editor")]
+#[test]
+fn screen_rect_and_project_survive_modal_popup_while_hit_rect_stays_modal() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Msg {
+        Viewport,
+        Trigger,
+        Close,
+        Scroll,
+        Pick(usize),
+    }
+    let items = [
+        DropdownItem::Option {
+            label: "Alpha",
+            value: 0,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "Beta",
+            value: 1,
+            disabled: false,
+        },
+    ];
+    let mut state = DropdownState::new(0);
+    let mut s = Surface::default();
+    let build = |s: &mut Surface<Msg>, st: DropdownState| {
+        s.build_scaled(
+            [16., 12., 800., 500.],
+            1.5,
+            layers((
+                row((
+                    column((dropdown_trigger("Alpha", st.open, Msg::Trigger).width(180.),)),
+                    canvas_drag(0, Msg::Viewport)
+                        .grow(1.)
+                        .width(200.)
+                        .height(200.),
+                )),
+                st.open.then(|| {
+                    dropdown_popup(
+                        Msg::Trigger,
+                        Msg::Close,
+                        Msg::Scroll,
+                        140.,
+                        st,
+                        &items,
+                        Msg::Pick,
+                    )
+                }),
+            )),
+        );
+    };
+
+    // Before opening popup: screen_rect, project(control.rect), and hit_rect all agree.
+    build(&mut s, state);
+    let before_screen = s.screen_rect(Msg::Viewport);
+    let before_hit = s.hit_rect(Msg::Viewport);
+    let projected = s.control(Msg::Viewport).map(|n| s.project(n.rect));
+    assert!(before_screen.is_some());
+    assert_eq!(before_screen, before_hit);
+    assert_eq!(before_screen, projected);
+
+    // While popup owns modal input: hit_rect is None, screen_rect is unchanged.
+    state.open = true;
+    build(&mut s, state);
+    assert_eq!(s.hit_rect(Msg::Viewport), None);
+    assert_eq!(s.screen_rect(Msg::Viewport), before_screen);
+    assert_eq!(
+        s.control(Msg::Viewport).map(|n| s.project(n.rect)),
+        before_screen
+    );
+
+    // After dismissing popup: hit_rect returns and screen_rect stays identical.
+    state.close();
+    build(&mut s, state);
+    assert_eq!(s.hit_rect(Msg::Viewport), before_screen);
+    assert_eq!(s.screen_rect(Msg::Viewport), before_screen);
+}
+
+#[cfg(feature = "editor")]
+#[test]
+fn dropdown_focuses_and_scrolls_selected_option_once_and_leaves_unmatched_unfocused() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Msg {
+        Trigger,
+        Close,
+        Scroll,
+        Preset(usize),
+    }
+    // 2 Group headings + 13 selectable options with non-contiguous values (to catch index vs value bugs).
+    let items = [
+        DropdownItem::Group("Metals"),
+        DropdownItem::Option {
+            label: "P0",
+            value: 10,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "P1",
+            value: 11,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "P2",
+            value: 12,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "P3",
+            value: 13,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "P4",
+            value: 14,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "P5",
+            value: 15,
+            disabled: false,
+        },
+        DropdownItem::Group("Masonry"),
+        DropdownItem::Option {
+            label: "P6",
+            value: 20,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "P7",
+            value: 21,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "P8",
+            value: 22,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "P9",
+            value: 23,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "P10",
+            value: 24,
+            disabled: false,
+        },
+        DropdownItem::Option {
+            label: "P11",
+            value: 25,
+            disabled: true,
+        },
+        DropdownItem::Option {
+            label: "P12",
+            value: 26,
+            disabled: false,
+        },
+    ];
+    let build = |s: &mut Surface<Msg>, st: DropdownState| {
+        s.build_scaled(
+            [0., 0., 420., 480.],
+            1.0,
+            layers((
+                column((dropdown_trigger("Preset", st.open, Msg::Trigger).width(200.),)),
+                st.open.then(|| {
+                    dropdown_popup(
+                        Msg::Trigger,
+                        Msg::Close,
+                        Msg::Scroll,
+                        140.,
+                        st,
+                        &items,
+                        Msg::Preset,
+                    )
+                }),
+            )),
+        );
+    };
+
+    // 1. Last option (value 26) selected: open focuses it immediately and requests scroll-to-visible.
+    let mut s = Surface::default();
+    let mut state = DropdownState::new(26);
+    build(&mut s, state);
+    s.ui.focus = Some(Msg::Trigger);
+    state.open = true;
+    build(&mut s, state);
+    assert_eq!(s.ui.focus, Some(Msg::Preset(26)));
+
+    let scroll_ev = s.update(UiInput::default());
+    let Some(Event::Scroll(Msg::Scroll, next_scroll)) = scroll_ev else {
+        panic!(
+            "expected initial scroll-to-visible for offscreen selected option, got {scroll_ev:?}"
+        );
+    };
+    assert!(
+        next_scroll > 0.,
+        "scroll offset must advance: {next_scroll}"
+    );
+    state.scroll = next_scroll;
+
+    // 2. Subsequent build does NOT reapply initial focus; Arrow Up continues from Preset(26) -> Preset(24) (skipping disabled 25).
+    build(&mut s, state);
+    assert_eq!(s.ui.focus, Some(Msg::Preset(26)));
+    let _ = s.update(UiInput {
+        navigate: -1,
+        ..Default::default()
+    });
+    assert_eq!(s.ui.focus, Some(Msg::Preset(24)));
+    build(&mut s, state);
+    assert_eq!(
+        s.ui.focus,
+        Some(Msg::Preset(24)),
+        "rebuilding an already-open popup must not reset focus back to state.selected"
+    );
+
+    // 3. Escape dismisses and restores trigger without committing Preset(24).
+    let esc = s.update(Input {
+        ui: UiInput::default(),
+        command: Some(Command::Dismiss),
+    });
+    assert_eq!(esc, Some(Event::Click(Msg::Close)));
+    state.close();
+    build(&mut s, state);
+    assert_eq!(s.ui.focus, Some(Msg::Trigger));
+    assert_eq!(state.selected, 26);
+
+    // 4. Disabled selected option (value 25) and custom unmatched value (999) leave initial focus unset.
+    for unmatched in [25, 999] {
+        state = DropdownState::new(unmatched);
+        state.open = true;
+        build(&mut s, state);
+        assert_eq!(s.ui.focus, None);
+        let idle = s.update(UiInput::default());
+        assert_eq!(idle, None);
+        assert_eq!(
+            s.ui.focus, None,
+            "idle update must keep unmatched popup unfocused"
+        );
+        let accept_idle = s.update(UiInput {
+            accept: true,
+            ..Default::default()
+        });
+        assert_eq!(accept_idle, None);
+        assert_eq!(s.ui.focus, None);
+        // Arrow Down starts at the first enabled option (value 10).
+        let _ = s.update(UiInput {
+            navigate: 1,
+            ..Default::default()
+        });
+        assert_eq!(s.ui.focus, Some(Msg::Preset(10)));
+        // Escape restores trigger without committing.
+        let esc = s.update(Input {
+            ui: UiInput::default(),
+            command: Some(Command::Dismiss),
+        });
+        assert_eq!(esc, Some(Event::Click(Msg::Close)));
+        state.close();
+        build(&mut s, state);
+        assert_eq!(s.ui.focus, Some(Msg::Trigger));
+        assert_eq!(state.selected, unmatched);
+    }
+}

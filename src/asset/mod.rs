@@ -12,6 +12,8 @@ use glam::{Quat, Vec3};
 pub mod cache;
 #[cfg(feature = "asset-scene")]
 pub mod components;
+#[cfg(feature = "asset-compress")]
+pub mod compress;
 #[cfg(feature = "range-streaming")]
 pub mod instances;
 #[cfg(feature = "asset-light")]
@@ -144,6 +146,12 @@ pub const TANGENT: u32 = 4;
 pub const DAG: u32 = 8;
 /// Second UV set for light maps, unorm16x2 after the tangents. V6 only.
 pub const LIGHT_UV: u32 = 16;
+/// Compressed geometry payload immediately follows [`MeshHeader`] via [`CompressedMeshHeader`].
+pub const COMPRESSED: u32 = 32;
+/// [`CompressedMeshHeader::codec`] tag: 4-byte SIMD byte-shuffle + raw DEFLATE.
+pub const COMPRESS_SHUFFLE4_DEFLATE: u32 = 1;
+/// Default upper bound on a single compressed mesh's decoded byte length checked before allocation.
+pub const MAX_DECODED_MESH_BYTES: u32 = 256 << 20;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetError {
@@ -186,6 +194,44 @@ pub struct MeshHeader {
     pub triangles: u32,
     pub center: [f32; 3],
     pub half: [f32; 3],
+}
+
+/// POD header placed right after [`MeshHeader`] when `attributes & COMPRESSED != 0`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct CompressedMeshHeader {
+    pub codec: u32,
+    pub decoded_bytes: u32,
+    pub packed_bytes: u32,
+    pub flags: u32,
+}
+
+/// Exact uncompressed byte length of the meshlet streams following [`MeshHeader`]
+/// (excluding any optional trailing [`crate::dag::ClusterDag`] when `attributes & DAG != 0`).
+pub fn expected_mesh_payload_bytes(h: MeshHeader) -> Option<usize> {
+    let n = usize::try_from(h.vertices).ok()?;
+    let mut bytes = n.checked_mul(size_of::<crate::geometry::Vertex>())?;
+    if h.attributes & UV != 0 {
+        bytes = bytes.checked_add(n.checked_mul(size_of::<[f32; 2]>())?)?;
+    }
+    if h.attributes & COLOR != 0 {
+        bytes = bytes.checked_add(n.checked_mul(size_of::<[f32; 4]>())?)?;
+    }
+    if h.attributes & TANGENT != 0 {
+        bytes = bytes.checked_add(n.checked_mul(size_of::<[f32; 4]>())?)?;
+    }
+    if h.attributes & LIGHT_UV != 0 {
+        bytes = bytes.checked_add(n.checked_mul(size_of::<[u16; 2]>())?)?;
+    }
+    let clusters = usize::try_from(h.clusters)
+        .ok()?
+        .checked_mul(size_of::<crate::clusters::GpuClusterDesc>())?;
+    let local_verts = usize::try_from(h.local_vertices).ok()?.checked_mul(4)?;
+    let tris = usize::try_from(h.triangles).ok()?.checked_mul(8)?;
+    bytes
+        .checked_add(clusters)?
+        .checked_add(local_verts)?
+        .checked_add(tris)
 }
 
 /// POD header for an offline-baked [`crate::dag::ClusterDag`] chunk (VELA V5).

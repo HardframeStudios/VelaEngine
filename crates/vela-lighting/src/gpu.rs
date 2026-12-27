@@ -52,6 +52,8 @@ pub struct LitRenderer {
     #[cfg(feature = "csm")]
     pub sunless_frames: u32,
     pub screen: ScreenTargets,
+    /// [`ScreenTargets::generation`] that the bind groups are made for.
+    pub bound_screen: u64,
     /// Of [`ScreenTargets::pyramid`].
     pub pyramid_pipeline: PyramidPipeline,
     pub fallback: FallbackResources,
@@ -722,6 +724,7 @@ impl LitRenderer {
             shadow_targets,
             #[cfg(feature = "csm")]
             sunless_frames: 0,
+            bound_screen: screen.generation,
             screen,
             pyramid_pipeline: PyramidPipeline::new(device),
             fallback,

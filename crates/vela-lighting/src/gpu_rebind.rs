@@ -107,7 +107,10 @@ impl LitRenderer {
         }
     }
 
+    /// Bind the screen and the shared buffers again. A frame does it by itself when one of them
+    /// was replaced, also when the program put other targets into [`Self::screen`].
     pub fn rebuild_bind_groups(&mut self) {
+        self.bound_screen = self.screen.generation;
         #[cfg(feature = "gtao")]
         {
             self.gtao_bg = build_ao_bg(
@@ -162,6 +165,13 @@ impl LitRenderer {
 
         #[cfg(feature = "hdr")]
         {
+            // A screen that is new here gets its mips from its first frame.
+            #[cfg(feature = "mip-blur")]
+            if let Some(mips) = &mut self.vis_resolve.mips
+                && self.screen.hdr_texture.mip_level_count() >= 3
+            {
+                mips.rebind(&self.device, &self.screen);
+            }
             let [gtao_v, contact_v] = self.screen_occlusion_views();
             #[cfg(feature = "mip-blur")]
             let view = if self.vis_resolve.mips.is_some() {
@@ -371,9 +381,7 @@ impl LitRenderer {
                         || self.vis_resolve.mips.is_none())
                 {
                     use crate::gpu_mip_blur::MipPass;
-                    if let Some(mips) = &mut self.vis_resolve.mips {
-                        mips.rebind(&self.device, &self.screen);
-                    } else {
+                    if self.vis_resolve.mips.is_none() {
                         self.vis_resolve.mips = Some(MipPass::new(
                             &self.device,
                             &self.screen,
@@ -486,7 +494,7 @@ impl LitRenderer {
             dirty = true;
         }
 
-        if dirty {
+        if dirty || self.bound_screen != self.screen.generation {
             self.rebuild_bind_groups();
         }
         if let Some(timers) = &mut self.timers {

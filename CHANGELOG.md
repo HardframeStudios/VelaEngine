@@ -187,6 +187,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- A second picture in the frame, drawn after swapping `renderer.screen` with targets of its own,
+  has the blurred mips of its own HDR colour (`mip-blur`), and so has the first. Until then they
+  came from whichever screen had last made its textures. The swap is all it needs now:
+  `rebuild_bind_groups` after it is no longer necessary.
 - Light maps on clustered meshes show when nothing else in the scene has baked light. Until then
   such a scene was drawn without it.
 - In a browser, buffers and textures that the engine replaces give their memory back after the

@@ -506,7 +506,7 @@ impl PlanePatchCache {
                     match self.extents.measure(&mut pa, cell) {
                         Extent::Box => (0, 0),
                         Extent::Outline(start, count) | Extent::Triangles(start, count) => {
-                            (start, count.min(u16::MAX as u32) as u16)
+                            (start, count)
                         }
                     };
                 blk.open_sides[k] = (pa.min.cmple(lo).bitmask() as u8 * OPEN_MIN)

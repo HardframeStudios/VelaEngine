@@ -142,7 +142,7 @@ pub struct PatchBlock4 {
     /// What describes a patch that does not fill its box: [`super::EdgeBlock4`]s around a flat one,
     /// [`super::FaceBlock4`]s of a bent one.
     pub extent_start: [u32; 4],
-    pub extent_count: [u16; 4],
+    pub extent_count: [u32; 4],
     pub active_mask: u32,
     /// Sides of the box where only the voxel ends and the patch may go on: [`super::OPEN_MIN`] and
     /// [`super::OPEN_MAX`], shifted by the axis.

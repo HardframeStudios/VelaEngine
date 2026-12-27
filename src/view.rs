@@ -326,6 +326,9 @@ pub struct RenderList {
     /// Per-worker scratch of [`RenderList::classify_parallel`]; holds no geometry between frames.
     pub kind_chunks: Vec<std::sync::Mutex<kinds::KindChunk>>,
     pub objects: Vec<Object>,
+    /// Layers of every instance of a copy without a `table`: a [`RenderList::snapshot`] or
+    /// [`RenderList::copy_pick_from`]. Ask [`RenderList::layers_at`].
+    pub layers: Vec<u32>,
     pub batches: Vec<Batch>,
     #[cfg(feature = "clouds")]
     pub cloud_batches: Vec<CloudBatch>,
@@ -333,6 +336,9 @@ pub struct RenderList {
     pub cloud_instances: Vec<CloudInstance>,
     #[cfg(feature = "clouds")]
     pub cloud_objects: Vec<Object>,
+    /// Layers of every cloud instance.
+    #[cfg(feature = "clouds")]
+    pub cloud_layers: Vec<u32>,
     /// Geometry key to batch index.
     pub groups: KeyMap<usize>,
     /// (batch, mesh column row) of every accepted mesh.
@@ -396,6 +402,32 @@ impl RenderList {
             self.table.instances.get(row)
         }
     }
+    /// Whether the rows index this list's own table as it was at the extraction. Those of a
+    /// caster list may index the table of another one.
+    pub fn has_own_table(&self) -> bool {
+        self.table.scene_id == self.scene_id
+            && self.table.graph_epoch == self.graph_epoch
+            && self.table.mesh_epoch == self.mesh_epoch
+            && self.table.instanced_epoch == self.instanced_epoch
+    }
+    /// Layers of the mesh that an instance belongs to, or `None` if the list does not know.
+    pub fn layers_at(&self, draw_index: usize) -> Option<u32> {
+        if let Some(&layers) = self.layers.get(draw_index) {
+            return Some(layers);
+        }
+        let &row = self.rows.get(draw_index).filter(|_| self.has_own_table())?;
+        Some(self.table.kind_of((row & lod::ROW_MASK) as usize).layers)
+    }
+    /// Layers of every instance, or nothing if the list does not know them.
+    pub fn instance_layers(&self) -> impl Iterator<Item = u32> {
+        let own = self.layers.is_empty() && self.has_own_table();
+        let rows = if own { &self.rows[..] } else { &[] };
+        let table = &self.table;
+        (self.layers.iter().copied()).chain(
+            rows.iter()
+                .map(|&row| table.kind_of((row & lod::ROW_MASK) as usize).layers),
+        )
+    }
     /// Retain exactly the draw streams for historical picking and software
     /// rendering, not extraction scratch space. A snapshot has no `rows` and no
     /// `table`, so the GPU renderers draw none of its meshes.
@@ -430,6 +462,7 @@ impl RenderList {
             parallel: self.parallel,
             instances,
             objects: self.objects.clone(),
+            layers: self.instance_layers().collect(),
             batches: self.batches.clone(),
             clusters: self.clusters.clone(),
             #[cfg(feature = "clouds")]
@@ -438,6 +471,8 @@ impl RenderList {
             cloud_instances: self.cloud_instances.clone(),
             #[cfg(feature = "clouds")]
             cloud_objects: self.cloud_objects.clone(),
+            #[cfg(feature = "clouds")]
+            cloud_layers: self.cloud_layers.clone(),
             stats: self.stats,
             extract_ms: self.extract_ms,
             ..Self::default()
@@ -647,6 +682,7 @@ impl RenderList {
         self.clusters.clear();
         self.cluster_boxes.clear();
         self.partial.clear();
+        self.layers.clear();
         #[cfg(feature = "clouds")]
         {
             self.cloud_groups.clear();

@@ -13,7 +13,6 @@ use crate::{
     simd,
     view::{
         Camera, Hit, RenderList, ViewError,
-        lod::ROW_MASK,
         pick::{PickRay, intersects, intersects_inv, pick_triangles_mapped},
     },
 };
@@ -469,9 +468,9 @@ impl Raycaster {
 
     /// Intersect against all geometries and sphere clouds in an extracted [`RenderList`], returning the closest hit.
     ///
-    /// `layers` filters the meshes of a list that still has the [`RenderList::table`] it was
-    /// extracted with. Sphere clouds and the meshes of a [`RenderList::snapshot`] carry no
-    /// layers: only the camera of the list has filtered them.
+    /// `layers` filters by the layers of the time the list was extracted, in a
+    /// [`RenderList::snapshot`] too. Only the meshes of a caster list extracted from the table of
+    /// another list are not filtered: see [`RenderList::layers_at`].
     pub fn intersect_list(&self, list: &RenderList) -> Option<Hit> {
         let dir = self.direction.try_normalize()?;
         let start = self.origin + dir * self.near.max(0.0);
@@ -481,23 +480,12 @@ impl Raycaster {
         }
         let mut best = max_dist;
         let mut hit = None;
-        let table = &list.table;
-        // The rows of a caster list may index the table of another list.
-        let own_table = table.scene_id == list.scene_id
-            && table.graph_epoch == list.graph_epoch
-            && table.mesh_epoch == list.mesh_epoch
-            && table.instanced_epoch == list.instanced_epoch;
-        let rows = if own_table && self.layers != u32::MAX {
-            list.rows()
-        } else {
-            &[]
-        };
+        // Every ray that is not narrowed skips the look-up.
+        let narrow = self.layers != u32::MAX;
         for b in list.batches() {
             let geom = &b.geometry;
             for idx in b.instances.clone() {
-                if let Some(&row) = rows.get(idx as usize)
-                    && table.kind_of((row & ROW_MASK) as usize).layers & self.layers == 0
-                {
+                if narrow && (list.layers_at(idx as usize)).is_some_and(|l| l & self.layers == 0) {
                     continue;
                 }
                 let Some(inst) = list.instance_at(idx as usize) else {
@@ -520,6 +508,9 @@ impl Raycaster {
         for b in list.cloud_batches() {
             let data = &b.cloud.data;
             for idx in b.instances.clone() {
+                if (list.cloud_layers.get(idx as usize)).is_some_and(|l| l & self.layers == 0) {
+                    continue;
+                }
                 let inst = list.cloud_instances()[idx as usize];
                 let obj = list.cloud_objects()[idx as usize];
                 raycast_cloud_inst(

@@ -130,6 +130,10 @@ same bytes as before, except with `--profile astc`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
+- `PlanePatchCache` pushes a sphere only where it touches a face. It took the bounding box of a
+  face for the face, so it pushed beside triangles and slopes and threw spheres off ledges. Faces
+  past `max_patches_per_voxel` are no longer dropped, and a sphere larger than `query_pad` widens
+  the padding of the voxels (`PlanePatchCache::reach`), which empties the cache once.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.

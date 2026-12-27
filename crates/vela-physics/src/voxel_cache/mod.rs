@@ -6,23 +6,29 @@
 //! (`world.dynamic`) live on every query so moving doors never go stale, and provides both
 //! rounded-edge sphere resolution and wall-over-floor support queries at zero steady-state allocs.
 
+pub mod contact;
+pub mod faces;
 pub mod simd;
 pub mod types;
 
+pub use contact::*;
+pub use faces::*;
 pub use types::*;
 
 use crate::{Filter, Shape, SpatialWorld};
 use glam::{Vec3, Vec3A};
 
 pub use simd::{
-    DynamicBlock4, SupportBest, query_support_blocks, resolve_blocks_scalar,
-    resolve_blocks_with_limit, visit_dynamic_blocks,
+    DynamicBlock4, ResolveAcc, SphereSweep, SupportBest, query_support_blocks,
+    resolve_blocks_scalar, resolve_blocks_with_limit, visit_dynamic_blocks,
 };
 
 /// Reusable lazy static-voxel `PlanePatch` cache with open-addressed hashing and SIMD resolution.
 #[derive(Debug)]
 pub struct PlanePatchCache {
     pub config: PlanePatchConfig,
+    /// The largest sphere so far. Voxels look this far past their sides for patches.
+    pub reach: f32,
     pub world_epoch: u64,
     pub filter_layers: u32,
     pub filter_ignore: Option<u32>,
@@ -33,6 +39,8 @@ pub struct PlanePatchCache {
     pub ranges: Vec<VoxelRange>,
     pub blocks: Vec<PatchBlock4>,
     pub extras: Vec<NonPlanarStatic>,
+    /// Outlines and triangles of the patches that do not fill their boxes.
+    pub extents: Extents,
     pub scratch: Vec<PlanePatch>,
     pub extra_scratch: Vec<NonPlanarStatic>,
     /// Preallocated 4-wide SIMD dynamic AABB blocks reused across batch/synced queries.
@@ -50,6 +58,7 @@ impl PlanePatchCache {
         let cap = 2048usize;
         Self {
             config,
+            reach: 0.,
             world_epoch: u64::MAX,
             filter_layers: 0,
             filter_ignore: None,
@@ -65,6 +74,7 @@ impl PlanePatchCache {
                     .max_scratch_patches
                     .max(config.max_patches_per_voxel.max(1) * 2),
             ),
+            extents: Extents::with_capacity(256),
             extra_scratch: Vec::with_capacity(16),
             dynamic_blocks: Vec::with_capacity(16),
         }
@@ -75,6 +85,7 @@ impl PlanePatchCache {
         self.occupied_count = 0;
         self.blocks.clear();
         self.extras.clear();
+        self.extents.clear();
         self.dynamic_blocks.clear();
     }
 
@@ -98,6 +109,16 @@ impl PlanePatchCache {
             self.world_epoch = world.epoch;
             self.filter_layers = filter.layers;
             self.filter_ignore = filter.ignore;
+        }
+    }
+
+    /// Make every voxel know all patches that a sphere of `radius` with its centre inside can touch.
+    #[inline]
+    pub fn fit(&mut self, radius: f32) {
+        if radius > self.config.query_pad.max(self.reach) {
+            // Some room, so that a slowly growing sphere does not empty the cache at every step.
+            self.reach = radius * 1.25;
+            self.clear();
         }
     }
 
@@ -160,6 +181,16 @@ impl PlanePatchCache {
     /// Merge a candidate planar face into `scratch` if coplanar AND within `cfg.merge_gap`.
     /// Preserves conservative outer plane offset `patch.d.max(face.d)` and unclamped `top_y`.
     pub fn merge_face(scratch: &mut Vec<PlanePatch>, face: PlanePatch, cfg: &PlanePatchConfig) {
+        Self::merge_face_linked(scratch, &mut [], face, cfg);
+    }
+
+    /// [`Self::merge_face`] that also chains the triangles of merged patches in `links`.
+    pub fn merge_face_linked(
+        scratch: &mut Vec<PlanePatch>,
+        links: &mut [u32],
+        face: PlanePatch,
+        cfg: &PlanePatchConfig,
+    ) {
         let gap = cfg.merge_gap.max(0.0);
         let touches = |a: &PlanePatch, b: &PlanePatch| -> bool {
             a.normal.dot(b.normal) >= cfg.normal_cos
@@ -171,36 +202,18 @@ impl PlanePatchCache {
                 && a.min.z <= b.max.z + gap
                 && b.min.z <= a.max.z + gap
         };
-        let fold = |dst: &mut PlanePatch, src: PlanePatch| {
-            let total = dst.area + src.area;
-            dst.normal = (dst.normal * dst.area + src.normal * src.area).normalize_or(dst.normal);
-            // Keep strict conservative outer plane offset so thin floors never recess.
-            dst.d = dst.d.max(src.d);
-            dst.min = dst.min.min(src.min);
-            dst.max = dst.max.max(src.max);
-            dst.area = total;
-            dst.top_y = dst.top_y.max(src.top_y);
-        };
+        let limit = cfg
+            .max_scratch_patches
+            .max(cfg.max_patches_per_voxel.max(1) * 2);
         let mut target = None;
-        for (idx, patch) in scratch.iter_mut().enumerate() {
+        for (idx, patch) in scratch.iter_mut().take(limit).enumerate() {
             if touches(patch, &face) {
-                fold(patch, face);
+                patch.fold(face, links);
                 target = Some(idx);
                 break;
             }
         }
         let Some(mut idx) = target else {
-            let limit = cfg
-                .max_scratch_patches
-                .max(cfg.max_patches_per_voxel.max(1) * 2);
-            if scratch.len() >= limit {
-                let keep = cfg.max_patches_per_voxel.max(1).min(scratch.len());
-                scratch.select_nth_unstable_by(keep - 1, |a, b| b.area.total_cmp(&a.area));
-                scratch.truncate(keep);
-                if face.area <= scratch[keep - 1].area {
-                    return;
-                }
-            }
             scratch.push(face);
             return;
         };
@@ -209,19 +222,54 @@ impl PlanePatchCache {
         while merged_any {
             merged_any = false;
             let mut j = 0;
-            while j < scratch.len() {
+            while j < scratch.len().min(limit) {
                 if j != idx && touches(&scratch[idx], &scratch[j]) {
                     let other = scratch.swap_remove(j);
                     if idx == scratch.len() {
                         idx = j;
                     }
-                    fold(&mut scratch[idx], other);
+                    scratch[idx].fold(other, links);
                     merged_any = true;
                 } else {
                     j += 1;
                 }
             }
         }
+    }
+
+    /// Reduce `scratch` to `cap` patches without losing a face: the largest quarter stays as it is,
+    /// the others join their neighbours.
+    pub fn bundle(scratch: &mut Vec<PlanePatch>, links: &mut [u32], cap: usize) {
+        let single = cap / 4;
+        if scratch.len() <= cap.max(1) {
+            return;
+        }
+        scratch.select_nth_unstable_by(single, |a, b| b.area.total_cmp(&a.area));
+        let (_, rest) = scratch.split_at_mut(single);
+        let lo = rest.iter().fold(Vec3::INFINITY, |lo, p| lo.min(p.min));
+        let hi = rest.iter().fold(Vec3::NEG_INFINITY, |hi, p| hi.max(p.max));
+        let scale = Vec3::splat(3.5) / (hi - lo).max(Vec3::splat(1e-6));
+        // Along a Morton curve through 8 x 8 x 8 cells.
+        rest.sort_unstable_by_key(|p| {
+            let at = ((p.min + p.max - lo * 2.) * scale)
+                .to_array()
+                .map(|c| c as u32);
+            (0..3).rev().fold(0, |key, bit| {
+                at.iter().fold(key, |key, c| key << 1 | (c >> bit) & 1)
+            })
+        });
+        let bundles = cap - single;
+        let each = rest.len().div_ceil(bundles.max(1));
+        let mut at = single;
+        for from in (single..scratch.len()).step_by(each) {
+            let mut bundle = scratch[from];
+            for patch in scratch.iter().take(from + each).skip(from + 1) {
+                bundle.fold(*patch, links);
+            }
+            scratch[at] = bundle;
+            at += 1;
+        }
+        scratch.truncate(at);
     }
 
     /// Ensure `key` is populated in the cache and return its packed block & non-planar ranges.
@@ -237,11 +285,12 @@ impl PlanePatchCache {
         }
         if self.occupied_count >= self.config.max_voxels.max(16)
             || self.blocks.len() >= self.config.max_cached_blocks.max(64)
+            || self.extents.len() >= self.config.max_cached_blocks.max(64)
         {
             self.clear();
         }
         let cell = self.config.cell_size.max(1e-4);
-        let pad = self.config.query_pad.max(0.);
+        let pad = self.config.query_pad.max(self.reach);
         let lo = Vec3::new(
             key[0] as f32 * cell,
             key[1] as f32 * cell,
@@ -251,6 +300,8 @@ impl PlanePatchCache {
 
         self.scratch.clear();
         self.extra_scratch.clear();
+        self.extents.gathered.clear();
+        self.extents.links.clear();
         let cfg = self.config;
         if !world.nodes.is_empty() {
             world.traverse(0, lo, hi, filter, &mut |c| match c.shape {
@@ -268,8 +319,17 @@ impl PlanePatchCache {
                     if tmin.x > tmax.x || tmin.y > tmax.y || tmin.z > tmax.z {
                         return;
                     }
-                    Self::merge_face(
+                    let faces = PatchFace::gather(
+                        &mut self.extents.gathered,
+                        &mut self.extents.links,
+                        &[PatchFace {
+                            corners: [a, b, c_pt],
+                            normal,
+                        }],
+                    );
+                    Self::merge_face_linked(
                         &mut self.scratch,
+                        &mut self.extents.links,
                         PlanePatch {
                             normal,
                             d,
@@ -277,6 +337,7 @@ impl PlanePatchCache {
                             max: tmax,
                             area: len * 0.5,
                             top_y,
+                            faces,
                         },
                         &cfg,
                     );
@@ -314,8 +375,19 @@ impl PlanePatchCache {
                         if cmin.x <= cmax.x && cmin.y <= cmax.y && cmin.z <= cmax.z {
                             let ext = cmax - cmin;
                             let area = ext.x * ext.y + ext.y * ext.z + ext.z * ext.x;
-                            Self::merge_face(
+                            let side = (fmax - fmin) * 0.5;
+                            let u = Vec3::from_array(
+                                [[0., side.y, 0.], [0., 0., side.z], [side.x, 0., 0.]]
+                                    [normal.abs().max_position()],
+                            );
+                            let faces = PatchFace::gather(
+                                &mut self.extents.gathered,
+                                &mut self.extents.links,
+                                &PatchFace::quad((fmin + fmax) * 0.5, normal, u, side - u),
+                            );
+                            Self::merge_face_linked(
                                 &mut self.scratch,
+                                &mut self.extents.links,
                                 PlanePatch {
                                     normal,
                                     d,
@@ -323,6 +395,7 @@ impl PlanePatchCache {
                                     max: cmax,
                                     area: area.max(1e-4),
                                     top_y,
+                                    faces,
                                 },
                                 &cfg,
                             );
@@ -351,8 +424,14 @@ impl PlanePatchCache {
                             let fmin = (fc - extent).max(lo);
                             let fmax = (fc + extent).min(hi);
                             if fmin.x <= fmax.x && fmin.y <= fmax.y && fmin.z <= fmax.z {
-                                Self::merge_face(
+                                let faces = PatchFace::gather(
+                                    &mut self.extents.gathered,
+                                    &mut self.extents.links,
+                                    &PatchFace::quad(fc, normal, u, v),
+                                );
+                                Self::merge_face_linked(
                                     &mut self.scratch,
+                                    &mut self.extents.links,
                                     PlanePatch {
                                         normal,
                                         d: normal.dot(fc),
@@ -360,6 +439,7 @@ impl PlanePatchCache {
                                         max: fmax,
                                         area,
                                         top_y: obb_top_y,
+                                        faces,
                                     },
                                     &cfg,
                                 );
@@ -389,11 +469,7 @@ impl PlanePatchCache {
         }
 
         let cap = cfg.max_patches_per_voxel.max(1);
-        if self.scratch.len() > cap {
-            self.scratch
-                .select_nth_unstable_by(cap - 1, |a, b| b.area.total_cmp(&a.area));
-            self.scratch.truncate(cap);
-        }
+        Self::bundle(&mut self.scratch, &mut self.extents.links, cap);
 
         let start = self.blocks.len() as u32;
         for chunk in self.scratch.chunks(4) {
@@ -402,6 +478,16 @@ impl PlanePatchCache {
                 ..Default::default()
             };
             for (k, pa) in chunk.iter().enumerate() {
+                let mut pa = *pa;
+                (blk.extent_start[k], blk.extent_count[k]) =
+                    match self.extents.measure(&mut pa, cell) {
+                        Extent::Box => (0, 0),
+                        Extent::Outline(start, count) | Extent::Triangles(start, count) => {
+                            (start, count.min(u16::MAX as u32) as u16)
+                        }
+                    };
+                blk.open_sides[k] = (pa.min.cmple(lo).bitmask() as u8 * OPEN_MIN)
+                    | (pa.max.cmpge(hi).bitmask() as u8 * OPEN_MAX);
                 blk.min_x[k] = pa.min.x;
                 blk.max_x[k] = pa.max.x;
                 blk.min_y[k] = pa.min.y;
@@ -428,6 +514,17 @@ impl PlanePatchCache {
         };
         self.insert_voxel(key, range);
         range
+    }
+
+    /// The patches of one voxel, ready to resolve `sphere`.
+    #[inline]
+    pub fn sweep(&self, range: VoxelRange, sphere: SphereSweep) -> PatchSweep<'_> {
+        let start = range.start as usize;
+        PatchSweep::new(
+            &self.blocks[start..start + range.count as usize],
+            &self.extents,
+            sphere,
+        )
     }
 
     /// Resolve a sphere against cached static patches, non-planar statics, and live `world.dynamic`
@@ -473,21 +570,19 @@ impl PlanePatchCache {
                 hits: 0,
             };
         }
+        self.fit(radius);
         let neg_tol = -radius * self.config.backside_tolerance_factor;
         let max_back_pen = self.config.max_back_pen.max(0.);
         let key = self.voxel_coord(p);
         let range = self.ensure_voxel(world, filter, key);
+        let sphere = SphereSweep {
+            old_p,
+            radius,
+            neg_tol,
+            max_back_pen,
+        };
         let mut res = if range.count > 0 {
-            let start = range.start as usize;
-            let end = start + range.count as usize;
-            resolve_blocks_with_limit(
-                &self.blocks[start..end],
-                old_p,
-                p,
-                radius,
-                neg_tol,
-                max_back_pen,
-            )
+            self.sweep(range, sphere).resolve(p)
         } else {
             PatchResolve {
                 position: p,
@@ -510,20 +605,13 @@ impl PlanePatchCache {
                 }
             }
         }
+        // Whatever the sphere went through within the padding of its voxel is already resolved.
+        let step = (p - old_p).abs().max_element() - neg_tol;
         let old_key = self.voxel_coord(old_p);
-        if old_key != key {
+        if old_key != key && step > self.config.query_pad.max(self.reach) {
             let old_range = self.ensure_voxel(world, filter, old_key);
             if old_range.count > 0 {
-                let start = old_range.start as usize;
-                let end = start + old_range.count as usize;
-                let r2 = resolve_blocks_with_limit(
-                    &self.blocks[start..end],
-                    old_p,
-                    res.position,
-                    radius,
-                    neg_tol,
-                    max_back_pen,
-                );
+                let r2 = self.sweep(old_range, sphere).resolve(res.position);
                 if r2.hits > 0 {
                     res.position = r2.position;
                     res.hits += r2.hits;
@@ -708,14 +796,20 @@ impl PlanePatchCache {
         if skin <= 0. || !skin.is_finite() || !p.is_finite() {
             return None;
         }
+        self.fit(skin);
         let p3 = Vec3::from(p);
         let key = self.voxel_coord(p3);
         let range = self.ensure_voxel(world, filter, key);
         let mut best = SupportBest::with_min_wall_rise(min_wall_rise);
         if range.count > 0 {
-            let start = range.start as usize;
-            let end = start + range.count as usize;
-            query_support_blocks(&self.blocks[start..end], p3, skin, wall_normal_y, &mut best);
+            let sphere = SphereSweep {
+                old_p: p3,
+                radius: skin,
+                neg_tol: -skin,
+                max_back_pen: skin,
+            };
+            self.sweep(range, sphere)
+                .support_blocks(p3, skin, wall_normal_y, &mut best);
         }
         if range.extra_count > 0 {
             let es = range.extra_start as usize;

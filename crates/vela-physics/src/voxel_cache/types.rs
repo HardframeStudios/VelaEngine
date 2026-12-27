@@ -10,7 +10,8 @@ use glam::{Vec3, Vec3A};
 pub struct PlanePatchConfig {
     /// Edge length of each cubic cache voxel, in world units.
     pub cell_size: f32,
-    /// Query padding around each voxel so border spheres see adjacent-edge planes.
+    /// Query padding around each voxel so border spheres see adjacent-edge planes. Spheres with a
+    /// larger radius widen it: [`super::PlanePatchCache::reach`].
     pub query_pad: f32,
     /// Minimum normal dot product required to merge two coplanar triangles into one patch.
     pub normal_cos: f32,
@@ -18,7 +19,8 @@ pub struct PlanePatchConfig {
     pub plane_epsilon: f32,
     /// Maximum AABB gap (world units) allowed when merging coplanar faces (prevents bridging doorways).
     pub merge_gap: f32,
-    /// Cap on merged patches retained per voxel (sorted by surface area / contact relevance).
+    /// Cap on merged patches per voxel. The smallest faces beyond it share patches and are tested
+    /// one by one.
     pub max_patches_per_voxel: usize,
     /// Back-side tolerance as a fraction of sphere radius (`d_old >= -radius * factor`).
     pub backside_tolerance_factor: f32,
@@ -30,7 +32,7 @@ pub struct PlanePatchConfig {
     pub max_cached_blocks: usize,
     /// Minimum vertical crest rise `(top_y - p.y)` required to treat a steep face as a climbable wall.
     pub min_wall_rise: f32,
-    /// Upper bound on unpruned faces in `scratch` during voxel construction (prevents O(k²) blowup on high-poly curves).
+    /// How many patches of a voxel a new face may merge with (prevents O(k²) blowup on high-poly curves).
     pub max_scratch_patches: usize,
 }
 
@@ -63,6 +65,25 @@ pub struct PlanePatch {
     pub area: f32,
     /// Unclamped top Y coordinate of the source geometry before voxel clipping (for wall crest rise).
     pub top_y: f32,
+    /// First and last source triangle, chained by [`super::Extents::links`].
+    pub faces: [u32; 2],
+}
+
+impl PlanePatch {
+    /// Take in `src` and its triangles, which `links` chains.
+    pub fn fold(&mut self, src: Self, links: &mut [u32]) {
+        if let Some(link) = links.get_mut(self.faces[1] as usize) {
+            *link = src.faces[0];
+        }
+        self.faces[1] = src.faces[1];
+        self.normal = (self.normal * self.area + src.normal * src.area).normalize_or(self.normal);
+        // Keep strict conservative outer plane offset so thin floors never recess.
+        self.d = self.d.max(src.d);
+        self.min = self.min.min(src.min);
+        self.max = self.max.max(src.max);
+        self.area += src.area;
+        self.top_y = self.top_y.max(src.top_y);
+    }
 }
 
 /// Four [`PlanePatch`]es laid out in 16-byte-aligned SoA form for SIMD AABB & plane early-reject.
@@ -80,7 +101,38 @@ pub struct PatchBlock4 {
     pub nz: [f32; 4],
     pub d: [f32; 4],
     pub top_y: [f32; 4],
+    /// What describes a patch that does not fill its box: [`super::EdgeBlock4`]s around a flat one,
+    /// [`super::FaceBlock4`]s of a bent one.
+    pub extent_start: [u32; 4],
+    pub extent_count: [u16; 4],
     pub active_mask: u32,
+    /// Sides of the box where only the voxel ends and the patch may go on: [`super::OPEN_MIN`] and
+    /// [`super::OPEN_MAX`], shifted by the axis.
+    pub open_sides: [u8; 4],
+}
+
+impl PatchBlock4 {
+    #[inline]
+    pub fn bounds(&self, k: usize) -> [Vec3; 2] {
+        [
+            Vec3::new(self.min_x[k], self.min_y[k], self.min_z[k]),
+            Vec3::new(self.max_x[k], self.max_y[k], self.max_z[k]),
+        ]
+    }
+
+    /// Whether the triangles of lane `k` share one plane. A bent patch leaves its normal at zero.
+    #[inline]
+    pub fn is_flat(&self, k: usize) -> bool {
+        self.nx[k] != 0. || self.ny[k] != 0. || self.nz[k] != 0.
+    }
+
+    /// Whether lane `k` may go on where `past`, measured from its box, leaves it.
+    #[inline]
+    pub fn ends_open(&self, k: usize, past: Vec3, slack: f32) -> bool {
+        let left = (past.cmplt(Vec3::splat(-slack)).bitmask() as u8 * super::OPEN_MIN)
+            | (past.cmpgt(Vec3::splat(slack)).bitmask() as u8 * super::OPEN_MAX);
+        left & !self.open_sides[k] == 0
+    }
 }
 
 impl Default for PatchBlock4 {
@@ -97,7 +149,10 @@ impl Default for PatchBlock4 {
             nz: [0.; 4],
             d: [0.; 4],
             top_y: [f32::NEG_INFINITY; 4],
+            extent_start: [0; 4],
+            extent_count: [0; 4],
             active_mask: 0,
+            open_sides: [0; 4],
         }
     }
 }

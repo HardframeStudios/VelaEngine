@@ -459,6 +459,9 @@ void cut_group(uint invocation, bool late) {
                     if (rslot < params.stream_info.z) {
                         uint cluster_ds = c_idx | (double_sided ? 0x80000000u : 0u) | ((job1.w & 2u) << 29u);
                         work_queues[params.stream_info.w + rslot] = uvec2(cluster_ds, job0.x);
+                    } else {
+                        // The late phase will not see it, shown or not.
+                        atomicAdd(ctrl[39], ((cmeta.half_z_tris_flags >> 16u) & 127u) + 1u);
                     }
                 }
                 continue;

@@ -1,6 +1,7 @@
 //! Stage 3 & Stage 4 integration tests: watertight `G = 8` cluster DAG invariants,
 //! 21-bit dyadic boundary zero-ULP identity, Hammer-Stroud FEM normal accuracy, and
 //! large-world `f64` camera-relative floating origin + shadow-cache invalidation.
+#![cfg(feature = "virtual-geometry")]
 
 use anyhow::{Context, Result};
 use std::collections::HashMap;

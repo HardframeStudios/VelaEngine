@@ -39,6 +39,9 @@ same bytes as before, except with `--profile astc`.
   device with the 16 sampled textures WebGPU guarantees this refuses
   `texture-buckets-4`. `texture-buckets` with `ibl` now fits, and so does everything
   else together without `texture-buckets`.
+- A GLSL global that shares its name with a member of a later block is an error that names the line,
+  if the shader uses it: after `in vec4 x; uniform A { vec4 x; } a;` the compiler takes `x` for
+  `a.x`. Rename one of them, or declare the block first.
 - `spot-cookies` work in a browser: Chrome refused the lighting shader and the frame stayed
   black. The mip level of a cookie follows from the plane of the surface, so it is right at
   the edges of objects and at a reduced resolution, where it was too coarse.

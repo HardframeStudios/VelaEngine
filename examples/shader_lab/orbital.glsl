@@ -158,7 +158,7 @@ void main() {
     float day = smoothstep(-0.28,0.5,dot(n,l));
     vec3 haze = vec3(0.14,0.54,1.0) * (limb*limb*limb * (0.08+day*0.72));
     vec3 emissive = row == 1u ? haze : v_glow.rgb;
-    float rough = mod(abs(v_glow.w), 2.0);
+    float rough = clamp(mod(abs(v_glow.w), 2.0), 0.08, 1.0);
     float metal = v_base.w;
     float radius = length(v_local_p);
     float grooves = 0.72 + 0.17*cos(radius*147.0) + 0.11*sin(radius*331.0);

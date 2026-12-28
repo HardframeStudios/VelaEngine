@@ -120,11 +120,22 @@ pub fn import_with_warnings(
                 .max()
                 .context("empty mesh")?;
             if let Some(defaults) = node.weights().or_else(|| mesh.weights()) {
+                let place = || format!("node {}", node.index());
                 ensure!(
-                    defaults.len() == binding.count && defaults.iter().all(|v| v.is_finite()),
-                    "invalid default weights"
+                    defaults.iter().all(|v| v.is_finite()),
+                    "{}: default weights that are no finite numbers",
+                    place()
                 );
-                weights.extend_from_slice(defaults);
+                if defaults.len() != binding.count {
+                    let detail = format!(
+                        "{} default weights for {} morph targets, the others count as 0",
+                        defaults.len(),
+                        binding.count
+                    );
+                    warnings.push(Warning::new(WarningKind::Animation, place(), detail));
+                }
+                let all = defaults.iter().copied().chain(std::iter::repeat(0.));
+                weights.extend(all.take(binding.count));
             } else {
                 weights.resize(weights.len() + binding.count, 0.);
             }
@@ -582,10 +593,8 @@ pub fn primitive_with_warnings(
         }
     }
     let target_count = p.morph_targets().len();
-    ensure!(
-        target_count == 0 || target_count == binding.count,
-        "inconsistent morph count"
-    );
+    // Fewer than another primitive of the mesh has is fine: they take the first weights.
+    ensure!(target_count <= binding.count, "inconsistent morph count");
     // Missing base normals split each triangle into three independent corners.
     // Rebuild the face at unit morph weight in that same order.
     let face_offsets = |moved: Option<&[[f32; 3]]>| -> Vec<[f32; 3]> {

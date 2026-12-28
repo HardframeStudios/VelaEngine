@@ -111,6 +111,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- A glTF mesh whose primitives have different numbers of morph targets, or whose list of default
+  weights is too long or too short, bakes to `.vanim`. The list gives a warning.
 - A vertex of a glTF skin without weights follows its first joint, with a warning, instead of
   failing the bake to `.vanim`. Weights a little below 0 count as 0, and a joint outside the skin
   does not matter where its weight is 0.

@@ -3,6 +3,7 @@
 //! while preserving zero per-frame instance uploads inside each origin cell.
 
 use crate::{
+    lights::{DirectionalLight, SpotLight},
     scene::{Builder, Object, Scene, SceneError},
     view::{Hit, RenderList},
 };
@@ -46,6 +47,13 @@ impl WorldPos {
     }
 }
 
+/// `point` moved by `shift`, rounded once.
+pub fn shifted(point: Vec3, shift: [f64; 3]) -> Vec3 {
+    Vec3::from_array(std::array::from_fn(|i| {
+        (f64::from(point[i]) + shift[i]) as f32
+    }))
+}
+
 impl Scene {
     /// Spawn a node anchored at high-precision double-precision world coordinates `world_pos`.
     pub fn spawn_at_world(&mut self, name: impl Into<String>, world_pos: [f64; 3]) -> Builder<'_> {
@@ -77,12 +85,25 @@ impl Scene {
         })
     }
 
+    /// Whether [`Scene::rebase_origin`] moves this object: its topmost parent, or it itself, has a
+    /// [`WorldPos`].
+    pub fn is_anchored(&self, mut id: Object) -> bool {
+        while let Ok(node) = self.node(id) {
+            match node.parent {
+                Some(parent) => id = parent,
+                None => return self.get::<WorldPos>(id).is_some(),
+            }
+        }
+        false
+    }
+
     /// Snap [`Scene::origin`] to a `quantum`-sized grid around `anchor` (e.g. `1024.0` m).
     ///
     /// Returns `false` with zero work and zero dirty nodes when `anchor` stays within the
     /// active origin cell. When crossing into a new cell, shifts [`Scene::origin`], increments
     /// [`Scene::origin_generation`] (triggering automatic shadow cache invalidation), and
-    /// rebases every live [`WorldPos`] entity's `Transform::position` in `f64`.
+    /// rebases every live [`WorldPos`] entity's `Transform::position` in `f64`. The targets of
+    /// lights that move with it ([`Scene::is_anchored`]) move along, so they shine the same way.
     pub fn rebase_origin(&mut self, anchor: [f64; 3], quantum: f64) -> bool {
         if !quantum.is_finite() || !anchor.into_iter().all(f64::is_finite) {
             return false;
@@ -123,7 +144,27 @@ impl Scene {
                 }
             }
         }
+        let shift = std::array::from_fn(|i| old[i] - snapped[i]);
+        self.shift_targets(shift, |sun: &mut DirectionalLight| Some(&mut sun.target));
+        self.shift_targets(shift, |spot: &mut SpotLight| spot.target.as_mut());
         true
+    }
+
+    /// Move the point that `target` finds in every anchored `T` by `shift`.
+    pub fn shift_targets<T: 'static>(
+        &mut self,
+        shift: [f64; 3],
+        target: impl Fn(&mut T) -> Option<&mut Vec3>,
+    ) {
+        let count = self.components.get::<T>().map_or(0, |col| col.ids.len());
+        for row in 0..count {
+            let id = self.components.get::<T>().map(|col| col.ids[row]);
+            if let Some(id) = id.filter(|&id| self.is_anchored(id))
+                && let Some(point) = self.get_mut::<T>(id).and_then(&target)
+            {
+                *point = shifted(*point, shift);
+            }
+        }
     }
 }
 

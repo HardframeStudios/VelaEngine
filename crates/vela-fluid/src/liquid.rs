@@ -1,7 +1,7 @@
 //! Equal-volume 3D position-based liquid. Lengths in metres, time in seconds.
 //! Kernels operate in units of the smoothing radius (twice the rest spacing).
 use glam::{IVec3, Vec3};
-use std::f32::consts::PI;
+use std::{f32::consts::PI, ops::Range};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Parcel {
@@ -346,10 +346,12 @@ impl Liquid {
                             *sorig.get_unchecked(a) as usize,
                         )
                     };
-                    scan_liquid_pure(pa, h2, a + 1..end, sx, sy, sz, |j| {
-                        let ib = unsafe { *sorig.get_unchecked(j) as usize };
-                        push_pair(ia, ib);
-                    });
+                    unsafe {
+                        scan_liquid_pure_unchecked(pa, h2, a + 1..end, sx, sy, sz, |j| {
+                            let ib = *sorig.get_unchecked(j) as usize;
+                            push_pair(ia, ib);
+                        });
+                    }
                 }
                 for [ox, oy, oz] in LIQUID_FORWARD_OFFSETS {
                     let nc = [
@@ -379,10 +381,12 @@ impl Liquid {
                                     *sorig.get_unchecked(a) as usize,
                                 )
                             };
-                            scan_liquid_pure(pa, h2, nstart..nend, sx, sy, sz, |j| {
-                                let ib = unsafe { *sorig.get_unchecked(j) as usize };
-                                push_pair(ia, ib);
-                            });
+                            unsafe {
+                                scan_liquid_pure_unchecked(pa, h2, nstart..nend, sx, sy, sz, |j| {
+                                    let ib = *sorig.get_unchecked(j) as usize;
+                                    push_pair(ia, ib);
+                                });
+                            }
                         }
                     } else {
                         for a in start..end {
@@ -465,10 +469,12 @@ impl Liquid {
                             if unsafe { *self.csr_cell.get_unchecked(nh) } != nc {
                                 continue;
                             }
-                            scan_liquid_pure(pa, h2, nstart..nend, sx, sy, sz, |j| {
-                                let ib = unsafe { *sorig.get_unchecked(j) as usize };
-                                push_pair(ia, ib);
-                            });
+                            unsafe {
+                                scan_liquid_pure_unchecked(pa, h2, nstart..nend, sx, sy, sz, |j| {
+                                    let ib = *sorig.get_unchecked(j) as usize;
+                                    push_pair(ia, ib);
+                                });
+                            }
                         } else {
                             for j in nstart..nend {
                                 unsafe {
@@ -622,11 +628,37 @@ impl Liquid {
 }
 
 /// SIMD (`NEON` / `AVX2` / `SSE2`) squared-distance scan over a contiguous pure bucket slice.
-#[inline(always)]
+///
+/// # Panics
+/// If `range` is not inside of `sx`, `sy` and `sz`.
+#[inline]
 pub fn scan_liquid_pure(
     a: [f32; 3],
     h2: f32,
-    range: std::ops::Range<usize>,
+    range: Range<usize>,
+    sx: &[f32],
+    sy: &[f32],
+    sz: &[f32],
+    on_hit: impl FnMut(usize),
+) {
+    let len = sx.len().min(sy.len()).min(sz.len());
+    assert!(
+        range.start <= range.end && range.end <= len,
+        "a range is not inside of the parcels"
+    );
+    // SAFETY: checked above.
+    unsafe { scan_liquid_pure_unchecked(a, h2, range, sx, sy, sz, on_hit) }
+}
+
+/// [`scan_liquid_pure`] without the check.
+///
+/// # Safety
+/// `range.start <= range.end`, and `range.end` does not pass the end of `sx`, `sy` and `sz`.
+#[inline(always)]
+pub unsafe fn scan_liquid_pure_unchecked(
+    a: [f32; 3],
+    h2: f32,
+    range: Range<usize>,
     sx: &[f32],
     sy: &[f32],
     sz: &[f32],

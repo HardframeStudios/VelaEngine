@@ -129,6 +129,8 @@ same bytes as before, except with `--profile astc`.
   Rust. No wrong result is known, but a compiler was free to make one.
 - `Liquid::step` and `refresh_neighbors` read and wrote outside of the `csr_*` tables when a
   program had changed them. They start the tables anew, or panic if parcels are missing.
+- `liquid::scan_liquid_pure` read past the end of its slices when the range did not fit them. It
+  panics now; `scan_liquid_pure_unchecked` is the same without the check, and `unsafe`.
 
 ### Added
 

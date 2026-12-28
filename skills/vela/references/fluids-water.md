@@ -30,6 +30,7 @@ for p in &mut liq.parcels {
 ```
 
 - **Tables:** leave `csr_*` and `sx`…`sorig` to `step`/`refresh_neighbors`. Tables of different lengths are started anew; changed `csr_counts`/`csr_non_empty` that lose a parcel panic.
+- **`liquid::scan_liquid_pure`** panics if the range does not fit the slices. In a hot loop that has checked its ranges, call `unsafe scan_liquid_pure_unchecked`.
 
 ## Standalone 3D Spatial Hash (Swarms / PBD Chains)
 

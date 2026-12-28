@@ -50,6 +50,9 @@ pub mod tsl_wgsl;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_ext;
 
+#[cfg(feature = "glsl")]
+pub mod ir_globals;
+
 pub use background::Background;
 pub use contract::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, OverrideSpec, SampleKind,

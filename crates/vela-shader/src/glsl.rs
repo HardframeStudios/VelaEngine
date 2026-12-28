@@ -439,21 +439,19 @@ pub fn compile_preprocessed(
             opts.defines.insert(k, v);
         }
 
-        let mut module =
-            frontend
-                .parse(&opts, &source)
-                .map_err(|errors| ShaderError::GlslParse {
-                    entry: ep_spec.name.to_string(),
-                    errors: if pp.included_files.is_empty() {
-                        errors.emit_to_string(&source)
-                    } else {
-                        format!(
-                            "expanded from {:?}:\n{}",
-                            pp.included_files,
-                            errors.emit_to_string(&source)
-                        )
-                    },
-                })?;
+        let refused = |errors: naga::front::glsl::ParseErrors| ShaderError::GlslParse {
+            entry: ep_spec.name.to_string(),
+            errors: if pp.included_files.is_empty() {
+                errors.emit_to_string(&source)
+            } else {
+                format!(
+                    "expanded from {:?}:\n{}",
+                    pp.included_files,
+                    errors.emit_to_string(&source)
+                )
+            },
+        };
+        let mut module = frontend.parse(&opts, &source).map_err(refused)?;
 
         if module.entry_points.is_empty() {
             return Err(ShaderError::ContractMismatch(format!(
@@ -462,6 +460,7 @@ pub fn compile_preprocessed(
             )));
         }
 
+        module = crate::ir_globals::store_initial_values(module).map_err(refused)?;
         module.entry_points[0].name = ep_spec.name.to_string();
         if let Stage::Compute(wg) = ep_spec.stage {
             let parsed_wg = module.entry_points[0].workgroup_size;

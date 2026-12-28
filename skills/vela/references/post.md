@@ -22,6 +22,7 @@ Features: `post` (`gpu,hdr`), `taa`, `temporal-upscaling`, `dynamic-resolution`,
 //   color:      { mixer: IDENTITY, white_balance: ONE, lift: ZERO, saturation: 1., contrast: 1., gamma: 1., filmic: true, pbr_neutral: false, highlight_chroma: 0., peak_white: 1., agx: None }
 //   glass:      { condensation: 0., droplets: 0., refraction_px: 9., speed: 1., fog_tint: (0.41,0.49,0.57), ambient_glint: 0.27 }
 //   underwater: { amount: 0., tint: (0.016,0.165,0.214), absorption: (0.083,0.032,0.019), refraction_px: 2.8, caustics: 0.42 }
+// After scene.rebase_origin the caustics stay in place; with your own PostProcessor set post.origin = scene.origin
 // linear():  feedback=0, middle_grey=0, bloom.strength=0, lens=zeros, filmic=false, pbr_neutral=false, agx=None (inherits Glass::default(); zero fog_tint/ambient_glint if enabling droplets indoors)
 // bodycam(): shutter=180, lens={0.155, 1.35, 0.28, 0.42, 0.032, .., 0.52, 0.7}, wb=(1.045,1,0.953), lift=(0.012,0.014,0.018), sat=0.9, contrast=1.06
 // bodycam_dark_interior(): bodycam() with lift=ZERO, glass.fog_tint=ZERO, glass.ambient_glint=0.0

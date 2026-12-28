@@ -2,7 +2,7 @@
 use super::{BakedLighting, NO_LIGHT, Plane};
 use crate::{
     asset::light::MAX_ACTIVE_LAYERS,
-    gpu::{BufferTooLarge, GeometryPool, wgpu as w},
+    gpu::{GeometryPool, wgpu as w},
     lighting::baked::{BakedScene, LevelLight, LitLevel},
     store::KeyMap,
     streaming::StreamedAsset,
@@ -82,17 +82,21 @@ impl LitLevel {
 
 impl BakedLighting {
     /// Tell the pool what light its pages carry. Call it before geometry goes there, with
-    /// the scene of the frame. Without a lit hierarchy the pool stays as it is.
+    /// the scene of the frame. Without a lit hierarchy the pool stays as it is. So it does when
+    /// its pages with light have no room: [`Self::pages_full`].
     pub fn prepare_pages(
         &mut self,
         device: &w::Device,
         queue: &w::Queue,
         pool: &mut GeometryPool,
         scene: &BakedScene,
-    ) -> Result<(), BufferTooLarge> {
+    ) {
         let lit = scene.paged_levels != 0 || self.pages_scene.is_some();
         if !lit || self.pages_scene == Some(scene.version) {
-            return Ok(());
+            return;
+        }
+        if (self.pages_full).is_some_and(|(room, _)| room.holds(pool.room())) {
+            return;
         }
         let mut planes = Vec::with_capacity(scene.paged_levels * MAX_ACTIVE_LAYERS);
         let mut counts = KeyMap::default();
@@ -109,9 +113,14 @@ impl BakedLighting {
         for (geometry, _) in planes {
             *counts.entry(geometry).or_default() += 1;
         }
-        pool.set_page_light(device, queue, counts)?;
-        self.pages_scene = Some(scene.version);
-        Ok(())
+        let full = pool.set_page_light(device, queue, counts).err();
+        if full.is_none() {
+            self.pages_scene = Some(scene.version);
+        }
+        if full.is_some() != self.pages_full.is_some() {
+            self.built = None;
+        }
+        self.pages_full = full.map(|error| (pool.room(), error));
     }
 
     /// Give groups that came their light and take back that of groups that went. `false`

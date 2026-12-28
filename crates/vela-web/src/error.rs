@@ -35,7 +35,8 @@ pub enum WebError {
     },
     /// The browser rejected a GPU command. The picture may be wrong from here on.
     Gpu(String),
-    /// The picture is drawn without this mesh or cloud: the card has no room for it.
+    /// The picture is drawn without this mesh or cloud, for which the card has no room, or
+    /// without this wrong baked light.
     Refused(vela::gpu::Refused),
     /// The device is gone. The host is opening another one.
     Lost(String),

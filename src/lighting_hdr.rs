@@ -208,6 +208,9 @@ impl LightingPipeline {
         } else {
             0
         };
+        self.list.fit_device(&self.renderer.device);
+        #[cfg(feature = "advanced-lighting")]
+        self.materials.fit_clusters(&mut self.list);
         self.list.capture(scene, camera, extent[0], extent[1])?;
         Ok(())
     }
@@ -229,6 +232,9 @@ impl LightingPipeline {
         } else {
             0
         };
+        self.list.fit_device(&self.renderer.device);
+        #[cfg(feature = "advanced-lighting")]
+        self.materials.fit_clusters(&mut self.list);
         self.list.extract_at(
             scene,
             camera,

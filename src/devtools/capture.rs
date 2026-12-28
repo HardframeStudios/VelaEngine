@@ -445,7 +445,24 @@ pub fn refused_warnings<'a>(
 ) -> impl Iterator<Item = String> + 'a {
     use crate::gpu::Refused;
     view.refused.iter().filter_map(move |refused| {
-        let (Refused::Mesh(room) | Refused::Clusters(room) | Refused::Cloud(room)) = refused;
+        let room = match refused {
+            Refused::Mesh(room) | Refused::Clusters(room) | Refused::Cloud(room) => room,
+            Refused::Instances(rows) | Refused::Clouds(rows) => {
+                return Some(match rows.object {
+                    Some(id) => format!("{} · {refused}", id.debug_id()),
+                    None => refused.to_string(),
+                });
+            }
+            #[cfg(feature = "baked-light")]
+            Refused::BakedLight(_) => return Some(refused.to_string()),
+            #[cfg(feature = "advanced-lighting")]
+            Refused::UntexturedClusters(why) => {
+                return Some(match why.object {
+                    Some(id) => format!("{} · {refused}", id.debug_id()),
+                    None => refused.to_string(),
+                });
+            }
+        };
         let drawn_with = |mesh: &Mesh| {
             mesh.geometry.key() == room.key || mesh.lods().any(|(_, level)| level.key() == room.key)
         };

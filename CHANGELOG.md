@@ -16,11 +16,69 @@ same bytes as before, except with `--profile astc`.
   `RenderError::Buffer` in every frame and drew nothing. `take_refused()` returns each such mesh
   and cloud once, with the size that it needs; print it. DevTools warns of it by itself, and a web
   page gets `WebError::Refused`, code `refused`, after which the picture goes on. Another try waits
-  until there may be room: geometry was freed, a buffer grew or the streaming policy changed.
-  `prepare_ahead`, `reserve_ahead` and `GeometryPool::ensure` still return the error, and so does
-  `render` for the instances of the whole scene and for baked light.
+  until there may be room: geometry was freed, a buffer grew, the streaming policy changed or, for
+  a cluster hierarchy, streamed pages left.
+  `prepare_ahead`, `reserve_ahead` and `GeometryPool::ensure` still return the error.
+- The same goes for a scene with more instances than the instance buffer holds, 1.6 million with
+  the usual limit of 128 MiB. `Mesh` objects get room first, then every `InstancedMesh` in the
+  order of the scene, whole or not at all: one that does not fit is left out with its shadows,
+  and smaller ones after it are drawn. Split a very large one into several. Hidden
+  `InstancedMesh` objects take room only while there is enough for everything. Which objects are
+  left out depends on the scene alone, not on the camera. `take_refused()` names each once as
+  `Refused::Instances`. Call `RenderList::fit_device` for a list that you capture yourself.
+- And with more clouds than their buffer holds, 4 million with 128 MiB: all clouds of one shape
+  are drawn or none, in the order of the scene. `take_refused()` has the shapes that are left out
+  as `Refused::Clouds`. The buffer grows to its limit now and not only to the last power of two
+  below it.
+- Wrong baked light of one object (`BakedLightError::Group`, `Layers`, `Surfaces`, `Geometry`) no
+  longer makes `LightingPipeline::render` and `prepare` return an error in every frame. The object
+  takes the live light, the others keep their baked light, and `take_refused()` returns the
+  mistake once as `Refused::BakedLight`. `BakedScene::wrong` has all of them. `NeedsHdr`
+  is still an error, for it is not about one object. `SceneAhead` skips the same objects and
+  names them in `wrong`.
+- Nor does a light map that is not loaded (`BakedLightError::Map`). What the group lights by map
+  takes the live light until the map comes, and `take_refused()` returns each missing map once.
+  Still load the map before its layer gets a weight: the change of light is seen.
+  `SceneAhead::missing_maps` names the maps that the first frame will miss.
+- Nor does light by vertex that does not fit into its buffer. The objects whose mesh is on the GPU
+  get room first, in the order of the scene, and the others take the live light.
+  `take_refused()` says how many as `BakedLightError::NoRoom`, again only when more do.
+  The same holds when the pages of cluster hierarchies have no room for the few bytes that light
+  needs in them: what is drawn from pages takes the live light until something in the pool changes.
+  And for the records of the light, which a very large `InstancedMesh` with light of its own for
+  every instance can fill: an object without room for its records takes the live light as a whole,
+  and its baked light takes no memory of the GPU.
+  `BakedLighting::prepare_pages` returns nothing now, and not a `Result`: a program that calls it
+  drops the `?`. `BakedLighting::pages_full` has the error.
+- Nor does a mesh with a cluster hierarchy without texture coordinates under a material with maps.
+  `LightingPipeline` draws the whole mesh, with its maps, as if `Mesh::use_clusters` were off. That
+  can be slow: `take_refused()` returns each such mesh and material once as
+  `Refused::UntexturedClusters`, with the number of triangles, and DevTools warns of it. Build the
+  clusters after `Geometry::with_uvs` and enable the Cargo feature `textured-geometry`.
+  `prepare` still returns `RenderError::UntexturedClusters` for a list that you captured yourself
+  without `pipe.materials.fit_clusters(&mut list)`.
 - A light map that differs from the loaded ones in size, format, mips or encoding is refused with
   `LightMapError::Array`, which names both, and no longer with `LightMapError::Layout`.
+- What the renderer keeps for the size of a screen lives in its `ScreenTargets` now. A program
+  that draws a second picture in every frame, a mirror or a portal, swaps `renderer.screen` with
+  targets of its own and back, and nothing is made anew for it. Until then each swap made these
+  textures again. `ScreenTargets::retire` hands them over as well. Moved, before → now:
+  - `renderer.baked`: `BakedState::target` → `renderer.screen.baked_view`, without the generation.
+    `BakedState::prepass()` returns the bind group alone, `BakedState::target(&screen)` the view.
+    `BakedState::bind` takes `&mut ScreenTargets`.
+  - `renderer.occlusion.pyramid` and `renderer.volumetric.vol_pyramid` →
+    `renderer.screen.pyramid`, one for both, `None` until occlusion culling or fog needs it.
+    `ScreenTargets::depth_pyramid` makes it. `volumetric.vol_pyramid_full_view` →
+    `screen.pyramid.full_view`, `VolumetricGpuState::half_depth_view` →
+    `LitRenderer::half_depth_view`. `Occlusion::prepare` takes the pyramid with the candidates,
+    and `VolumetricGpuState::ensure_resources` no longer asks whether it is shared.
+  - `renderer.volumetric` → `renderer.screen.fog`, whose parts are `None` until a frame needs
+    them. `god_rays_tex`, `god_rays_view`, `god_rays_size` → `god_rays.{texture, view, size}`.
+    `scatter_current`, `scatter_history`, `scatter_views`, `integrated_tex`, `integrated_view`,
+    `froxel_alloc` → `froxels.{current, history, history_views, integrated, integrated_view,
+    size}`. `ping`, `prev_clip`, `history_key` and `history_valid` → the same names in `froxels`:
+    each picture has a history of its own. `VolumetricGpuState::froxel_lut_view`,
+    `god_rays_view` and `ensure_resources` take the `FogTargets`.
 - The index buffers of the camera grow in steps of 1/8 from 16 MiB on, not to a power of two.
   `terrain` holds 64 MiB less.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
@@ -52,7 +110,8 @@ same bytes as before, except with `--profile astc`.
   geometry that cannot fit the budget, but only after they prepared everything else.
   `ResidencyManager::rejected` names all of it, and `ResourceStats::failed` counts it.
 - `vela-bake` warns of more than 256 maps in one texture array, which `--strict` refuses, and
-  fails at more than 2048, which the engine cannot load.
+  fails at more than 2048, which the engine cannot load. `Bake::layer_warnings` gives the same
+  warnings for texture arrays that a program fills by itself.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a
@@ -145,6 +204,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- A second picture in the frame, drawn after swapping `renderer.screen` with targets of its own,
+  has the blurred mips of its own HDR colour (`mip-blur`), and so has the first. Until then they
+  came from whichever screen had last made its textures. The swap is all it needs now:
+  `rebuild_bind_groups` after it is no longer necessary.
 - Light maps on clustered meshes show when nothing else in the scene has baked light. Until then
   such a scene was drawn without it.
 - In a browser, buffers and textures that the engine replaces give their memory back after the
@@ -172,10 +235,12 @@ same bytes as before, except with `--profile astc`.
 - Clouds stay whole after a frame that was refused for its size or number of clouds. Most of
   them could vanish until the next change of size.
 - With a small `max_resident_bytes` detail came and went every few frames under a camera at rest,
-  and cached shadows were drawn again each time. Pages in a cached shadow now count as wanted.
+  and cached shadows were drawn again each time. Pages in a cached shadow now count as wanted,
+  also when a new hierarchy needs room.
 - Streamed detail follows the camera when a buffer has reached the limit of the device. It used
   to stay where it was loaded first. Pages leave only if the new one then fits in one piece.
-- A hierarchy that arrives while streamed detail fills the buffers takes the place of some of it.
+- A hierarchy that arrives while streamed detail fills the buffers takes the place of some of it,
+  or of all if it needs that much.
   Before, every frame was refused.
 - `vela-bake` replaces its output in one step. An engine that has the old file open keeps
   reading it whole.
@@ -185,6 +250,8 @@ same bytes as before, except with `--profile astc`.
   at most 2^28 cluster triangles (1 GiB) and reports `BufferTooLarge` above.
 - Triangle colliders of a mirrored mesh face outwards: a sphere no longer falls through such a
   floor in `PlanePatchCache`. The picked normal in DevTools points outwards too.
+- A mesh with a cluster hierarchy and a material with maps no longer draws in flat color where the
+  Cargo feature `textured-geometry` is off. It shows its maps and is drawn whole, see above.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
@@ -244,6 +311,8 @@ same bytes as before, except with `--profile astc`.
   through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
 - Local fog volumes behind the camera no longer take the place of visible ones in a scene of more
   than 256. `LightingTelemetry::lost_fog_volumes` tells how many in view were left out.
+- A scene that has lost its last `InstancedMesh` no longer keeps a second table of its rows for
+  shadows in every frame: `InstanceTable::is_current` was `false` from then on.
 
 ### Added
 

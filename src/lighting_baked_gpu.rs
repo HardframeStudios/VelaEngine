@@ -11,7 +11,7 @@ use super::{
 };
 use crate::{
     asset::light::{AssetLight, MAX_ACTIVE_LAYERS},
-    gpu::{BufferTooLarge, GeometryPool, RenderError, wgpu as w},
+    gpu::{BufferTooLarge, GeometryPool, RenderError, refused::Room, wgpu as w},
     store::KeyMap,
     texture::{Texture, TextureError, TextureLayout},
     view::{RenderList, lod},
@@ -22,10 +22,13 @@ use std::{
 };
 use vela_shader::Retired;
 
+#[path = "lighting_baked_live.rs"]
+pub mod live;
 #[path = "lighting_baked_pages.rs"]
 pub mod pages;
 #[path = "lighting_baked_planes.rs"]
 pub mod planes;
+pub use live::Live;
 pub use pages::{PAGE, PagedLevel};
 pub use planes::{HeldPlane, MapOf, Pins, Plane, PlanePool};
 
@@ -181,6 +184,9 @@ pub struct BakedLighting {
     pub pages_seen: u64,
     /// [`BakedScene::version`] that the pool knows the planes of.
     pub pages_scene: Option<u64>,
+    /// The pool has no room for its pages with light. What is drawn from pages takes the live
+    /// light until something in the pool changes.
+    pub pages_full: Option<(Room, BufferTooLarge)>,
     /// How often all records were written, how often only the groups, and how many groups of
     /// clusters got or lost their light in place.
     pub rebuilds: u64,
@@ -188,6 +194,8 @@ pub struct BakedLighting {
     pub page_writes: u64,
     /// Record buffers and map arrays since creation. See also [`PlanePool::buffers_created`].
     pub resources_created: u32,
+    /// What takes the live light for want of room or of a map.
+    pub live: Live,
     /// Takes record buffers and map arrays that are replaced or unloaded.
     pub retired: Retired,
 }
@@ -204,8 +212,9 @@ impl BakedLighting {
     /// oldest map that no group uses and no [`Pins`] keep; the array and the scene stay as
     /// they are.
     ///
-    /// Before a layer gets a weight its map must be loaded. While it has none, the map may
-    /// come later.
+    /// Load the map of a layer before the layer gets a weight. While it has none, the map may
+    /// come later. With a weight and without the map, what the group lights by map is drawn with
+    /// the live light, which is seen to change once the map is there.
     pub fn load_map(
         &mut self,
         device: &w::Device,
@@ -418,11 +427,12 @@ impl BakedLighting {
         renderer.set_baked_frame(None);
         if (self.planes.pins.iter()).any(|pins| pins.strong_count() == 0) {
             self.release_dead();
-        }
-        if let Some(error) = scene.error {
-            return Err(error.into());
+            if self.live.is_short() {
+                self.built = None;
+            }
         }
         if scene.records.is_empty() {
+            self.live.clear();
             return Ok(());
         }
         if !(settings.hdr.enabled && settings.stage_enabled(STAGE_HDR)) {
@@ -435,15 +445,20 @@ impl BakedLighting {
             pages: pool.streamer.light.moves,
         };
         let shown = (scene.weights_version, self.maps_version, settings.baked);
+        if (self.built != Some(built) || self.shown != Some(shown)) && self.await_maps(scene)
+            || self.live.is_outdated(pool)
+        {
+            self.built = None;
+        }
         if self.built != Some(built) || !self.follow_pages(queue, pool, scene) {
             self.built = None;
             self.build(&renderer.device, queue, pool, scene, view.table.len())?;
-            self.show(scene, &settings.baked, built.rows)?;
+            self.show(scene, &settings.baked, built.rows);
             self.upload(&renderer.device, queue)?;
             self.rebuilds += 1;
             (self.built, self.shown) = (Some(built), Some(shown));
         } else if self.shown != Some(shown) {
-            self.show(scene, &settings.baked, built.rows)?;
+            self.show(scene, &settings.baked, built.rows);
             if let Some(inputs) = &self.inputs {
                 let groups = HEADER + built.rows;
                 let end = groups + scene.groups.len() * GROUP;
@@ -473,32 +488,43 @@ impl BakedLighting {
         scene: &BakedScene,
         rows: usize,
     ) -> Result<(), BufferTooLarge> {
-        self.planes.begin();
         self.paged.clear();
         self.pages_seen = pool.streamer.light.change_count;
         let assets: KeyMap<_> = pool.streamer.assets.iter().map(|a| (a.key, a)).collect();
-        for level in &scene.levels {
-            let asset = assets.get(&level.geometry).copied();
-            level.for_planes(pool, asset, |plane| self.planes.require(plane));
-        }
-        let places = scene.groups.iter().map(|g| g.active.layers().count()).max();
-        let places = places.unwrap_or(0) as u64;
-        self.planes.commit(device, queue, places, &self.options)?;
-
+        self.begin_live(scene);
         let groups = HEADER + rows;
         let tables = scene.levels.iter().filter(|level| level.paged);
         let tables = tables.filter_map(|level| assets.get(&level.geometry));
         let tables = tables.map(|asset| asset.groups.len() * PAGE).sum::<usize>();
+        let fixed = groups + scene.groups.len() * GROUP;
+        let most = fixed + tables + (scene.records.len() + 2 * scene.levels.len()) * LEVEL;
+        let limit = GeometryPool::storage_limit(device);
+        let tight = most as u64 > limit / 4;
+        if tight {
+            // Before the planes: light whose records have no room needs none itself.
+            self.leave_out_records(pool, scene, &assets, (fixed, limit));
+        }
+        self.require_planes(pool, scene, &assets);
+        let places = scene.groups.iter().map(|g| g.active.layers().count()).max();
+        let places = places.unwrap_or(0) as u64;
+        if let Err(full) = self.planes.commit(device, queue, places, &self.options) {
+            // Neither has room for all. What the planes leave out frees records for others.
+            self.begin_live(scene);
+            self.leave_out(pool, scene, &assets, full.limit);
+            if tight {
+                self.leave_out_records(pool, scene, &assets, (fixed, limit));
+            }
+            self.require_planes(pool, scene, &assets);
+            self.planes.commit(device, queue, places, &self.options)?;
+        }
+        if !self.live.is_short() {
+            self.live.told_objects = 0;
+        }
         let mut words = std::mem::take(&mut self.words);
         words.clear();
-        words.reserve(
-            groups
-                + tables
-                + scene.groups.len() * GROUP
-                + (scene.records.len() + scene.levels.len()) * LEVEL,
-        );
-        words.resize(groups + scene.groups.len() * GROUP, 0);
-        for record in &scene.records {
+        words.reserve(fixed + tables + (scene.records.len() + scene.levels.len()) * LEVEL);
+        words.resize(fixed, 0);
+        for (record, _) in live::lit(scene, &self.live.records) {
             let at = words.len();
             let levels = &scene.levels[record.levels.clone()];
             // Interpolated places are stored in 16 bits: relative to what the levels cover.
@@ -564,12 +590,7 @@ impl BakedLighting {
     }
 
     /// Write the weights, places of maps and settings into [`Self::words`].
-    pub fn show(
-        &mut self,
-        scene: &BakedScene,
-        settings: &BakedLightSettings,
-        rows: usize,
-    ) -> Result<(), BakedLightError> {
+    pub fn show(&mut self, scene: &BakedScene, settings: &BakedLightSettings, rows: usize) {
         let squared = self.maps.as_ref().is_some_and(|maps| maps.squared);
         self.words[..HEADER].copy_from_slice(&header(squared, settings));
         if let Some(maps) = &mut self.maps {
@@ -578,9 +599,8 @@ impl BakedLighting {
         }
         let (groups, _) = self.words[HEADER + rows..].as_chunks_mut::<GROUP>();
         for (words, group) in groups.iter_mut().zip(&scene.groups) {
-            *words = group_words(group, self.maps.as_mut())?;
+            *words = group_words(group, self.maps.as_mut());
         }
-        Ok(())
     }
 
     pub fn upload(&mut self, device: &w::Device, queue: &w::Queue) -> Result<(), BufferTooLarge> {
@@ -619,11 +639,9 @@ impl BakedLighting {
     }
 }
 
-/// The words of a group. Marks the maps it uses.
-pub fn group_words(
-    group: &LitGroup,
-    maps: Option<&mut MapArray>,
-) -> Result<[u32; GROUP], BakedLightError> {
+/// The words of a group. Marks the maps it uses. A layer without its map is not read: either it
+/// has no weight, or nothing is lit by the maps of the group, see [`Live::waiting`].
+pub fn group_words(group: &LitGroup, maps: Option<&mut MapArray>) -> [u32; GROUP] {
     let mut words = [0; GROUP];
     let mut maps = maps.filter(|_| group.mapped);
     let mut count = 0;
@@ -644,20 +662,10 @@ pub fn group_words(
         let map = group.light.layers[layer as usize - 1].map.as_ref();
         let range = map.map_or(1., |map| map.encoding.range());
         words[5 + k] = place.unwrap_or(0);
-        // Until its map is there, a layer without weight is not read.
-        words[9 + k] = match place {
-            Some(_) => (weight * range).to_bits(),
-            None if weight == 0. => 0,
-            None => {
-                return Err(BakedLightError::Map {
-                    group: group.object,
-                    layer,
-                });
-            }
-        };
+        words[9 + k] = place.map_or(0, |_| (weight * range).to_bits());
     }
     words[0] = count | group.replaced.0 << 8;
-    Ok(words)
+    words
 }
 
 /// The smallest rectangle, as offset and scale, that holds both.

@@ -231,6 +231,26 @@ pub struct Bake {
 }
 
 impl Bake {
+    /// One warning for each texture array with more than [`PORTABLE_LAYERS`] layers, which some
+    /// devices refuse. An import of glTF adds them to [`Self::warnings`]. Call it for arrays of
+    /// your own: [`Self::encode`] refuses only more than [`MAX_LAYERS`].
+    pub fn layer_warnings(&self) -> impl Iterator<Item = Warning> {
+        let headers = self.textures.iter().flatten().map(|t| t.header);
+        headers
+            .filter(|header| header.layers > PORTABLE_LAYERS)
+            .map(|header| {
+                Warning::new(
+                    WarningKind::Material,
+                    format!("texture array {}", header.binding()),
+                    format!(
+                        "{} maps, but a device may take only {PORTABLE_LAYERS} in one array and \
+                         then shows none of them",
+                        header.layers
+                    ),
+                )
+            })
+    }
+
     pub fn open(path: &Path, size: u32, samples: u32) -> Result<Self> {
         Self::open_profile(path, size, samples, Profile::Bc)
     }

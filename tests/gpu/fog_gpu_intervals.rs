@@ -222,7 +222,8 @@ fn one_medium_across_shrinking_grid_sky_and_geometry() -> Result<()> {
         pipe.render(&queue, &mut scene, cam, &view)?;
     }
     let combined = support::read_pixels(&device, &queue, &small)?;
-    assert_eq!(pipe.renderer.volumetric.froxel_alloc, [16, 8, 16]);
+    let froxels = pipe.renderer.screen.fog.froxels.as_ref();
+    assert_eq!(froxels.map(|froxels| froxels.size), Some([16, 8, 16]));
     for i in samples {
         for actual in [shafts[i], combined[i]] {
             assert!(

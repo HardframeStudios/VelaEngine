@@ -209,6 +209,13 @@ impl InstanceBuffer {
         }
     }
 
+    /// How many rows the device can hold. [`Self::upload`] refuses a longer table as a whole;
+    /// [`RenderList::fit_device`](crate::view::RenderList::fit_device) keeps it short enough.
+    pub fn max_rows(device: &w::Device) -> usize {
+        let bytes = GeometryPool::storage_limit(device) / Self::BYTES;
+        bytes.min(1 << crate::view::lod::ROW_BITS) as usize
+    }
+
     /// Have the way for sparse edits ready before the first of them.
     pub fn prepare_scatter(&mut self, device: &w::Device) -> &mut InstanceScatterState {
         self.scatter_pipeline.pipeline.build();
@@ -298,8 +305,7 @@ impl InstanceBuffer {
             || self.rebuilds != table.rebuilds
             || table.version.wrapping_sub(self.version) > 1;
         if rows > self.capacity {
-            let limit = GeometryPool::storage_limit(device)
-                .min((1u64 << crate::view::lod::ROW_BITS) * Self::BYTES);
+            let limit = Self::max_rows(device) as u64 * Self::BYTES;
             if rows * Self::BYTES > limit {
                 return Err(BufferTooLarge {
                     required: rows * Self::BYTES,

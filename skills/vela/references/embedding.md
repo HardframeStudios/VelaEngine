@@ -12,6 +12,27 @@ Features: `gpu`+`hdr` (`ScreenTargets`), `advanced-lighting` (`surface_view`), `
 | `surface_view` (`advanced-lighting`) | `Rgba32Uint` | `utexture2D` (no `surface_texture`): `.x`=[ao, r, m], `.y/.z/.w`=half2x16 base + emissive |
 | `hdr_texture`, `hdr_view`, `hdr_generation` | `Rgba16Float` | Linear HDR (`RENDER_ATTACHMENT\|TEXTURE_BINDING\|COPY_SRC`); rebuild bind groups on `hdr_generation` |
 | `hdr_pyramid_view`, `hdr_blur_view` (`mip-blur`) | `Rgba16Float` | 5-level HDR pyramid (`hdr_blur_view` = disjoint mips `1..N`, safe to sample while writing mip 0 `hdr_view`) |
+| `baked_view` (`baked-light`) | `R32Uint` | `None` until a frame sees baked light |
+| `pyramid` | `R32Float` mips | Farthest depth, level 0 at half size; `None` until occlusion culling or fog needs it. `renderer.depth_pyramid()` makes it |
+| `fog.god_rays`, `fog.froxels` | `Rgba16Float` | Half-size shafts; froxel grid with its history. `None` until a frame with that stage |
+
+## A Second Picture per Frame (mirror, portal, scope)
+
+Everything of the size of a screen lives in `ScreenTargets`, so give each picture targets of its own. Two sizes on one `ScreenTargets` make every texture anew twice a frame.
+
+```rust
+let mut own = ScreenTargets::new(&device, w, h, 1); // once, `lighting::gpu_targets`
+// Every frame:
+std::mem::swap(&mut pipe.renderer.screen, &mut own);
+pipe.capture_extent_at(&scene, camera, mirrored_world, [w, h])?;
+pipe.render_captured_hdr(&queue, &mut scene, camera, [w, h], |_| {})?; // picture: `renderer.screen.hdr_view`
+std::mem::swap(&mut pipe.renderer.screen, &mut own);
+```
+
+- The size passed to `render_*` must be that of the targets, else they are replaced.
+- Nothing else to call: the frame binds the targets it finds, and each `ScreenTargets` keeps its own fog history and depth pyramid. After the first frame no texture is made anew.
+- Without `post` in the second picture, `std::mem::take` `pipe.post`, `pipe.post_camera` and `pipe.motion` before it and put them back after, or the TAA history of the first starts over in every frame. With `post` in both, swap the three with a set of its own: one `PostProcessor` for two sizes makes its targets anew twice a frame.
+- In a browser call `own.retire()` before you drop the targets.
 
 ## Shadow Maps & Binding Limits
 

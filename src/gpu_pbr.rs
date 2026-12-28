@@ -47,7 +47,7 @@ pub struct PbrBindings {
     pub materials: w::Buffer,
     pub ids: w::Buffer,
     pub group: w::BindGroup,
-    pub stamp: Option<(u32, u64, u64, usize)>,
+    pub stamp: Option<crate::view::rows::RowStamp>,
     pub blend_count: usize,
     /// Whether the pipelines can mirror maps and hold their edge: see [`Self::set_material`].
     pub wraps: bool,
@@ -464,12 +464,7 @@ impl PbrBindings {
         main: &w::RenderPipeline,
         rows: &InstanceTable,
     ) {
-        let stamp = (
-            rows.scene_id,
-            rows.mesh_epoch,
-            rows.instanced_epoch,
-            rows.len(),
-        );
+        let stamp = rows.row_stamp();
         if self.stamp == Some(stamp) {
             return;
         }
@@ -495,12 +490,7 @@ impl PbrBindings {
         surface_format: w::TextureFormat,
         rows: &InstanceTable,
     ) {
-        let stamp = (
-            rows.scene_id,
-            rows.mesh_epoch,
-            rows.instanced_epoch,
-            rows.len(),
-        );
+        let stamp = rows.row_stamp();
         if self.stamp == Some(stamp) {
             return;
         }

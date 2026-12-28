@@ -311,6 +311,7 @@ impl Renderer {
         let extent = [size.width, size.height];
         let mut list = std::mem::take(&mut self.list);
         let mut shadow_list = std::mem::take(&mut self.shadow_list);
+        list.fit_device(&self.device);
         let mut prepared = list
             .capture(scene, camera, size.width, size.height)
             .map_err(RenderError::from);

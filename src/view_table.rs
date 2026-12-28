@@ -6,7 +6,12 @@
 //! column logged as edited, added, removed or moved (see [`Column::rows_since`]);
 //! only an edit of all rows rebuilds the table. Views and shadow passes then cull
 //! the same streams and copy instances without touching the scene again.
-use super::{Instance, kinds::MeshKinds, stretch};
+use super::{
+    Instance,
+    kinds::MeshKinds,
+    rows::{LeftOut, RowPlan},
+    stretch,
+};
 use crate::{
     geometry::{Bounds, Mesh},
     scene::{Graph, Object, Scene},
@@ -135,6 +140,13 @@ pub struct InstanceTable {
     pub rebuilds: u64,
     /// Rows written by the last sync.
     pub refreshed: usize,
+    /// The most rows that the table may have. `None`: as many as the scene needs.
+    /// [`Self::left_out`] tells what found no place.
+    pub row_limit: Option<usize>,
+    pub plan: RowPlan,
+    pub left_out: LeftOut,
+    #[cfg(feature = "advanced-lighting")]
+    pub drawn_whole: super::mapped::DrawnWhole,
 }
 impl InstanceTable {
     /// Pre-allocate all row streams for `rows` meshes.
@@ -173,6 +185,11 @@ impl InstanceTable {
             caster_version: 0,
             rebuilds: 0,
             refreshed: 0,
+            row_limit: None,
+            plan: RowPlan::default(),
+            left_out: LeftOut::default(),
+            #[cfg(feature = "advanced-lighting")]
+            drawn_whole: Default::default(),
         }
     }
 }
@@ -306,10 +323,7 @@ impl InstanceTable {
             && self.graph_epoch == scene.graph.epoch
             && self.mesh_epoch == meshes.map_or(0, |m| m.epoch)
             && self.instanced_epoch == instanced.map_or(0, |c| c.epoch)
-            && self.base_mesh_rows == meshes.map_or(0, |m| m.ids.len())
-            && self.len()
-                == meshes.map_or(0, |m| m.ids.len())
-                    + instanced.map_or(0, |c| c.values.iter().map(InstancedMesh::len).sum())
+            && self.is_planned(Self::wanted_rows(meshes, instanced))
     }
     /// Mirror a clean scene (see [`Scene::update_world`]). Returns the rows written.
     pub fn sync(&mut self, scene: &Scene) -> usize {
@@ -324,6 +338,13 @@ impl InstanceTable {
         if instanced.is_some() || !self.instanced_meta.is_empty() {
             return self.sync_with_instanced(scene, meshes, instanced);
         }
+        let wanted = Self::wanted_rows(meshes, None);
+        let planned = self.plan.limit == self.row_limit;
+        let rows = if self.is_planned(wanted) && self.left_out.skipped.is_empty() {
+            self.plan.base
+        } else {
+            self.plan_rows(scene, None, wanted).base
+        };
         let Some(meshes) = meshes else {
             if !self.is_empty() {
                 self.dirty.clear();
@@ -346,7 +367,7 @@ impl InstanceTable {
         };
         let graph = &scene.graph;
         let old_graph_epoch = self.graph_epoch;
-        let same_scene = !self.force_rebuild && self.scene_id == scene.id.get();
+        let same_scene = !self.force_rebuild && planned && self.scene_id == scene.id.get();
         let moved = graph.moved_since(self.graph_epoch);
         let edited = meshes.rows_since(self.mesh_epoch);
         self.refreshed = match (moved, edited) {
@@ -354,7 +375,7 @@ impl InstanceTable {
             // Preserve the last delta for GPU readers still one version behind.
             (Some(slots), Some(([], [])))
                 if same_scene
-                    && self.len() == meshes.ids.len()
+                    && self.len() == rows
                     && slots.iter().copied().flatten().all(|&slot| {
                         meshes
                             .sparse
@@ -368,7 +389,7 @@ impl InstanceTable {
                 0
             }
             (Some(slots), Some(edited_runs)) if same_scene => {
-                self.fit_rows(meshes.ids.len());
+                self.fit_rows(rows);
                 self.dirty.clear();
                 self.version = self.version.wrapping_add(1);
                 self.prev_graph_epoch = old_graph_epoch;
@@ -412,17 +433,14 @@ impl InstanceTable {
     ) -> usize {
         let mesh_epoch = meshes.map_or(0, |m| m.epoch);
         let inst_epoch = instanced.map_or(0, |c| c.epoch);
-        let base_rows = meshes.map_or(0, |m| m.ids.len());
-        let extra_rows: usize =
-            instanced.map_or(0, |c| c.values.iter().map(InstancedMesh::len).sum());
-        let total = base_rows + extra_rows;
+        let wanted = Self::wanted_rows(meshes, instanced);
+        let planned = self.is_planned(wanted);
         if !self.force_rebuild
             && self.scene_id == scene.id.get()
             && self.graph_epoch == scene.graph.epoch
             && self.mesh_epoch == mesh_epoch
             && self.instanced_epoch == inst_epoch
-            && self.base_mesh_rows == base_rows
-            && self.len() == total
+            && planned
         {
             self.refreshed = 0;
             return 0;
@@ -435,8 +453,7 @@ impl InstanceTable {
             && self.scene_id == scene.id.get()
             && self.mesh_epoch == mesh_epoch
             && self.instanced_epoch == inst_epoch
-            && self.base_mesh_rows == base_rows
-            && self.len() == total
+            && planned
             && let Some(moved) = graph.moved_since(self.graph_epoch)
             && moved.into_iter().flatten().all(|&slot| {
                 meshes.is_none_or(|m| vacant(&m.sparse, slot))
@@ -447,6 +464,9 @@ impl InstanceTable {
             self.refreshed = 0;
             return 0;
         }
+        let plan = self.plan_rows(scene, instanced, wanted);
+        let (base_rows, extra_rows) = (plan.base, plan.instanced);
+        let total = base_rows + extra_rows;
         self.resize(total);
         self.kinds.clear();
         self.dirty.clear();
@@ -486,8 +506,12 @@ impl InstanceTable {
             self.uv_phases.clear();
         }
         let mut cursor = base_rows;
+        let mut skipped = self.left_out.skipped.iter().copied().peekable();
         if let Some(col) = instanced {
             for (im_row, (&id, im)) in col.ids.iter().zip(&col.values).enumerate() {
+                if skipped.next_if_eq(&(im_row as u32)).is_some() {
+                    continue;
+                }
                 #[cfg(feature = "instance-uv-phase")]
                 if has_uv_phases && let Some(phases) = &im.uv_phases {
                     let count = im.transforms.len().min(phases.len());
@@ -716,7 +740,9 @@ impl InstanceTable {
         worlds: &[Affine3A],
         inherited: &[u8],
     ) -> usize {
-        let rows = meshes.ids.len();
+        let rows = self
+            .row_limit
+            .map_or(meshes.ids.len(), |limit| meshes.ids.len().min(limit));
         self.resize(rows);
         self.kinds.clear();
         self.dirty.clear();

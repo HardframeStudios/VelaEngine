@@ -526,6 +526,7 @@ impl SceneLightingExtractor {
             self.extract_shadows(scene, &cam, sun, settings, static_rev, &view.table);
         } else {
             let mut table = std::mem::take(&mut self.table);
+            table.row_limit = view.table.row_limit;
             table.sync(scene);
             self.extract_shadows(scene, &cam, sun, settings, static_rev, &table);
             self.table = table;
@@ -549,6 +550,7 @@ impl SceneLightingExtractor {
                     });
             } else {
                 let mut table = std::mem::take(&mut self.table);
+                table.row_limit = view.table.row_limit;
                 if !table.is_current(scene) {
                     table.sync(scene);
                 }

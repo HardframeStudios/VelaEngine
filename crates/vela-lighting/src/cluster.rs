@@ -170,8 +170,12 @@ pub fn pack_oct_normal_f32(n: Vec3) -> f32 {
         ox = nx;
         oy = ny;
     }
-    let qx = ((ox * 0.5 + 0.5).clamp(0.0, 1.0) * 4095.0).round() as u32;
-    let qy = ((oy * 0.5 + 0.5).clamp(0.0, 1.0) * 4095.0).round() as u32;
+    // Round both nonnegative 12-bit coordinates half-up. Doubling the
+    // scale is exact; bit zero after truncation is the rounding bit.
+    let [qx, qy] = [ox, oy].map(|v| {
+        let twice = ((v * 0.5 + 0.5).clamp(0., 1.) * (2. * 4095.)) as u32;
+        (twice + 1) >> 1
+    });
     ((qx << 12) | qy) as f32
 }
 
@@ -188,11 +192,12 @@ impl GpuLocalLight {
         radius: f32,
     ) -> Self {
         let dir = emit_dir.normalize_or(Vec3::NEG_Y);
-        let right = (right_axis - dir * right_axis.dot(dir)).normalize_or(if dir.y.abs() < 0.99 {
-            dir.cross(Vec3::Y).normalize_or(Vec3::X)
-        } else {
-            dir.cross(Vec3::Z).normalize_or(Vec3::X)
-        });
+        let right = (right_axis - dir * right_axis.dot(dir))
+            .try_normalize()
+            .unwrap_or_else(|| {
+                let axis = if dir.y.abs() < 0.99 { Vec3::Y } else { Vec3::Z };
+                dir.cross(axis).normalize_or(Vec3::X)
+            });
         Self {
             world_pos_radius: [world_pos.x, world_pos.y, world_pos.z, radius.max(0.05)],
             color_falloff: [radiance.x, radiance.y, radiance.z, 0.0],

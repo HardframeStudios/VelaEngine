@@ -17,6 +17,7 @@ pub enum Fixture {
     Point,
     Spot,
     Area,
+    AreaTransformed,
     Mixed,
     AllCulled,
     AllVisible,
@@ -65,7 +66,17 @@ pub fn measure(fixture: Fixture) -> Result<LightTiming> {
         match kind {
             Local => light.with(LocalLight::point(Vec3::splat(4.), radius)),
             Spot => light.with(SpotLight::new(Vec3::ONE, 4., radius, 0.45, 0.3)),
-            Area => light.with(RectAreaLight::new(Vec3::ONE, 4., 2., 1.).with_distance(radius)),
+            Area | AreaTransformed => {
+                let light = if matches!(kind, AreaTransformed) {
+                    let angle = i as f32 * 0.13;
+                    light
+                        .rotate(Quat::from_rotation_y(angle) * Quat::from_rotation_x(angle * 0.3))
+                        .scale(Vec3::new(0.5 + (i % 7) as f32 * 0.25, 1.5, 0.75))
+                } else {
+                    light
+                };
+                light.with(RectAreaLight::new(Vec3::ONE, 4., 2., 1.).with_distance(radius))
+            }
             _ => light.with(PointLight::new(Vec3::ONE, 4., radius)),
         };
     }
@@ -94,8 +105,17 @@ pub fn measure(fixture: Fixture) -> Result<LightTiming> {
 
 pub fn sweep() -> Result<Vec<LightTiming>> {
     use Fixture::*;
-    [Local, Point, Spot, Area, Mixed, AllCulled, AllVisible]
-        .into_iter()
-        .map(measure)
-        .collect()
+    [
+        Local,
+        Point,
+        Spot,
+        Area,
+        AreaTransformed,
+        Mixed,
+        AllCulled,
+        AllVisible,
+    ]
+    .into_iter()
+    .map(measure)
+    .collect()
 }

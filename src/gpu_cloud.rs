@@ -812,25 +812,23 @@ impl CloudRenderer {
 
     /// Consume any completed async counter readback without blocking.
     pub fn poll_stats(&mut self) -> CloudStats {
-        if let Some(mapped) = self.stat_readback.take() {
-            if mapped {
-                if let Ok(bytes) = self.stat_staging.get_mapped_range(..) {
-                    let st = bytemuck::pod_read_unaligned::<[u32; 28]>(&bytes);
-                    self.stats = CloudStats {
-                        instances_visible: st[14],
-                        instances_culled: st[15],
-                        particles_scheduled: st[16],
-                        macro_spheres: st[1].min(self.allocated_macro),
-                        micro_splats: st[13],
-                        work_tiles: st[17],
-                        macro_overflow: st[19],
-                        orbital_spheres: st[21].min(self.allocated_orbital),
-                        orbital_overflow: st[18],
-                        tile_overflow: st[24],
-                    };
-                }
-                self.stat_staging.unmap();
+        if self.stat_readback.take() == Some(true) {
+            if let Ok(bytes) = self.stat_staging.get_mapped_range(..) {
+                let st = bytemuck::pod_read_unaligned::<[u32; 28]>(&bytes);
+                self.stats = CloudStats {
+                    instances_visible: st[14],
+                    instances_culled: st[15],
+                    particles_scheduled: st[16],
+                    macro_spheres: st[1].min(self.allocated_macro),
+                    micro_splats: st[13],
+                    work_tiles: st[17],
+                    macro_overflow: st[19],
+                    orbital_spheres: st[21].min(self.allocated_orbital),
+                    orbital_overflow: st[18],
+                    tile_overflow: st[24],
+                };
             }
+            self.stat_staging.unmap();
         }
         self.stats
     }

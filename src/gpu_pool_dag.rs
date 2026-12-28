@@ -555,199 +555,194 @@ impl GeometryPool {
         let mut evicted_count = 0u32;
         let mut requested_count = 0u32;
 
-        if let Some(mapped) = self.streamer.readback.take() {
-            if mapped {
-                let mut reqs = std::mem::take(&mut self.streamer.req_scratch);
-                reqs.clear();
-                if let Some(staging) = &self.streamer.staging {
-                    let bytes_len = u64::from(self.streamer.readback_len) * 4;
-                    if bytes_len != 0
-                        && let Ok(view) = staging.get_mapped_range(0..bytes_len)
-                    {
-                        let words: &[u32] = bytemuck::cast_slice(&view);
-                        let now_frame = self.streamer.frame_counter;
-                        for (ai, asset) in self.streamer.assets.iter_mut().enumerate() {
-                            let base = asset.residency_offset as usize;
-                            let Some(demand) = words.get(base..base + asset.groups.len()) else {
+        if self.streamer.readback.take() == Some(true) {
+            let mut reqs = std::mem::take(&mut self.streamer.req_scratch);
+            reqs.clear();
+            if let Some(staging) = &self.streamer.staging {
+                let bytes_len = u64::from(self.streamer.readback_len) * 4;
+                if bytes_len != 0
+                    && let Ok(view) = staging.get_mapped_range(0..bytes_len)
+                {
+                    let words: &[u32] = bytemuck::cast_slice(&view);
+                    let now_frame = self.streamer.frame_counter;
+                    for (ai, asset) in self.streamer.assets.iter_mut().enumerate() {
+                        let base = asset.residency_offset as usize;
+                        let Some(demand) = words.get(base..base + asset.groups.len()) else {
+                            continue;
+                        };
+                        for (gid, &priority) in demand
+                            .iter()
+                            .enumerate()
+                            .skip(asset.dag.pinned_group_count())
+                        {
+                            if priority == 0 {
                                 continue;
-                            };
-                            for (gid, &priority) in demand
-                                .iter()
-                                .enumerate()
-                                .skip(asset.dag.pinned_group_count())
-                            {
-                                if priority == 0 {
-                                    continue;
-                                }
-                                let alloc = &mut asset.groups[gid];
-                                if alloc.resident {
-                                    alloc.last_used_frame = now_frame;
-                                    alloc.priority = priority as u16;
-                                } else {
-                                    let depth = asset.dag.max_lod - asset.dag.groups[gid].lod_level;
-                                    reqs.push((depth, u16::MAX - priority as u16, ai, gid));
-                                }
+                            }
+                            let alloc = &mut asset.groups[gid];
+                            if alloc.resident {
+                                alloc.last_used_frame = now_frame;
+                                alloc.priority = priority as u16;
+                            } else {
+                                let depth = asset.dag.max_lod - asset.dag.groups[gid].lod_level;
+                                reqs.push((depth, u16::MAX - priority as u16, ai, gid));
                             }
                         }
                     }
-                    staging.unmap();
                 }
+                staging.unmap();
+            }
 
-                requested_count = reqs.len() as u32;
-                // Fill each tier across assets before descending. Absolute LOD
-                // would load a deep mountain before a two-level nearby mesh.
-                reqs.sort_unstable();
-                let mut chain = std::mem::take(&mut self.streamer.ancestor_chain);
-                let mut stack = std::mem::take(&mut self.streamer.ancestor_stack);
+            requested_count = reqs.len() as u32;
+            // Fill each tier across assets before descending. Absolute LOD
+            // would load a deep mountain before a two-level nearby mesh.
+            reqs.sort_unstable();
+            let mut chain = std::mem::take(&mut self.streamer.ancestor_chain);
+            let mut stack = std::mem::take(&mut self.streamer.ancestor_stack);
 
-                let strict = self.uses_strict_budget();
-                let budget = upload_bytes_per_frame.max(u64::from(!strict));
-                let limits = self.payload_limits(device);
-                let mut ranked = false;
-                let mut refused_count = 0;
-                // The last request that found no room, as (score, need, missing bytes).
-                let mut refused: Option<(u64, [u64; 3], u64)> = None;
-                for &(_, inverse_priority, ai, req_gid) in &reqs {
-                    if uploaded_bytes >= budget {
+            let strict = self.uses_strict_budget();
+            let budget = upload_bytes_per_frame.max(u64::from(!strict));
+            let limits = self.payload_limits(device);
+            let mut ranked = false;
+            let mut refused_count = 0;
+            // The last request that found no room, as (score, need, missing bytes).
+            let mut refused: Option<(u64, [u64; 3], u64)> = None;
+            for &(_, inverse_priority, ai, req_gid) in &reqs {
+                if uploaded_bytes >= budget {
+                    break;
+                }
+                // Missing parents may have been culled from the demand pass.
+                chain.clear();
+                stack.push(req_gid);
+                while let Some(cur) = stack.pop() {
+                    if self.streamer.assets[ai].groups[cur].resident || chain.contains(&cur) {
+                        continue;
+                    }
+                    chain.push(cur);
+                    let g = self.streamer.assets[ai].dag.groups[cur];
+                    for &p in &g.parents[..g.parent_count as usize] {
+                        if p != INVALID_GROUP
+                            && !self.streamer.assets[ai].groups[p as usize].resident
+                        {
+                            stack.push(p as usize);
+                        }
+                    }
+                }
+                // Sort chain coarse-to-fine (lower gid = coarser!).
+                chain.sort_unstable();
+                let mut no_room = false;
+
+                for &gid in &chain {
+                    if self.streamer.assets[ai].groups[gid].resident {
+                        continue;
+                    }
+                    // Confirm all parents are already resident before admitting `gid`.
+                    let parents_ready = {
+                        let asset = &self.streamer.assets[ai];
+                        let g = &asset.dag.groups[gid];
+                        g.parents[..g.parent_count as usize]
+                            .iter()
+                            .all(|&p| p == INVALID_GROUP || asset.groups[p as usize].resident)
+                    };
+                    if !parents_ready {
+                        continue;
+                    }
+                    let (need_bytes, need) = {
+                        let asset = &self.streamer.assets[ai];
+                        let light = &self.streamer.light;
+                        let g = &asset.dag.groups[gid];
+                        (
+                            light.page_bytes(asset.key, &asset.dag, gid),
+                            [g.cluster_count.into(), light.vertex_words(g), g.tri_count]
+                                .map(u64::from),
+                        )
+                    };
+                    if (strict || uploaded_bytes > 0) && uploaded_bytes + need_bytes > budget {
                         break;
                     }
-                    // Missing parents may have been culled from the demand pass.
-                    chain.clear();
-                    stack.push(req_gid);
-                    while let Some(cur) = stack.pop() {
-                        if self.streamer.assets[ai].groups[cur].resident || chain.contains(&cur) {
-                            continue;
+
+                    let missing = if max_resident_bytes == 0 {
+                        0
+                    } else {
+                        (self.streamer.resident_bytes + need_bytes)
+                            .saturating_sub(max_resident_bytes)
+                    };
+                    if missing > 0 || !self.payload_fits(limits, need) {
+                        let group = self.streamer.assets[ai].dag.groups[gid];
+                        let depth = self.streamer.assets[ai].dag.max_lod - group.lod_level;
+                        let score = VirtualStreamer::retention_score(
+                            depth,
+                            u32::from(u16::MAX - inverse_priority),
+                        );
+                        // Less wanted and no smaller than one refused before.
+                        let hopeless = refused.is_some_and(|(s, n, m)| {
+                            score <= s && missing >= m && need.iter().zip(n).all(|(a, b)| *a >= b)
+                        });
+                        if !hopeless && !ranked {
+                            self.streamer.rank_leaves_with(cached);
+                            ranked = true;
                         }
-                        chain.push(cur);
-                        let g = self.streamer.assets[ai].dag.groups[cur];
+                        let request = PageRequest {
+                            need,
+                            missing,
+                            asset: ai,
+                            parents: &group.parents[..group.parent_count as usize],
+                            score,
+                        };
+                        // Keep drawing the parent if nothing less wanted makes room.
+                        let Some(evicted) = (!hopeless)
+                            .then(|| self.make_room(queue, limits, request))
+                            .flatten()
+                        else {
+                            if !hopeless {
+                                refused = Some((score, need, missing));
+                            }
+                            no_room = true;
+                            continue;
+                        };
+                        evicted_count += evicted;
+                    }
+                    let dag = Arc::clone(&self.streamer.assets[ai].dag);
+                    let res_off = self.streamer.assets[ai].residency_offset;
+                    let key = self.streamer.assets[ai].key;
+                    let lit = (key, &*dag);
+                    if let Ok(alloc) = upload_dag_group(self, device, queue, lit, res_off, gid) {
+                        self.streamer.light.changed(key, gid);
+                        self.streamer.resident_bytes = self
+                            .streamer
+                            .resident_bytes
+                            .saturating_add(alloc.payload_bytes);
+                        uploaded_bytes = uploaded_bytes.saturating_add(alloc.payload_bytes);
+                        // Non-root group word 7 is the admission frame. Eager pages
+                        // start at full coverage (0); the root uses it for max error.
+                        let base = u64::from(self.streamer.assets[ai].group_offset);
+                        let word = base + gid as u64 * u64::from(GPU_DAG_GROUP_VEC4S);
+                        queue.write_buffer(
+                            &self.dag_hierarchy,
+                            word * 16 + 28,
+                            bytemuck::bytes_of(&(self.streamer.frame_counter as u32)),
+                        );
+                        self.streamer.assets[ai].groups[gid] = alloc;
+                        self.streamer.last_entry = Some(self.streamer.frame_counter);
+                        self.streamer.assets[ai].record_change(
+                            self.streamer.frame_counter,
+                            gid,
+                            true,
+                        );
+                        let g = &dag.groups[gid];
                         for &p in &g.parents[..g.parent_count as usize] {
-                            if p != INVALID_GROUP
-                                && !self.streamer.assets[ai].groups[p as usize].resident
-                            {
-                                stack.push(p as usize);
+                            if p != INVALID_GROUP {
+                                let pr = &mut self.streamer.assets[ai].groups[p as usize];
+                                pr.active_child_refs = pr.active_child_refs.saturating_add(1);
                             }
                         }
                     }
-                    // Sort chain coarse-to-fine (lower gid = coarser!).
-                    chain.sort_unstable();
-                    let mut no_room = false;
-
-                    for &gid in &chain {
-                        if self.streamer.assets[ai].groups[gid].resident {
-                            continue;
-                        }
-                        // Confirm all parents are already resident before admitting `gid`.
-                        let parents_ready = {
-                            let asset = &self.streamer.assets[ai];
-                            let g = &asset.dag.groups[gid];
-                            g.parents[..g.parent_count as usize]
-                                .iter()
-                                .all(|&p| p == INVALID_GROUP || asset.groups[p as usize].resident)
-                        };
-                        if !parents_ready {
-                            continue;
-                        }
-                        let (need_bytes, need) = {
-                            let asset = &self.streamer.assets[ai];
-                            let light = &self.streamer.light;
-                            let g = &asset.dag.groups[gid];
-                            (
-                                light.page_bytes(asset.key, &asset.dag, gid),
-                                [g.cluster_count.into(), light.vertex_words(g), g.tri_count]
-                                    .map(u64::from),
-                            )
-                        };
-                        if (strict || uploaded_bytes > 0) && uploaded_bytes + need_bytes > budget {
-                            break;
-                        }
-
-                        let missing = if max_resident_bytes == 0 {
-                            0
-                        } else {
-                            (self.streamer.resident_bytes + need_bytes)
-                                .saturating_sub(max_resident_bytes)
-                        };
-                        if missing > 0 || !self.payload_fits(limits, need) {
-                            let group = self.streamer.assets[ai].dag.groups[gid];
-                            let depth = self.streamer.assets[ai].dag.max_lod - group.lod_level;
-                            let score = VirtualStreamer::retention_score(
-                                depth,
-                                u32::from(u16::MAX - inverse_priority),
-                            );
-                            // Less wanted and no smaller than one refused before.
-                            let hopeless = refused.is_some_and(|(s, n, m)| {
-                                score <= s
-                                    && missing >= m
-                                    && need.iter().zip(n).all(|(a, b)| *a >= b)
-                            });
-                            if !hopeless && !ranked {
-                                self.streamer.rank_leaves_with(cached);
-                                ranked = true;
-                            }
-                            let request = PageRequest {
-                                need,
-                                missing,
-                                asset: ai,
-                                parents: &group.parents[..group.parent_count as usize],
-                                score,
-                            };
-                            // Keep drawing the parent if nothing less wanted makes room.
-                            let Some(evicted) = (!hopeless)
-                                .then(|| self.make_room(queue, limits, request))
-                                .flatten()
-                            else {
-                                if !hopeless {
-                                    refused = Some((score, need, missing));
-                                }
-                                no_room = true;
-                                continue;
-                            };
-                            evicted_count += evicted;
-                        }
-                        let dag = Arc::clone(&self.streamer.assets[ai].dag);
-                        let res_off = self.streamer.assets[ai].residency_offset;
-                        let key = self.streamer.assets[ai].key;
-                        let lit = (key, &*dag);
-                        if let Ok(alloc) = upload_dag_group(self, device, queue, lit, res_off, gid)
-                        {
-                            self.streamer.light.changed(key, gid);
-                            self.streamer.resident_bytes = self
-                                .streamer
-                                .resident_bytes
-                                .saturating_add(alloc.payload_bytes);
-                            uploaded_bytes = uploaded_bytes.saturating_add(alloc.payload_bytes);
-                            // Non-root group word 7 is the admission frame. Eager pages
-                            // start at full coverage (0); the root uses it for max error.
-                            let base = u64::from(self.streamer.assets[ai].group_offset);
-                            let word = base + gid as u64 * u64::from(GPU_DAG_GROUP_VEC4S);
-                            queue.write_buffer(
-                                &self.dag_hierarchy,
-                                word * 16 + 28,
-                                bytemuck::bytes_of(&(self.streamer.frame_counter as u32)),
-                            );
-                            self.streamer.assets[ai].groups[gid] = alloc;
-                            self.streamer.last_entry = Some(self.streamer.frame_counter);
-                            self.streamer.assets[ai].record_change(
-                                self.streamer.frame_counter,
-                                gid,
-                                true,
-                            );
-                            let g = &dag.groups[gid];
-                            for &p in &g.parents[..g.parent_count as usize] {
-                                if p != INVALID_GROUP {
-                                    let pr = &mut self.streamer.assets[ai].groups[p as usize];
-                                    pr.active_child_refs = pr.active_child_refs.saturating_add(1);
-                                }
-                            }
-                        }
-                    }
-                    refused_count += u32::from(no_room);
                 }
-                self.streamer.latest_stats.refused_groups_frame = refused_count;
-                self.streamer.ancestor_chain = chain;
-                self.streamer.ancestor_stack = stack;
-                self.streamer.req_scratch = reqs;
+                refused_count += u32::from(no_room);
             }
+            self.streamer.latest_stats.refused_groups_frame = refused_count;
+            self.streamer.ancestor_chain = chain;
+            self.streamer.ancestor_stack = stack;
+            self.streamer.req_scratch = reqs;
         }
         self.refresh_streaming_stats(uploaded_bytes, evicted_count, requested_count);
     }

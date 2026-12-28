@@ -8,6 +8,7 @@ Features: `fluid` (2D MAC `Fluid`), `liquid` (3D PBD/SPH `Liquid`), `gpu-liquid`
 - **No world bounds:** enforce domain/collider projection on `liquid.parcels` after each step.
 - **Pair buffer never auto-grows:** initial cap = `32 * capacity`; overflow increments `liquid.dropped_pairs`. Reserve `liquid.pairs.try_reserve(dropped)` and re-hash when exact pairs matter.
 - **`neighbors()` hashes `scratch[i].predicted`:** call `refresh_neighbors()` outside `step()` (copies `parcels[i].position -> scratch[i].predicted` first).
+- **Depth and step:** pressure climbs a few layers in a step, so deep water of small parcels stands too low: eight layers lose 14 % of their height at `dt = 0.6 * spacing / sqrt(g * depth)`, 30 % without the 0.6. Take substeps by that number; a count by the largest speed, as for jets, does not see still water.
 - **`LiquidPass::upload_layers`** returns `false` on ortho views (`view.parallel.is_some()`), empty slices, or capacity overflow.
 
 ## Structs & Tagged 3D Liquid

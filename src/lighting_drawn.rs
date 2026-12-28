@@ -14,17 +14,19 @@ impl SceneLightingExtractor {
     /// Remember the layers of the last plan until the frame is submitted. If it is dropped
     /// instead, the next [`Self::extract`] plans them again.
     pub fn follow_shadows(&mut self, submission: &Submission) {
-        let drawn = DrawnShadows {
-            #[cfg(feature = "shadow-cache")]
-            cascades: if self.cache_plan.caching_active {
-                self.cache_plan.rebuild_static_mask
-            } else {
-                0
-            },
-            #[cfg(feature = "local-shadows")]
-            lamps: self.local_shadows.dirty_mask,
-            ..DrawnShadows::default()
+        #[cfg(feature = "shadow-cache")]
+        let cascades = if self.cache_plan.caching_active {
+            self.cache_plan.rebuild_static_mask
+        } else {
+            0
         };
+        #[cfg(not(feature = "shadow-cache"))]
+        let cascades = 0;
+        #[cfg(feature = "local-shadows")]
+        let lamps = self.local_shadows.dirty_mask;
+        #[cfg(not(feature = "local-shadows"))]
+        let lamps = 0;
+        let drawn = DrawnShadows { cascades, lamps };
         if drawn != DrawnShadows::default() {
             // What this frame draws anew does not depend on the frames before. A lamp whose
             // movable casters alone are drawn still copies the static layer of one of them.

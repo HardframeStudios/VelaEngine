@@ -200,13 +200,15 @@ bool nearest_around(inout float z, inout Raster r) {
     vec4 around = vec4(texelFetch(depth_tex,a,0).r,texelFetch(depth_tex,ivec2(b.x,a.y),0).r,
                        texelFetch(depth_tex,ivec2(a.x,b.y),0).r,texelFetch(depth_tex,b,0).r);
     vec2 column = max(around.xy,around.zw);
-    vec2 row = max(around.xz,around.yw);
     float nearest = max(column.x,column.y);
     float farthest = min(min(around.x,around.y),min(around.z,around.w));
     if (depth_match(max(nearest,z),min(farthest,z),f.optics.yz)) { return false; }
     if (nearest > z) {
         z = nearest;
-        r.pixel = ivec2(column.x > column.y ? a.x : b.x,row.x > row.y ? a.y : b.y);
+        // The row within the column: two of the same depth could meet at a third texel behind them.
+        bool left = column.x > column.y;
+        vec2 rows = left ? around.xz : around.yw;
+        r.pixel = ivec2(left ? a.x : b.x,rows.x > rows.y ? a.y : b.y);
         r.uv = (vec2(r.pixel)+0.5)/r.size;
     }
     return true;

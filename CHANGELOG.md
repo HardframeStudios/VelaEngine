@@ -120,6 +120,11 @@ same bytes as before, except with `--profile astc`.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.
+- A GLSL global takes an initial value that is not constant: `vec4 y = i;` for an input, a buffer,
+  another variable or a function. It stayed zero without a word, and so did a few constant values
+  such as `mix(1.0, 2.0, 0.5)`. The values are computed before `main`, in the order of the source.
+  Some are an error that names the line: a choice with `?:`, `++`, an assignment, an `out` argument,
+  a constant array with a changing index, and a specialization constant on its own.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - Maps that need a second UV mapping are left out with a warning instead of

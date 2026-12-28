@@ -348,20 +348,10 @@ impl Voice {
         let rate = f64::from(bus.rate);
         let step = ticks / rate;
         #[cfg(feature = "hrtf")]
-        let binaural = params.direction.is_some()
-            && self
-                .binaural
-                .as_ref()
-                .is_some_and(|f| f.ready() && f.bank.rate == bus.rate);
-        #[cfg(feature = "hrtf")]
-        if let Some(filter) = &mut self.binaural {
-            if let Some(direction) = params.direction {
-                filter.aim(direction);
-            } else if filter.direction.is_some() {
-                // Clear once on valid bypass, including the stereo fast path.
-                filter.reset();
-            }
-        }
+        let binaural = self
+            .binaural
+            .as_mut()
+            .is_some_and(|f| f.turn(params.direction, bus.rate));
         let samples = &self.clip.frames;
         #[cfg(not(feature = "hrtf"))]
         let binaural = false;
@@ -416,10 +406,15 @@ impl Voice {
                         } else {
                             mono
                         };
+                        let plain = || if spatial { [mono; 2] } else { [l, r] };
                         #[cfg(feature = "hrtf")]
-                        let frame = filter.as_mut().map_or([mono; 2], |f| f.process(mono));
+                        let frame = match &mut filter {
+                            Some(f) if f.steady() => f.process(mono),
+                            Some(f) => f.render_fading(plain()),
+                            None => plain(),
+                        };
                         #[cfg(not(feature = "hrtf"))]
-                        let frame = [mono; 2];
+                        let frame = plain();
                         self.ramps.gain_left = self.ramps.gain_left.saturating_sub(1);
                         simd::add_frame(d, frame, self.ramps.gain(target));
                     }
@@ -546,7 +541,7 @@ impl Voice {
                 } else if f.tail > 0 {
                     f.tail -= 1;
                 }
-                f.process(frame[0])
+                f.render(frame)
             } else {
                 frame
             };
@@ -589,19 +584,10 @@ impl Voice {
             return;
         }
         #[cfg(feature = "hrtf")]
-        let binaural = params.direction.is_some()
-            && self
-                .binaural
-                .as_ref()
-                .is_some_and(|f| f.ready() && f.bank.rate == bus.rate);
-        #[cfg(feature = "hrtf")]
-        if let Some(filter) = &mut self.binaural {
-            if let Some(direction) = params.direction {
-                filter.aim(direction);
-            } else if filter.direction.is_some() {
-                filter.reset();
-            }
-        }
+        let binaural = self
+            .binaural
+            .as_mut()
+            .is_some_and(|f| f.turn(params.direction, bus.rate));
         #[cfg(not(feature = "hrtf"))]
         let binaural = false;
         #[cfg(feature = "occlusion")]
@@ -706,7 +692,7 @@ impl Voice {
                 } else if f.tail > 0 {
                     f.tail -= 1;
                 }
-                f.process(s)
+                f.render([s; 2])
             } else {
                 [s; 2]
             };

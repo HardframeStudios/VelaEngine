@@ -220,8 +220,8 @@ impl VoiceBudget {
                 voice.heard = false;
                 continue;
             };
-            let [dry_g, rev_g] = voice.send.finite();
-            let send_scale = dry_g.abs().max(rev_g.abs());
+            let gains = voice.turn_send();
+            let send_scale = voice.send_peak(gains);
             let [l, r] = params.target;
             let mut peak = l.abs().max(r.abs()) * send_scale;
             if voice.ramps.gain_left > 0 {
@@ -256,29 +256,14 @@ impl VoiceBudget {
         }
         self.settle(voices, &mut buses, bus, limit);
         self.stats.audible += self.candidates.len();
-        let mut scratch = [[0.0f32; 2]; 256];
+        let mut scratch = [[0.; 2]; 256];
         for c in &self.candidates {
             let voice = &mut voices[c.slot];
-            let [dry_g, rev_g] = voice.send.finite();
-            let mut off = voice.enter(&mut buses, bus, c.params, fade);
-            if rev_g == 0. && dry_g == 1. {
-                if off < len && voice.playing {
-                    voice.mix_prepared(&mut buses[0][off..], bus, c.params);
-                }
-                continue;
-            }
-            while off < len && voice.playing {
-                let n = (len - off).min(scratch.len());
-                let sub = &mut scratch[..n];
-                sub.fill([0.; 2]);
-                voice.mix_prepared(sub, bus, c.params);
-                if dry_g != 0. {
-                    crate::simd::add(&mut buses[0][off..off + n], sub, [dry_g; 2]);
-                }
-                if rev_g != 0. {
-                    crate::simd::add(&mut buses[1][off..off + n], sub, [rev_g; 2]);
-                }
-                off += n;
+            let from = voice.enter(&mut buses, bus, c.params, fade);
+            if from < len && voice.playing {
+                let [dry, reverb] = &mut buses;
+                let (dry, reverb) = (&mut dry[from..], &mut reverb[from..]);
+                voice.mix_sends(dry, reverb, bus, c.params, &mut scratch);
             }
         }
     }
@@ -349,11 +334,7 @@ impl Voice {
             PlaceFade::Stops => self.fade_out_left,
         };
         let frames = buses[0].len().min(left as usize);
-        let gains = if buses[1].is_empty() {
-            [1., 0.]
-        } else {
-            self.send.finite()
-        };
+        let gains = self.send.finite();
         let mut scratch = [[0.; 2]; 256];
         let mut done = 0;
         while done < frames && self.playing {
@@ -370,10 +351,12 @@ impl Voice {
                 let gain = (fade - self.missing) as f32 / fade as f32;
                 *frame = frame.map(|v| v * gain);
             }
-            for (out, gain) in buses.iter_mut().zip(gains) {
-                if gain != 0. {
-                    crate::simd::add(&mut out[done..done + n], sub, [gain; 2]);
-                }
+            let [dry, reverb] = &mut *buses;
+            let dry = &mut dry[done..done + n];
+            if reverb.is_empty() {
+                crate::simd::add(dry, sub, [1.; 2]);
+            } else {
+                self.add_sends(dry, &mut reverb[done..done + n], sub, gains);
             }
             done += n;
         }
@@ -425,6 +408,9 @@ impl Voice {
             .ramps
             .gain_left
             .saturating_sub(frames.min(u32::MAX as usize) as u32);
+        if self.send_ramp.gain_left > 0 {
+            self.send_ramp.gain_left = self.send_ramp.gain_left.saturating_sub(frames as u32);
+        }
         let remaining = (frames - ramp) as f64;
         if self.looping {
             // As in the filtered path, reduce extreme pitches before adding

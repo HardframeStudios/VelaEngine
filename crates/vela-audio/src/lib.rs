@@ -135,6 +135,9 @@ pub struct Voice {
     pub gain: f32,
     pub pitch: f32,
     pub send: SendGain,
+    /// Send gains of the last block, and the ramp from them to a changed [`Voice::send`].
+    pub sent: Option<[f32; 2]>,
+    pub send_ramp: Ramps,
     /// Remaining frames in an active click-free stop fade (`0` = no fade active).
     pub fade_out_left: u32,
     /// Duration and first gain of the current linear stop segment.
@@ -174,6 +177,8 @@ impl Voice {
             gain: 1.,
             pitch: 1.,
             send: SendGain::default(),
+            sent: None,
+            send_ramp: Ramps::default(),
             fade_out_left: 0,
             fade_out_total: 0,
             fade_out_start: 1.,
@@ -225,6 +230,8 @@ impl Voice {
         self.phase_ticks = 0.;
         self.previous = None;
         self.ramps = Ramps::default();
+        self.sent = None;
+        self.send_ramp = Ramps::default();
         #[cfg(feature = "occlusion")]
         {
             self.obstruction = Default::default();
@@ -790,30 +797,13 @@ impl Mixer {
         }
         let len = dry.len().min(rev.len());
         let (dry, rev) = (&mut dry[..len], &mut rev[..len]);
-        let mut scratch = [[0.0f32; 2]; 256];
+        let mut scratch = [[0.; 2]; 256];
         for voice in &mut self.voices {
-            let [dry_g, rev_g] = voice.send.finite();
-            if rev_g == 0. && dry_g == 1. {
-                voice.mix(dry, &self.bus);
-                continue;
-            }
             let Some(params) = voice.prepare(&self.bus) else {
                 continue;
             };
-            let mut off = 0usize;
-            while off < len && voice.playing {
-                let n = (len - off).min(scratch.len());
-                let sub = &mut scratch[..n];
-                sub.fill([0.; 2]);
-                voice.mix_prepared(sub, &self.bus, params);
-                if dry_g != 0. {
-                    simd::add(&mut dry[off..off + n], sub, [dry_g; 2]);
-                }
-                if rev_g != 0. {
-                    simd::add(&mut rev[off..off + n], sub, [rev_g; 2]);
-                }
-                off += n;
-            }
+            voice.turn_send();
+            voice.mix_sends(dry, rev, &self.bus, params, &mut scratch);
         }
     }
 

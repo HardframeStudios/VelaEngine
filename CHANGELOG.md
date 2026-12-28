@@ -119,6 +119,8 @@ same bytes as before, except with `--profile astc`.
   which stayed silent until it ended. The budget now ranks it by what is left of it.
 - Turning HRTF on or off clicked, as did taking the emitter from a sound that used it. The
   filter now fades in and out over 128 frames, like a change of gain.
+- A change of `SendGain` clicked on the dry output and on the reverb send. It now takes 128
+  frames too.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

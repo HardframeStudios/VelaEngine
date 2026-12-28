@@ -32,6 +32,8 @@ same bytes as before, except with `--profile astc`.
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 3 times the encoding
   time.
+- Baking materials with `--profile astc`, `--profile etc2` or `--compress-bc1` encodes a
+  texture on every core, as BC7 did already: 7 to 19 times faster on 14 threads.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The

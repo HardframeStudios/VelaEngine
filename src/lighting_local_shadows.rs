@@ -326,6 +326,13 @@ pub struct CasterHashes {
     /// The `caster_version` of the last call if the table was synced at most once since then,
     /// else the current one. A geometry of that version has not passed its address to another.
     pub unbroken: u64,
+    pub instanced_epoch: u64,
+    /// Calls that found the table synced more than once since the last, or another table.
+    pub gaps: u64,
+    /// Goes into the hashes made in this call, of mesh rows and of expanded instances: `gaps` after
+    /// such a gap, else zero. A geometry may have come and gone in it unseen, and the row may hold
+    /// another now at the same address.
+    pub marks: [u64; 2],
 }
 
 impl CasterHashes {
@@ -333,11 +340,15 @@ impl CasterHashes {
     pub fn follow(&mut self, scene: &Scene, table: &InstanceTable) {
         let same_table = self.table_id == table.id && table.id != 0;
         let syncs = table.version.wrapping_sub(self.version);
-        self.unbroken = if same_table && syncs <= 1 {
-            self.caster_version
+        (self.unbroken, self.marks) = if same_table && syncs <= 1 {
+            (self.caster_version, [0; 2])
         } else {
-            table.caster_version
+            // The first call follows no map that could go stale.
+            self.gaps += u64::from(self.table_id != 0);
+            let edited = u64::from(self.instanced_epoch != table.instanced_epoch);
+            (table.caster_version, [self.gaps, self.gaps * edited])
         };
+        self.instanced_epoch = table.instanced_epoch;
         if !same_table || syncs != 0 {
             // Expanded instances have no journal.
             let kept = self.base_mesh_rows.min(table.base_mesh_rows);
@@ -374,7 +385,8 @@ impl CasterHashes {
     pub fn of(&mut self, table: &InstanceTable, ids: &[Object], row: usize) -> u64 {
         let hash = &mut self.rows[row];
         if *hash == 0 {
-            *hash = caster_hash(table, ids, row);
+            let mark = self.marks[usize::from(row >= self.base_mesh_rows)];
+            *hash = caster_hash(table, ids, row) ^ mark.wrapping_mul(0x9E37_79B9_7F4A_7C15);
         }
         *hash
     }
@@ -805,7 +817,9 @@ impl LocalShadowExtractState {
                 simd::cull_boxes(&planes, table.boxes(), &mut self.cull_bits);
 
                 // While nothing static changes in the scene, the digest of this map stays.
-                let rested = matching.filter(|prev| prev.static_rev == static_rev);
+                let rested = matching.filter(|prev| {
+                    prev.static_rev == static_rev && self.caster_hashes.marks[0] == 0
+                });
                 let mut static_digest = rested.map_or(0, |prev| prev.static_digest);
                 let mut movable_digest = 0u64;
                 let mut static_count = 0u32;

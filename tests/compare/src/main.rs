@@ -259,6 +259,8 @@ fn gpu_load() -> Option<u32> {
 }
 
 /// Keeps one build per commit and example, and one source tree the commits are built in.
+/// Keep commit artifacts separate from the working copy: Cargo can otherwise
+/// reuse a newer base library even when the working sources differ.
 struct Store<'a> {
     root: &'a Path,
     folder: PathBuf,
@@ -268,7 +270,7 @@ struct Store<'a> {
 impl<'a> Store<'a> {
     fn open(root: &'a Path, options: &'a Options) -> Outcome<Self> {
         let folder = root.join("target/compare");
-        fs::create_dir_all(folder.join("bin"))?;
+        fs::create_dir_all(folder.join("builds"))?;
         Ok(Self {
             root,
             folder,
@@ -281,7 +283,10 @@ impl<'a> Store<'a> {
             "{sha}-{example}-{}",
             self.options.features.replace(',', "+")
         );
-        let kept = self.folder.join("bin").join(name + env::consts::EXE_SUFFIX);
+        let kept = self
+            .folder
+            .join("builds")
+            .join(name + env::consts::EXE_SUFFIX);
         if kept.exists() {
             return Ok(kept);
         }
@@ -297,15 +302,15 @@ impl<'a> Store<'a> {
             )?;
         }
         println!("building {example} at {}", &sha[..sha.len().min(7)]);
-        self.cargo(&tree, &self.folder.join("target"), example, &kept)?;
+        self.cargo(&tree, &self.folder.join("commits"), example, &kept)?;
         Ok(kept)
     }
 
     fn build_working_copy(&self, example: &str) -> Outcome<PathBuf> {
         let name = format!("working-{example}{}", env::consts::EXE_SUFFIX);
-        let built = self.folder.join("bin").join(name);
+        let built = self.folder.join("builds").join(name);
         println!("building {example} from the working copy");
-        self.cargo(self.root, &self.folder.join("target"), example, &built)?;
+        self.cargo(self.root, &self.root.join("target"), example, &built)?;
         Ok(built)
     }
 

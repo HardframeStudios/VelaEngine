@@ -81,33 +81,61 @@ pub fn astc_rgb(block: &[[f32; 3]; 16]) -> [u8; 16] {
     use vela::glam::Vec3;
     let texels = block.map(Vec3::from_array);
     let mean = texels.iter().sum::<Vec3>() / 16.;
+    let centred = texels.map(|p| p - mean);
     // Principal axis by power iteration, from the texel farthest from the mean.
-    let start = texels
+    let start = centred
         .iter()
-        .map(|&p| p - mean)
+        .copied()
         .max_by(|a, b| a.length_squared().total_cmp(&b.length_squared()));
     let mut axis = start.unwrap_or(Vec3::ONE).normalize_or(Vec3::ONE);
     for _ in 0..4 {
-        let next = |sum: Vec3, &p: &Vec3| sum + (p - mean) * (p - mean).dot(axis);
-        axis = texels.iter().fold(Vec3::ZERO, next).normalize_or(axis);
+        let next = |sum: Vec3, &d: &Vec3| sum + d * d.dot(axis);
+        axis = centred.iter().fold(Vec3::ZERO, next).normalize_or(axis);
     }
-    let (lo, hi) = texels.iter().fold((0f32, 0f32), |(lo, hi), &p| {
-        let t = (p - mean).dot(axis);
+    let (lo, hi) = centred.iter().fold((0f32, 0f32), |(lo, hi), d| {
+        let t = d.dot(axis);
         (lo.min(t), hi.max(t))
     });
+    let [reds, greens, blues]: [[f32; 16]; 3] =
+        std::array::from_fn(|c| std::array::from_fn(|i| block[i][c]));
     let fit = |a: Vec3, b: Vec3| {
         let along = b - a;
         let scale = 1. / along.length_squared().max(f32::MIN_POSITIVE);
-        let mut error = 0.;
-        let indices = texels.map(|p| {
-            let t = ((p - a).dot(along) * scale).clamp(0., 1.) * 64.;
-            let index = ASTC_WEIGHTS.partition_point(|&w| w < t).min(7);
-            let below = index.saturating_sub(1);
-            let nearer = t - ASTC_WEIGHTS[below] < ASTC_WEIGHTS[index] - t;
-            let index = if nearer { below } else { index };
-            error += (a + along * (ASTC_WEIGHTS[index] / 64.) - p).length_squared();
-            index
-        });
+        // Plain arrays and one step of the weights at a time: the compiler takes several
+        // texels at once.
+        let mut at = [0f32; 16];
+        for (((t, r), g), b) in at.iter_mut().zip(reds).zip(greens).zip(blues) {
+            let along = (r - a.x) * along.x + (g - a.y) * along.y + (b - a.z) * along.z;
+            *t = (along * scale).clamp(0., 1.) * 64.;
+        }
+        let mut indices = [0u32; 16];
+        let mut weights = [0f32; 16];
+        for step in ASTC_WEIGHTS.windows(2) {
+            let (low, high) = (step[0], step[1]);
+            for ((t, index), weight) in at.iter().zip(&mut indices).zip(&mut weights) {
+                // Past the middle of a step its upper weight is nearer.
+                let nearer = t - low < high - t;
+                *index += if nearer { 0 } else { 1 };
+                *weight = if nearer { *weight } else { high };
+            }
+        }
+        let mut errors = [0f32; 16];
+        for ((((error, w), r), g), b) in errors
+            .iter_mut()
+            .zip(weights)
+            .zip(reds)
+            .zip(greens)
+            .zip(blues)
+        {
+            let w = w / 64.;
+            let (r, g, b) = (
+                a.x + along.x * w - r,
+                a.y + along.y * w - g,
+                a.z + along.z * w - b,
+            );
+            *error = r * r + g * g + b * b;
+        }
+        let error = errors.iter().sum::<f32>();
         (error, a, b, indices)
     };
     // Rounding both ends the same way flattens gradients finer than one step, so
@@ -126,7 +154,7 @@ pub fn astc_rgb(block: &[[f32; 3]; 16]) -> [u8; 16] {
         let (mut aa, mut ab, mut bb) = (0f32, 0f32, 0f32);
         let (mut pa, mut pb) = (Vec3::ZERO, Vec3::ZERO);
         for (&p, &index) in texels.iter().zip(&best.3) {
-            let t = ASTC_WEIGHTS[index] / 64.;
+            let t = ASTC_WEIGHTS[index as usize] / 64.;
             aa += (1. - t) * (1. - t);
             ab += (1. - t) * t;
             bb += t * t;
@@ -155,7 +183,7 @@ pub fn astc_rgb(block: &[[f32; 3]; 16]) -> [u8; 16] {
     }
     let weights = (0..)
         .zip(indices)
-        .fold(0u128, |w, (i, index)| w | (index as u128) << (3 * i));
+        .fold(0u128, |w, (i, index)| w | u128::from(index) << (3 * i));
     (bits | weights.reverse_bits()).to_le_bytes()
 }
 

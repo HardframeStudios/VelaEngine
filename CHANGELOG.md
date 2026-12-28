@@ -30,8 +30,8 @@ same bytes as before, except with `--profile astc`.
   `WRAP_PIPELINE_OPTIONS` if the table mirrors or clamps, else `FAST_PIPELINE_OPTIONS`.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
-  for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
-  time (80 ms a map on one core).
+  for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 3 times the encoding
+  time.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The

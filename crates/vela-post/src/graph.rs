@@ -45,6 +45,11 @@ pub struct Pipelines {
     pub temporal: LazyRender,
     #[cfg(all(feature = "taa", feature = "motion-vectors"))]
     pub temporal_velocity: LazyRender,
+    /// [`Self::temporal`] for frames with something transparent: see [`crate::Temporal`].
+    #[cfg(feature = "taa")]
+    pub temporal_cover: LazyRender,
+    #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+    pub temporal_cover_velocity: LazyRender,
     pub shutter: LazyRender,
     pub meter: LazyCompute,
     pub prefilter: LazyRender,
@@ -54,10 +59,11 @@ pub struct Pipelines {
 }
 
 impl Pipelines {
-    /// Every pass is built when this returns, except in a browser.
+    /// Every pass is built when this returns, except in a browser. Those for frames with
+    /// something transparent wait for [`crate::PostProcessor::transparency_pipelines`].
     pub fn new(device: &w::Device, output: w::TextureFormat) -> Self {
         let pipelines = Self::deferred(device, output);
-        pipelines.all().ahead();
+        pipelines.common().ahead();
         pipelines
     }
 
@@ -123,6 +129,10 @@ impl Pipelines {
             temporal: pass("taa_fs", HDR),
             #[cfg(all(feature = "taa", feature = "motion-vectors"))]
             temporal_velocity: pass("taa_velocity_fs", HDR),
+            #[cfg(feature = "taa")]
+            temporal_cover: pass("taa_cover_fs", HDR),
+            #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+            temporal_cover_velocity: pass("taa_cover_velocity_fs", HDR),
             shutter: pass("shutter_fs", HDR),
             prefilter: pass("prefilter_fs", bloom),
             reduce: pass("reduce_fs", bloom),
@@ -132,8 +142,40 @@ impl Pipelines {
         }
     }
 
-    /// Every pass, whatever the settings become.
+    /// Every pass, whatever the settings and the scene become.
     pub fn all(&self) -> PipelineSet {
+        let mut set = PipelineSet::with_capacity(MAX_PIPELINES + 2);
+        set.append(self.common());
+        #[cfg(feature = "taa")]
+        set.add(&self.temporal_cover);
+        #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+        set.add(&self.temporal_cover_velocity);
+        set
+    }
+
+    /// The pass that resolves TAA. `exported`: it writes the motion as well. `covered`: it
+    /// reads from the alpha of the scene color what is transparent.
+    #[cfg(feature = "taa")]
+    pub fn resolve(&self, exported: bool, covered: bool) -> &LazyRender {
+        #[cfg(feature = "motion-vectors")]
+        if exported {
+            return if covered {
+                &self.temporal_cover_velocity
+            } else {
+                &self.temporal_velocity
+            };
+        }
+        #[cfg(not(feature = "motion-vectors"))]
+        let _ = exported;
+        if covered {
+            &self.temporal_cover
+        } else {
+            &self.temporal
+        }
+    }
+
+    /// Every pass of frames without anything transparent.
+    pub fn common(&self) -> PipelineSet {
         let mut set = PipelineSet::with_capacity(MAX_PIPELINES);
         #[cfg(feature = "motion-vectors")]
         set.add(&self.velocity);
@@ -333,7 +375,13 @@ impl Pipelines {
 }
 
 /// Passes whose shader keeps the driver busy for a good part of a second.
-pub const SLOW: [&str; 3] = ["taa_fs", "taa_velocity_fs", "composite_fs"];
+pub const SLOW: [&str; 5] = [
+    "taa_fs",
+    "taa_velocity_fs",
+    "taa_cover_fs",
+    "taa_cover_velocity_fs",
+    "composite_fs",
+];
 
 /// [`fullscreen`] when it is first drawn with, or compiled before that.
 pub fn deferred_fullscreen(
@@ -370,7 +418,8 @@ pub fn fullscreen(
         write_mask: w::ColorWrites::ALL,
     });
     let targets = [color.clone(), color];
-    let count = if entry == "taa_velocity_fs" { 2 } else { 1 };
+    let exports = matches!(entry, "taa_velocity_fs" | "taa_cover_velocity_fs");
+    let count = if exports { 2 } else { 1 };
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some(entry),
         layout: Some(layout),
@@ -512,7 +561,9 @@ impl Topology {
 
 // Keep the deformation binding cached across LOD holds. When a deformation
 // texture is active, blur is always scheduled if enabled in the topology.
-pub const PLAN_COUNT: usize = 2 + cfg!(feature = "deformation") as usize;
+pub const BINDING_COUNT: usize = 2 + cfg!(feature = "deformation") as usize;
+// Something transparent can come and go with every frame, so both kinds stay cached.
+pub const PLAN_COUNT: usize = BINDING_COUNT * (1 + cfg!(feature = "taa") as usize);
 
 pub struct Targets {
     pub topology: Topology,
@@ -523,7 +574,8 @@ pub struct Targets {
     pub custom: Option<w::TextureView>,
     pub blurred: Option<w::TextureView>,
     pub bloom: Vec<w::TextureView>,
-    /// History parity × binding variant (stationary, shutter, deformation).
+    /// History parity × binding variant (stationary, shutter, deformation), first of frames
+    /// without anything transparent, then of those with.
     pub plans: [[Option<Plan>; PLAN_COUNT]; 2],
 }
 impl Targets {
@@ -603,7 +655,17 @@ impl Targets {
         }
     }
 
-    pub fn plan(&self, p: &Pipelines, inputs: PostInputs<'_>, index: usize, moving: bool) -> Plan {
+    /// `covered`: see [`Pipelines::resolve`].
+    pub fn plan(
+        &self,
+        p: &Pipelines,
+        inputs: PostInputs<'_>,
+        index: usize,
+        moving: bool,
+        covered: bool,
+    ) -> Plan {
+        #[cfg(not(feature = "taa"))]
+        let _ = covered;
         let mut steps = Vec::with_capacity(5 + 2 * self.bloom.len());
         let old_meter = &self.meter[index ^ 1];
         let meter = &self.meter[index];
@@ -623,12 +685,7 @@ impl Targets {
         let velocity = inputs.velocity.cloned();
         #[cfg(feature = "taa")]
         if let Some(history) = &self.history {
-            let pipeline = &p.temporal;
-            #[cfg(feature = "motion-vectors")]
-            let pipeline = self
-                .velocity
-                .as_ref()
-                .map_or(pipeline, |_| &p.temporal_velocity);
+            let pipeline = p.resolve(self.topology.export_motion, covered);
             steps.push(Step::Draw {
                 pipeline: w::RenderPipeline::clone(pipeline),
                 group: p.bind(inputs, source, &history[index ^ 1], old_meter),

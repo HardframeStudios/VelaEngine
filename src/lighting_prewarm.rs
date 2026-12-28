@@ -180,6 +180,9 @@ impl LightingPipeline {
         {
             let screen = &self.renderer.screen;
             set.append(post.frame_pipelines([screen.width, screen.height]));
+            if needs.blend {
+                set.append(post.transparency_pipelines());
+            }
             #[cfg(feature = "gpu-skinning")]
             if post.settings.temporal.tracks_motion()
                 && lock_scene(&self.scene_gpu)

@@ -107,6 +107,39 @@ vec3 from_ycocg(vec3 c) {
     return vec3(c.x+c.y-c.z, c.x+c.z, c.x-c.y-c.z);
 }
 
+#ifdef COVER
+// What is transparent has neither depth nor motion, so its texels follow what is behind. The
+// alpha of the scene color says how much light it lets through. The history remembers in its
+// alpha, beside the depth, on which side of a transparent edge each texel was.
+const uint BEHIND = 1u; // nothing transparent in front
+const uint FRONT = 2u;  // something transparent in front
+const uint BOTH = 3u;   // next to an edge: a blend of the two
+const float CLEAR = 0.98;
+const float BOTH_SCALE = 16384.0;
+const float FARTHEST = 1e-4; // a depth of zero has no sign and does not scale
+// Of the texels around: the least and the most light that gets through.
+float g_low = 1.0;
+float g_high = 0.0;
+vec3 near_texel(ivec2 p) {
+    vec4 c = texelFetch(source_tex,p,0);
+    g_low = min(g_low,c.a);
+    g_high = max(g_high,c.a);
+    return c.rgb;
+}
+float marked(float depth, uint side) {
+    return side == BEHIND ? depth : max(depth,FARTHEST)*(side == FRONT ? -1.0 : BOTH_SCALE);
+}
+uint side_of(float a) { return a < 0.0 ? FRONT : (a > 1.001 ? BOTH : BEHIND); }
+float unmarked(float a) {
+    if (a >= 0.0 && a <= 1.001) { return a; }
+    float depth = a < 0.0 ? -a : a/BOTH_SCALE;
+    return depth < 1.1*FARTHEST ? 0.0 : depth;
+}
+#else
+#define near_texel(p) texelFetch(source_tex,p,0).rgb
+#define marked(depth,side) depth
+#endif
+
 // All Halton offsets lie inside one pixel. Orient the 3x3 neighborhood
 // toward the jitter, so its first four taps reconstruct the bilinear sample
 // as well as contributing to the variance bounds. Replicate border texels.
@@ -118,9 +151,9 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma)
     ivec2 end_px = ivec2(r.size)-1;
     ivec2 a = clamp(pixel+step_px,ivec2(0),end_px);
     ivec2 b = clamp(pixel-step_px,ivec2(0),end_px);
-    vec3 right = texelFetch(source_tex,ivec2(a.x,pixel.y),0).rgb;
-    vec3 down = texelFetch(source_tex,ivec2(pixel.x,a.y),0).rgb;
-    vec3 diagonal = texelFetch(source_tex,a,0).rgb;
+    vec3 right = near_texel(ivec2(a.x,pixel.y));
+    vec3 down = near_texel(ivec2(pixel.x,a.y));
+    vec3 diagonal = near_texel(a);
     vec2 t = abs(jitter);
     vec3 aligned = mix(mix(center,right,t.x),mix(down,diagonal,t.x),t.y);
     // Standalone renderers may supply wider projection offsets.
@@ -130,8 +163,8 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma)
     vec3 c1 = to_ycocg(right);
     vec3 c2 = to_ycocg(down);
     vec3 c3 = to_ycocg(diagonal);
-    vec3 c4 = to_ycocg(texelFetch(source_tex,ivec2(b.x,pixel.y),0).rgb);
-    vec3 c5 = to_ycocg(texelFetch(source_tex,ivec2(pixel.x,b.y),0).rgb);
+    vec3 c4 = to_ycocg(near_texel(ivec2(b.x,pixel.y)));
+    vec3 c5 = to_ycocg(near_texel(ivec2(pixel.x,b.y)));
 #ifdef VELA_UPSCALE
     if (r.scaled) {
         vec3 c6 = to_ycocg(texelFetch(source_tex,ivec2(a.x,b.y),0).rgb);
@@ -215,6 +248,9 @@ bool nearest_around(inout float z, inout Raster r) {
 }
 // Without a history: the frame alone.
 vec4 first_frame(vec2 uv, vec3 center, float encoded_z, Raster r) {
+#ifdef COVER
+    encoded_z = marked(encoded_z,texelFetch(source_tex,r.pixel,0).a < CLEAR ? FRONT : BEHIND);
+#endif
     return vec4(storable(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45)),encoded_z);
 }
 bool on_screen(vec4 prev) {
@@ -259,30 +295,61 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 own, Raster r) {
     vec4 hist = textureLod(sampler2D(aux_tex,bilinear),prev.xy,0.0);
     float motion = length((prev.xy-uv)*f.size.xy);
     vec3 darkest = vec3(0.0);
+#ifdef COVER
+    uint was = side_of(hist.a);
+    hist.a = unmarked(hist.a);
+    bool wide = motion > 0.01;
+#endif
     // Alpha stores sqrt(reverse Z), extending half-float range at distance.
     if (edge || depth_match(hist.a*hist.a,prev.z,f.prior.zw)) {
+#ifndef COVER
         if (motion > 0.01) {
             darkest = hist.rgb;
             hist.rgb = moving_history(prev.xy);
         }
+#endif
     } else {
         // A depth between those of two surfaces. The nearest texel tells whether this one was
         // there. Where nothing moves, any texel around may be the one that saw it.
         ivec2 origin = history_texel(prev.xy,r);
         vec4 nearest = texelFetch(aux_tex,origin,0);
+#ifdef COVER
+        bool behind = was == BEHIND;
+        was = side_of(nearest.a);
+        nearest.a = unmarked(nearest.a);
+#endif
         bool found = depth_match(nearest.a*nearest.a,prev.z,f.prior.zw);
         if (still) {
             for (int i=0; i<9 && !found; ++i) {
                 ivec2 q = clamp(origin+ivec2(i%3-1,i/3-1),ivec2(0),ivec2(f.size.xy)-1);
                 float d = texelFetch(aux_tex,q,0).a;
+#ifdef COVER
+                d = unmarked(d);
+#endif
                 found = depth_match(d*d,prev.z,f.prior.zw);
             }
         }
         if (!found) { return first_frame(uv,texelFetch(source_tex,r.pixel,0).rgb,sqrt(z),r); }
+#ifdef COVER
+        // One texel beside a transparent edge would show its steps.
+        if (motion >= 0.5 && behind && was == BEHIND) { hist = nearest; wide = false; }
+#else
         if (motion >= 0.5) { hist = nearest; }
+#endif
     }
 
+#ifdef COVER
+    if (wide) {
+        darkest = hist.rgb;
+        hist.rgb = moving_history(prev.xy);
+    }
+    vec4 middle = texelFetch(source_tex,r.pixel,0);
+    vec3 center = middle.rgb;
+    g_low = middle.a;
+    g_high = middle.a;
+#else
     vec3 center = texelFetch(source_tex,r.pixel,0).rgb;
+#endif
     vec3 mean;
     vec3 sigma;
     vec3 current = neighborhood(uv,r,center,mean,sigma);
@@ -294,6 +361,18 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 own, Raster r) {
         mean = to_ycocg(hist.rgb);
         sigma = vec3(65504.0);
     }
+#ifdef COVER
+    uint now = middle.a < CLEAR ? FRONT : BEHIND;
+    bool uniform_around = g_low >= CLEAR || g_high < CLEAR;
+    uint side = was | now;
+    // An edge came, or passed within one frame: the history shows what is no longer there.
+    if (side != was || (uniform_around && was == BOTH-now)) {
+        return vec4(current,marked(sqrt(z),uniform_around ? now : BOTH));
+    }
+    // An edge left: part of the history still holds.
+    bool left = uniform_around && was == BOTH;
+    if (left) { side = now; }
+#endif
     // Darker than both the plain history and the frame is ringing. A trough of fine detail
     // that the filter of the history blurred is still in the frame, so it stays.
     hist.rgb = max(hist.rgb,min(darkest,current));
@@ -302,6 +381,9 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 own, Raster r) {
     float scale = beyond(delta,sigma);
     vec3 clipped = max(from_ycocg(mean + delta/scale),vec3(0.0));
     float feedback = f.temporal.z / (1.0 + min(0.35,motion*0.025) + min(3.0,(scale-1.0)*0.3));
+#ifdef COVER
+    if (left) { feedback *= 0.5; }
+#endif
 #ifdef VELA_UPSCALE
     if (r.size.x < 0.7*f.size.x) {
         vec2 offset = (uv-r.uv+f.temporal.xy)*r.size;
@@ -316,7 +398,7 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 own, Raster r) {
     if (f.rates.w > 1.5) { gain *= metered().x; }
     float old_weight = feedback*(1.0+gain*max(0.0,luma(current)));
     float new_weight = (1.0-feedback)*(1.0+gain*luma(clipped));
-    return vec4(clamp(mix(current,clipped,old_weight/(old_weight+new_weight)),vec3(0.0),vec3(65504.0)),sqrt(z));
+    return vec4(clamp(mix(current,clipped,old_weight/(old_weight+new_weight)),vec3(0.0),vec3(65504.0)),marked(sqrt(z),side));
 }
 
 #endif

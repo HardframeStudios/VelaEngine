@@ -122,6 +122,14 @@ same bytes as before, except with `--profile astc`.
   so every frame began anew.
 - A pixel that is not a number, or too bright for its half float, no longer blackens the whole
   frame through bloom, nor its neighbors through TAA.
+- Transparent surfaces leave no trail under TAA. They have no depth and no motion of their own,
+  so a moving pane came out worse than without TAA. With one in the frame, an Apple M1 takes
+  0.3 to 0.4 ms more at 2560x1440; frames without any stay as they were. The edge of a pane in
+  motion is now nearly as stepped as without TAA. `Temporal::transparency = false` gives the old
+  picture. Particles take part with the new mode `AlphaLitMask` of `ParticleBlendMode` and
+  `SpriteMode`, and `PostProcessor::transparent` set for each frame that draws them.
+  `LitRenderer::blend_pipeline` now reads the blend constant: a pass of your own that draws with
+  it has to call `set_blend_constant`, with zero for what it did before.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

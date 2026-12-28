@@ -11,6 +11,10 @@ pub enum ParticleBlendMode {
     /// Alpha-blended lit opaque/wet droplets (`SrcAlpha / OneMinusSrcAlpha`, `ColorWrites::COLOR`
     /// to preserve `hdr_view` alpha for `mip-blur`).
     AlphaLit,
+    /// [`Self::AlphaLit`], and multiplies the alpha of the target by the light that gets through:
+    /// for a scene color in linear HDR that TAA resolves. Set `PostProcessor::transparent` for
+    /// each frame that draws any.
+    AlphaLitMask,
 }
 
 pub struct Pipeline {
@@ -95,6 +99,18 @@ impl Pipeline {
                 w::BlendState::ALPHA_BLENDING,
                 "alpha_lit",
                 w::ColorWrites::COLOR,
+            ),
+            ParticleBlendMode::AlphaLitMask => (
+                w::BlendState {
+                    color: w::BlendState::ALPHA_BLENDING.color,
+                    alpha: w::BlendComponent {
+                        src_factor: w::BlendFactor::Zero,
+                        dst_factor: w::BlendFactor::OneMinusSrcAlpha,
+                        operation: w::BlendOperation::Add,
+                    },
+                },
+                "alpha_lit",
+                w::ColorWrites::ALL,
             ),
         };
         let draw = LazyPipeline::new(device, move |device| {

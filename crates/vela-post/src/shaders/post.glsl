@@ -1,4 +1,13 @@
 #version 450
+// The same passes for a frame with something transparent in it.
+#ifdef ENTRY_taa_cover_fs
+#define COVER
+#define ENTRY_taa_fs
+#endif
+#ifdef ENTRY_taa_cover_velocity_fs
+#define COVER
+#define ENTRY_taa_velocity_fs
+#endif
 #include "fullscreen.glsl"
 #include "frame.glsl"
 #ifdef ENTRY_meter_cs

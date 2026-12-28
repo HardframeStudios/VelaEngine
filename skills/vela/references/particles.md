@@ -43,9 +43,10 @@ let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
 });
 // Optional spotlight on Sprites::new_alpha_lit: sprites.light.spot = SpriteSpot::from(extra_spot);
 sprites.draw(&mut pass);
+// Alpha-blended under TAA: Sprites::new_with_mode(.., SpriteMode::AlphaLitMask) and post.transparent = true each frame (post.md).
 ```
 
 ## `Aetherloom` (`aetherloom`) & GPU `Particles` (`gpu-particles`)
 
 - **`Aetherloom`:** `Fields` trait (`velocity`, `ceiling`, `surface -> Option<Contact>`, `sweep(from, to) -> Option<SweepContact>` for 3D raycast walls/ceilings/stairs carrying `collider_id: u32` onto `Event::collider_id` + `Event::normal`), `Module::{Vortex, Follow, Custom}`, `Collision::{Ignore, Kill, Bounce(e)}`, `Trigger::{Impact, Death}`, `Route`; `Emitter.ring_overwrite: bool` field + `emitter.burst_ring(source, count, fields) -> usize` (zero steady-state allocs).
-- **GPU `Particles`:** `Pipeline::new` (additive) or `Pipeline::new_with_mode(&device, format, depth, ParticleBlendMode::{Additive, AlphaLit})` (`ColorWrites::COLOR` for `AlphaLit`). `Emitter { origin, half_extent, velocity, spread, gravity, lifetime, color, radius, emitting }` (no `Default`). `Particles::new(&device, &p, count /* 1..=1<<24 */, emitter) -> Option<Self>` → `reset(&mut enc)`, `simulate(&p, &queue, &mut compute_pass, clip /* list.view_projection().to_cols_array_2d() */, aspect, dt)`, `draw(&p, &mut pass)`.
+- **GPU `Particles`:** `Pipeline::new` (additive) or `Pipeline::new_with_mode(&device, format, depth, ParticleBlendMode::{Additive, AlphaLit, AlphaLitMask})` (`ColorWrites::COLOR` for `AlphaLit`; under TAA use `AlphaLitMask` with `post.transparent = true` for each frame that draws any, see `post.md`). `Emitter { origin, half_extent, velocity, spread, gravity, lifetime, color, radius, emitting }` (no `Default`). `Particles::new(&device, &p, count /* 1..=1<<24 */, emitter) -> Option<Self>` → `reset(&mut enc)`, `simulate(&p, &queue, &mut compute_pass, clip /* list.view_projection().to_cols_array_2d() */, aspect, dt)`, `draw(&p, &mut pass)`.

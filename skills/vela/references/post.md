@@ -10,12 +10,13 @@ Features: `post` (`gpu,hdr`), `taa`, `temporal-upscaling`, `dynamic-resolution`,
 - **Pass order:** `[pre_tonemap]` → `[TAA]` → `[meter]` → `[shutter]` → `[bloom]` → `composite` (distortion → water/glass UV → CA → sharpen → exposure → bloom → water/flare/glass → 3×4 grade → vignette → `display_transform` | `agx` | `filmic` → grain → gamma).
 - **TAA edges:** next to a depth edge a pixel follows the nearest surface among its neighbors (its velocity texel too, if you pass `PostInputs::velocity`), so write velocity and depth for the same surface. The history is dropped where that surface was not seen and the sides move apart. Smaller than a pixel (wires, leaves) converges less than a silhouette does.
 - **Standalone depth:** must be float-color `R32Float` reverse-Z (clear `0`; ray dist `d` → `n*(f-d)/((f-n)*d)`, sky `0`), **not** `Depth32Float`. `PostFrame` takes **unjittered** matrices; call `post.reset_history()` on cuts.
+- **Transparent under TAA:** `AlphaMode::{Blend, Glass}` in `LightingPipeline` leave no trail (`temporal.transparency`, on by default; costs only in frames that have some and in the one after). Limits: the edge of a moving pane stays nearly as stepped as without TAA, and additive glow is not covered. Your own passes: multiply the alpha of `hdr_view` by `1 - a` (blend `alpha: { Zero, OneMinusSrcAlpha, Add }`, or `AlphaLitMask` of `ParticleBlendMode` / `SpriteMode`), set `post.transparent = true` before each frame that draws them (`encode` resets it), and call `post.transparency_pipelines().ahead()` while loading. Without the flag nothing reads the alpha of a scene color. Off with a pre-tonemap hook.
 
 ## `PostSettings` Defaults & Presets
 
 ```rust
 // default():
-//   temporal:   { feedback: 0.9(taa)|0., clip_sigma: 1.35, shutter_degrees: 0., max_radius_px: 24., max_taps: 13, motion_vectors: false }
+//   temporal:   { feedback: 0.9(taa)|0., clip_sigma: 1.35, shutter_degrees: 0., max_radius_px: 24., max_taps: 13, transparency: true, motion_vectors: false }
 //   exposure:   { middle_grey: 0.18, percentiles: [0.05, 0.95], min_gain: 0.125, max_gain: 8., compensation_ev: 0., brighten: 1.6, darken: 4. }
 //   bloom:      { threshold: 0.95, knee: 0.5, strength: 0.12, scatter: 0.8, anamorphic: 0., levels: 6 }
 //   lens:       { distortion: 0., aberration_px: 0., sharpening: 0.15, vignette: 0., grain: 0.,

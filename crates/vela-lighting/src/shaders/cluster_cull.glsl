@@ -49,11 +49,13 @@ layout(std430, set = 0, binding = 1) readonly buffer InstancesBuf {
 layout(std430, set = 0, binding = 2) readonly buffer ClusterMetaBuf {
     GpuClusterMeta cluster_meta[];
 };
-// Each job: (packed_row, cluster_offset | (cutout << 30) | (two_sided << 31), cluster_count, prefix_end).
+// Each job: (packed_row, cluster_offset | drop_positive << 28 | cutout << 30 | drop_negative << 31,
+// cluster_count, prefix_end). The drops name the winding `cluster_compact.glsl` leaves out.
 layout(std430, set = 0, binding = 3) readonly buffer JobsBuf {
     uvec4 jobs[];
 };
-// Visible clusters: (packed row, vertex offset, triangle offset | (cutout << 29) | sidedness, packed counts).
+// Visible clusters: (packed row, vertex offset, triangle offset | drops | cutout << 29, packed counts).
+// Bit 30 of a triangle offset tells that a DAG page has UVs.
 layout(std430, set = 0, binding = 4) buffer VisClustersBuf {
     uvec4 vis_clusters[];
 };
@@ -302,10 +304,9 @@ void main() {
     uint j = find_job(idx, params.state.y);
     uvec4 job = jobs[j];
     uint inst_row = job.x;
-    bool double_sided = (job.y & 0x80000000u) != 0u;
     uint prev_prefix = job.w - job.z;
     uint local_c = idx - prev_prefix;
-    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x3FFFFFFFu) + local_c];
+    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x0FFFFFFFu) + local_c];
     Instance inst = instances[instance_row(inst_row)];
 
     vec2 hxy = unpackHalf2x16(cmeta.half_xy_f16);
@@ -314,7 +315,8 @@ void main() {
     if (!cluster_in_frustum_local(inst, cmeta.center_radius.xyz, half_ext)) {
         return;
     }
-    if (!double_sided) {
+    // A mirrored instance keeps its clusters here: the cone test is for `det > 0` alone.
+    if ((job.y & 0x80000000u) != 0u) {
         vec4 c4 = vec4(cmeta.center_radius.xyz, 1.0);
         vec3 wc = vec3(dot(inst.a, c4), dot(inst.b, c4), dot(inst.c, c4));
         if (is_backface_cone(inst, wc, cmeta.center_radius.w, cmeta.cone)) {
@@ -348,7 +350,7 @@ void main() {
         vis_clusters[vslot] = uvec4(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job.y & 0x40000000u) >> 1u),
+            cmeta.tri_offset | (job.y & 0x90000000u) | ((job.y & 0x40000000u) >> 1u),
             counts
         );
     }
@@ -371,10 +373,9 @@ void main() {
     uint j = find_job(idx, params.state.y);
     uvec4 job = jobs[j];
     uint inst_row = job.x;
-    bool double_sided = (job.y & 0x80000000u) != 0u;
     uint prev_prefix = job.w - job.z;
     uint local_c = idx - prev_prefix;
-    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x3FFFFFFFu) + local_c];
+    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x0FFFFFFFu) + local_c];
     Instance inst = instances[instance_row(inst_row)];
 
     vec4 ws = world_sphere_of_cluster(inst, cmeta);
@@ -388,7 +389,7 @@ void main() {
         vis_clusters[vslot] = uvec4(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job.y & 0x40000000u) >> 1u),
+            cmeta.tri_offset | (job.y & 0x90000000u) | ((job.y & 0x40000000u) >> 1u),
             counts
         );
     }

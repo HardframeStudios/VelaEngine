@@ -112,8 +112,9 @@ same bytes as before, except with `--profile astc` or `--profile etc2`.
 ### Fixed
 
 - `--profile etc2` moved the colour of nearly flat blocks by up to 10 of 255, and with them the
-  far mips: 8% on average, 12% at worst. Flat blocks and gradients now use the planar mode,
-  which leaves 2.5% on average.
+  far mips: 8% on average, 12% at worst. The planar mode for flat blocks and gradients and the
+  differential one for the rest leave 2%. Colour maps gain 5 dB and normal maps turn by 1.3
+  degrees in place of 3. Encoding takes two to four times as long.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

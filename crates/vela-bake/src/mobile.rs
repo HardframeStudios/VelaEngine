@@ -170,6 +170,7 @@ pub const ETC2_ENOUGH: f32 = 24.;
 
 /// The 8-bit value of a colour stored in `bits`, its highest bits repeated below.
 #[cfg(feature = "profile-etc2")]
+#[inline]
 pub const fn etc2_level(v: i32, bits: u32) -> i32 {
     v << (8 - bits) | v >> (2 * bits - 8)
 }
@@ -207,6 +208,7 @@ pub fn etc2_nearest(shades: &[[i32; 3]; 4], texel: [i32; 3]) -> (usize, i32) {
 /// with a plane through them. Returns the squared error of the texels and of their mean, and the
 /// block. Exact but for the rounding of the stored colours, so it keeps flat blocks and gradients.
 #[cfg(feature = "profile-etc2")]
+#[inline]
 pub fn etc2_planar(channels: &[[f32; 16]; 3]) -> (f32, u64) {
     const TEXELS: f32 = 16. + ETC2_MEAN_WEIGHT;
     let mut error = 0.;
@@ -270,20 +272,253 @@ pub fn etc2_planar(channels: &[[f32; 16]; 3]) -> (f32, u64) {
     (error, word)
 }
 
-/// ETC2 planar mode, or individual with a per-subblock modifier search where that is closer, and
-/// EAC alpha.
+/// The near and the far modifier of each ETC2 table; a texel adds or takes one of them.
+#[cfg(feature = "profile-etc2")]
+pub const ETC2_NEAR: [f32; 8] = [2., 5., 9., 13., 18., 24., 33., 47.];
+#[cfg(feature = "profile-etc2")]
+pub const ETC2_FAR: [f32; 8] = [8., 17., 29., 42., 60., 80., 106., 183.];
+/// Bases tried for a half of a block, a third of a stored step apart, and for one that touches 0
+/// or 255, where counting the clamp costs more than it gains to try many.
+#[cfg(feature = "profile-etc2")]
+pub const ETC2_BASES: usize = 7;
+#[cfg(feature = "profile-etc2")]
+pub const ETC2_CLAMPED_BASES: usize = 3;
+/// Four bits a channel can only win where the halves are this far apart: closer ones fit a base of
+/// five bits and a step to the next.
+#[cfg(feature = "profile-etc2")]
+pub const ETC2_APART: f32 = 20.;
+
+/// A base of a half as stored, its best table, the squared error of the texels, and how far they
+/// come out in sum.
+#[cfg(feature = "profile-etc2")]
+#[derive(Clone, Copy, Default)]
+pub struct Etc2Base {
+    pub error: f32,
+    pub color: [i32; 3],
+    pub table: usize,
+    pub off: [f32; 3],
+}
+
+/// Half of an ETC2 block, by channel.
+#[cfg(feature = "profile-etc2")]
+pub struct Etc2Half {
+    pub channels: [[f32; 8]; 3],
+    /// Sums of the channels of every texel.
+    pub gray: [f32; 8],
+    pub sums: [f32; 3],
+    pub square: f32,
+    /// A texel is so close to 0 or 255 that the clamp of the decoder matters.
+    pub clamped: bool,
+}
+
+#[cfg(feature = "profile-etc2")]
+impl Etc2Half {
+    #[inline]
+    pub fn new(channels: [[f32; 8]; 3]) -> Self {
+        let [r, g, b] = &channels;
+        let texels = || channels.iter().flatten();
+        Self {
+            gray: std::array::from_fn(|i| r[i] + g[i] + b[i]),
+            sums: channels.map(|channel| channel.iter().sum()),
+            square: texels().map(|v| v * v).sum(),
+            clamped: texels().any(|&v| !(2. ..=253.).contains(&v)),
+            channels,
+        }
+    }
+
+    /// The best table for a base of `color`, the error and the sums of the offsets. A modifier is
+    /// the same for all channels, so the sum of the channels is enough to choose it.
+    #[inline]
+    pub fn free(&self, color: [f32; 3]) -> (f32, usize, [f32; 3]) {
+        let gray = color[0] + color[1] + color[2];
+        let mut costs = [0f32; 8];
+        for texel in self.gray {
+            let twice = 2. * (texel - gray).abs();
+            let cost = |m: &[f32; 8]| m.map(|m| m * (3. * m - twice));
+            let (near, far) = (cost(&ETC2_NEAR), cost(&ETC2_FAR));
+            for ((cost, near), far) in costs.iter_mut().zip(near).zip(far) {
+                *cost += if near < far { near } else { far };
+            }
+        }
+        let (table, cost) = least(&costs);
+        let (near, far) = (ETC2_NEAR[table], ETC2_FAR[table]);
+        let moved = |texel: &f32| {
+            let off = texel - gray;
+            let far_off = off.abs() > 1.5 * (near + far);
+            (if far_off { far } else { near }).copysign(off)
+        };
+        let moved = self.gray.iter().map(moved).sum::<f32>();
+        let plain = (0..3).map(|c| color[c] * (8. * color[c] - 2. * self.sums[c]));
+        (
+            self.square + plain.sum::<f32>() + cost,
+            table,
+            std::array::from_fn(|c| 8. * color[c] + moved - self.sums[c]),
+        )
+    }
+
+    /// [`Self::free`] with the clamp of the decoder.
+    #[inline]
+    pub fn clamp(&self, color: [f32; 3]) -> (f32, usize, [f32; 3]) {
+        let shade = |m: &[f32; 8], sign: f32| {
+            color.map(|v| {
+                m.map(|m| {
+                    let v = v + sign * m;
+                    let v = if v > 0. { v } else { 0. };
+                    if v < 255. { v } else { 255. }
+                })
+            })
+        };
+        let shades = [
+            shade(&ETC2_NEAR, 1.),
+            shade(&ETC2_FAR, 1.),
+            shade(&ETC2_NEAR, -1.),
+            shade(&ETC2_FAR, -1.),
+        ];
+        let [r, g, b] = &self.channels;
+        let mut costs = [0f32; 8];
+        for ((r, g), b) in r.iter().zip(g).zip(b) {
+            let mut nearest = [f32::INFINITY; 8];
+            for shade in &shades {
+                let cost: [f32; 8] = std::array::from_fn(|i| {
+                    let (r, g, b) = (shade[0][i] - r, shade[1][i] - g, shade[2][i] - b);
+                    r * r + g * g + b * b
+                });
+                for (nearest, cost) in nearest.iter_mut().zip(cost) {
+                    *nearest = if cost < *nearest { cost } else { *nearest };
+                }
+            }
+            for (cost, nearest) in costs.iter_mut().zip(nearest) {
+                *cost += nearest;
+            }
+        }
+        let (table, cost) = least(&costs);
+        let shades = shades.map(|shade| shade.map(|channel| channel[table] as i32));
+        let mut off = [0; 3];
+        for ((r, g), b) in r.iter().zip(g).zip(b) {
+            let texel = [*r as i32, *g as i32, *b as i32];
+            let (code, _) = etc2_nearest(&shades, texel);
+            for ((off, shade), v) in off.iter_mut().zip(shades[code]).zip(texel) {
+                *off += shade - v;
+            }
+        }
+        (cost, table, off.map(|off| off as f32))
+    }
+
+    /// Bases of `bits` a channel, darker and brighter than the mean, and how many they are.
+    #[inline]
+    pub fn bases(&self, bits: u32) -> ([Etc2Base; ETC2_BASES], usize) {
+        let top = (1 << bits) - 1;
+        let mean = self.sums.map(|sum| sum * (top as f32 / (8. * 255.)) + 0.5);
+        let tries = if self.clamped {
+            ETC2_CLAMPED_BASES
+        } else {
+            ETC2_BASES
+        };
+        let mut bases = [Etc2Base::default(); ETC2_BASES];
+        let mut len = 0;
+        for i in 0..tries {
+            let shift = (i as f32 - (tries / 2) as f32) / 3.;
+            let color = mean.map(|v| ((v + shift).max(0.) as i32).min(top));
+            if len > 0 && bases[len - 1].color == color {
+                continue;
+            }
+            let wide = color.map(|v| etc2_level(v, bits) as f32);
+            let (error, table, off) = if self.clamped {
+                self.clamp(wide)
+            } else {
+                self.free(wide)
+            };
+            bases[len] = Etc2Base {
+                error,
+                color,
+                table,
+                off,
+            };
+            len += 1;
+        }
+        (bases, len)
+    }
+}
+
+/// Which texel of the block the `i`-th one of a half is. Halves lie side by side, or one above the
+/// other in a flipped block.
+#[cfg(feature = "profile-etc2")]
+#[inline]
+pub const fn etc2_texel(flip: bool, half: usize, i: usize) -> usize {
+    if flip {
+        half * 8 + i
+    } else {
+        i / 2 * 4 + half * 2 + i % 2
+    }
+}
+
+/// ETC2 differential and individual modes, both ways to halve the block: the block with the least
+/// error of the texels and of their mean, if that is below `limit`.
+#[cfg(feature = "profile-etc2")]
+#[inline]
+pub fn etc2_halves(channels: &[[f32; 16]; 3], limit: f32) -> Option<u64> {
+    let mut best = (limit, false, 0, [Etc2Base::default(); 2]);
+    for flip in [false, true] {
+        let halves: [Etc2Half; 2] = std::array::from_fn(|half| {
+            Etc2Half::new(std::array::from_fn(|c| {
+                std::array::from_fn(|i| channels[c][etc2_texel(flip, half, i)])
+            }))
+        });
+        let apart = |c: usize| (halves[0].sums[c] - halves[1].sums[c]).abs() >= 8. * ETC2_APART;
+        for bits in [5, 4] {
+            if bits == 4 && !(0..3).any(apart) {
+                continue;
+            }
+            let ((first, n), (second, m)) = (halves[0].bases(bits), halves[1].bases(bits));
+            for a in &first[..n] {
+                for b in &second[..m] {
+                    let step = |c: usize| (-4..4).contains(&(b.color[c] - a.color[c]));
+                    if a.error + b.error >= best.0 || (bits == 5 && !(0..3).all(step)) {
+                        continue;
+                    }
+                    let off = |c: usize| (a.off[c] + b.off[c]) * (a.off[c] + b.off[c]);
+                    let mean = (off(0) + off(1) + off(2)) / 256.;
+                    let error = a.error + b.error + ETC2_MEAN_WEIGHT * mean;
+                    if error < best.0 {
+                        best = (error, flip, bits, [*a, *b]);
+                    }
+                }
+            }
+        }
+    }
+    let (_, flip, bits, [a, b]) = best;
+    if bits == 0 {
+        return None;
+    }
+    let mut word = (a.table as u64) << 37
+        | (b.table as u64) << 34
+        | u64::from(bits == 5) << 33
+        | u64::from(flip) << 32;
+    for (c, (a, b)) in a.color.into_iter().zip(b.color).enumerate() {
+        let pair = if bits == 5 {
+            a << 3 | ((b - a) & 7)
+        } else {
+            a << 4 | b
+        };
+        word |= (pair as u64) << (56 - 8 * c);
+    }
+    for (half, base) in [a, b].into_iter().enumerate() {
+        let color = base.color.map(|v| etc2_level(v, bits));
+        let (near, far) = (ETC2_NEAR[base.table] as i32, ETC2_FAR[base.table] as i32);
+        let shades = [near, far, -near, -far].map(|m| color.map(|v| (v + m).clamp(0, 255)));
+        for i in 0..8 {
+            let i = etc2_texel(flip, half, i);
+            let (code, _) = etc2_nearest(&shades, channels.map(|channel| channel[i] as i32));
+            let code = code as u64;
+            word |= ((code & 1) | ((code & 2) << 15)) << (i % 4 * 4 + i / 4);
+        }
+    }
+    Some(word)
+}
+
+/// ETC2 planar, differential or individual mode, whichever is closest, and EAC alpha.
 #[cfg(feature = "profile-etc2")]
 pub fn etc2(block: &Block) -> [u8; 16] {
-    const TABLE: [[i32; 2]; 8] = [
-        [2, 8],
-        [5, 17],
-        [9, 29],
-        [13, 42],
-        [18, 60],
-        [24, 80],
-        [33, 106],
-        [47, 183],
-    ];
     let mut out = [0; 16];
     let (lo, hi) = block
         .iter()
@@ -305,52 +540,9 @@ pub fn etc2(block: &Block) -> [u8; 16] {
     }
     out[..8].copy_from_slice(&alpha.to_be_bytes());
     let channels = std::array::from_fn(|c| std::array::from_fn(|i| f32::from(block[i][c])));
-    let (plane, planar) = etc2_planar(&channels);
-    if plane < ETC2_ENOUGH {
-        out[8..].copy_from_slice(&planar.to_be_bytes());
-        return out;
-    }
-    let mut selectors = 0u32;
-    let mut squares = 0;
-    let mut off = [0; 3];
-    for side in 0..2 {
-        let indices = std::array::from_fn::<_, 8, _>(|i| i / 2 * 4 + side * 2 + i % 2);
-        let color = std::array::from_fn::<_, 3, _>(|c| {
-            let mean = indices.iter().map(|&i| i32::from(block[i][c])).sum::<i32>();
-            let nibble = (mean + 68) / 136;
-            out[8 + c] |= (nibble as u8) << (4 - 4 * side);
-            nibble * 17
-        });
-        let mut best = (i32::MAX, 0, 0, [0; 3]);
-        for (table, [a, b]) in TABLE.into_iter().enumerate() {
-            let mut error = 0;
-            let mut bits = 0;
-            let mut off = [0; 3];
-            let shades = [a, b, -a, -b].map(|m| color.map(|v| (v + m).clamp(0, 255)));
-            for i in indices {
-                let texel = std::array::from_fn(|c| i32::from(block[i][c]));
-                let (code, distance) = etc2_nearest(&shades, texel);
-                error += distance;
-                for c in 0..3 {
-                    off[c] += shades[code][c] - texel[c];
-                }
-                let code = code as u32;
-                bits |= ((code & 1) | ((code & 2) << 15)) << (i % 4 * 4 + i / 4);
-            }
-            if error < best.0 {
-                best = (error, table as u8, bits, off);
-            }
-        }
-        out[11] |= best.1 << (5 - 3 * side);
-        selectors |= best.2;
-        squares += best.0;
-        off.iter_mut().zip(best.3).for_each(|(off, d)| *off += d);
-    }
-    let mean = off.iter().map(|&d| d as f32 * d as f32).sum::<f32>() / 256.;
-    if plane < squares as f32 + ETC2_MEAN_WEIGHT * mean {
-        out[8..].copy_from_slice(&planar.to_be_bytes());
-    } else {
-        out[12..].copy_from_slice(&selectors.to_be_bytes());
-    }
+    let (error, planar) = etc2_planar(&channels);
+    let halves = (error >= ETC2_ENOUGH).then(|| etc2_halves(&channels, error));
+    let color = halves.flatten().unwrap_or(planar);
+    out[8..].copy_from_slice(&color.to_be_bytes());
     out
 }

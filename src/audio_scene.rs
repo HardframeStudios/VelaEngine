@@ -5,9 +5,11 @@ use crate::{
         AudioCommand, AudioControl, AudioError, AudioHandle, AudioListener, AudioSource,
         spatial::{Emitter, Listener},
     },
+    large_world::shifted,
     scene::{Object, Scene},
 };
 use glam::{Mat3, Quat, Vec3};
+use std::num::NonZeroU32;
 
 /// Optional component on a source. Use layers or `ignore` to exclude the
 /// actor's own body; transmission is linear gain through an obstruction.
@@ -93,6 +95,8 @@ pub struct AudioScene {
     /// Exponential smoothing alpha in `(0, 1]` for derived Doppler velocities (default `0.25`).
     pub doppler_smoothing: f32,
     pub prev_listener_pos: Option<Vec3>,
+    /// Scene and [`Scene::origin`] that the previous positions belong to.
+    pub prev_origin: Option<(NonZeroU32, [f64; 3])>,
     pub smoothed_listener_vel: Vec3,
     #[cfg(feature = "audio-occlusion")]
     pub occlusion_cache: OcclusionCacheConfig,
@@ -118,6 +122,7 @@ impl AudioScene {
             doppler_dt: 0.0,
             doppler_smoothing: 0.25,
             prev_listener_pos: None,
+            prev_origin: None,
             smoothed_listener_vel: Vec3::ZERO,
             #[cfg(feature = "audio-occlusion")]
             occlusion_cache: OcclusionCacheConfig::default(),
@@ -302,6 +307,24 @@ impl AudioScene {
     ) -> Result<(), AudioError> {
         self.control.collect();
         let mut listener = Self::listener_pose(scene);
+        // A shift of the origin is not a motion: what it moved has its previous position moved too.
+        let origin = Some((scene.id, scene.origin));
+        let shift = match std::mem::replace(&mut self.prev_origin, origin) {
+            Some((id, old)) if id == scene.id && old != scene.origin => {
+                Some(std::array::from_fn(|i| old[i] - scene.origin[i]))
+            }
+            _ => None,
+        };
+        let carry = |object: Object, previous: &mut Option<Vec3>| {
+            if let (Some(shift), Some(p)) = (shift, previous)
+                && scene.is_anchored(object)
+            {
+                *p = shifted(*p, shift);
+            }
+        };
+        if let Some((ear, _)) = scene.iter::<AudioListener>().next() {
+            carry(ear, &mut self.prev_listener_pos);
+        }
         let derive_vel = self.doppler_dt > 0.0 && self.doppler_dt.is_finite();
         let alpha = if self.doppler_smoothing.is_finite() {
             self.doppler_smoothing.clamp(0.01, 1.0)
@@ -385,6 +408,7 @@ impl AudioScene {
                             ..Default::default()
                         };
                     }
+                    carry(object, &mut binding.prev_position);
                     let mut emitter = source.emitter;
                     if let Some(world) = scene.world_matrix(object) {
                         emitter.position = world.transform_point3(emitter.position);

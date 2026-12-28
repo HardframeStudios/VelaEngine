@@ -183,7 +183,7 @@ pub fn import_with_warnings(
     let mut skins = Vec::with_capacity(doc.skins().len());
     for skin in doc.skins() {
         let joints: Vec<_> = skin.joints().map(|j| bindings[j.index()].node).collect();
-        let inverse_bind = if let Some(a) = skin.inverse_bind_matrices() {
+        let mut inverse_bind: Vec<_> = if let Some(a) = skin.inverse_bind_matrices() {
             ensure!(
                 a.data_type() == D::F32 && a.dimensions() == Dim::Mat4 && a.count() >= joints.len(),
                 "invalid inverse binds"
@@ -197,10 +197,33 @@ pub fn import_with_warnings(
         } else {
             vec![Mat4::IDENTITY; joints.len()]
         };
-        ensure!(
-            inverse_bind.iter().all(|m| m.is_finite()),
-            "nonfinite inverse bind"
-        );
+        // Playback and the archive refuse a matrix without an inverse. It changes nothing where no
+        // vertex follows the joint.
+        for (slot, (joint, bind)) in skin.joints().zip(&mut inverse_bind).enumerate() {
+            if Skin::invertible(*bind) {
+                continue;
+            }
+            let place = || {
+                let (skin, node) = (skin.index(), joint.index());
+                format!("skin {skin} joint {slot} (node {node})")
+            };
+            ensure!(
+                bind.is_finite(),
+                "{}: an inverse bind matrix with a number that is not finite",
+                place()
+            );
+            ensure!(
+                !is_followed(&meshes, skin.index(), slot),
+                "{}: vertices follow a joint whose inverse bind matrix has no inverse",
+                place()
+            );
+            *bind = Mat4::IDENTITY;
+            warnings.push(Warning::new(
+                WarningKind::Animation,
+                place(),
+                "its inverse bind matrix has no inverse and is left out, no vertex follows it",
+            ));
+        }
         skins.push(Skin {
             joints,
             inverse_bind,
@@ -249,6 +272,20 @@ pub fn import_with_warnings(
     };
     envelope::bake(&mut asset)?;
     Ok(asset)
+}
+
+/// Whether a vertex has a weight for the joint at `slot` of a skin.
+pub fn is_followed(meshes: &[Primitive], skin: usize, slot: usize) -> bool {
+    meshes
+        .iter()
+        .filter(|p| p.skin.is_some_and(|s| s as usize == skin))
+        .flat_map(|p| &p.influences)
+        .any(|v| {
+            v.joints
+                .iter()
+                .zip(v.weights)
+                .any(|(joint, weight)| usize::from(*joint) == slot && weight != 0.)
+        })
 }
 
 /// Why the keys of a channel cannot be played. Such a channel is left out of its clip, while

@@ -111,6 +111,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- `vela-bake` wrote a `.vanim` that does not load for a glTF skin with an inverse bind matrix
+  without an inverse, such as one of zeros. Such a matrix is now left out with a warning if no
+  vertex follows its joint. Else the bake fails and names the skin, the joint and the node.
 - A glTF primitive without joints and weights on a node with a skin follows its node, with a
   warning, instead of failing the bake to `.vanim`.
 - A glTF node whose rotation is far from length 1 no longer fails a bake, static or `.vanim`. The

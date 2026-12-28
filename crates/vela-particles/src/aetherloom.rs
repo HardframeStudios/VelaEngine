@@ -156,6 +156,14 @@ pub const SAME_MOMENT: f32 = 1. / 1024.;
 /// they may go on without end, whatever [`Emitter::max_bounces`] allows.
 pub const MOMENT_CONTACTS: u32 = 8;
 
+/// Up to this drag times the length of a flight, its velocity changes evenly enough to tell the
+/// moment of a contact: under gravity within a hundredth of the flight, and within two hundredths
+/// where the acceleration is hundreds of times stronger.
+pub const EVEN_DRAG: f32 = 0.25;
+
+/// Most steps towards the moment of a contact under stronger drag.
+pub const MOMENT_STEPS: u32 = 12;
+
 /// How particles fly and what they do at a contact.
 #[derive(Clone, Copy, Debug)]
 pub struct Flight {
@@ -281,6 +289,12 @@ impl Flight {
             dt
         }
         .min(dt);
+        let at = if self.drag * dt > EVEN_DRAG {
+            let pull = (first, acceleration.dot(normal), rise);
+            self.touch_moment(at, height, pull, dt)
+        } else {
+            at
+        };
         let mut hit = *start;
         hit.velocity -= kick;
         if at > 0. {
@@ -290,6 +304,58 @@ impl Flight {
         let off = (hit.position - contact.position).dot(normal) + rise * since;
         hit.position -= normal * off;
         hit
+    }
+
+    /// [`Self::touch`] takes the velocity to change evenly through the flight of `dt`. Strong drag
+    /// spends most of it at the start, so this follows the exact flight from there: the moment when
+    /// it has come down by `height`. `first` is its speed off the surface at the start, `pull` the
+    /// acceleration along the same way, and the surface itself rises at `rise`.
+    #[inline(never)]
+    pub fn touch_moment(
+        &self,
+        at: f32,
+        height: f32,
+        (first, pull, rise): (f32, f32, f32),
+        dt: f32,
+    ) -> f32 {
+        let start = first + rise;
+        let above = |t: f32| {
+            let m = Motion::new(t, self.drag);
+            let gap = height + start * m.travel + pull * m.lift - rise * t;
+            (gap, start * m.decay + pull * m.travel - rise)
+        };
+        if height <= 0. || above(dt).0 >= 0. {
+            return at;
+        }
+        // Without a pull the way tells the moment at once.
+        let spent = -self.drag * height / start;
+        let mut t = if start < 0. && spent < 1. {
+            (-(-spent).ln_1p() / self.drag).min(dt)
+        } else {
+            at
+        };
+        // Newton's steps, or halves where one would leave what is known to hold the moment.
+        let (mut low, mut high) = (0., dt);
+        for _ in 0..MOMENT_STEPS {
+            let (gap, speed) = above(t);
+            if gap > 0. {
+                low = t;
+            } else {
+                high = t;
+            }
+            let next = t - gap / speed;
+            let next = if next >= low && next <= high {
+                next
+            } else {
+                0.5 * (low + high)
+            };
+            let step = (next - t).abs();
+            t = next;
+            if step <= SAME_MOMENT * dt {
+                break;
+            }
+        }
+        t
     }
 
     /// Resolve the contacts and the death of `p`, which flew freely from `from` over `motion`.

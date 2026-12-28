@@ -124,6 +124,10 @@ same bytes as before, except with `--profile astc`.
 - What happens to a particle of an `Aetherloom` `Route` happens in its own frame as well: fuses
   of 20 ms lost 20 of 50 deaths per second at 30 Hz. A loop of routes may now go round many
   times per step, up to the capacity of `events`; the rest waits for the next step.
+- `Aetherloom` finds the moment of a contact under strong `drag` as well. Where the drag times
+  the length of a frame passes 0.25, as with a drag of 20 at 60 Hz, it was off by up to half a
+  frame and more, and so were `Event::since` and the bounce. Weaker drag gives the same bits as
+  before.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools

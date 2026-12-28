@@ -132,19 +132,19 @@ fn compile_as(
     let defines = LitGroup0Flags::compiled().defines();
     source.define_enabled(&defines);
     source.define_enabled(more);
-    let compiled = vela_shader::glsl::compile_preprocessed(source, contract)
+    let compiled = needs
+        .compile(source, contract, |need| {
+            // Environments are the only cube arrays, whatever shader reads them.
+            if cfg!(feature = "ibl") && need == vela_shader::ShaderFeatures::CUBE_ARRAY_TEXTURES {
+                &["ibl"]
+            } else {
+                features
+            }
+        })
         .map_err(|error| format!("GLSL ({name}): {error}"))?;
     compiled.emit_rerun_if_changed();
     compiled
         .write_to_out_dir(&name)
         .map_err(|error| format!("WGSL write ({name}): {error}"))?;
-    needs.add(&compiled, |need| {
-        // Environments are the only cube arrays, whatever shader reads them.
-        if cfg!(feature = "ibl") && need == vela_shader::ShaderFeatures::CUBE_ARRAY_TEXTURES {
-            &["ibl"]
-        } else {
-            features
-        }
-    })?;
     Ok(())
 }

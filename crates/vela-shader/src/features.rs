@@ -295,20 +295,38 @@ impl ShaderFeatures {
             .collect()
     }
 
-    /// Those of these features that `wgsl` cannot do without. None if it is wrong on any device.
-    pub fn used_by(self, wgsl: &str) -> Self {
-        let every = Capabilities::all();
-        let Ok((module, _)) = parse_wgsl(wgsl, every) else {
-            return Self::NONE;
+    /// Those of these features that `module` cannot do without. An error if it is wrong on any
+    /// device. `wgsl` is its text, for that error.
+    ///
+    /// To allow less never makes a module right. So a check that passes without several features
+    /// tells that it needs none of them and that it is right: one is enough for most shaders.
+    /// Features are asked for in halves only where a check without all of them fails.
+    pub fn used_by(self, module: &Module, wgsl: &str) -> Result<Self, ShaderError> {
+        let check = |without: Self| {
+            let allowed = Capabilities::all().difference(without.capabilities());
+            Validator::new(ValidationFlags::all(), allowed)
+                .validate(module)
+                .map_err(Box::new)
         };
-        let refused =
-            |without: Self| validate(&module, every.difference(without.capabilities())).is_err();
-        if !refused(self) {
-            return Self::NONE;
+        let (mut needs, mut right) = (Self::NONE, false);
+        let mut asked = Vec::with_capacity(Self::NAMES.len());
+        asked.push(self);
+        while let Some(some) = asked.pop() {
+            let count = some.iter().count();
+            if check(some).is_ok() {
+                right = true;
+            } else if count > 1 {
+                let half = some.iter().take(count.div_ceil(2));
+                let half = half.fold(Self::NONE, Self::union);
+                asked.extend([some.difference(half), half]);
+            } else {
+                needs = needs.union(some);
+            }
         }
-        self.iter()
-            .filter(|one| refused(*one))
-            .fold(Self::NONE, Self::union)
+        if !right {
+            check(Self::NONE).map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
+        }
+        Ok(needs)
     }
 
     /// Run `check` with what these features allow. If it fails for want of a feature, the

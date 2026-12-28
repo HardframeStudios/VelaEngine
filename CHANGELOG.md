@@ -122,6 +122,8 @@ same bytes as before, except with `--profile astc`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - `NodeMaterial` took the environment of a mesh for part of its roughness: with
   `Mesh::environment` other than 0 its highlights and reflections were wrong.
+- `NodeMaterial` draws roughness below 0.08 as 0.08, like the built-in shader: smoother meshes
+  had a smaller highlight and too little reflection.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - Maps that need a second UV mapping are left out with a warning instead of

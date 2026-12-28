@@ -319,10 +319,12 @@ impl NodeMaterial {
                     Some(hook) => hook(ctx).clamp(float(0.0), float(1.0)),
                     None => ctx.metalness,
                 };
+                // `scene.glsl` has the same floor, and `directional_albedo` is fitted from it up.
                 let rough = match &self.roughness_hook {
-                    Some(hook) => hook(ctx).clamp(float(0.08), float(1.0)),
+                    Some(hook) => hook(ctx),
                     None => ctx.roughness,
-                };
+                }
+                .clamp(float(0.08), float(1.0));
                 let emissive = match &self.emissive_hook {
                     Some(hook) => hook(ctx),
                     None => ctx.emissive,

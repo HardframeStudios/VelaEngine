@@ -48,6 +48,22 @@ pub struct ShadowLightCandidate {
     pub kind: ShadowLightKind,
 }
 
+/// Field of view of one face of a point light, in radians. The shader looks a receiver up
+/// `bias_texels` along its normal, which near the edge of a face of 90 degrees would be past the
+/// map and count as lit.
+#[inline]
+pub fn cube_face_fov(bias_texels: f32, inv_res: f32) -> f32 {
+    /// A corner of the face is sqrt(1.5) times as sensitive to the offset as the middle of an edge.
+    const CORNER: f32 = 1.2248;
+    const WIDEST: f32 = 1.425;
+    let step = 2.0 * CORNER * bias_texels.max(0.0) * inv_res;
+    // The offset is in texels of the wider map, so close in on it.
+    let half = (0..3).fold(std::f32::consts::FRAC_PI_4, |half: f32, _| {
+        (std::f32::consts::FRAC_PI_4 + (step * half.tan()).atan()).min(WIDEST)
+    });
+    2.0 * half
+}
+
 impl ShadowLightCandidate {
     #[inline]
     pub fn slot_count(&self) -> usize {
@@ -406,7 +422,7 @@ impl LocalShadowExtractState {
                     }
                     ShadowLightKind::Point { pos, radius } => {
                         let (d, up) = (face_dir, face_up);
-                        let fov = std::f32::consts::FRAC_PI_2;
+                        let fov = cube_face_fov(cfg.normal_bias, inv_res);
                         let near = (radius * near_fraction).clamp(min_near, max_near);
                         let far = radius.max(near + 0.1);
                         (pos, d, up, fov, near, far)
@@ -430,8 +446,8 @@ impl LocalShadowExtractState {
                 });
                 let texel_per_m = 2.0 * (fov * 0.5).tan() * inv_res;
                 let normal_bias_per_m = cfg.normal_bias.max(0.0) * texel_per_m;
-                // Camera motion and receiver bias do not affect the depth
-                // layers. Deformation, however, can bypass table updates.
+                // Camera motion and receiver bias do not affect the depth layers, but for the
+                // field of view in the key. Deformation, however, can bypass table updates.
                 if matching.is_some_and(|prev| {
                     !prev.any_deformable
                         && table.id != 0

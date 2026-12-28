@@ -278,6 +278,9 @@ pub struct ArticulatedContact {
     pub inv_mass_t2: f32,
     pub t1: Vec3,
     pub t2: Vec3,
+    /// Speed of the floor at `point`: the contact holds the link against it. Zero if it stands or
+    /// has just jumped, which moves the link and must not throw it, and between two links.
+    pub floor_velocity: Vec3,
 }
 
 /// Tree-structured multi-body articulated character driven by Featherstone's ABA.
@@ -304,8 +307,7 @@ pub struct ArticulatedBody {
     pub sweep_scratch: Vec<Aabb>,
     /// Links that are past a triangle, with where they came from.
     pub crossed: Vec<(usize, Shape)>,
-    /// Triangles the links touched in this tick and the last one, by [`crate::Collider::id`]: a
-    /// floor that moves takes the way along.
+    /// Floors the links touched or came near in this tick and the last one: they tell its speed.
     pub floors: Vec<FloorMove>,
     pub last_floors: Vec<FloorMove>,
     /// [`crate::SpatialWorld::epoch`] of the last step.
@@ -370,8 +372,8 @@ impl ArticulatedBody {
             from_bounds: Vec::with_capacity(n),
             sweep_scratch: Vec::with_capacity(n),
             crossed: Vec::with_capacity(n),
-            floors: Vec::with_capacity(n * 4),
-            last_floors: Vec::with_capacity(n * 4),
+            floors: Vec::with_capacity(n * 4 + NEAR),
+            last_floors: Vec::with_capacity(n * 4 + NEAR),
             last_epoch: 0,
             last_root: None,
             contacts: Vec::with_capacity(n * 4),

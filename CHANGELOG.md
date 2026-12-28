@@ -192,10 +192,24 @@ same bytes as before, except with `--profile astc`.
   more with 1, and up to 7 % more at 60 Hz. A doll with motors gains twice as much with
   restitution 1 at 30 Hz, 12.5 J/kg in place of 6.2 on average, and none with 0.5. A step of 32
   dolls that lie on a box takes 10 % more, for they have a third more points there; on a mesh of
-  triangles 2 m wide 4.3-4.5 % more, 0.25 m wide 0-2.3 %, in the air the same. A body on a lift
-  that goes down hops higher than before, for contacts do not know the speed of the floor: at 2
-  m/s and 60 Hz a capsule of half length 25 cm by 24 cm in place of 4, a doll by 22 cm in place
-  of 11.
+  triangles 2 m wide 4.3-4.5 % more, 0.25 m wide 0-2.3 %, in the air the same.
+- Ragdolls ride on a floor that moves, be it a `Triangle`, a `Box` or an `OrientedBox`, in
+  `SpatialWorld::colliders` or `dynamic`: contacts know its speed
+  (`ArticulatedContact::floor_velocity`). They held a body against the ground at rest. On a lift
+  that went down at 2 m/s it hopped by 4 to 30 cm, on one that went up it stood up to 34 cm deep
+  in the floor, and a platform that went sideways slid away under it. Now a body lies still at
+  4.8 cm on a lift at 0.5 and 2 m/s, at 30 to 240 Hz. On a platform that sets off at 1 m/s it
+  slips 9 to 12 cm and then goes along. It bounces off a lift as off the ground.
+  - When a lift that goes up stops at once, the body flies on: 1 cm at 0.5 m/s, 20 cm at 2 m/s.
+  - A floor that jumps for one tick lifts the body and gives it no speed, however far it jumps.
+    One that moves on in the next tick travels: a jump of 10 cm in each of two ticks at 60 Hz
+    throws the body 1.9 m high.
+  - A step of 32 dolls that lie on a floor takes -0.5 to 1 % more. Where the world is rebuilt every
+    tick, or `dynamic` is not empty, a body that falls takes 2-3 % more over triangles 2 m wide
+    and 8 % over 0.25 m. A body takes 10 to 15 KB more.
+- New in `articulated`: `Ride`, `LinkTouch`, `floor_corners`, `shifted`, `remember`, `note_near`,
+  `look_ahead`, `is_fast`, `LinkWay::ending`, `FloorMove::{before, share, restless, back,
+  followed, stride, ride, seen}` and the constants `FAST`, `RISE`, `AHEAD` and `NEAR`.
 
 ### Added
 

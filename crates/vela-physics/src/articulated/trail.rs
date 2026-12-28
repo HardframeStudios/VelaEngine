@@ -1,5 +1,7 @@
-//! Which side of a triangle a link comes from. A triangle has no inside: a link that ends a tick
-//! past it looks as if it had always been there, and would be pushed on through.
+//! Which side of a triangle a link comes from, and how the floors under it move. A triangle has no
+//! inside: a link that ends a tick past it looks as if it had always been there, and would be
+//! pushed on through.
+use super::{Link, solver::shape_contact_point};
 use crate::{Aabb, Collider, Contact, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
 use glam::{Quat, Vec3};
 
@@ -32,6 +34,17 @@ impl LinkWay {
             length: a.distance(self.to.a).max(b.distance(self.to.b)),
             ..self
         }
+    }
+
+    /// The way if it ended farther by `shift`.
+    pub fn ending(self, shift: Vec3) -> Self {
+        let to = OrientedCapsule {
+            a: self.to.a + shift,
+            b: self.to.b + shift,
+            ..self.to
+        };
+        let length = (self.from.a.distance(to.a)).max(self.from.b.distance(to.b));
+        Self { to, length, ..self }
     }
 
     /// Contact with a triangle, the point on it, and whether the link went through. One that did
@@ -147,32 +160,110 @@ pub fn shape_core(shape: Shape) -> Option<OrientedCapsule> {
     }
 }
 
-/// A triangle that a link touched, and where it is a tick later.
+/// Speed in m/s from which a link looks ahead for floors, if the body touches something.
+pub const FAST: f32 = 0.5;
+/// Fastest floor in m/s that a body in the air sees coming.
+pub const RISE: f32 = 5.0;
+/// How many ticks ahead a link looks: a floor has to be seen in two to tell how it moves.
+pub const AHEAD: f32 = 3.0;
+/// How many floors a body remembers beside those it touches.
+pub const NEAR: usize = 32;
+
+/// Whether a link moves faster than [`FAST`].
+#[inline]
+pub fn is_fast(link: &Link) -> bool {
+    link.world_vel.lin.length_squared() > FAST * FAST
+}
+
+/// Where a link may meet a floor in the next [`AHEAD`] ticks; `flies` tells that the body touches
+/// nothing.
+#[inline]
+pub fn look_ahead(link: &Link, bounds: Aabb, flies: bool, dt: f32) -> Aabb {
+    let rise = if flies { RISE } else { 0.0 };
+    Aabb {
+        center: bounds.center + Vec3::from(link.world_vel.lin) * (dt * AHEAD),
+        half: bounds.half + Vec3::splat(rise * dt * AHEAD),
+    }
+}
+
+/// Note a floor for the next tick. `known` is what the last tick knew of it, `share` the part of
+/// its way that it took the link along. One that is only near is noted once.
+#[inline]
+pub fn remember(
+    floors: &mut Vec<FloorMove>,
+    (col, index): (&Collider, Option<usize>),
+    touched: bool,
+    known: Option<&FloorMove>,
+    share: f32,
+) {
+    let Some(now) = floor_corners(col.shape) else {
+        return;
+    };
+    let once = !touched || !matches!(col.shape, Shape::Triangle(_));
+    if once && (floors.iter()).any(|floor| floor.id == col.id && floor.now == now) {
+        return;
+    }
+    let still = FloorMove::still(col.id, index, now);
+    floors.push(known.map_or(still, |known| FloorMove {
+        before: known.back(now),
+        share,
+        ..still
+    }));
+}
+
+/// Note the floors in `ahead` until [`NEAR`] are noted, to know how they move before a link touches
+/// them. `at` is where the body is, `known` what the last tick knew.
+pub fn note_near(
+    world: &SpatialWorld,
+    filter: Filter,
+    ahead: Aabb,
+    (at, known): (Vec3, &[FloorMove]),
+    floors: &mut Vec<FloorMove>,
+) {
+    world.query(ahead, filter, |col| {
+        if floors.len() < NEAR {
+            let known = (floor_corners(col.shape))
+                .and_then(|now| floor_move(known, col.id, now))
+                .filter(|floor| floor.restless());
+            let share = known.map_or(0.0, |floor| floor.stride(at).1);
+            let index = world.colliders.element_offset(col);
+            remember(floors, (col, index), false, known, share);
+        }
+    });
+}
+
+/// A triangle or box that a link touched or came near, and where it is a tick later.
 #[derive(Clone, Copy, Debug)]
 pub struct FloorMove {
-    /// [`crate::Collider::id`] of the triangle.
+    /// [`crate::Collider::id`] of the floor.
     pub id: u32,
     /// Its place in [`SpatialWorld::colliders`]; `None` in [`SpatialWorld::dynamic`].
     pub index: Option<usize>,
+    /// Its corners ([`floor_corners`]) two ticks ago, in the last tick and now.
+    pub before: [Vec3; 3],
     pub last: [Vec3; 3],
     pub now: [Vec3; 3],
+    /// Share of the way from `before` to `last` that a link on it went along, 0 to 1.
+    pub share: f32,
     /// The farthest a corner may have moved, squared: half the shortest edge. Farther off it is a
     /// neighbour, for all triangles of an object may share its id. Less once the triangle is found.
     pub reach: f32,
 }
 
 impl FloorMove {
-    /// A triangle that has not moved.
-    pub fn still(id: u32, index: Option<usize>, triangle: [Vec3; 3]) -> Self {
-        let [a, b, c] = triangle;
+    /// A floor that has not moved.
+    pub fn still(id: u32, index: Option<usize>, corners: [Vec3; 3]) -> Self {
+        let [a, b, c] = corners;
         let edge = (a.distance_squared(b))
             .min(b.distance_squared(c))
             .min(c.distance_squared(a));
         Self {
             id,
             index,
-            last: triangle,
-            now: triangle,
+            before: corners,
+            last: corners,
+            now: corners,
+            share: 0.0,
             reach: edge * 0.25,
         }
     }
@@ -182,11 +273,46 @@ impl FloorMove {
         self.now != self.last
     }
 
+    /// Whether it moved in this tick or the last one.
+    #[inline]
+    pub fn restless(&self) -> bool {
+        self.moved() || self.last != self.before
+    }
+
+    /// Where corners that move with this floor were in the last tick.
+    pub fn back(&self, corners: [Vec3; 3]) -> [Vec3; 3] {
+        if corners == self.now {
+            return self.last;
+        }
+        corners.map(|corner| carried_point(self.now, self.last, corner).unwrap_or(corner))
+    }
+
+    /// The same floor for the next tick, for a body at `at` that hopped off it.
+    pub fn followed(&self, at: Vec3) -> Self {
+        Self {
+            before: self.last,
+            share: self.stride(at).1,
+            ..Self::still(self.id, None, self.now)
+        }
+    }
+
+    /// How far it goes in this tick at a point, and which share of that it went in the last tick
+    /// too: 1 for a floor that travels, 0 for one that jumps.
+    pub fn stride(&self, at: Vec3) -> (Vec3, f32) {
+        if !self.moved() {
+            return (Vec3::ZERO, 1.0);
+        }
+        let shift = carried_point(self.last, self.now, at).map_or(Vec3::ZERO, |to| to - at);
+        let before = carried_point(self.last, self.before, at).map_or(Vec3::ZERO, |from| at - from);
+        let share = before.dot(shift) / shift.length_squared().max(f32::MIN_POSITIVE);
+        (shift, share.clamp(0.0, 1.0))
+    }
+
     /// Take `col` for this triangle if it is the nearest one so far.
     #[inline]
     pub fn follow(&mut self, col: &Collider) {
-        if let Shape::Triangle(now) = col.shape
-            && col.id == self.id
+        if col.id == self.id
+            && let Some(now) = floor_corners(col.shape)
         {
             let far = (self.last.iter().zip(now))
                 .fold(0.0f32, |far, (from, to)| far.max(from.distance_squared(to)));
@@ -197,8 +323,8 @@ impl FloorMove {
     }
 }
 
-/// Find where the triangles touched in the last tick are now. Returns how far they went at most
-/// along each axis, down and up: a link they passed is that far from them. `rebuilt` tells that
+/// Find where the floors known from the last tick are now. Returns how far they went at most in one
+/// tick along each axis, down and up: a link they passed is that far from them. `rebuilt` tells that
 /// [`SpatialWorld::colliders`] may have changed since.
 pub fn follow_floors(
     world: &SpatialWorld,
@@ -212,8 +338,7 @@ pub fn follow_floors(
         let stands = floor.index.is_some_and(|index| {
             !rebuilt
                 || world.colliders.get(index).is_some_and(|col| {
-                    col.id == floor.id
-                        && matches!(col.shape, Shape::Triangle(now) if now == floor.last)
+                    col.id == floor.id && floor_corners(col.shape) == Some(floor.last)
                 })
         });
         if stands {
@@ -238,21 +363,186 @@ pub fn follow_floors(
             }
         });
     }
-    let shifts = (floors.iter().filter(|floor| floor.moved()))
-        .flat_map(|floor| (floor.now.iter().zip(floor.last)).map(|(&now, last)| now - last));
+    let shifts = (floors.iter().filter(|floor| floor.restless())).flat_map(|floor| {
+        let corners = floor.before.iter().zip(floor.last).zip(floor.now);
+        corners.flat_map(|((&before, last), now)| [last - before, now - last])
+    });
     shifts.fold([Vec3::ZERO; 2], |[low, high], shift| {
         [low.min(shift), high.max(shift)]
     })
 }
 
-/// How a triangle moved since the last tick, if that is known from those touched then.
-pub fn floor_move(floors: &[FloorMove], id: u32, triangle: [Vec3; 3]) -> Option<&FloorMove> {
+/// How a link meets a floor that moves.
+#[derive(Clone, Copy, Debug)]
+pub struct Ride {
+    /// How far the floor takes the link along in this tick.
+    pub taken: Vec3,
+    /// See [`FloorMove::share`].
+    pub share: f32,
+    pub touch: Option<LinkTouch>,
+}
+
+/// Contact of a link with a collider.
+#[derive(Clone, Copy, Debug)]
+pub struct LinkTouch {
+    pub contact: Contact,
+    pub point: Vec3,
+    /// The link as a capsule.
+    pub core: Option<OrientedCapsule>,
+    /// Where the link came from if it went through a triangle.
+    pub through: Option<OrientedCapsule>,
+}
+
+impl LinkTouch {
+    /// Contact of a link with a shape, which `way` leads to if it is a triangle.
+    #[inline(always)]
+    pub fn find(shape: Shape, link: Shape, way: Option<LinkWay>) -> Option<Self> {
+        if let Shape::Triangle(triangle) = shape {
+            let way = way?;
+            let (contact, point, through) = way.contact(triangle)?;
+            return Some(Self {
+                contact,
+                point,
+                core: Some(way.to),
+                through: through.then_some(way.from),
+            });
+        }
+        let (contact, point) = shape_contact_point(link, shape)?;
+        Some(Self {
+            contact,
+            point,
+            core: shape_core(link),
+            through: None,
+        })
+    }
+}
+
+impl FloorMove {
+    /// Contact of a link at `at` with this floor, which has the given shape now. The link meets it
+    /// where both were before the tick, and has to keep up with it from there. A floor takes the
+    /// link along only as far as it went in the last tick too, unless it goes away: one that jumps
+    /// pushes the link out, and does not throw it.
+    #[inline(never)]
+    pub fn ride(&self, shape: Shape, link: Shape, at: Vec3, way: Option<LinkWay>) -> Ride {
+        /// Smallest sine of the angle to the surface at which a floor goes away.
+        const AWAY: f32 = 1e-3;
+        let way = way.map(|way| self.seen(way));
+        let touch = |taken: Vec3| {
+            let way = way.map(|way| way.ending(taken));
+            let touch = LinkTouch::find(shape, shifted(link, taken), way)?;
+            Some(LinkTouch {
+                point: touch.point - taken,
+                ..touch
+            })
+        };
+        let (shift, share) = self.stride(at);
+        let along = touch(shift);
+        let away = along
+            .or_else(|| touch(Vec3::ZERO))
+            .is_some_and(|touch| shift.dot(touch.contact.normal) < -AWAY * shift.length());
+        if away || share == 1.0 {
+            return Ride {
+                taken: shift,
+                share: 1.0,
+                touch: along,
+            };
+        }
+        let taken = shift * share;
+        Ride {
+            taken,
+            share,
+            touch: touch(taken),
+        }
+    }
+
+    /// The way of a link as seen from this floor where it is now: the start goes along.
+    pub fn seen(&self, way: LinkWay) -> LinkWay {
+        let start = |point: Vec3| {
+            let went = carried_point(self.before, self.last, point).unwrap_or(point) - point;
+            point + went * self.share
+        };
+        let way = if self.last == self.before {
+            way
+        } else {
+            LinkWay {
+                from: OrientedCapsule {
+                    a: start(way.from.a),
+                    b: start(way.from.b),
+                    ..way.from
+                },
+                ..way
+            }
+        };
+        if self.moved() {
+            way.carried(self.last, self.now)
+        } else {
+            way.ending(Vec3::ZERO)
+        }
+    }
+}
+
+/// Three corners that tell where a floor is: those of a triangle, or of the widest face of a box.
+/// `None` for round shapes.
+#[inline]
+pub fn floor_corners(shape: Shape) -> Option<[Vec3; 3]> {
+    let (center, half, rotation) = match shape {
+        Shape::Triangle(corners) => return Some(corners),
+        Shape::Box(b) => (b.center, b.half, None),
+        Shape::OrientedBox(b) => (b.center, b.half, Some(b.rotation)),
+        _ => return None,
+    };
+    let (e1, e2) = if half.x <= half.y && half.x <= half.z {
+        (Vec3::Y * half.y, Vec3::Z * half.z)
+    } else if half.y <= half.z {
+        (Vec3::Z * half.z, Vec3::X * half.x)
+    } else {
+        (Vec3::X * half.x, Vec3::Y * half.y)
+    };
+    let (e1, e2) = rotation.map_or((e1, e2), |turn| (turn * e1, turn * e2));
+    Some([center - e1 - e2, center + e1 - e2, center - e1 + e2])
+}
+
+/// A shape moved by `shift`.
+pub fn shifted(shape: Shape, shift: Vec3) -> Shape {
+    let aabb = |b: Aabb| Aabb {
+        center: b.center + shift,
+        ..b
+    };
+    match shape {
+        Shape::Box(b) => Shape::Box(aabb(b)),
+        Shape::OrientedBox(b) => Shape::OrientedBox(OrientedBox {
+            center: b.center + shift,
+            ..b
+        }),
+        Shape::Triangle(corners) => Shape::Triangle(corners.map(|corner| corner + shift)),
+        round => shape_core(round).map_or(round, |core| {
+            Shape::OrientedCapsule(OrientedCapsule::new(
+                core.a + shift,
+                core.b + shift,
+                core.radius,
+            ))
+        }),
+    }
+}
+
+/// How a floor moved since the last tick: as far as it is known, or else as the nearest known one.
+pub fn floor_move(floors: &[FloorMove], id: u32, corners: [Vec3; 3]) -> Option<&FloorMove> {
     let exact = floors
         .iter()
-        .find(|floor| floor.id == id && floor.now == triangle);
+        .find(|floor| floor.id == id && floor.now == corners);
     exact.or_else(|| {
-        let joins = |floor: &&FloorMove| floor.now.iter().any(|corner| triangle.contains(corner));
-        floors.iter().filter(|floor| floor.moved()).find(joins)
+        // Of two that touch it the one that moves counts: the other may be a neighbour it left.
+        let apart = |floor: &FloorMove| {
+            let pairs = floor
+                .now
+                .iter()
+                .flat_map(|&from| corners.iter().map(move |&to| from.distance_squared(to)));
+            (pairs.fold(f32::MAX, f32::min), !floor.restless())
+        };
+        floors.iter().min_by(|a, b| {
+            let ((near_a, still_a), (near_b, still_b)) = (apart(a), apart(b));
+            near_a.total_cmp(&near_b).then(still_a.cmp(&still_b))
+        })
     })
 }
 

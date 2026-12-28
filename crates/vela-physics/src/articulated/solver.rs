@@ -1,8 +1,9 @@
 //! Contact collection (`SpatialWorld::query_batch`), 3×3 Coulomb friction PGS solver,
 //! and pose integration for [`super::ArticulatedBody`].
 use super::{
-    ArticulatedBody, ArticulatedContact, FloorMove, JointKind, JointLimits, LinkWay, SpatialMat,
-    SpatialVec, floor_move, follow_floors, joined_bounds, same_pose, shape_core,
+    ArticulatedBody, ArticulatedContact, FloorMove, JointKind, JointLimits, LinkTouch, LinkWay,
+    Ride, SpatialMat, SpatialVec, floor_corners, floor_move, follow_floors, is_fast, joined_bounds,
+    look_ahead, note_near, remember, same_pose, shape_core,
 };
 use crate::{Aabb, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
@@ -56,6 +57,7 @@ impl ArticulatedContact {
             inv_mass_t2: 0.0,
             t1,
             t2,
+            floor_velocity: Vec3::ZERO,
         }
     }
 }
@@ -145,23 +147,26 @@ impl ArticulatedBody {
             self.last_floors.clear();
         }
         // A floor that moved may have passed links that did not touch it.
-        let [down, up] = if rebuilt || !world.dynamic.is_empty() {
+        let restless = self.last_floors.iter().any(FloorMove::restless);
+        let changes = rebuilt || !world.dynamic.is_empty();
+        let [down, up] = if changes || restless {
             follow_floors(world, filter, rebuilt, &mut self.last_floors)
         } else {
             [Vec3::ZERO; 2]
         };
         let moving = down != up;
+        let flies = self.contacts.is_empty();
         self.sweep_scratch.clear();
+        let ways = self.from_bounds.iter().zip(&self.aabb_scratch);
         self.sweep_scratch
-            .extend(
-                (self.from_bounds.iter().zip(&self.aabb_scratch)).map(|(&from, &to)| {
-                    let carried = Aabb {
-                        center: from.center + (down + up) * 0.5,
-                        half: from.half + (up - down) * 0.5,
-                    };
-                    joined_bounds(carried, to)
-                }),
-            );
+            .extend(ways.map(|(&from, &to)| joined_bounds(from, to)));
+        if moving {
+            // The way as a floor sees it that took the link along for two ticks.
+            for way in &mut self.sweep_scratch {
+                way.center += down + up;
+                way.half += up - down;
+            }
+        }
 
         // 2. Single batched SIMD BVH query for all links + self-collisions
         self.contacts.clear();
@@ -177,54 +182,83 @@ impl ArticulatedBody {
             let Some(link_shape) = shapes[li] else {
                 return;
             };
-            let (ct, pt, core) = if let Shape::Triangle(triangle) = col.shape {
-                if way.0 != li {
-                    let from = from_shapes[li].unwrap_or(link_shape);
-                    way = (li, LinkWay::new(from, link_shape));
-                }
-                let Some(mut way) = way.1 else {
-                    return;
-                };
-                if moving
-                    && let Some(floor) = floor_move(last_floors, col.id, triangle)
-                    && floor.moved()
-                {
-                    way = way.carried(floor.last, floor.now);
-                }
-                let Some((ct, pt, through)) = way.contact(triangle) else {
-                    return;
-                };
-                if ct.depth > 0.0 {
-                    let index = world.colliders.element_offset(col);
-                    floors.push(FloorMove::still(col.id, index, triangle));
-                }
-                if through {
-                    let from = Shape::OrientedCapsule(way.from);
-                    match crossed.iter_mut().find(|(link, _)| *link == li) {
-                        Some(link) => link.1 = from,
-                        None => crossed.push((li, from)),
-                    }
-                }
-                (ct, pt, Some(way.to))
-            } else {
-                let Some((ct, pt)) = shape_contact_point(link_shape, col.shape) else {
-                    return;
-                };
-                (ct, pt, shape_core(link_shape))
+            let triangle = match col.shape {
+                Shape::Triangle(triangle) => Some(triangle),
+                _ => None,
             };
+            if triangle.is_some() && way.0 != li {
+                let from = from_shapes[li].unwrap_or(link_shape);
+                way = (li, LinkWay::new(from, link_shape));
+            }
+            let way = way.1;
+            let floor = if moving {
+                (floor_corners(col.shape))
+                    .and_then(|now| floor_move(last_floors, col.id, now))
+                    .filter(|floor| floor.restless())
+            } else {
+                None
+            };
+            let ride = if let Some(floor) = floor {
+                floor.ride(col.shape, link_shape, links[li].world_pos, way)
+            } else {
+                let touch = LinkTouch::find(col.shape, link_shape, way);
+                let apart = |it: LinkTouch| it.contact.depth <= 0.0 && it.through.is_none();
+                if touch.is_none_or(apart) {
+                    return;
+                }
+                Ride {
+                    taken: Vec3::ZERO,
+                    share: 0.0,
+                    touch,
+                }
+            };
+            let taken = ride.taken;
+            let touched = ride.touch.is_some_and(|touch| touch.contact.depth > 0.0);
+            if touched {
+                let index = world.colliders.element_offset(col);
+                remember(floors, (col, index), true, floor, ride.share);
+            }
+            let Some(LinkTouch {
+                contact: ct,
+                point: pt,
+                core,
+                through,
+            }) = ride.touch
+            else {
+                return;
+            };
+            if let Some(from) = through {
+                let from = Shape::OrientedCapsule(OrientedCapsule {
+                    a: from.a - taken,
+                    b: from.b - taken,
+                    ..from
+                });
+                match crossed.iter_mut().find(|(link, _)| *link == li) {
+                    Some(link) => link.1 = from,
+                    None => crossed.push((li, from)),
+                }
+            }
             if ct.depth <= 0.0 {
                 return;
             }
             let rub = (links[li].friction, links[li].restitution);
-            let touch = |(ct, pt)| ArticulatedContact::new((li, None), ct, pt, rub, col.surface);
+            let touch = |(ct, pt)| ArticulatedContact {
+                floor_velocity: taken / dt,
+                ..ArticulatedContact::new((li, None), ct, pt, rub, col.surface)
+            };
             // An end that is still over the floor counts if it gets there within this tick. Held
             // only once it is in the floor, the link would rock from one end to the other for ever.
             let arrives = |&(ct, pt): &(crate::Contact, Vec3)| {
-                ct.depth > 0.0 || ct.depth > links[li].velocity_at(pt).dot(ct.normal) * dt
+                ct.depth > 0.0 || {
+                    let speed = links[li].velocity_at(pt) * dt - taken;
+                    ct.depth > speed.dot(ct.normal)
+                }
             };
             let ends = (core.filter(|core| core.a != core.b))
-                .map_or([None; 2], |core| core.resting_ends(col.shape, (ct, pt)))
-                .map(|end| end.filter(arrives));
+                .map_or([None; 2], |core| {
+                    core.resting_ends(col.shape, (ct, pt + taken))
+                })
+                .map(|end| end.map(|(ct, pt)| (ct, pt - taken)).filter(arrives));
             if ends.iter().all(Option::is_none) {
                 contacts.push(touch((ct, pt)));
             }
@@ -232,6 +266,33 @@ impl ArticulatedBody {
                 add_resting(contacts, touch(end));
             }
         });
+
+        // Near floors tell how they move before a link touches them, in a world where they may.
+        let ahead = if changes {
+            (self.links.iter().zip(&self.aabb_scratch))
+                .filter(|(link, bounds)| bounds.half.x >= 0.0 && (flies || is_fast(link)))
+                .map(|(link, &bounds)| look_ahead(link, bounds, flies, dt))
+                .reduce(joined_bounds)
+        } else {
+            None
+        };
+        if let Some(ahead) = ahead {
+            let known = &self.last_floors;
+            note_near(
+                world,
+                filter,
+                ahead,
+                (self.root_pos, known),
+                &mut self.floors,
+            );
+        }
+
+        // A body that hopped off a moving floor meets it again.
+        if self.contacts.is_empty() && self.floors.is_empty() {
+            let gone = self.last_floors.iter().filter(|floor| floor.moved());
+            self.floors
+                .extend(gone.map(|floor| floor.followed(self.root_pos)));
+        }
 
         for &(a_u16, b_u16) in &self.self_pairs {
             let a = a_u16 as usize;
@@ -315,6 +376,8 @@ impl ArticulatedBody {
                 if let Some(lb) = ct.link_b {
                     self.ensure_velocity_fresh(lb);
                     v_rel -= self.point_velocity(lb, ct.point);
+                } else {
+                    v_rel -= ct.floor_velocity;
                 }
                 let vn = v_rel.dot(ct.normal);
                 let dn = (ct.restitution_bias - vn) * ct.inv_mass_n;
@@ -338,6 +401,8 @@ impl ArticulatedBody {
                     if let Some(lb) = ct.link_b {
                         self.ensure_velocity_fresh(lb);
                         vr2 -= self.point_velocity(lb, ct.point);
+                    } else {
+                        vr2 -= ct.floor_velocity;
                     }
                     let old_t1 = self.contacts[c].tangent_impulse[0];
                     let old_t2 = self.contacts[c].tangent_impulse[1];
@@ -552,6 +617,8 @@ impl ArticulatedBody {
         let mut velocity = self.point_velocity(ct.link_a, ct.point);
         if let Some(other) = ct.link_b {
             velocity -= self.point_velocity(other, ct.point);
+        } else {
+            velocity -= ct.floor_velocity;
         }
         velocity.dot(ct.normal)
     }

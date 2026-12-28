@@ -149,6 +149,8 @@ same bytes as before, except with `--profile astc`.
   describes it, and importers go on choosing it: set `PbrMaterial::alpha`, or 3 in
   `asset::Surface::alpha` before a bake. The version of `.vela` stays, but an older engine
   refuses a file that holds glass.
+- `Music::paused` fades: the stream plays on for the 128 frames of the gain ramp and comes back
+  with it. Both ends were a click. `Music` has a field `sounding`.
 - `baked-light`: light maps and light by vertex in `LightingPipeline`, up to four
   weighted layers that change without a new buffer, texture or scene. Virtual geometry
   loads the light with its pages, and transparent surfaces take it too. Example

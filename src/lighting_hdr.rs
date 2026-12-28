@@ -355,6 +355,7 @@ impl LightingPipeline {
                 && settings.debug_view == DebugView::Lit;
             settings.hdr.linear_output |= active;
             let id = active.then_some((scene.id.get(), camera, scene.origin_generation));
+            let origin = std::mem::replace(&mut self.motion.origin, scene.origin);
             if self.post_camera != id
                 && let Some(post) = &mut self.post
             {
@@ -363,8 +364,10 @@ impl LightingPipeline {
                     .zip(id)
                     .is_some_and(|((a, b, _), (c, d, _))| (a, b) == (c, d))
                 {
-                    // An origin shift invalidates reprojection, not exposure.
-                    post.previous = None;
+                    // An origin shift is not a cut: the last frame moves to the new coordinates.
+                    let shift = glam::DVec3::from(scene.origin) - glam::DVec3::from(origin);
+                    self.motion
+                        .follow_origin(shift, &list.table, &mut post.previous);
                 } else {
                     post.reset_history();
                 }

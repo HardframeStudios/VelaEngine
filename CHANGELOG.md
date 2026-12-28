@@ -108,6 +108,19 @@ same bytes as before, except with `--profile astc`.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
+- `Character` jumps as high as `jump_speed² / (2 * gravity)` says, at any tick length: 2 %
+  higher than before at 144 Hz, 6 % at 60 Hz and 11 % at 30 Hz. To keep the height a game was
+  tuned for at a tick of `dt`, set `jump_speed` to `sqrt(jump_speed * max(jump_speed - gravity * dt, 0))`.
+  Zero means it did not leave the ground before.
+  `last_landing_speed` is the speed at the touch, not at the end of that tick.
+- `Body::sweep_integrated` and `sweep_integrated_with` take `delta` as the mean velocity over
+  the tick times `dt`, `(velocity - acceleration_step * 0.5) * dt`. Code that steps bodies by
+  hand and still passes `velocity * dt` gets lower bounces than before: 1.80 instead of 1.87 m
+  after a fall from 2 m at 30 Hz, 2.01 m with the mean.
+- `Body::velocity` in `Dynamics` is the velocity at the end of the tick. A body that hangs still
+  on a link reads half a tick of gravity (0.08 m/s at 60 Hz) instead of zero.
+- The time of `Dynamics::step` changed with it: a body that rolls costs 6 ns more per step with
+  `swept_constraints` and 11 ns more without (2.5 %). Free flight with it is 16 % cheaper.
 
 ### Fixed
 
@@ -125,6 +138,11 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- A `Body` in `Dynamics` bounces to the height its `restitution` gives, at any tick length. It
+  lost 4 % per bounce at 60 Hz, and with `swept_constraints = false` it hardly bounced at all.
+  With `swept_constraints = false`, a body that a link pulls in that tick does not bounce.
+  Known limit: at 30 Hz, linked bodies with a `restitution` of 0.9 or more can still gain energy
+  when they land. That is rare, but the worst case is about twice as strong as before.
 
 ### Added
 

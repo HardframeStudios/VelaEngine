@@ -24,7 +24,13 @@ pub struct PostInputs<'a> {
 /// in procedural shader noise/ripples during multi-hour sessions.
 pub const TIME_WRAP_PERIOD: f32 = 4096.0;
 
+/// Metres after which the light bands of [`crate::Underwater::caustics`] repeat along X and Z:
+/// every frequency in `composite.glsl` is a multiple of 0.01.
+pub const CAUSTICS_PERIOD: f64 = 200. * std::f64::consts::PI;
+
 pub struct PostProcessor {
+    /// Origin of the scene in the world. The light bands under water stay in place when it shifts.
+    pub origin: [f64; 3],
     #[cfg(feature = "dynamic-resolution")]
     pub resolution: crate::ResolutionController,
     /// Optional GPU timestamp pair spanning the entire post-processing chain
@@ -47,6 +53,7 @@ impl PostProcessor {
     pub fn with_pipelines(pipelines: Pipelines, settings: PostSettings) -> Self {
         Self {
             settings,
+            origin: [0.; 3],
             #[cfg(feature = "dynamic-resolution")]
             resolution: Default::default(),
             post_query: None,
@@ -399,6 +406,10 @@ impl PostProcessor {
         }
         self.meter_valid = topology.meter;
         uniform.motion_ids = range;
+        // The bands lean with height as in the shader. Wrapped to their own period, no shift shows.
+        let [x, y, z] = self.origin;
+        uniform.water_absorption[3] = (x + 0.33 * y).rem_euclid(CAUSTICS_PERIOD) as f32;
+        uniform.grain_params[3] = (z + 0.18 * y).rem_euclid(CAUSTICS_PERIOD) as f32;
         if deformation.is_some() {
             // Visibility IDs use only 31 bits. Keep the uniform ABI unchanged.
             uniform.motion_ids[1] |= 1 << 31;

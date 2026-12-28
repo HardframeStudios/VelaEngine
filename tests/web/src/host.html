@@ -35,7 +35,8 @@ addEventListener('unhandledrejection', (event) => loud.push(`unhandled: ${event.
 
 // What the host may not do: compile while the page waits.
 const lost = new WeakSet();
-const built = { sync: 0, async: 0, slow: [], asked: [] };
+// `asked` is there only for the step that waits for them: a pipeline keeps its device in memory.
+const built = { sync: 0, async: 0, slow: [], asked: undefined };
 for (const kind of ['Render', 'Compute']) {
   const device = globalThis.GPUDevice?.prototype;
   if (!device) break;
@@ -46,7 +47,7 @@ for (const kind of ['Render', 'Compute']) {
       // Whatever is asked of a lost card is refused at once and costs no time.
       if (count === 'sync' && !lost.has(this)) built.slow.push(all[0].label);
       const answer = made.apply(this, all);
-      if (count === 'async') built.asked.push(answer);
+      if (count === 'async') built.asked?.push(answer);
       return answer;
     };
   }
@@ -518,6 +519,7 @@ const checks = async () => {
   // What it compiled ahead comes to an end without a word.
   need(built.async > 0, 'nothing compiled while the first file was on its way');
   await Promise.allSettled(built.asked);
+  built.asked = undefined;
   await wait(100);
   same(loud, [], 'errors in the console');
 

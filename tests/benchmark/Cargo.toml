@@ -1,0 +1,12 @@
+[package]
+name = "vela-benchmark"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+description = "Run every native example and vela-bake benchmark in release: `cargo run --release -p vela-benchmark -- [--save]`"
+
+[dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

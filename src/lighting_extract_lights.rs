@@ -127,7 +127,7 @@ impl SceneLightingExtractor {
                 self.light_sources.push((3, row as u32));
             }
         }
-        light_simd::cull_spheres(
+        let visible = light_simd::cull_spheres(
             &planes,
             (
                 &self.light_cx,
@@ -141,7 +141,7 @@ impl SceneLightingExtractor {
         #[cfg(feature = "local-shadows")]
         let shadow_cands = &mut self.local_shadow_candidates;
         let sources = &self.light_sources;
-        out.reserve(sources.len());
+        out.reserve(visible);
         light_simd::for_each_bit(&self.light_mask, |idx| {
             let (kind, row_u32) = sources[idx];
             let row = row_u32 as usize;
@@ -191,12 +191,13 @@ impl SceneLightingExtractor {
                     }
                 }
                 1 => {
-                    if let Some(points) = point_col
-                        && let (Some(&id), Some(pt)) = (points.ids.get(row), points.values.get(row))
-                        && let Some(&world) = scene.slot_world(id)
-                    {
-                        let pos = Vec3::from(world.translation);
-                        let radius = pt.effective_radius();
+                    if let Some(points) = point_col {
+                        let pt = &points.values[row];
+                        // The cull streams already contain the validated world
+                        // position and effective radius for this source.
+                        let pos =
+                            Vec3::new(self.light_cx[idx], self.light_cy[idx], self.light_cz[idx]);
+                        let radius = self.light_r[idx];
                         let ll =
                             cluster::LocalLight::point(pt.color * pt.intensity.max(0.0), radius)
                                 .with_decay(pt.decay);
@@ -205,6 +206,7 @@ impl SceneLightingExtractor {
                         out.push(ll.pack_gpu(pos, Vec3::NEG_Y, view_affine));
                         #[cfg(feature = "local-shadows")]
                         if pt.cast_shadow {
+                            let id = points.ids[row];
                             let flux = (pt.color * pt.intensity.max(0.0)).max_element();
                             shadow_cands.push(ShadowLightCandidate {
                                 light_index,
@@ -226,7 +228,7 @@ impl SceneLightingExtractor {
                         let pos = Vec3::from(world.translation);
                         let outer = sp.angle.clamp(0.02, std::f32::consts::FRAC_PI_2 - 0.01);
                         let inner = (outer * (1.0 - sp.penumbra.clamp(0.0, 1.0))).max(0.0);
-                        let radius = sp.effective_radius();
+                        let radius = self.light_r[idx];
                         let mut ll = cluster::LocalLight::spot(
                             sp.color * sp.intensity.max(0.0),
                             radius,
@@ -273,13 +275,15 @@ impl SceneLightingExtractor {
                             (-Vec3::from(world.matrix3.z_axis)).normalize_or(Vec3::NEG_Y);
                         #[cfg(feature = "area-lights")]
                         let right_axis = Vec3::from(world.matrix3.x_axis);
+                        #[cfg(any(feature = "area-lights", feature = "local-shadows"))]
                         let scale_x = Vec3::from(world.matrix3.x_axis).length().max(1e-4);
+                        #[cfg(any(feature = "area-lights", feature = "local-shadows"))]
                         let scale_y = Vec3::from(world.matrix3.y_axis).length().max(1e-4);
                         #[cfg(any(feature = "area-lights", feature = "local-shadows"))]
                         let half_w = 0.5 * rect.width.max(1e-3) * scale_x;
                         #[cfg(any(feature = "area-lights", feature = "local-shadows"))]
                         let half_h = 0.5 * rect.height.max(1e-3) * scale_y;
-                        let radius = rect.effective_radius_scaled(scale_x, scale_y);
+                        let radius = self.light_r[idx];
                         #[cfg(feature = "local-shadows")]
                         let light_index = out.len();
                         #[cfg(feature = "area-lights")]

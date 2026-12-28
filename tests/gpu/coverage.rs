@@ -221,3 +221,74 @@ fn cutouts_look_as_with_one_shader() -> Result<()> {
 fn cutouts_between_solid_surfaces_look_as_with_one_shader() -> Result<()> {
     check(&[FENCE, GLASS, SOLID, FENCE, SOLID], Coverage::Split)
 }
+
+#[test]
+fn whole_batches_respect_split_flag_and_material_coverages_over_stale_all_solid() -> Result<()> {
+    use vela::{
+        gpu::{GeometryPool, Stream, StreamInput},
+        lighting::{coverage::RowCoverages, material_runs::WholeBatches},
+    };
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let table = materials(&device, &queue, &[SOLID, FENCE])?;
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 6.)
+        .with(Camera::perspective(50., 0.1, 100.))
+        .id();
+    let box_geom = Geometry::box_geometry(1., 1., 1.)?;
+    scene
+        .add("solid")
+        .at(-1., 0., 0.)
+        .with(Mesh::new(box_geom.clone(), Vec3::X).with_material_id(SOLID));
+    scene
+        .add("fence")
+        .at(1., 0., 0.)
+        .with(Mesh::new(box_geom, Vec3::Y).with_material_id(FENCE));
+    scene.update_world();
+
+    let mut view = RenderList::new();
+    view.extract(&scene, camera, SIZE[0], SIZE[1])?;
+    let mut pool = GeometryPool::new(&device);
+    let mut color = Stream::default();
+    color.upload(&device, &queue, StreamInput::from(&view), &mut pool)?;
+
+    // Stale `all_solid = true` must still emit cutouts when `split` is false.
+    let mut whole = WholeBatches::with_capacity(4);
+    whole.all_solid = true;
+    whole.build(
+        &color,
+        &pool,
+        &view,
+        RowCoverages {
+            table: &view.table,
+            split: false,
+            materials: None,
+        },
+    );
+    assert_eq!(whole.solid, 0);
+    assert!(!whole.batches.is_empty());
+    assert!(whole.batches.iter().all(|b| b.count_prefix[3] == 1));
+
+    // Stale `all_solid = true` must still split solid and masked materials when a table is bound.
+    whole.all_solid = true;
+    whole.build(
+        &color,
+        &pool,
+        &view,
+        RowCoverages {
+            table: &view.table,
+            split: true,
+            materials: Some(&table),
+        },
+    );
+    assert_eq!(whole.solid, 1);
+    assert_eq!(whole.batches.len(), 2);
+    assert_eq!(whole.batches[0].count_prefix[3], 0);
+    assert_eq!(whole.batches[1].count_prefix[3], 2);
+    Ok(())
+}

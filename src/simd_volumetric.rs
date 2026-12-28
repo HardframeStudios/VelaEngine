@@ -343,7 +343,7 @@ pub fn resolve_volumetric_hdr(
                     }
                 }
 
-                // 1. Dual-layer analytic height fog in 4-wide SIMD.
+                // 1. Dual-layer analytic height fog.
                 if shared_fog {
                     let pkt = SimdRayPacket {
                         dir_x: &dir_x[..count],
@@ -552,10 +552,16 @@ pub struct VolumetricSimdBench {
     pub height_fog_scalar_ms: f64,
     pub height_fog_simd_ms: f64,
     pub height_fog_speedup: f64,
+    pub height_tiles_scalar_ms: f64,
+    pub height_tiles_simd_ms: f64,
+    pub height_tiles_speedup: f64,
     pub lfv_cull_scalar_ms: f64,
     pub lfv_cull_simd_ms: f64,
     pub lfv_cull_speedup: f64,
     pub lfv_dedup_hits: u32,
+    pub lfv_4k_scalar_ms: f64,
+    pub lfv_4k_simd_ms: f64,
+    pub lfv_4k_speedup: f64,
     pub froxel_integrate_scalar_ms: f64,
     pub froxel_integrate_simd_ms: f64,
     pub froxel_integrate_speedup: f64,
@@ -632,15 +638,52 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
     };
     let mut out_l = vec![[0.0f32; 3]; n_rays];
     let mut out_t = vec![1.0f32; n_rays];
-    let t2 = Instant::now();
-    eval_height_fog_batch_scalar(&ctx, &pkt, &mut out_l, &mut out_t);
-    black_box((&out_l, &out_t));
-    let hf_scalar_ms = t2.elapsed().as_secs_f64() * 1000.0;
+    let hf_scalar_ms = best_of(&mut || {
+        eval_height_fog_batch_scalar(&ctx, &pkt, &mut out_l, &mut out_t);
+        black_box((&out_l, &out_t));
+    });
+    let hf_simd_ms = best_of(&mut || {
+        eval_height_fog_batch_simd(&ctx, &pkt, &mut out_l, &mut out_t);
+        black_box((&out_l, &out_t));
+    });
 
-    let t3 = Instant::now();
-    eval_height_fog_batch_simd(&ctx, &pkt, &mut out_l, &mut out_t);
-    black_box((&out_l, &out_t));
-    let hf_simd_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    // Unlike the flat batch, the software renderer supplies all three per-ray
+    // streams and reuses one tile of scratch. Keep setup out of both timings.
+    const TILE: usize = 16 * 16;
+    let origins = [Vec3::Y * ctx.eye_y; TILE];
+    let exclude: [f32; TILE] = std::array::from_fn(|i| 2.0 / -dz[i]);
+    let shafts: [Vec3; TILE] = std::array::from_fn(|i| ctx.sun_radiance * (0.1 * dy[i]));
+    let paths = HeightFogPaths {
+        origins: &origins,
+        exclude: &exclude,
+        visibility: None,
+        shafts: &shafts,
+    };
+    let tiles: [SimdRayPacket<'_>; 64] = std::array::from_fn(|i| {
+        let range = i * TILE..(i + 1) * TILE;
+        SimdRayPacket {
+            dir_x: &dx[range.clone()],
+            dir_y: &dy[range.clone()],
+            dir_z: &dz[range.clone()],
+            dist: &dist[range],
+        }
+    });
+    let mut time_tiles = |simd: bool| {
+        let l = &mut out_l[..TILE];
+        let t = &mut out_t[..TILE];
+        best_of(&mut || {
+            for tile in &tiles {
+                if simd {
+                    eval_height_fog_paths::<true>(&ctx, tile, &paths, l, t);
+                } else {
+                    eval_height_fog_paths::<false>(&ctx, tile, &paths, l, t);
+                }
+                black_box((&*l, &*t));
+            }
+        })
+    };
+    let tiles_scalar_ms = time_tiles(false);
+    let tiles_simd_ms = time_tiles(true);
 
     // 3. Cull 256 local fog volumes across 1280x720 (40x23 tiles) in 20 iterations.
     let proj = Camera::perspective(55.0, 0.1, 400.0)
@@ -668,20 +711,26 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
     vols.sort_unstable_by_key(|v| v.sort_key);
     let mut culler_s = FogVolumeTileCuller::new();
     let mut culler_v = FogVolumeTileCuller::new();
-    let iters = 20u32;
-    let t4 = Instant::now();
-    for _ in 0..iters {
-        culler_s.cull_tiles_scalar(&cam, 1280, 720, 5, &vols);
-    }
-    black_box(&culler_s.packed_tiles);
-    let cull_scalar_ms = t4.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
-
-    let t5 = Instant::now();
-    for _ in 0..iters {
-        culler_v.cull_tiles_simd(&cam, 1280, 720, 5, &vols);
-    }
-    black_box(&culler_v.packed_tiles);
-    let cull_simd_ms = t5.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+    let mut time_cull = |width, height, shift, iters: u32| {
+        culler_s.cull_tiles_scalar(&cam, width, height, shift, &vols);
+        let start = Instant::now();
+        for _ in 0..iters {
+            culler_s.cull_tiles_scalar(&cam, width, height, shift, &vols);
+        }
+        black_box(&culler_s.packed_tiles);
+        let scalar_ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        culler_v.cull_tiles_simd(&cam, width, height, shift, &vols);
+        let start = Instant::now();
+        for _ in 0..iters {
+            culler_v.cull_tiles_simd(&cam, width, height, shift, &vols);
+        }
+        black_box(&culler_v.packed_tiles);
+        let simd_ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        (scalar_ms, simd_ms, culler_v.dedup_hits)
+    };
+    let (cull_scalar_ms, cull_simd_ms, lfv_dedup_hits) = time_cull(1280, 720, 5, 20);
+    // 240 x 135 tiles: both dimensions exceed the old 128-tile SIMD limit.
+    let (lfv_4k_scalar_ms, lfv_4k_simd_ms, _) = time_cull(3840, 2160, 4, 5);
 
     // 4. Software 3D Froxel Integration (80x45x64 = 230,400 froxels, 10 iters).
     let mut grid = SoftwareFroxelGrid::new();
@@ -694,6 +743,7 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
         720,
     );
     let f_iters = 10u32;
+    grid.integrate_scalar();
     let t6 = Instant::now();
     for _ in 0..f_iters {
         grid.integrate_scalar();
@@ -701,6 +751,7 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
     black_box(&grid.integ_t);
     let fx_scalar_ms = t6.elapsed().as_secs_f64() * 1000.0 / f64::from(f_iters);
 
+    grid.integrate_simd();
     let t7 = Instant::now();
     for _ in 0..f_iters {
         grid.integrate_simd();
@@ -716,10 +767,16 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
         height_fog_scalar_ms: hf_scalar_ms,
         height_fog_simd_ms: hf_simd_ms,
         height_fog_speedup: hf_scalar_ms / hf_simd_ms.max(1e-9),
+        height_tiles_scalar_ms: tiles_scalar_ms,
+        height_tiles_simd_ms: tiles_simd_ms,
+        height_tiles_speedup: tiles_scalar_ms / tiles_simd_ms.max(1e-9),
         lfv_cull_scalar_ms: cull_scalar_ms,
         lfv_cull_simd_ms: cull_simd_ms,
         lfv_cull_speedup: cull_scalar_ms / cull_simd_ms.max(1e-9),
-        lfv_dedup_hits: culler_v.dedup_hits,
+        lfv_dedup_hits,
+        lfv_4k_scalar_ms,
+        lfv_4k_simd_ms,
+        lfv_4k_speedup: lfv_4k_scalar_ms / lfv_4k_simd_ms.max(1e-9),
         froxel_integrate_scalar_ms: fx_scalar_ms,
         froxel_integrate_simd_ms: fx_simd_ms,
         froxel_integrate_speedup: fx_scalar_ms / fx_simd_ms.max(1e-9),

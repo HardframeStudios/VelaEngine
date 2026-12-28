@@ -351,6 +351,22 @@ pub fn render_garden_md(out: &mut String, garden: &Field<'_>) {
             opt_f(m.get("table_rebuild_ms"), 3),
             opt_f(m.get("table_sync_kinetic_ms"), 3),
         );
+        if let Some(ms) = m.get("uv_pack_active_ms") {
+            let _ = writeln!(
+                out,
+                "| `pack_uv_phases_unorm16x2` (65,537 pairs) | {} ms | {} ms | {}x |",
+                opt_f(m.get("uv_pack_scalar_ms"), 3),
+                opt_f(Some(ms), 3),
+                opt_f(m.get("uv_pack_speedup"), 2),
+            );
+        }
+        if let Some(ms) = m.get("instanced_rebuild_ms") {
+            let _ = writeln!(
+                out,
+                "| `InstancedMesh` rebuild (65,537 colored) | -- | {} ms | -- |",
+                opt_f(Some(ms), 3),
+            );
+        }
         let _ = writeln!(
             out,
             "| `RenderList::extract` (kinetic vs +512 edits) | {} ms | {} ms | -- |",
@@ -362,6 +378,21 @@ pub fn render_garden_md(out: &mut String, garden: &Field<'_>) {
             "| `Scene::get_mut::<Mesh>` | -- | {} ns/op | -- |",
             opt_f(m.get("scene_get_mut_ns"), 2),
         );
+        if let Some(rows) = m.get("local_light_extraction").and_then(Field::as_array) {
+            let _ = writeln!(out, "\n### Local light extraction\n");
+            let _ = writeln!(out, "| Fixture | Lights | Visible | CPU p50 (µs) |");
+            let _ = writeln!(out, "| --- | ---: | ---: | ---: |");
+            for row in rows {
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} |",
+                    row.text("fixture", "--"),
+                    row.count("count"),
+                    row.count("visible"),
+                    opt_f(row.get("p50_us"), 3),
+                );
+            }
+        }
     }
     if let Some(sh) = garden
         .get("shaders")
@@ -483,6 +514,37 @@ pub fn render_terrain_md(out: &mut String, title: &str, section: &Field<'_>) {
             opt_f(gpu.get("lighting"), 2),
             opt_f(gpu.get("total"), 2),
         );
+    }
+    if let Some(b) = section
+        .get("bounds_micro")
+        .filter(|v| matches!(v, Field::Object(_)))
+    {
+        let _ = writeln!(
+            out,
+            "\n### Terrain bounds per {} triangles (CPU p50)\n",
+            b.count("triangles")
+        );
+        let _ = writeln!(
+            out,
+            "| EPOS-14 scan (ns) | Bounding sphere (ns) | Normal cone (ns) | Packed cone (ns) |"
+        );
+        let _ = writeln!(out, "| ---: | ---: | ---: | ---: |");
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} | {} |",
+            opt_f(b.get("extremals_ns"), 1),
+            opt_f(b.get("sphere_ns"), 1),
+            opt_f(b.get("cone_ns"), 1),
+            opt_f(b.get("packed_cone_ns"), 1),
+        );
+        if let Some(us) = b.get("partition_us").and_then(|v| v.read(Value::as_f64)) {
+            let _ = writeln!(
+                out,
+                "\nSpatial partition ({} triangles, {} per leaf): {us:.1} µs CPU p50.",
+                b.count("partition_triangles"),
+                b.count("triangles")
+            );
+        }
     }
     if let Some(micro) = section.get("cluster_micro").and_then(Field::as_array)
         && !micro.is_empty()

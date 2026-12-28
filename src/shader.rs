@@ -37,6 +37,7 @@ pub mod gpu_bridge {
     use crate::gpu::wgpu as w;
     use vela_shader::{CompiledShader, ShaderContract};
 
+    pub use vela_shader::dispatch::{ROW_WORKGROUPS, dispatch_threads};
     pub use vela_shader::pipeline::{
         AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineKind, PipelineSet, stalls,
     };

@@ -9,6 +9,8 @@
 //   src[src[0].y + i*5 .. +5]      = 5 x uvec4 (`Instance`, 80 B)
 // `dst` is `InstanceBuffer::buffer` viewed as `uvec4[]` (5 x uvec4 per row).
 
+#include "dispatch.glsl"
+
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std430, set = 0, binding = 0) readonly buffer SrcBuf {
@@ -19,7 +21,7 @@ layout(std430, set = 0, binding = 1) buffer DstBuf {
 };
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
+    uint idx = row_thread(gl_GlobalInvocationID);
     uvec4 hdr = src[0u];
     if (idx >= hdr.x) {
         return;

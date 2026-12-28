@@ -7,6 +7,8 @@
 // frame's depth, seen from the previous camera, are held back. Late: what was
 // held back is tested again against this frame's depth and drawn if it shows.
 
+#include "dispatch.glsl"
+
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(std140, set = 0, binding = 0) uniform Params {
@@ -111,7 +113,7 @@ void main() {
         wg_shown = 0u;
     }
     barrier();
-    uint i = gl_GlobalInvocationID.x;
+    uint i = row_thread(gl_GlobalInvocationID);
     if (i < params.state.x) {
         Draw draw = source[i];
         bool shown = true;

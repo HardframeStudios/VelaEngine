@@ -133,6 +133,8 @@ same bytes as before, except with `--profile astc`.
   vanished without an error.
 - A view with more than 4,194,240 clusters, tiles of virtual geometry or whole instances is
   drawn. Before, the frame failed in validation, or left out what had just come into view.
+- The same limit is gone for draws tested for occlusion, for batches of whole instances and for
+  instances that change here and there in one frame: more than 4,194,240 failed in validation.
 - `lost_triangles` counts groups and tiles of virtual geometry that find their queue full.
 
 ### Added

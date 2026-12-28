@@ -252,7 +252,7 @@ impl Occlusion {
         });
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &groups[phase], &[]);
-        pass.dispatch_workgroups(self.count.div_ceil(64), 1, 1);
+        vela_shader::dispatch::dispatch_threads(&mut pass, self.count);
     }
     /// Schedule non-blocking readback of the frame's early/late drawn range counts.
     pub fn finish_stats(&mut self, encoder: &mut w::CommandEncoder) {

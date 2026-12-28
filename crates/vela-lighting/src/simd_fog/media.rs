@@ -8,6 +8,20 @@ use crate::volumetric::{
 };
 use glam::{Affine3A, Vec3};
 
+/// The longest sky ray. The optical depth of any fog is still finite here, unlike at `f32::MAX`.
+pub const MAX_SKY_DISTANCE: f32 = 1e9;
+
+impl FogSettings {
+    /// [`Self::sky_max_distance`] as the renderers use it: at least 1, and finite.
+    pub fn sky_distance(&self) -> f32 {
+        if self.sky_max_distance > 1.0 {
+            self.sky_max_distance.min(MAX_SKY_DISTANCE)
+        } else {
+            1.0
+        }
+    }
+}
+
 /// Precomputed per-frame CPU context for SIMD & scalar dual-layer height fog batching.
 #[derive(Clone, Copy, Debug)]
 pub struct SimdHeightFogCtx {

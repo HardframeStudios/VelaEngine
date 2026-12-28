@@ -223,7 +223,7 @@ impl GpuFogUniform {
             distance_params: [
                 inp.fog.start_distance.max(0.0),
                 inp.fog.cutoff_distance.max(0.0),
-                inp.fog.sky_max_distance.max(1.0),
+                inp.fog.sky_distance(),
                 inp.fog.sun_inscatter_start.max(0.0),
             ],
             sun_phase_a: [

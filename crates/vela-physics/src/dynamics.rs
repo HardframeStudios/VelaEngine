@@ -47,7 +47,9 @@ impl Body {
     ) -> Vec3 {
         self.sweep_integrated(world, delta, filter, physical.then_some(Vec3::ZERO))
     }
-    /// `acceleration_step` is the velocity added by forces during this tick.
+    /// One tick of motion by `delta`. `acceleration_step` is the velocity added by forces during
+    /// this tick, `velocity` already includes it, and `delta` is the mean velocity times `dt`:
+    /// `(velocity - acceleration_step * 0.5) * dt`. With `velocity * dt` a bounce ends too low.
     /// `None` denotes a positional constraint rather than physical motion.
     pub fn sweep_integrated(
         &mut self,

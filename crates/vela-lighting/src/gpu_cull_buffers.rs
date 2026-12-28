@@ -753,9 +753,7 @@ impl WholeInstSlotBuffers {
                 w::BufferUsages::COPY_DST,
             ),
             #[cfg(feature = "gpu-driven")]
-            counted: device
-                .features()
-                .contains(w::Features::MULTI_DRAW_INDIRECT_COUNT),
+            counted: crate::gpu_passes::counted_draws(device),
             batches_cap: init_b,
             early_draws: storage(
                 "vela whole draws early",

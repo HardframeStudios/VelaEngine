@@ -601,13 +601,17 @@ impl GeometryPool {
 
             let strict = self.uses_strict_budget();
             let budget = upload_bytes_per_frame.max(u64::from(!strict));
+            let whole = self.streamer.shared_upload_bytes.max(budget);
+            self.streamer.deferred_bytes = 0;
             let limits = self.payload_limits(device);
             let mut ranked = false;
             let mut refused_count = 0;
             // The last request that found no room, as (score, need, missing bytes).
             let mut refused: Option<(u64, [u64; 3], u64)> = None;
             for &(_, inverse_priority, ai, req_gid) in &reqs {
-                if uploaded_bytes >= budget {
+                // Without bytes for any page, still find the one to keep some for next time.
+                let ask = uploaded_bytes == 0 && self.streamer.deferred_bytes == 0 && whole > 0;
+                if uploaded_bytes >= budget && !ask {
                     break;
                 }
                 // Missing parents may have been culled from the demand pass.
@@ -656,7 +660,11 @@ impl GeometryPool {
                                 .map(u64::from),
                         )
                     };
-                    if (strict || uploaded_bytes > 0) && uploaded_bytes + need_bytes > budget {
+                    // A page cannot be split. One above the whole allowance goes alone, else
+                    // neither it nor anything below it would ever come.
+                    let alone = uploaded_bytes == 0 && (!strict || budget == whole);
+                    let late = uploaded_bytes + need_bytes > budget && !alone;
+                    if late && (!ask || uploaded_bytes > 0) {
                         break;
                     }
 
@@ -689,17 +697,20 @@ impl GeometryPool {
                             score,
                         };
                         // Keep drawing the parent if nothing less wanted makes room.
-                        let Some(evicted) = (!hopeless)
-                            .then(|| self.make_room(queue, limits, request))
-                            .flatten()
-                        else {
+                        if hopeless || !self.find_room(limits, request) {
                             if !hopeless {
                                 refused = Some((score, need, missing));
                             }
                             no_room = true;
                             continue;
-                        };
-                        evicted_count += evicted;
+                        }
+                        if !late {
+                            evicted_count += self.evict_victims(queue);
+                        }
+                    }
+                    if late {
+                        self.streamer.deferred_bytes = need_bytes;
+                        break;
                     }
                     let dag = Arc::clone(&self.streamer.assets[ai].dag);
                     let res_off = self.streamer.assets[ai].residency_offset;
@@ -782,8 +793,17 @@ impl GeometryPool {
         &mut self,
         queue: &w::Queue,
         limits: [u64; 3],
-        mut request: PageRequest<'_>,
+        request: PageRequest<'_>,
     ) -> Option<u32> {
+        self.find_room(limits, request)
+            .then(|| self.evict_victims(queue))
+    }
+
+    /// Whether the leaves of the last ranking that a request may displace are enough for it.
+    /// They are then in [`VirtualStreamer::victims`], for [`Self::evict_victims`].
+    ///
+    /// [`VirtualStreamer::victims`]: crate::streaming::VirtualStreamer::victims
+    pub fn find_room(&mut self, limits: [u64; 3], mut request: PageRequest<'_>) -> bool {
         let mut room = std::mem::take(&mut self.streamer.room_scratch);
         if self.payload_fits(limits, request.need) {
             // Only the budget is in the way: any leaves will do.
@@ -797,11 +817,16 @@ impl GeometryPool {
         }
         let found = self.streamer.plan_room(request, &mut room);
         self.streamer.room_scratch = room;
+        found
+    }
+
+    /// Evict what [`Self::find_room`] chose. Returns how many leaves left.
+    pub fn evict_victims(&mut self, queue: &w::Queue) -> u32 {
         let count = self.streamer.victims.len() as u32;
         while let Some((ai, gid)) = self.streamer.victims.pop() {
             self.evict_leaf(queue, ai, gid);
         }
-        found.then_some(count)
+        count
     }
 
     /// Release a resident non-root leaf, updating its parents and shadow dependencies.

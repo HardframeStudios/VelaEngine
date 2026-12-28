@@ -245,6 +245,11 @@ same bytes as before, except with `--profile astc`.
   also when a new hierarchy needs room.
 - Streamed detail follows the camera when a buffer has reached the limit of the device. It used
   to stay where it was loaded first. Pages leave only if the new one then fits in one piece.
+- Detail of cluster hierarchies loads to the end with every `ResourceBudget::upload_bytes_per_frame`
+  that lets in the hierarchy itself. A group of clusters larger than the budget never came, nor did anything below it. It
+  now goes alone in its frame, the only case that exceeds the budget. While textures or instance
+  pages used up every frame, no group came at all. The most wanted one now gets its bytes in the
+  next frame, so that textures finish later when the budget is small.
 - A hierarchy that arrives while streamed detail fills the buffers takes the place of some of it,
   or of all if it needs that much.
   Before, every frame was refused.

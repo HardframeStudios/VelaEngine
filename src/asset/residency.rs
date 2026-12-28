@@ -19,6 +19,8 @@ pub mod meshes;
 pub struct ResourceBudget {
     pub geometry_bytes: u64,
     pub texture_bytes: u64,
+    /// Shared by meshes, cluster pages, instance pages and textures. Only a cluster page that is
+    /// larger than all of it exceeds it: it goes alone in its frame. 0 pauses uploads.
     pub upload_bytes_per_frame: u64,
 }
 
@@ -309,6 +311,14 @@ pub struct ResidencyManager {
     pub sequence: u64,
     /// Fixed geometry payload: indexed ranges, flat clusters and DAG metadata.
     pub flat_bytes: u64,
+    /// Upload kept free in this frame for [`VirtualStreamer::deferred_bytes`].
+    ///
+    /// [`VirtualStreamer::deferred_bytes`]: crate::streaming::VirtualStreamer::deferred_bytes
+    pub page_reserve: u64,
+    /// [`VirtualStreamer::frame_counter`] at the last [`Self::begin_frame`].
+    ///
+    /// [`VirtualStreamer::frame_counter`]: crate::streaming::VirtualStreamer::frame_counter
+    pub page_tick: u64,
     /// Geometry ([`crate::geometry::Geometry::key`]) that no later frame can admit under
     /// this budget, and why. Cleared by [`Self::begin_frame`].
     pub rejected: Vec<(usize, BufferTooLarge)>,
@@ -339,6 +349,8 @@ impl ResidencyManager {
             generation: 0,
             sequence: 0,
             flat_bytes: 0,
+            page_reserve: 0,
+            page_tick: 0,
             rejected: Vec::with_capacity(8),
             #[cfg(feature = "range-streaming")]
             pages: super::ranges::PageCache::new(32 << 20),
@@ -355,6 +367,12 @@ impl ResidencyManager {
         self.rejected.clear();
         pool.release_dead();
         pool.strict_budget = true;
+        // Once per tick, so that textures go on where nothing is drawn, as in a loading screen.
+        let streamer = &mut pool.streamer;
+        let asked = streamer.readback.is_pending() && streamer.frame_counter != self.page_tick;
+        self.page_reserve = if asked { streamer.deferred_bytes } else { 0 };
+        self.page_tick = streamer.frame_counter;
+        streamer.shared_upload_bytes = self.budget.upload_bytes_per_frame;
         pool.policy = StreamingPolicy::Budgeted {
             upload_bytes_per_frame: 0,
             max_resident_bytes: self.budget.geometry_bytes.max(1),
@@ -388,6 +406,12 @@ impl ResidencyManager {
             .saturating_sub(self.stats.geometry_uploaded)
             .saturating_sub(self.stats.instance_uploaded)
             .saturating_sub(self.stats.texture_uploaded)
+    }
+
+    /// [`Self::remaining_upload`] without what a cluster page waits for. Textures and instance
+    /// pages can be split over frames, so they leave it alone.
+    pub fn divisible_upload(&self) -> u64 {
+        self.remaining_upload().saturating_sub(self.page_reserve)
     }
 
     /// Request the projected longest side in pixels. Higher priority wins;
@@ -579,7 +603,7 @@ impl ResidencyManager {
         self.order.reserve(self.ranking.len());
         self.order.extend(self.ranking.iter().map(|r| r.key));
         let limit = self.device.limits().max_texture_dimension_2d;
-        let bandwidth = self.remaining_upload();
+        let bandwidth = self.divisible_upload();
         let mut free = self.budget.texture_bytes.saturating_sub(self.display_bytes);
         let visible = self
             .ranking
@@ -765,7 +789,7 @@ impl ResidencyManager {
             return Err(TextureError::InvalidSize);
         }
         self.plan()?;
-        let budget = self.remaining_upload();
+        let budget = self.divisible_upload();
         let mut remaining = budget;
         #[cfg(feature = "mip-reuse")]
         let mut copies = None;
@@ -788,7 +812,7 @@ impl ResidencyManager {
         });
         self.stats.texture_uploaded += budget - remaining;
         pool.policy = StreamingPolicy::Budgeted {
-            upload_bytes_per_frame: remaining,
+            upload_bytes_per_frame: self.remaining_upload(),
             // Zero means unlimited for the legacy policy. A byte cannot fit a page.
             max_resident_bytes: self
                 .budget

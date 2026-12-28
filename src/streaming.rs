@@ -25,6 +25,10 @@ pub enum StreamingPolicy {
     Immediate,
     /// Pin only the complete terminal cut on `ensure`; stream finer groups on GPU demand
     /// within `upload_bytes_per_frame` and evict coldest leaf groups above `max_resident_bytes`.
+    ///
+    /// A group is uploaded whole. One larger than `upload_bytes_per_frame` goes alone in its
+    /// frame, the only case that exceeds the budget. For the size of a group see
+    /// [`ClusterDag::group_payload_bytes`], for its baked light [`PageLight::page_bytes`].
     Budgeted {
         upload_bytes_per_frame: u64,
         max_resident_bytes: u64,
@@ -258,6 +262,12 @@ pub struct VirtualStreamer {
     pub frame_stamp: u32,
     pub frame_counter: u64,
     pub resident_bytes: u64,
+    /// The whole upload allowance of a frame where pages get what other uploads leave of it, set
+    /// by `ResidencyManager::begin_frame`. 0: the policy has it all.
+    pub shared_upload_bytes: u64,
+    /// The most wanted page, if the last feedback found too few bytes left in the frame for it
+    /// and no page came. `ResidencyManager` keeps as many free in the next frame.
+    pub deferred_bytes: u64,
     /// Pages evicted since creation.
     pub exits: u64,
     /// [`Self::frame_counter`] when pages last came. They may not leave in that frame.
@@ -291,6 +301,8 @@ impl VirtualStreamer {
             frame_stamp: 1,
             frame_counter: 0,
             resident_bytes: 0,
+            shared_upload_bytes: 0,
+            deferred_bytes: 0,
             exits: 0,
             last_entry: None,
             latest_stats: StreamingStats::default(),
@@ -314,6 +326,7 @@ impl VirtualStreamer {
         // never apply its old cluster offsets to the new allocation.
         self.readback_len = 0;
         self.resident_bytes = 0;
+        self.deferred_bytes = 0;
         self.latest_stats = StreamingStats::default();
     }
 

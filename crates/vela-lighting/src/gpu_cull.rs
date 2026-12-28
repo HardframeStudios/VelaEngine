@@ -832,7 +832,7 @@ impl GpuClusterCuller {
         pass.set_pipeline(&self.reset_cull_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&self.cull_early_pipeline);
-        pass.dispatch_workgroups(slot.active_clusters.div_ceil(64), 1, 1);
+        prepare::dispatch_threads(pass, slot.active_clusters);
         pass.set_bind_group(0, &slot.prepare.flat[0], &[]);
         pass.set_pipeline(&self.prepare_early_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
@@ -904,7 +904,7 @@ impl GpuClusterCuller {
         pass.set_pipeline(&self.reset_inst_pipeline);
         pass.dispatch_workgroups(self.whole_insts.active_batches.div_ceil(64), 1, 1);
         pass.set_pipeline(&self.cull_inst_early_pipeline);
-        pass.dispatch_workgroups(self.whole_insts.active_instances.div_ceil(64), 1, 1);
+        prepare::dispatch_threads(pass, self.whole_insts.active_instances);
         #[cfg(feature = "gpu-driven")]
         {
             pass.set_pipeline(&self.compact_inst_pipeline);

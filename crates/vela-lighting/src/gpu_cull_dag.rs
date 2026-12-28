@@ -11,6 +11,7 @@ use crate::{
             DAG_STATS_OFFSET, DagCullParams, GpuClusterPoolRef, GpuDagJobsRef, INST_CTRL_BYTES,
             buf_entry, compute_uniform, ro_storage, rw_storage,
         },
+        prepare::dispatch_threads,
     },
     gpu_pyramid::DepthPyramid,
 };
@@ -171,7 +172,7 @@ impl DagCullPipelines {
             pass.dispatch_workgroups(1, 1, 1);
         }
         pass.set_pipeline(&self.cull_tiles);
-        pass.dispatch_workgroups(slot.active_dag_tiles.div_ceil(64), 1, 1);
+        dispatch_threads(pass, slot.active_dag_tiles);
         pass.set_bind_group(0, &slot.prepare.dag[0], &[]);
         pass.set_pipeline(&self.prepare_groups);
         pass.dispatch_workgroups(1, 1, 1);

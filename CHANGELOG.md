@@ -131,6 +131,8 @@ same bytes as before, except with `--profile astc`.
   through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
 - A view with more than 524,280 groups of virtual geometry draws them. One more, and all of it
   vanished without an error.
+- A view with more than 4,194,240 clusters, tiles of virtual geometry or whole instances is
+  drawn. Before, the frame failed in validation, or left out what had just come into view.
 
 ### Added
 

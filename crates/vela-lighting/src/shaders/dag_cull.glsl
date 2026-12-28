@@ -519,7 +519,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint tid = gl_GlobalInvocationID.x;
+    uint tid = row_thread(gl_GlobalInvocationID);
     if (tid >= params.state.x) {
         return;
     }
@@ -631,33 +631,36 @@ void main() {
 
     uint flat_rc = min(ctrl[15], params.state.w);
     ctrl[15] = flat_rc;
-    ctrl[4] = (flat_rc + 63u) / 64u;
-    ctrl[5] = 1u;
-    ctrl[6] = 1u;
+    uvec3 flat_rows = dispatch_rows((flat_rc + 63u) / 64u);
+    ctrl[4] = flat_rows.x;
+    ctrl[5] = flat_rows.y;
+    ctrl[6] = flat_rows.z;
 
     uint dag_rc = min(ctrl[31], params.stream_info.z);
     ctrl[31] = dag_rc;
-    ctrl[32] = (dag_rc + 63u) / 64u;
-    ctrl[33] = 1u;
-    ctrl[34] = 1u;
+    uvec3 dag_rows = dispatch_rows((dag_rc + 63u) / 64u);
+    ctrl[32] = dag_rows.x;
+    ctrl[33] = dag_rows.y;
+    ctrl[34] = dag_rows.z;
 
     uint tile_rc = min(ctrl[35], params.tile_reject_info.y);
     ctrl[35] = tile_rc;
-    ctrl[40] = (tile_rc + 63u) / 64u;
-    ctrl[41] = 1u;
-    ctrl[42] = 1u;
+    uvec3 tile_rows = dispatch_rows((tile_rc + 63u) / 64u);
+    ctrl[40] = tile_rows.x;
+    ctrl[41] = tile_rows.y;
+    ctrl[42] = tile_rows.z;
     dispatch_args[0] = dx;
     dispatch_args[1] = dy;
     dispatch_args[2] = 1u;
-    dispatch_args[4] = ctrl[4];
-    dispatch_args[5] = 1u;
-    dispatch_args[6] = 1u;
-    dispatch_args[32] = ctrl[32];
-    dispatch_args[33] = 1u;
-    dispatch_args[34] = 1u;
-    dispatch_args[40] = ctrl[40];
-    dispatch_args[41] = 1u;
-    dispatch_args[42] = 1u;
+    dispatch_args[4] = flat_rows.x;
+    dispatch_args[5] = flat_rows.y;
+    dispatch_args[6] = flat_rows.z;
+    dispatch_args[32] = dag_rows.x;
+    dispatch_args[33] = dag_rows.y;
+    dispatch_args[34] = dag_rows.z;
+    dispatch_args[40] = tile_rows.x;
+    dispatch_args[41] = tile_rows.y;
+    dispatch_args[42] = tile_rows.z;
 }
 #endif
 
@@ -665,7 +668,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = row_thread(gl_GlobalInvocationID);
     uint tcount = min(ctrl[35], params.tile_reject_info.y);
     if (r >= tcount) {
         return;
@@ -728,7 +731,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = row_thread(gl_GlobalInvocationID);
     uint rcount = min(ctrl[31], params.stream_info.z);
     if (r >= rcount) {
         return;

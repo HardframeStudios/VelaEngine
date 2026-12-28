@@ -121,10 +121,11 @@ same bytes as before, except with `--profile astc`.
   triangle was by the id of its collider and by its corners, so a triangle that moves farther
   than half its shortest edge in a tick counts as standing still. That holds from the first
   tick a floor moves after standing still, and for triangles in `SpatialWorld::dynamic`. Links
-  that did not touch the floor are taken along too if a link of the same body did: of 200 dolls
-  on a floor of triangles 1 m wide that jumps up by 10 to 45 cm in one tick, none is left under
-  it. A floor that moves farther in a tick than half the shortest edge of its triangles still
-  goes through the doll: on triangles 0.25 m wide up to 6 are left after 10 cm, all after 20 cm.
+  that did not touch the floor are taken along too if a link of the same body did: of 2000 dolls
+  on a floor of triangles 1 m wide that jumps up by 10 or 30 cm in one tick, up to 3 are left
+  under it, those that do not touch it with any link in that tick. A floor that moves farther in
+  a tick than half the shortest edge of its triangles still goes through the doll: on triangles
+  0.25 m wide up to 9 are left after 10 cm, all after 20 cm.
 
 ### Fixed
 
@@ -178,6 +179,23 @@ same bytes as before, except with `--profile astc`.
   the air 1.3-2 %, lying on a box 0-0.3 % and 0.2-0.7 %. If the world is rebuilt every tick, on
   the mesh it is 3.7 % and 5.3 %. To know the floor before it moves costs dolls of boxes on the
   mesh 0.5 % more.
+- A capsule that lies on a floor no longer sinks into it and rocks. It touched the floor with
+  one point, the deepest, so one end fell while the other was pushed up. At 30 Hz the centre of
+  a capsule of radius 5 cm and half length 25 cm went 8 cm under the floor and moved at up to
+  0.4 m/s; now it lies still at 4.8 cm, on a box and on triangles. A link that lies flat on a
+  `Triangle`, `Box` or `OrientedBox` is held at both ends (`OrientedCapsule::resting_ends`), a
+  boxy link too, for against the world it is a capsule. A capsule with restitution 1 that lands
+  flat now keeps 99 % of its energy; at 30 and 60 Hz it had 120-140 %. In
+  `ArticulatedBody::contacts` a link may have two points on one face, and the `depth` of one
+  that gets to the floor within the tick is negative. A doll with loose joints gains 20 % and
+  25 % less energy than before when it lands at 30 Hz with restitution 0.5 and 0.05, but 2 %
+  more with 1, and up to 7 % more at 60 Hz. A doll with motors gains twice as much with
+  restitution 1 at 30 Hz, 12.5 J/kg in place of 6.2 on average, and none with 0.5. A step of 32
+  dolls that lie on a box takes 10 % more, for they have a third more points there; on a mesh of
+  triangles 2 m wide 4.3-4.5 % more, 0.25 m wide 0-2.3 %, in the air the same. A body on a lift
+  that goes down hops higher than before, for contacts do not know the speed of the floor: at 2
+  m/s and 60 Hz a capsule of half length 25 cm by 24 cm in place of 4, a doll by 22 cm in place
+  of 11.
 
 ### Added
 

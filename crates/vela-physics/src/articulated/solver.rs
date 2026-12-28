@@ -18,6 +18,72 @@ pub fn carries(push: Vec3, grip: f32, up: Vec3) -> bool {
     height > 0.0 && aside <= height * (grip / push.length() + LEVEL)
 }
 
+impl super::Link {
+    /// World velocity of a point of the link.
+    pub fn velocity_at(&self, world_point: Vec3) -> Vec3 {
+        let r = glam::Vec3A::from(world_point - self.world_pos);
+        Vec3::from(self.world_vel.lin + self.world_vel.ang.cross(r))
+    }
+}
+
+impl ArticulatedContact {
+    /// A contact of the links `pair`, or of one with the world, before it is solved. `rub` is the
+    /// friction and the restitution.
+    pub fn new(
+        (link_a, link_b): (usize, Option<usize>),
+        contact: crate::Contact,
+        point: Vec3,
+        (friction, restitution): (f32, f32),
+        surface: u32,
+    ) -> Self {
+        let (t1, t2) = orthonormal_basis(contact.normal);
+        Self {
+            link_a,
+            link_b,
+            point,
+            normal: contact.normal,
+            depth: contact.depth,
+            friction,
+            restitution,
+            surface,
+            normal_impulse: 0.0,
+            tangent_impulse: [0.0; 2],
+            push_impulse: 0.0,
+            restitution_bias: 0.0,
+            push_bias: 0.0,
+            inv_mass_n: 0.0,
+            inv_mass_t1: 0.0,
+            inv_mass_t2: 0.0,
+            t1,
+            t2,
+        }
+    }
+}
+
+/// Add a point where a link lies on a flat face. Of the points on one plane only the outermost two
+/// stay: a floor of many triangles then holds a link as one face does.
+pub fn add_resting(contacts: &mut Vec<ArticulatedContact>, new: ArticulatedContact) {
+    /// Farthest a point may be off the plane, and smallest cosine between the normals.
+    const PLANE: (f32, f32) = (1e-4, 0.999_99);
+    let mut same = contacts.iter_mut().filter(|old| {
+        (old.link_a, old.link_b, old.surface) == (new.link_a, None, new.surface)
+            && old.normal.dot(new.normal) > PLANE.1
+            && (old.point - new.point).dot(new.normal).abs() < PLANE.0
+    });
+    if let (Some(one), Some(two)) = (same.next(), same.next()) {
+        let length = one.point.distance_squared(two.point);
+        let (near, far) = (
+            new.point.distance_squared(one.point),
+            new.point.distance_squared(two.point),
+        );
+        if near.max(far) > length {
+            *(if near < far { one } else { two }) = new;
+        }
+    } else {
+        contacts.push(new);
+    }
+}
+
 impl ArticulatedBody {
     /// Step this articulated body by `dt` seconds against a [`SpatialWorld`] using:
     /// 1. Single batched SIMD BVH query (`SpatialWorld::query_batch`) across all link AABBs.
@@ -111,7 +177,7 @@ impl ArticulatedBody {
             let Some(link_shape) = shapes[li] else {
                 return;
             };
-            let contact = if let Shape::Triangle(triangle) = col.shape {
+            let (ct, pt, core) = if let Shape::Triangle(triangle) = col.shape {
                 if way.0 != li {
                     let from = from_shapes[li].unwrap_or(link_shape);
                     way = (li, LinkWay::new(from, link_shape));
@@ -125,47 +191,45 @@ impl ArticulatedBody {
                 {
                     way = way.carried(floor.last, floor.now);
                 }
-                way.contact(triangle).map(|(ct, pt, through)| {
-                    if ct.depth > 0.0 {
-                        let index = world.colliders.element_offset(col);
-                        floors.push(FloorMove::still(col.id, index, triangle));
+                let Some((ct, pt, through)) = way.contact(triangle) else {
+                    return;
+                };
+                if ct.depth > 0.0 {
+                    let index = world.colliders.element_offset(col);
+                    floors.push(FloorMove::still(col.id, index, triangle));
+                }
+                if through {
+                    let from = Shape::OrientedCapsule(way.from);
+                    match crossed.iter_mut().find(|(link, _)| *link == li) {
+                        Some(link) => link.1 = from,
+                        None => crossed.push((li, from)),
                     }
-                    if through {
-                        let from = Shape::OrientedCapsule(way.from);
-                        match crossed.iter_mut().find(|(link, _)| *link == li) {
-                            Some(link) => link.1 = from,
-                            None => crossed.push((li, from)),
-                        }
-                    }
-                    (ct, pt)
-                })
+                }
+                (ct, pt, Some(way.to))
             } else {
-                shape_contact_point(link_shape, col.shape)
+                let Some((ct, pt)) = shape_contact_point(link_shape, col.shape) else {
+                    return;
+                };
+                (ct, pt, shape_core(link_shape))
             };
-            if let Some((ct, pt)) = contact
-                && ct.depth > 0.0
-            {
-                let (t1, t2) = orthonormal_basis(ct.normal);
-                contacts.push(ArticulatedContact {
-                    link_a: li,
-                    link_b: None,
-                    point: pt,
-                    normal: ct.normal,
-                    depth: ct.depth,
-                    friction: links[li].friction,
-                    restitution: links[li].restitution,
-                    surface: col.surface,
-                    normal_impulse: 0.0,
-                    tangent_impulse: [0.0; 2],
-                    push_impulse: 0.0,
-                    restitution_bias: 0.0,
-                    push_bias: 0.0,
-                    inv_mass_n: 0.0,
-                    inv_mass_t1: 0.0,
-                    inv_mass_t2: 0.0,
-                    t1,
-                    t2,
-                });
+            if ct.depth <= 0.0 {
+                return;
+            }
+            let rub = (links[li].friction, links[li].restitution);
+            let touch = |(ct, pt)| ArticulatedContact::new((li, None), ct, pt, rub, col.surface);
+            // An end that is still over the floor counts if it gets there within this tick. Held
+            // only once it is in the floor, the link would rock from one end to the other for ever.
+            let arrives = |&(ct, pt): &(crate::Contact, Vec3)| {
+                ct.depth > 0.0 || ct.depth > links[li].velocity_at(pt).dot(ct.normal) * dt
+            };
+            let ends = (core.filter(|core| core.a != core.b))
+                .map_or([None; 2], |core| core.resting_ends(col.shape, (ct, pt)))
+                .map(|end| end.filter(arrives));
+            if ends.iter().all(Option::is_none) {
+                contacts.push(touch((ct, pt)));
+            }
+            for end in ends.into_iter().flatten() {
+                add_resting(contacts, touch(end));
             }
         });
 
@@ -180,27 +244,13 @@ impl ArticulatedBody {
                 && let Some((ct, pt)) = shape_contact_point(sa, sb)
                 && ct.depth > 0.0
             {
-                let (t1, t2) = orthonormal_basis(ct.normal);
-                self.contacts.push(ArticulatedContact {
-                    link_a: a,
-                    link_b: Some(b),
-                    point: pt,
-                    normal: ct.normal,
-                    depth: ct.depth,
-                    friction: self.links[a].friction.min(self.links[b].friction),
-                    restitution: self.links[a].restitution.max(self.links[b].restitution),
-                    surface: 0,
-                    normal_impulse: 0.0,
-                    tangent_impulse: [0.0; 2],
-                    push_impulse: 0.0,
-                    restitution_bias: 0.0,
-                    push_bias: 0.0,
-                    inv_mass_n: 0.0,
-                    inv_mass_t1: 0.0,
-                    inv_mass_t2: 0.0,
-                    t1,
-                    t2,
-                });
+                let rub = (
+                    self.links[a].friction.min(self.links[b].friction),
+                    self.links[a].restitution.max(self.links[b].restitution),
+                );
+                let pair = (a, Some(b));
+                self.contacts
+                    .push(ArticulatedContact::new(pair, ct, pt, rub, 0));
             }
         }
 
@@ -246,7 +296,12 @@ impl ArticulatedBody {
                 let pull = (self.contact_speed(c) - approach).min(0.0);
                 (pull - ct.restitution * approach).max(0.0)
             } else {
-                0.0
+                // An end that is still over the floor comes down to where it rests, and no further.
+                if ct.depth > 0.0 {
+                    0.0
+                } else {
+                    (ct.depth - self.config.slop) / dt
+                }
             };
         }
 

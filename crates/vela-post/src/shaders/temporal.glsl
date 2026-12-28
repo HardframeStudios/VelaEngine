@@ -237,7 +237,8 @@ bool all_still() {
            same_column(m[2],vec4(0.0,0.0,1.0,0.0)) && same_column(m[3],vec4(0.0,0.0,0.0,1.0));
 }
 
-vec4 temporal_resolve(vec2 uv, float z, Raster r) {
+// `own` is where the texel itself was. Only the pass that exports the motion has it already.
+vec4 temporal_resolve(vec2 uv, float z, vec4 own, Raster r) {
     if (f.clock.w == 0.0) { return first_frame(uv,texelFetch(source_tex,r.pixel,0).rgb,sqrt(z),r); }
     // The nearest surface around moves the texel. Which side of an edge a texel holds changes
     // with the jitter, so the history of an edge is the blend of both sides, whatever its depth.
@@ -246,7 +247,14 @@ vec4 temporal_resolve(vec2 uv, float z, Raster r) {
     Raster surface = r;
     bool edge = false;
     if (!still) { edge = nearest_around(surface_z,surface); }
+#ifdef ENTRY_taa_velocity_fs
+    vec4 prev = own;
+    if (surface.pixel.x != r.pixel.x || surface.pixel.y != r.pixel.y) {
+        prev = project_surface(uv,surface_z,surface);
+    }
+#else
     vec4 prev = reproject(uv,surface_z,surface);
+#endif
     if (!on_screen(prev)) { return first_frame(uv,texelFetch(source_tex,r.pixel,0).rgb,sqrt(z),r); }
     vec4 hist = textureLod(sampler2D(aux_tex,bilinear),prev.xy,0.0);
     float motion = length((prev.xy-uv)*f.size.xy);

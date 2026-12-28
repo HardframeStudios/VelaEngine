@@ -35,7 +35,7 @@ pub mod quantized;
 pub mod read;
 #[path = "gltf_uv.rs"]
 pub mod uv;
-pub use node::{node_rotation, node_transform};
+pub use node::{node_rotation, node_transform, node_transform_with_warnings};
 use read::column;
 pub use uv::{MapKind, MaterialMaps, MaterialUv, material_uv_transform};
 
@@ -422,8 +422,8 @@ pub fn static_scene_with_options(
             "cycle or shared child node"
         );
         ensure!(n.skin().is_none(), "skinning requires a static pose export");
-        let (translation, rot, scale) =
-            node_transform(&n).with_context(|| format!("node {}", n.index()))?;
+        let (translation, rot, scale) = node_transform_with_warnings(&n, &mut bake.warnings)
+            .with_context(|| format!("node {}", n.index()))?;
         let mut node = Node {
             parent,
             translation: translation.to_array(),

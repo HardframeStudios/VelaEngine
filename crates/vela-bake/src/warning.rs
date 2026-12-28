@@ -23,6 +23,8 @@ pub enum WarningKind {
     Lod,
     Camera,
     Light,
+    /// A node with a rotation that had to be scaled.
+    Node,
 }
 impl WarningKind {
     pub fn name(self) -> &'static str {
@@ -36,6 +38,7 @@ impl WarningKind {
             Self::Lod => "lod",
             Self::Camera => "camera",
             Self::Light => "light",
+            Self::Node => "node",
         }
     }
 }

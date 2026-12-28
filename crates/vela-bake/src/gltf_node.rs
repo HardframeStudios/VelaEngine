@@ -1,7 +1,8 @@
 //! Transforms of glTF nodes.
+use crate::{Warning, WarningKind};
 use anyhow::{Result, ensure};
 use gltf::{Node, scene::Transform};
-use vela::glam::{Mat3, Quat, Vec3};
+use vela::glam::{Mat3, Quat, Vec3, Vec4};
 
 pub fn node_rotation(q: [f32; 4]) -> Result<Quat> {
     let q = Quat::from_array(q);
@@ -24,6 +25,35 @@ pub fn node_transform(n: &Node<'_>) -> Result<(Vec3, Quat, Vec3)> {
     }
     let (translation, rotation, scale) = transform.decomposed();
     Ok((translation.into(), node_rotation(rotation)?, scale.into()))
+}
+
+/// [`node_transform`] that scales a rotation of another length than one, with a warning. A rotation
+/// of length 0 turns nothing.
+pub fn node_transform_with_warnings(
+    n: &Node<'_>,
+    warnings: &mut Vec<Warning>,
+) -> Result<(Vec3, Quat, Vec3)> {
+    if let Transform::Decomposed {
+        translation,
+        rotation,
+        scale,
+    } = n.transform()
+        && node_rotation(rotation).is_err()
+    {
+        let q = Vec4::from_array(rotation);
+        ensure!(
+            q.is_finite(),
+            "node rotation that is no finite number: {rotation:?}"
+        );
+        warnings.push(Warning::new(
+            WarningKind::Node,
+            format!("node {}", n.index()),
+            format!("rotation of length {} instead of 1", q.length()),
+        ));
+        let q = q.try_normalize().map_or(Quat::IDENTITY, Quat::from_vec4);
+        return Ok((translation.into(), q, scale.into()));
+    }
+    node_transform(n)
 }
 
 /// Whether an axis is too short to divide by its length.

@@ -98,7 +98,8 @@ pub fn import_with_warnings(
     while let Some((node, parent)) = stack.pop() {
         let id = u32::try_from(joints.len())?;
         let (translation, rotation, scale) =
-            crate::gltf::node_transform(&node).with_context(|| format!("node {}", node.index()))?;
+            crate::gltf::node_transform_with_warnings(&node, warnings)
+                .with_context(|| format!("node {}", node.index()))?;
         joints.push(Joint {
             name: node.name().unwrap_or_default().into(),
             parent,

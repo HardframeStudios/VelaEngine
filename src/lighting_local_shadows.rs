@@ -2,9 +2,10 @@
 //! culling, and per-slot static shadow caching.
 
 use crate::{
+    geometry::{Bounds, Mesh},
     lighting::extract::casters::{CasterList, CasterRoom, ShadowLod},
     lighting::{LightingSettings, LightingTelemetry},
-    scene::Scene,
+    scene::{Object, Scene},
     simd,
     view::InstanceTable,
 };
@@ -116,6 +117,9 @@ pub struct LocalShadowSlotCache {
     pub resolution: u32,
     pub static_rev: u64,
     pub static_count: u32,
+    /// Sum of [`caster_hash`] over the static casters in the map.
+    pub static_digest: u64,
+    /// The same sum over the casters that may move.
     pub movable_digest: u64,
     pub movable_count: u32,
     pub shadow_layers: u32,
@@ -178,6 +182,7 @@ pub struct LocalShadowExtractState {
     /// Candidate and number of slots.
     pub pending: Vec<(usize, usize)>,
     pub cull_bits: Vec<u64>,
+    pub caster_hashes: CasterHashes,
     /// Slots whose `slot_cache` entry describes depth that is planned but not encoded yet.
     pub unconfirmed: u32,
     /// Slots of `movable_dirty_mask` that are drawn only if a pose in them has changed.
@@ -210,6 +215,7 @@ impl Default for LocalShadowExtractState {
             assigned: Vec::new(),
             pending: Vec::new(),
             cull_bits: Vec::new(),
+            caster_hashes: CasterHashes::default(),
             unconfirmed: 0,
             pose_checks: 0,
         }
@@ -262,6 +268,116 @@ const POINT_FACES: [(Vec3, Vec3); 6] = [
 pub fn fnv_mix(mut h: u64, v: u64) -> u64 {
     h ^= v;
     h.wrapping_mul(0x100000001B3)
+}
+
+/// What one row leaves in the map of a lamp, as a number: whose row it is, its shape and its pose,
+/// but not the pose of its bones. Summed over the casters of a map it does not change when rows
+/// trade places. `ids` are the owners of the mesh rows.
+#[inline]
+pub fn caster_hash(table: &InstanceTable, ids: &[Object], row: usize) -> u64 {
+    let pair = |a: u32, b: u32| u64::from(a) << 32 | u64::from(b);
+    let floats = |a: f32, b: f32| pair(a.to_bits(), b.to_bits());
+    // Two chains side by side: the processor works on both at once.
+    let (mut left, mut right) = (0xCBF2_9CE4_8422_2325u64, 0x9AE1_6A3B_2F90_404Fu64);
+    let mut mix = |a: u64, b: u64| {
+        left = (left ^ a).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        right = (right ^ b).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        left ^= left >> 32;
+        right ^= right >> 32;
+    };
+    let instanced = || table.instanced_meta.get(row.checked_sub(ids.len())?);
+    let owner = ids.get(row).or_else(|| Some(&instanced()?.0));
+    let key = &table.kind_of(row).key;
+    mix(
+        owner.map_or(u64::MAX, |id| pair(id.generation, id.slot)),
+        key.geometry as u64,
+    );
+    let sides = u32::from(table.is_double_sided(row as u32));
+    mix(key.levels as u64, pair(key.lod_bias, sides));
+    // A cutout casts another shadow than the solid mesh.
+    #[cfg(feature = "pbr")]
+    mix(key.material_id.map_or(u64::MAX, u64::from), 0);
+    #[cfg(feature = "textures")]
+    mix(0, key.base_map.map_or(u64::MAX, u64::from));
+    for &[a, b, c, d] in &table.instances[row].rows {
+        mix(floats(a, b), floats(c, d));
+    }
+    // The level of detail goes by the box.
+    let Bounds { center, half_size } = table.bounds(row);
+    mix(floats(center.x, center.y), floats(center.z, half_size.x));
+    mix(floats(half_size.y, half_size.z), 0);
+    let hash = (left ^ right.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    hash ^ hash >> 32
+}
+
+/// [`caster_hash`] of the rows of a table, kept until the scene changes the row, also when the
+/// whole table is written again, as `InstancedMesh` makes it be.
+#[derive(Default)]
+pub struct CasterHashes {
+    /// Zero for a row whose hash is not known.
+    pub rows: Vec<u64>,
+    pub base_mesh_rows: usize,
+    pub scene_id: u32,
+    pub graph_epoch: u64,
+    pub mesh_epoch: u64,
+    pub table_id: u32,
+    pub version: u64,
+    pub caster_version: u64,
+    /// The `caster_version` of the last call if the table was synced at most once since then,
+    /// else the current one. A geometry of that version has not passed its address to another.
+    pub unbroken: u64,
+}
+
+impl CasterHashes {
+    /// Forget the rows changed since the last call. `table` mirrors `scene`.
+    pub fn follow(&mut self, scene: &Scene, table: &InstanceTable) {
+        let same_table = self.table_id == table.id && table.id != 0;
+        let syncs = table.version.wrapping_sub(self.version);
+        self.unbroken = if same_table && syncs <= 1 {
+            self.caster_version
+        } else {
+            table.caster_version
+        };
+        if !same_table || syncs != 0 {
+            // Expanded instances have no journal.
+            let kept = self.base_mesh_rows.min(table.base_mesh_rows);
+            self.rows.truncate(kept);
+        }
+        let meshes = scene.components.get::<Mesh>();
+        let changed = meshes
+            .filter(|_| self.scene_id == scene.id.get())
+            .and_then(|meshes| {
+                let edited = meshes.rows_since(self.mesh_epoch)?;
+                Some((meshes, edited, scene.graph.moved_since(self.graph_epoch)?))
+            });
+        if let Some((meshes, (older, newer), moved)) = changed {
+            let moved = moved.into_iter().flatten();
+            let moved = moved.filter_map(|&slot| meshes.sparse.get(slot as usize));
+            for &row in older.iter().chain(newer).chain(moved) {
+                if let Some(hash) = self.rows.get_mut(row as usize) {
+                    *hash = 0;
+                }
+            }
+        } else {
+            self.rows.clear();
+        }
+        self.rows.resize(table.len(), 0);
+        self.base_mesh_rows = table.base_mesh_rows;
+        self.scene_id = scene.id.get();
+        self.graph_epoch = scene.graph.epoch;
+        self.mesh_epoch = meshes.map_or(0, |meshes| meshes.epoch);
+        (self.table_id, self.version) = (table.id, table.version);
+        self.caster_version = table.caster_version;
+    }
+
+    #[inline]
+    pub fn of(&mut self, table: &InstanceTable, ids: &[Object], row: usize) -> u64 {
+        let hash = &mut self.rows[row];
+        if *hash == 0 {
+            *hash = caster_hash(table, ids, row);
+        }
+        *hash
+    }
 }
 
 pub struct LocalShadowExtractInput<'a> {
@@ -334,6 +450,12 @@ impl LocalShadowExtractState {
         free
     }
 
+    /// Draw every map again, each lamp in the slots it has.
+    pub fn forget_maps(&mut self) {
+        self.slot_cache = [None; MAX_LOCAL_SHADOWS];
+        self.resting.clear();
+    }
+
     /// Set aside the maps of the owners of the last frame that are not among the selected.
     pub fn rest_owners(&mut self, candidates: &[ShadowLightCandidate], budget: usize) {
         for &(key_id, first, count) in &self.last_owners {
@@ -361,14 +483,18 @@ impl LocalShadowExtractState {
     }
 
     /// Give a lamp that comes back the maps it left, if it still wants as many. Returns the first
-    /// slot.
-    pub fn wake(&mut self, key_id: u64, need: usize) -> Option<usize> {
+    /// slot. Its maps must be of this `static_rev`: while they rested, the address of a geometry
+    /// in their digest may have passed to another.
+    pub fn wake(&mut self, key_id: u64, need: usize, static_rev: u64) -> Option<usize> {
         let at = self.resting.iter().position(|r| r.key_id == key_id)?;
         let lamp = self.resting.remove(at);
         if lamp.count != need {
             return None;
         }
-        self.slot_cache[lamp.first..lamp.first + need].copy_from_slice(&lamp.maps[..need]);
+        let slots = &mut self.slot_cache[lamp.first..lamp.first + need];
+        for (slot, map) in slots.iter_mut().zip(lamp.maps) {
+            *slot = map.filter(|map| map.static_rev == static_rev);
+        }
         Some(lamp.first)
     }
 
@@ -515,7 +641,7 @@ impl LocalShadowExtractState {
             let owned = self.last_owners.iter().find(|o| o.0 == key_id);
             let place = match owned {
                 Some(&(_, base, count)) => (count == need).then_some(base as usize),
-                None => self.wake(key_id, need),
+                None => self.wake(key_id, need, static_rev),
             };
             if let Some(base) = place
                 && base + need <= budget
@@ -575,6 +701,8 @@ impl LocalShadowExtractState {
         let shadow_layers = cfg.shadow_layers;
         let lod_texels = cfg.lod_texels.max(0.0);
         let budget_u32 = budget as u32;
+        self.caster_hashes.follow(scene, table);
+        let ids = (scene.components.get::<Mesh>()).map_or(&[][..], |meshes| &meshes.ids);
 
         for idx in 0..self.assigned.len() {
             let (ci, base_slot, need) = self.assigned[idx];
@@ -646,7 +774,6 @@ impl LocalShadowExtractState {
                     prev.key == key
                         && prev.budget == budget_u32
                         && prev.resolution == res
-                        && prev.static_rev == static_rev
                         && prev.shadow_layers == shadow_layers
                         && prev.lod_texels_bits == lod_texels.to_bits()
                 });
@@ -657,6 +784,7 @@ impl LocalShadowExtractState {
                 // layers, but for the field of view in the key. Deformation, however, can bypass table updates.
                 if matching.is_some_and(|prev| {
                     !prev.any_deformable
+                        && prev.static_rev == static_rev
                         && table.id != 0
                         && prev.table_id == table.id
                         && prev.caster_version == table.caster_version
@@ -676,38 +804,31 @@ impl LocalShadowExtractState {
                 let planes = frustum_planes_from_vp(vp);
                 simd::cull_boxes(&planes, table.boxes(), &mut self.cull_bits);
 
-                let mut movable_digest = 0xCBF29CE484222325u64;
+                // While nothing static changes in the scene, the digest of this map stays.
+                let rested = matching.filter(|prev| prev.static_rev == static_rev);
+                let mut static_digest = rested.map_or(0, |prev| prev.static_digest);
+                let mut movable_digest = 0u64;
                 let mut static_count = 0u32;
                 let mut movable_count = 0u32;
                 let mut any_deformable = false;
+                let hashes = &mut self.caster_hashes;
                 simd::for_each_bit(&self.cull_bits, |row| {
                     let kind = table.kind_of(row);
                     if !kind.cast_shadows || (kind.layers & shadow_layers) == 0 {
                         return;
                     }
-                    // Static revision tracks Mesh rows, not expanded instances.
+                    // `static_rev` tracks Mesh rows, not expanded instances.
                     if row < table.base_mesh_rows && kind.static_caster && !kind.deformable {
                         static_count += 1;
+                        if rested.is_none() {
+                            static_digest = static_digest.wrapping_add(hashes.of(table, ids, row));
+                        }
                     } else {
                         movable_count += 1;
                         if kind.deformable {
                             any_deformable = true;
                         }
-                        movable_digest = fnv_mix(movable_digest, row as u64);
-                        movable_digest = fnv_mix(movable_digest, kind.key.geometry as u64);
-                        movable_digest = fnv_mix(movable_digest, kind.key.levels as u64);
-                        movable_digest = fnv_mix(movable_digest, u64::from(kind.key.lod_bias));
-                        // A cutout casts another shadow than the solid mesh.
-                        #[cfg(feature = "advanced-lighting")]
-                        {
-                            let material = kind.key.material_id.map_or(u64::MAX, u64::from);
-                            movable_digest = fnv_mix(movable_digest, material);
-                        }
-                        for v in &table.instances[row].rows {
-                            for &f in v {
-                                movable_digest = fnv_mix(movable_digest, u64::from(f.to_bits()));
-                            }
-                        }
+                        movable_digest = movable_digest.wrapping_add(hashes.of(table, ids, row));
                     }
                 });
 
@@ -738,13 +859,16 @@ impl LocalShadowExtractState {
                     resolution: res,
                     static_rev,
                     static_count,
+                    static_digest,
                     movable_digest,
                     movable_count,
                     shadow_layers,
                     lod_texels_bits: lod_texels.to_bits(),
                     pose: None,
                 };
-                let static_hit = matching.is_some_and(|prev| prev.static_count == static_count);
+                let static_hit = matching.is_some_and(|prev| {
+                    prev.static_count == static_count && prev.static_digest == static_digest
+                });
                 let same_rows = matching.filter(|prev| {
                     static_hit
                         && prev.any_deformable == any_deformable
@@ -752,12 +876,12 @@ impl LocalShadowExtractState {
                         && prev.movable_digest == movable_digest
                 });
                 let full_hit = same_rows.is_some() && !any_deformable;
-                // The digest does not hold everything a mesh edit can change.
                 let posed = same_rows.filter(|prev| {
                     any_deformable
                         && table.id != 0
                         && prev.table_id == table.id
-                        && prev.caster_version == table.caster_version
+                        && [table.caster_version, self.caster_hashes.unbroken]
+                            .contains(&prev.caster_version)
                 });
                 self.pose_checks |= u32::from(posed.is_some()) << slot;
                 self.slot_cache[slot] = Some(LocalShadowSlotCache {

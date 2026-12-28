@@ -263,6 +263,8 @@ impl SceneLightingExtractor {
         }
         #[cfg(feature = "shadow-cache")]
         self.shadow_cache.invalidate();
+        #[cfg(feature = "local-shadows")]
+        self.local_shadows.forget_maps();
     }
 
     lighting_shadow_settle_methods!();

@@ -146,6 +146,9 @@ same bytes as before, except with `--profile astc`.
 - A lamp that leaves the view and comes back no longer draws all its shadow maps again: they
   rest in their slots until another lamp needs them, and what has changed meanwhile is drawn.
   The maps stay in memory while a lamp with a shadow is on, even with none in view.
+- A lamp draws its shadow maps again only when something in them has changed. Any static mesh that
+  came, went or moved anywhere had all lamps draw theirs, and so did a removal that moved rows of
+  the instance table; a lamp with a skinned character near it drew again when anything moved.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.

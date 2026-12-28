@@ -103,6 +103,8 @@ same bytes as before, except with `--profile astc`.
 
 - glTF cameras without `zfar` see 2000 km, not 1000 times their near
   distance. Set `BakeOptions::open_far` to choose another one.
+- The streak of a particle sprite ends where the particle was when the exposure began. One that
+  flew at the camera drew it across the screen, one that flew away drew it too short.
 
 - `vela_devtools::Hub::send`, `Stream::next_frame` and `Hub::comic` of future frames
   answer with an error in a browser, which cannot wait for its host, instead of

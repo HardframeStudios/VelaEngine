@@ -133,6 +133,8 @@ same bytes as before, except with `--profile astc`.
   panics now; `scan_liquid_pure_unchecked` is the same without the check, and `unsafe`.
 - `geometry::grid::push_grid_indices_simd` wrote past the end of its list when `u * v * 6` did not
   fit into `usize`. It panics now, as `Vec` does when its capacity overflows.
+- `create_cloud_pipelines` and `cloud_pipelines` ran any shader text without bounds checks. A text
+  that is not the one of the engine now keeps them.
 
 ### Added
 

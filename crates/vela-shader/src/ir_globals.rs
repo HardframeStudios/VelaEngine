@@ -3,6 +3,10 @@
 //! `naga::front::glsl` computes such a value where GLSL wants it: at the start of the entry point,
 //! after the inputs are there and before `main`, in the order of the source. Then it forgets to
 //! store it, so the variable stays zero. The stores are added here.
+//!
+//! This relies on the order in which `naga` 30 adds the expressions of the entry point. After an
+//! update of `naga` check again which kinds of values are stored and which are refused: every kind
+//! of expression as an initial value, compared with the same assignment in `main`.
 
 use crate::ir_calls::{BaseVariable, base_variable};
 use naga::{

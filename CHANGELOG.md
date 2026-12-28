@@ -171,6 +171,8 @@ same bytes as before, except with `--profile astc`.
   `examples/web` uses it, `cargo run -p vela-web-tests -- serve` shows it.
 - `CachedAsset::{upload_materials, upload_environment}` and `SharedImage::image`: an asset
   that owns its bytes uploads its textures at once, like a borrowed `Asset`.
+- A `shared` struct with an atomic member compiles in GLSL, and so do copies of a struct or an
+  array with an atomic inside, one member at a time. As the argument of a function it is an error.
 - `vela_time::Instant` (`vela::time::Instant`): `std::time::Instant`, or
   `Performance.now()` in a browser.
 - `vela_devtools::Hub::submit` queues a command without waiting for its reply.

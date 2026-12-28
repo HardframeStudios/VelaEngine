@@ -26,7 +26,7 @@ pub fn main() -> Result<()> {
     #[cfg(not(feature = "resource-streaming"))]
     let asset = vela::asset::Asset::read(&bytes)?;
     let adapter = pollster::block_on(gpu::request_adapter(
-        &w::Instance::default(),
+        &w::Instance::new(gpu::instance_descriptor()),
         &Default::default(),
     ))?;
     let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;

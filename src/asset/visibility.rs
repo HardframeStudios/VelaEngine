@@ -174,7 +174,7 @@ impl ResidencyManager {
         if upload > self.remaining_upload() {
             return Ok(false);
         }
-        let resident = self.reserve_geometry(pool, bytes)?;
+        let resident = self.reserve_geometry(pool, geometry, true, bytes)?;
         pool.ensure(&self.device, &self.queue, geometry)?;
         self.flat_bytes += metadata;
         self.stats.geometry_uploaded += upload;

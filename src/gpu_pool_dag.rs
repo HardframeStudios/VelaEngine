@@ -228,6 +228,59 @@ impl GeometryPool {
             + u64::from(groups) * (u64::from(GPU_DAG_GROUP_VEC4S) * 16 + 8)
     }
 
+    /// The first pages of a hierarchy, those that [`StreamingPolicy::initial_group_count`]
+    /// tells, in the order of [`Self::base_need`].
+    pub fn first_pages_need(&self, dag: &ClusterDag) -> [u64; 5] {
+        let count = self.policy.initial_group_count(dag);
+        dag.groups
+            .iter()
+            .take(count)
+            .fold([0; 5], |[v, i, clusters, verts, tris], g| {
+                [
+                    v,
+                    i,
+                    clusters + u64::from(g.cluster_count),
+                    verts + u64::from(self.streamer.light.vertex_words(g)),
+                    tris + u64::from(g.tri_count),
+                ]
+            })
+    }
+
+    /// An error if the buffers of the device cannot take `g`, whatever is evicted: the hierarchy
+    /// with its first pages if it has one and `pages` asks for it, else the indexed mesh.
+    pub fn check_device(
+        &self,
+        device: &w::Device,
+        g: &Geometry,
+        pages: bool,
+    ) -> Result<(), BufferTooLarge> {
+        let Some(dag) = g.dag().filter(|_| pages) else {
+            return self.packed_need(device, Self::base_need(g)).map(|_| ());
+        };
+        // Tables stay for as long as their mesh: eviction makes no room among them.
+        let words = dag.tiles.len() as u64 * u64::from(GPU_DAG_TILE_VEC4S)
+            + dag.groups.len() as u64 * u64::from(GPU_DAG_GROUP_VEC4S);
+        for (free, len, count, stride) in [
+            (&self.free_dag_vec4s, self.dag_vec4_len, words, 16),
+            (
+                &self.free_residency,
+                self.residency_len,
+                dag.groups.len() as u64,
+                8,
+            ),
+        ] {
+            let limit = Self::storage_limit(device) / stride;
+            if len + count > limit && !free.ranges.iter().any(|&[_, room]| room >= count) {
+                return Err(BufferTooLarge {
+                    required: (len + count) * stride,
+                    limit: limit * stride,
+                });
+            }
+        }
+        self.packed_need(device, self.first_pages_need(dag))
+            .map(|_| ())
+    }
+
     /// Upload a [`ClusterDag`]'s hierarchy (`tiles + groups`), initialize `group_residency`,
     /// and upload either all groups (`StreamingPolicy::Immediate`) or only the pinned
     /// terminal cut (`StreamingPolicy::Budgeted`).

@@ -51,6 +51,8 @@ same bytes as before, except with `--profile astc`.
   and contact shadows of what is behind them, which they never read. Draw with
   `LitRenderer::blend_pipeline` after binding `prepare_blend()` in place of `lit_bg`.
   `passes::blend_contract` replaces `blend_ssr_contract` and exists without `ssr` too.
+- Froxel fog keeps its history under TAA. The jitter of the projection looked like another
+  camera, so every frame began anew. Pictures with both change a little.
 - The shadow maps of the sun are one array: layers `0..4` are drawn every frame, layers
   `4..8` hold the static cache. `ShadowTargets` has `texture` and `array_view` in place
   of the `active_*` and `static_*` pairs, `LitBindInputs` has no `static_shadow_array`.

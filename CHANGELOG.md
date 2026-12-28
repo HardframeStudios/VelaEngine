@@ -103,8 +103,8 @@ same bytes as before, except with `--profile astc`.
 - One mesh above the streaming budget no longer keeps others from loading:
   `ResidencyManager::prepare_geometry`, `prepare_meshes` and `prepare_view` return
   `BufferTooLarge` once everything else is resident, and evict no pages for a mesh that
-  cannot fit. `examples/baked.rs` and `examples/large_world.rs` report it once and go on
-  drawing.
+  cannot fit the budget or the buffers of the device. `examples/baked.rs` and
+  `examples/large_world.rs` report it once and go on drawing.
 - `vela_devtools::Hub::send`, `Stream::next_frame` and `Hub::comic` of future frames
   answer with an error in a browser, which cannot wait for its host, instead of
   panicking. `Hub::await_fresh` and the HTTP server (`vela_devtools::web`) are not

@@ -8,7 +8,7 @@
   `cargo run -p vela-compare -- <example>` (defaults to `garden`, `--features all`, `--seconds 90`, `--base` = `HEAD` if dirty / `HEAD~1` if clean; pass touched examples).
 - Builds base and working copy, runs them in turns (≤90 s/example by default; `--base REV`, `--seconds N`), and answers `no difference`, `no difference above X %`, `faster`, `SLOWER` (exit 1), or `too noisy to tell`.
 - An example without a `gpu` time is judged by the time of its whole frames, CPU and waits included: the tool says so, and it is no statement about the GPU. `--metric NAME` judges another time it prints (`--metric ai_ms swarm` for the worker pool), `--args "--benchmark"` passes arguments on to examples that print times only then.
-- Everything is built before the first run, the base in a target folder of its own. `--build-only` builds both and stops: build first, then run the same command without it on a quiet machine.
+- Everything is built before the first run, the base in a target folder of its own. Both follow `CARGO_TARGET_DIR`; working copies that share one do not mix their crates. `--build-only` builds both and stops: build first, then run the same command without it on a quiet machine.
 
 ## Recording Benchmarks (`--benchmark --save`)
 

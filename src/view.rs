@@ -209,16 +209,8 @@ pub struct Instance {
 impl Instance {
     #[inline]
     pub fn new(world: Affine3A, material: Material) -> Self {
-        let x = world.matrix3.x_axis;
-        let y = world.matrix3.y_axis;
-        let z = world.matrix3.z_axis;
-        let t = world.translation;
         Self {
-            rows: [
-                [x.x, y.x, z.x, t.x],
-                [x.y, y.y, z.y, t.y],
-                [x.z, y.z, z.z, t.z],
-            ],
+            rows: Self::world_rows(world),
             color_metallic: [
                 material.color.x,
                 material.color.y,
@@ -233,6 +225,18 @@ impl Instance {
                 material.roughness.clamp(0.005, 1.),
             ],
         }
+    }
+    #[inline]
+    pub fn world_rows(world: Affine3A) -> [[f32; 4]; 3] {
+        let x = world.matrix3.x_axis;
+        let y = world.matrix3.y_axis;
+        let z = world.matrix3.z_axis;
+        let t = world.translation;
+        [
+            [x.x, y.x, z.x, t.x],
+            [x.y, y.y, z.y, t.y],
+            [x.z, y.z, z.z, t.z],
+        ]
     }
     pub fn world(&self) -> Affine3A {
         Self::world_from_rows(self.rows)

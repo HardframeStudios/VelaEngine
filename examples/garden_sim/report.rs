@@ -351,6 +351,13 @@ pub fn render_garden_md(out: &mut String, garden: &Field<'_>) {
             opt_f(m.get("table_rebuild_ms"), 3),
             opt_f(m.get("table_sync_kinetic_ms"), 3),
         );
+        if let Some(ms) = m.get("instanced_rebuild_ms") {
+            let _ = writeln!(
+                out,
+                "| `InstancedMesh` rebuild (65,537 colored) | -- | {} ms | -- |",
+                opt_f(Some(ms), 3),
+            );
+        }
         let _ = writeln!(
             out,
             "| `RenderList::extract` (kinetic vs +512 edits) | {} ms | {} ms | -- |",

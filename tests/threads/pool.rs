@@ -100,6 +100,69 @@ fn retained_table_rebuild_is_identical_across_threads() -> anyhow::Result<()> {
     let expected = reference_view(&scene, &list).context("clean scene")?;
     assert_eq!(list.instances().len(), expected.len());
     assert!(expected.len() > 100 && expected.len() < rows);
+
+    // Each worker sees a different first layer, but shares kinds with the
+    // other chunks. Remapping must preserve both layer selection and counts.
+    for (i, (_, mesh)) in scene.iter_mut::<Mesh>().enumerate() {
+        mesh.layers = 1 + (i % 7) as u32;
+    }
+    list.table.force_rebuild = true;
+    list.table.sync(&scene);
+    for (i, &index) in list.table.kind.iter().enumerate() {
+        let kind = &list.table.kinds.kinds[index as usize];
+        assert_eq!(kind.layers, 1 + (i % 7) as u32);
+        assert_eq!(kind.rows as usize, (rows - i % 7).div_ceil(7));
+    }
+    Ok(())
+}
+
+#[test]
+fn instanced_chunks_keep_parent_offsets_partial_colors_and_shared_kinds() -> Result<()> {
+    let _pool = crate::exclusive_pool();
+    let mut scene = Scene::new();
+    let cube = Geometry::box_geometry(1., 1., 1.)?;
+    let count = vela::view::table::PARALLEL_ROWS + 13;
+    let mut mesh = InstancedMesh::new(cube.clone(), Vec3::ONE, count);
+    mesh.mesh.double_sided = false;
+    mesh.mesh.cast_contact_shadows = false;
+    mesh.mesh.environment = 2;
+    mesh.mesh.surface_detail = SurfaceDetail::Bark;
+    scene.add("base").with(mesh.mesh.clone());
+    scene
+        .add("empty")
+        .with(InstancedMesh::new(cube.clone(), Vec3::ONE, 0));
+    scene
+        .add("prefix")
+        .with(InstancedMesh::new(cube, Vec3::ONE, 3));
+    for (i, t) in mesh.transforms.iter_mut().enumerate() {
+        *t = Affine3A::from_translation(Vec3::new(i as f32, 0., 0.));
+    }
+    mesh.colors = Some(
+        (0..count - 1)
+            .map(|i| Vec3::new(0., i as f32, 0.))
+            .collect(),
+    );
+    let id = scene.add("many").at(7., 3., -2.).with(mesh).id();
+    scene.update_world();
+    let mut table = vela::view::InstanceTable::default();
+    assert_eq!(table.sync(&scene), count + 4);
+    assert_eq!(table.kind_of(0).rows as usize, count + 4);
+    for i in 0..count {
+        let row = i + 4;
+        assert_eq!(table.instanced_meta[row - 1], (id, 2));
+        assert_eq!(table.cx[row], 7. + i as f32);
+        assert_eq!(table.cy[row], 3.);
+        assert!(!table.is_double_sided(row as u32));
+        let packed = table.instances[row];
+        let rgb = if i + 1 == count {
+            Vec3::ONE
+        } else {
+            Vec3::new(0., i as f32, 0.)
+        };
+        assert_eq!(packed.color_metallic, rgb.extend(-2.).to_array());
+        assert_eq!(packed.environment(), 2);
+        assert!(packed.emission_roughness[3] < 0.);
+    }
     Ok(())
 }
 

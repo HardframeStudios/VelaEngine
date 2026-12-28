@@ -390,9 +390,13 @@ impl super::LightingPipeline {
         {
             // CPU stalls, frame caps and vsync are not GPU pressure. Without
             // timestamp queries hold the last scale (initially the upper bound).
+            // Intervals of the previous window or budget say nothing about this one.
+            let changed = !post.resolution.is_view(display, config);
             let sample = self.renderer.timers.as_mut().and_then(|timers| {
                 timers.poll();
-                timers.frame_ms.take()
+                timers.frame_view = timers.frame_view.wrapping_add(u32::from(changed));
+                let ms = timers.frame_ms.take();
+                ms.filter(|_| timers.frame_ms_view == timers.frame_view)
             });
             post.resolution.update(display, config, sample);
         } else if post.resolution.view.is_some() {

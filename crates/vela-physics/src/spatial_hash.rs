@@ -304,9 +304,12 @@ impl SpatialHash3D {
         }
     }
 
+    /// Empty the hash and make room for `n` particles. `false` leaves it empty: there is nothing
+    /// to build, or no cell of that size.
     #[inline]
     pub fn prepare_table(&mut self, n: usize, cell_size: f32) -> bool {
         if n == 0 || !cell_size.is_finite() || cell_size <= 0. {
+            self.clear();
             return false;
         }
         self.cell_size = cell_size;
@@ -351,6 +354,25 @@ impl SpatialHash3D {
         self.scz.resize(n, 0);
         self.sorig.resize(n, 0);
         true
+    }
+
+    /// Forget the particles and keep the memory.
+    pub fn clear(&mut self) {
+        // The next build resets the buckets that `non_empty` lists, so it has to be done here.
+        for b in self.non_empty.drain(..) {
+            let h = b as usize;
+            self.counts[h] = 0;
+            self.starts[h] = 0;
+            self.ends[h] = 0;
+            self.state[h] = BUCKET_EMPTY;
+        }
+        for v in [&mut self.sx, &mut self.sy, &mut self.sz] {
+            v.clear();
+        }
+        for v in [&mut self.scx, &mut self.scy, &mut self.scz] {
+            v.clear();
+        }
+        self.sorig.clear();
     }
 
     #[inline]

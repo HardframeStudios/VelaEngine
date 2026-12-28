@@ -215,18 +215,19 @@ pub fn remember(
 }
 
 /// Note the floors up to `margin` from `path`, to know how they move before a link touches them: the
-/// [`NEAR`] nearest. `at` is where the body is; `known` and `sure` are as in [`floor_move`].
+/// [`NEAR`] nearest. `at` is where the body is; `known` and `sure` are as in [`floor_move`]. Returns
+/// whether all of them fit.
 pub fn note_near(
     world: &SpatialWorld,
     filter: Filter,
     (path, margin): (Aabb, f32),
     (at, known, sure): (Vec3, &[FloorMove], bool),
     floors: &mut Vec<FloorMove>,
-) {
+) -> bool {
     let touched = floors.len();
-    let moves = known.iter().any(FloorMove::restless);
     let mut gaps = [0.0f32; NEAR];
     let mut farthest = None;
+    let mut all = true;
     let area = Aabb {
         half: path.half + Vec3::splat(margin),
         ..path
@@ -239,6 +240,7 @@ pub fn note_near(
         let mut place = noted - touched;
         if place == NEAR {
             // Full: the farthest one gives way.
+            all = false;
             let far = farthest.unwrap_or_else(|| {
                 (gaps.iter().enumerate())
                     .fold(0, |far, (i, &gap)| if gap > gaps[far] { i } else { far })
@@ -249,12 +251,8 @@ pub fn note_near(
             }
             place = far;
         }
-        let known = (floor_corners(col.shape).filter(|_| moves))
-            .and_then(|now| floor_move(known, sure, col.id, now))
-            .filter(|floor| floor.restless());
-        let share = known.map_or(0.0, |floor| floor.stride(at).1);
         let index = world.colliders.element_offset(col);
-        remember(floors, (col, index), false, known, share);
+        remember(floors, (col, index), false, None, 0.0);
         if floors.len() > noted {
             gaps[place] = gap;
             farthest = None;
@@ -263,6 +261,15 @@ pub fn note_near(
             }
         }
     });
+    if known.iter().any(FloorMove::restless) {
+        for floor in &mut floors[touched..] {
+            let known = floor_move(known, sure, floor.id, floor.now);
+            if let Some(known) = known.filter(|known| known.restless()) {
+                (floor.before, floor.share) = (known.back(floor.now), known.stride(at).1);
+            }
+        }
+    }
+    all
 }
 
 /// A triangle or box that a link touched or came near, and where it is a tick later.
@@ -573,16 +580,17 @@ pub fn floor_move(
     if exact.is_some() {
         return exact;
     }
-    if sure {
-        let mut moving = floors.iter().filter(|floor| floor.restless());
-        return moving.find(|floor| floor.now.iter().any(|corner| corners.contains(corner)));
+    // Of two that touch it the one that moves counts: the other may be a neighbour it left.
+    let mut moving = floors.iter().filter(|floor| floor.restless());
+    let joined = moving.find(|floor| floor.now.iter().any(|corner| corners.contains(corner)));
+    if sure || joined.is_some() {
+        return joined;
     }
     let apart = |floor: &FloorMove| {
         let pairs = (floor.now.iter())
             .flat_map(|&from| corners.iter().map(move |&to| from.distance_squared(to)));
         pairs.fold(f32::MAX, f32::min)
     };
-    // Of two that touch it the one that moves counts: the other may be a neighbour it left.
     (floors.iter().map(|floor| (apart(floor), floor)))
         .min_by(|(a, one), (b, other)| a.total_cmp(b).then(other.restless().cmp(&one.restless())))
         .map(|(_, floor)| floor)

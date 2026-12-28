@@ -277,11 +277,9 @@ impl ArticulatedBody {
         } else {
             None
         };
-        if let Some(ahead) = ahead {
-            let known = (self.root_pos, &self.last_floors[..], self.looked);
-            note_near(world, filter, ahead, known, &mut self.floors);
-        }
-        self.looked = ahead.is_some();
+        let known = (self.root_pos, &self.last_floors[..], self.looked);
+        self.looked =
+            ahead.is_some_and(|ahead| note_near(world, filter, ahead, known, &mut self.floors));
 
         // A body that hopped off a moving floor meets it again.
         if self.contacts.is_empty() && self.floors.is_empty() {

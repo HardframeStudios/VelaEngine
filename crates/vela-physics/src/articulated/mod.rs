@@ -306,7 +306,7 @@ pub struct ArticulatedBody {
     pub sweep_scratch: Vec<Aabb>,
     /// Links that are past a triangle, with where they came from.
     pub crossed: Vec<(usize, Shape)>,
-    /// Floors the links touched in this tick and the last one, and those near them if it `looked`.
+    /// Floors the links touched in this tick and the last one; if it `looked`, all near them too.
     pub floors: Vec<FloorMove>,
     pub last_floors: Vec<FloorMove>,
     pub looked: bool,

@@ -5,6 +5,7 @@ use crate::{
     contract::{CompiledShader, ShaderContract, Stage},
     error::ShaderError,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
+    ir_atomic_parts::split_atomic_accesses,
     ir_calls::lower_partial_pointer_arguments,
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
 };
@@ -475,6 +476,7 @@ pub fn compile_preprocessed(
 
         lower_glsl_atomic_stubs(&mut module)?;
         upgrade_glsl_atomics(&mut module, &contract)?;
+        split_atomic_accesses(&mut module)?;
         lower_partial_pointer_arguments(&mut module);
         normalize_glsl_ir(&mut module, ep_spec, &contract)?;
         parsed.push((ep_spec, module));

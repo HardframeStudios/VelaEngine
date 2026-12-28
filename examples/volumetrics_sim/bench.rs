@@ -359,6 +359,10 @@ pub fn print_simd_bench(b: &VolumetricSimdBench) {
         b.height_fog_scalar_ms, b.height_fog_simd_ms, b.height_fog_speedup
     );
     println!(
+        "  Height fog (64 camera tiles):  scalar {:>7.3} ms | SIMD {:>7.3} ms | {:>5.2}x speedup",
+        b.height_tiles_scalar_ms, b.height_tiles_simd_ms, b.height_tiles_speedup
+    );
+    println!(
         "  LFV 3-stage Z->Y->X (256 vols): scalar {:>7.3} ms | SIMD {:>7.3} ms | {:>5.2}x speedup (2D dedup hits: {})",
         b.lfv_cull_scalar_ms, b.lfv_cull_simd_ms, b.lfv_cull_speedup, b.lfv_dedup_hits
     );
@@ -397,6 +401,9 @@ fn build_payload(rows: &[VolumetricGpuRow], simd: &VolumetricSimdBench) -> Value
             "height_fog_scalar_ms": round3(simd.height_fog_scalar_ms),
             "height_fog_simd_ms": round3(simd.height_fog_simd_ms),
             "height_fog_speedup": (simd.height_fog_speedup * 100.0).round() / 100.0,
+            "height_tiles_scalar_ms": round3(simd.height_tiles_scalar_ms),
+            "height_tiles_simd_ms": round3(simd.height_tiles_simd_ms),
+            "height_tiles_speedup": (simd.height_tiles_speedup * 100.0).round() / 100.0,
             "lfv_cull_scalar_ms": round3(simd.lfv_cull_scalar_ms),
             "lfv_cull_simd_ms": round3(simd.lfv_cull_simd_ms),
             "lfv_cull_speedup": (simd.lfv_cull_speedup * 100.0).round() / 100.0,

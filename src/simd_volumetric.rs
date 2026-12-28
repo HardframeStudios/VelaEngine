@@ -552,6 +552,9 @@ pub struct VolumetricSimdBench {
     pub height_fog_scalar_ms: f64,
     pub height_fog_simd_ms: f64,
     pub height_fog_speedup: f64,
+    pub height_tiles_scalar_ms: f64,
+    pub height_tiles_simd_ms: f64,
+    pub height_tiles_speedup: f64,
     pub lfv_cull_scalar_ms: f64,
     pub lfv_cull_simd_ms: f64,
     pub lfv_cull_speedup: f64,
@@ -641,6 +644,44 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
         black_box((&out_l, &out_t));
     });
 
+    // Unlike the flat batch, the software renderer supplies all three per-ray
+    // streams and reuses one tile of scratch. Keep setup out of both timings.
+    const TILE: usize = 16 * 16;
+    let origins = [Vec3::Y * ctx.eye_y; TILE];
+    let exclude: [f32; TILE] = std::array::from_fn(|i| 2.0 / -dz[i]);
+    let shafts: [Vec3; TILE] = std::array::from_fn(|i| ctx.sun_radiance * (0.1 * dy[i]));
+    let paths = HeightFogPaths {
+        origins: &origins,
+        exclude: &exclude,
+        visibility: None,
+        shafts: &shafts,
+    };
+    let tiles: [SimdRayPacket<'_>; 64] = std::array::from_fn(|i| {
+        let range = i * TILE..(i + 1) * TILE;
+        SimdRayPacket {
+            dir_x: &dx[range.clone()],
+            dir_y: &dy[range.clone()],
+            dir_z: &dz[range.clone()],
+            dist: &dist[range],
+        }
+    });
+    let mut time_tiles = |simd: bool| {
+        let l = &mut out_l[..TILE];
+        let t = &mut out_t[..TILE];
+        best_of(&mut || {
+            for tile in &tiles {
+                if simd {
+                    eval_height_fog_paths::<true>(&ctx, tile, &paths, l, t);
+                } else {
+                    eval_height_fog_paths::<false>(&ctx, tile, &paths, l, t);
+                }
+                black_box((&*l, &*t));
+            }
+        })
+    };
+    let tiles_scalar_ms = time_tiles(false);
+    let tiles_simd_ms = time_tiles(true);
+
     // 3. Cull 256 local fog volumes across 1280x720 (40x23 tiles) in 20 iterations.
     let proj = Camera::perspective(55.0, 0.1, 400.0)
         .projection_matrix(16.0 / 9.0)
@@ -715,6 +756,9 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
         height_fog_scalar_ms: hf_scalar_ms,
         height_fog_simd_ms: hf_simd_ms,
         height_fog_speedup: hf_scalar_ms / hf_simd_ms.max(1e-9),
+        height_tiles_scalar_ms: tiles_scalar_ms,
+        height_tiles_simd_ms: tiles_simd_ms,
+        height_tiles_speedup: tiles_scalar_ms / tiles_simd_ms.max(1e-9),
         lfv_cull_scalar_ms: cull_scalar_ms,
         lfv_cull_simd_ms: cull_simd_ms,
         lfv_cull_speedup: cull_scalar_ms / cull_simd_ms.max(1e-9),

@@ -368,7 +368,8 @@ fn height_fog_simd_matches_scalar_across_tails_masks_and_visibility() {
             0.0,
         );
         ctx.shaft_end = 5.0;
-        for n in 1..=17usize {
+        // At 32 rays even the shortest optional stream (shafts) fills an AVX2 packet.
+        for n in (1..=17usize).chain([32, 33]) {
             let mut dx = Vec::with_capacity(n);
             let mut dy = Vec::with_capacity(n);
             let mut dz = Vec::with_capacity(n);

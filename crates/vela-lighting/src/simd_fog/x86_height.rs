@@ -77,16 +77,19 @@ pub unsafe fn eval_height_fog_paths_avx2(
             let (v_start, v_lit) = if base >= paths.exclude.len() {
                 (_mm256_set1_ps(default_start), _mm256_set1_ps(default_lit))
             } else {
-                let starts: [f32; 8] = std::array::from_fn(|j| {
-                    paths
-                        .exclude
-                        .get(base + j)
-                        .copied()
-                        .unwrap_or(ctx.exclude_distance)
-                        .max(s.start_distance)
-                        .max(0.0)
-                });
-                let start = _mm256_loadu_ps(starts.as_ptr());
+                let exclude = if let Some(packet) = paths.exclude.get(base..base + 8) {
+                    _mm256_loadu_ps(packet.as_ptr())
+                } else {
+                    let tail: [f32; 8] = std::array::from_fn(|j| {
+                        paths
+                            .exclude
+                            .get(base + j)
+                            .copied()
+                            .unwrap_or(ctx.exclude_distance)
+                    });
+                    _mm256_loadu_ps(tail.as_ptr())
+                };
+                let start = _mm256_max_ps(exclude, _mm256_set1_ps(s.start_distance.max(0.0)));
                 let lit = _mm256_max_ps(
                     start,
                     _mm256_set1_ps(ctx.shaft_end.max(s.sun_inscatter_start)),
@@ -96,6 +99,9 @@ pub unsafe fn eval_height_fog_paths_avx2(
 
             let v_oy = if base >= paths.origins.len() {
                 _mm256_set1_ps(ctx.eye_y)
+            } else if let Some(packet) = paths.origins.get(base..base + 8) {
+                let heights: [f32; 8] = std::array::from_fn(|j| packet[j].y);
+                _mm256_loadu_ps(heights.as_ptr())
             } else {
                 let heights: [f32; 8] =
                     std::array::from_fn(|j| paths.origins.get(base + j).map_or(ctx.eye_y, |p| p.y));
@@ -252,9 +258,13 @@ pub unsafe fn eval_height_fog_paths_avx2(
                 );
                 let mut direct = _mm256_mul_ps(_mm256_set1_ps(sun[channel]), v_direct);
                 if base < paths.shafts.len() {
-                    let shafts: [f32; 8] = std::array::from_fn(|j| {
-                        paths.shafts.get(base + j).map_or(0., |p| p[channel])
-                    });
+                    let shafts: [f32; 8] = if let Some(packet) = paths.shafts.get(base..base + 8) {
+                        std::array::from_fn(|j| packet[j][channel])
+                    } else {
+                        std::array::from_fn(|j| {
+                            paths.shafts.get(base + j).map_or(0., |p| p[channel])
+                        })
+                    };
                     direct = _mm256_add_ps(direct, _mm256_loadu_ps(shafts.as_ptr()));
                 }
                 let color = _mm256_add_ps(
@@ -263,10 +273,18 @@ pub unsafe fn eval_height_fog_paths_avx2(
                 );
                 unpack(_mm256_and_ps(color, active_mask))
             });
-            let trans = unpack(_mm256_blendv_ps(one, v_trans, active_mask));
-            out_transmittance[base..base + lanes].copy_from_slice(&trans[..lanes]);
-            for (j, rgb) in out_inscatter[base..base + lanes].iter_mut().enumerate() {
-                *rgb = [r[j], g[j], b[j]];
+            let trans = _mm256_blendv_ps(one, v_trans, active_mask);
+            if lanes == 8 {
+                _mm256_storeu_ps(out_transmittance[base..base + 8].as_mut_ptr(), trans);
+                let rgb = &mut out_inscatter[base..base + 8];
+                for j in 0..8 {
+                    rgb[j] = [r[j], g[j], b[j]];
+                }
+            } else {
+                out_transmittance[base..n].copy_from_slice(&unpack(trans)[..lanes]);
+                for (j, rgb) in out_inscatter[base..n].iter_mut().enumerate() {
+                    *rgb = [r[j], g[j], b[j]];
+                }
             }
         }
     }

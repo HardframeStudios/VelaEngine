@@ -195,7 +195,7 @@ impl VoiceBudget {
                 continue;
             }
             let mut off = 0usize;
-            while off < len && voice.playing {
+            while off < len {
                 let n = (len - off).min(scratch.len());
                 let sub = &mut scratch[..n];
                 sub.fill([0.; 2]);
@@ -205,6 +205,10 @@ impl VoiceBudget {
                 }
                 if rev_g != 0. {
                     crate::simd::add(&mut reverb_send[off..off + n], sub, [rev_g; 2]);
+                }
+                // The ramp of a pause is shorter than the scratch block.
+                if !voice.playing {
+                    break;
                 }
                 off += n;
             }
@@ -220,6 +224,7 @@ impl Voice {
         if period == 0. || frames == 0 {
             return;
         }
+        let frames = self.audible_len(frames, &params);
         let frames = if self.fade_out_left == 0 {
             frames
         } else {
@@ -276,7 +281,7 @@ impl Voice {
             }
         } else {
             phase = (phase + params.ticks * remaining).min(period);
-            self.playing = phase < period;
+            self.playing &= phase < period;
         }
         self.phase_ticks = phase;
         self.cursor = phase / rate;

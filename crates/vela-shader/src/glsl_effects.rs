@@ -6,7 +6,11 @@
 //! and `#if`. Any other source goes to the front end as it is.
 
 use crate::{
-    error::ShaderError, glsl::glsl_tokens, glsl_arrays::may_declare_arrays, ir_remap::collect_calls,
+    error::ShaderError,
+    glsl::glsl_tokens,
+    glsl_arrays::may_declare_arrays,
+    glsl_lines::{Lines, Word},
+    ir_remap::collect_calls,
 };
 use naga::{Block, Expression, FastHashMap, Function, Handle, Module, Statement, TypeInner};
 use pp_rs::token::{Punct, Token, TokenValue};
@@ -31,8 +35,10 @@ pub fn rewrite_effects(
     if !forms.certain && forms.names.is_disjoint(&calls.writing) {
         return Ok(None);
     }
-    let words = glsl_tokens(source, defines).map(|token| word(&token));
-    let mut text = Text::new(words.collect(), calls);
+    let lines = Lines::new(source);
+    let words = glsl_tokens(source, defines).map(|token| lines.word(&token));
+    let words = words.collect();
+    let mut text = Text::new(words, lines, calls);
     let rewritten = text.name_indices()? | text.write_loops_as_for() | text.write_logic_as_choice();
     Ok(rewritten.then(|| text.finish()))
 }
@@ -187,8 +193,9 @@ pub fn writes_outside(function: &Function, block: &Block) -> bool {
 }
 
 /// A source as words, one for a token.
-pub struct Text {
-    pub words: Vec<String>,
+pub struct Text<'a> {
+    pub words: Vec<Word>,
+    pub lines: Lines<'a>,
     /// For a bracket of any kind, the place of the other one.
     pub partner: Vec<usize>,
     pub calls: Calls,
@@ -197,11 +204,12 @@ pub struct Text {
     pub loops: usize,
 }
 
-impl Text {
-    pub fn new(words: Vec<String>, calls: Calls) -> Self {
+impl<'a> Text<'a> {
+    pub fn new(words: Vec<Word>, lines: Lines<'a>, calls: Calls) -> Self {
         Self {
             partner: Vec::with_capacity(words.len()),
             words,
+            lines,
             calls,
             indices: 0,
             loops: 0,
@@ -209,7 +217,7 @@ impl Text {
     }
 
     pub fn is(&self, at: usize, word: &str) -> bool {
-        self.words.get(at).is_some_and(|w| w == word)
+        self.words.get(at).is_some_and(|w| w.text == word)
     }
 
     pub fn pair_brackets(&mut self) {
@@ -261,9 +269,15 @@ impl Text {
         })
     }
 
-    pub fn replace(&mut self, range: Range<usize>, words: Vec<String>) {
+    pub fn replace(&mut self, range: Range<usize>, words: Vec<Word>) {
         self.words.splice(range, words);
         self.pair_brackets();
+    }
+
+    /// `lighting.glsl:120: ` for the word at `at`, to start an error with.
+    pub fn place(&self, at: usize) -> String {
+        let place = self.words.get(at).and_then(|w| self.lines.place(w.line));
+        place.map_or_else(String::new, |(file, line)| format!("{file}:{line}: "))
     }
 
     /// The source again. Declarations of indices come after `#version` and `#extension`.
@@ -272,14 +286,11 @@ impl Text {
         let mut out = String::with_capacity(length + 32 * self.indices);
         let body = self.words.iter().position(|word| !word.starts_with('\n'));
         let (directives, body) = self.words.split_at(body.unwrap_or(self.words.len()));
-        out.extend(directives.iter().map(String::as_str));
+        out.extend(directives.iter().map(|word| word.as_str()));
         for i in 0..self.indices {
             out.push_str(&format!("uint vela_index{i};\n"));
         }
-        for word in body {
-            out.push_str(word);
-            out.push(if word == ";" { '\n' } else { ' ' });
-        }
+        self.lines.write(body, &mut out);
         out
     }
 
@@ -295,23 +306,18 @@ impl Text {
             let Range { start, end } = place.whole;
             let index = place.index;
             let mut words = Vec::with_capacity(end - start + 12);
-            let mut add = |word: &str| words.push(word.to_owned());
             let (open, comma, close) = if place.statement {
                 ("{", ";", "; }")
             } else {
                 ("(", ",", ")")
             };
-            [open, &name, "=", "uint", "("]
-                .into_iter()
-                .for_each(&mut add);
-            self.words[index.clone()].iter().for_each(|word| add(word));
-            [")", comma].into_iter().for_each(&mut add);
-            self.words[start..index.start]
-                .iter()
-                .for_each(|word| add(word));
-            add(&name);
-            self.words[index.end..end].iter().for_each(|word| add(word));
-            close.split(' ').for_each(&mut add);
+            words.extend([open, &name, "=", "uint", "("].map(Word::from));
+            words.extend_from_slice(&self.words[index.clone()]);
+            words.extend([")", comma].map(Word::from));
+            words.extend_from_slice(&self.words[start..index.start]);
+            words.push(Word::from(name.as_str()));
+            words.extend_from_slice(&self.words[index.end..end]);
+            words.extend(close.split(' ').map(Word::from));
             // The `;` of the statement stays behind the block as an empty one, which would part an
             // `if` from its `else`.
             let end = if place.statement { end + 1 } else { end };
@@ -357,7 +363,7 @@ impl Text {
 
     /// An `out` argument with such an index, in the call that starts at `at`.
     pub fn repeated_argument(&self, at: usize) -> Result<Option<RepeatedIndex>, ShaderError> {
-        let Some(references) = self.calls.by_reference.get(&self.words[at]) else {
+        let Some(references) = self.calls.by_reference.get(self.words[at].as_str()) else {
             return Ok(None);
         };
         // A definition has the type in front of the name.
@@ -372,13 +378,14 @@ impl Text {
         for reference in references {
             let stop = self.find(start..end, |i| self.is(i, ","));
             if *reference && let Some(index) = self.index_to_name(start..stop) {
-                let has_no_value = self.calls.without_value.contains(&self.words[at]);
+                let has_no_value = self.calls.without_value.contains(self.words[at].as_str());
                 let statement = has_no_value && self.starts_statement(at) && self.is(end + 1, ";");
                 if has_no_value && !statement || self.depend_on_order(at + 2..start, index.clone())
                 {
                     return Err(ShaderError::Validation(format!(
-                        "`{}({})`: the compiler would run an index with a side effect twice; put it into a variable before the call",
-                        self.words[at],
+                        "{}`{}({})`: the compiler would run an index with a side effect twice; put it into a variable before the call",
+                        self.place(at),
+                        self.words[at].text,
                         self.words[at + 2..end].join(" "),
                     )));
                 }
@@ -406,14 +413,14 @@ impl Text {
                 self.words[i].starts_with(|c: char| c.is_alphabetic() || c == '_')
                     && !(i > 0 && self.is(i - 1, "."))
                     && (!self.is(i + 1, "(")
-                        || self.calls.by_reference.contains_key(&self.words[i]))
+                        || self.calls.by_reference.contains_key(self.words[i].as_str()))
             })
         };
         let calls = |range: Range<usize>| names(range).any(|i| self.is(i + 1, "("));
         let empty = |range: Range<usize>| names(range).next().is_none();
         calls(a.clone()) && !empty(b.clone())
             || calls(b.clone()) && !empty(a.clone())
-            || names(a).any(|i| names(b.clone()).any(|j| self.words[i] == self.words[j]))
+            || names(a).any(|i| names(b.clone()).any(|j| self.words[i].text == self.words[j].text))
     }
 
     pub fn starts_statement(&self, at: usize) -> bool {
@@ -479,19 +486,13 @@ impl Text {
             let name = format!("vela_first{}", self.loops);
             self.loops += 1;
             let mut words = Vec::with_capacity(condition.end - at + 24);
-            let mut add = |word: &str| words.push(word.to_owned());
-            [
+            let start = [
                 "for", "(", "bool", &name, "=", "true", ";", &name, "?", "true", ":", "(",
-            ]
-            .into_iter()
-            .for_each(&mut add);
-            self.words[condition.clone()]
-                .iter()
-                .for_each(|word| add(word));
-            [")", ";", &name, "=", "false", ")"]
-                .into_iter()
-                .for_each(&mut add);
-            self.words[body].iter().for_each(|word| add(word));
+            ];
+            words.extend(start.map(Word::from));
+            words.extend_from_slice(&self.words[condition.clone()]);
+            words.extend([")", ";", &name, "=", "false", ")"].map(Word::from));
+            words.extend_from_slice(&self.words[body]);
             self.replace(at..condition.end + 2, words);
         }
         self.loops > first
@@ -554,7 +555,7 @@ impl Text {
     }
 
     /// Everything between two brackets: operands of weaker operators, and what parts them.
-    pub fn write_statements(&self, range: Range<usize>, out: &mut Vec<String>) {
+    pub fn write_statements(&self, range: Range<usize>, out: &mut Vec<Word>) {
         let mut at = range.start;
         while at < range.end {
             let stop = self.find(at..range.end, |i| self.parts_operands(i));
@@ -601,7 +602,7 @@ impl Text {
     }
 
     /// Operands of `||`, then of `^^`, then of `&&`.
-    pub fn write_logic(&self, range: Range<usize>, level: usize, out: &mut Vec<String>) {
+    pub fn write_logic(&self, range: Range<usize>, level: usize, out: &mut Vec<Word>) {
         let Some(operator) = ["||", "^^", "&&"].get(level) else {
             return self.write_operand(range, out);
         };
@@ -621,17 +622,17 @@ impl Text {
             if !short {
                 self.write_logic(operand, level + 1, out);
                 if i < last {
-                    out.push((*operator).to_owned());
+                    out.push(Word::from(*operator));
                 }
                 continue;
             }
-            let mut add = |words: &[&str]| out.extend(words.iter().map(|&word| word.to_owned()));
+            let mut add = |words: &[&str]| out.extend(words.iter().copied().map(Word::from));
             add(&["("]);
             if i < last {
                 add(&["("]);
             }
             self.write_logic(operand, level + 1, out);
-            let mut add = |words: &[&str]| out.extend(words.iter().map(|&word| word.to_owned()));
+            let mut add = |words: &[&str]| out.extend(words.iter().copied().map(Word::from));
             if i < last {
                 add(&[")", "?"]);
                 if *operator == "||" {
@@ -650,7 +651,7 @@ impl Text {
         }
     }
 
-    pub fn write_operand(&self, range: Range<usize>, out: &mut Vec<String>) {
+    pub fn write_operand(&self, range: Range<usize>, out: &mut Vec<Word>) {
         let mut at = range.start;
         while at < range.end {
             out.push(self.words[at].clone());

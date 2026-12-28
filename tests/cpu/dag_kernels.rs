@@ -1,4 +1,6 @@
 //! Kernels of the DAG simplifier against their plain references.
+#![cfg(feature = "virtual-geometry")]
+
 use anyhow::{Result, ensure};
 use vela::dag::simplify::{
     BATCH, EdgeHeap, FaceRun, LOCKED_FACE_HEIGHT, NearFaces, SheetTally, SimplifyWorkspace,

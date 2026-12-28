@@ -106,8 +106,43 @@ layout(set = 0, binding = 8, rgba16f) uniform writeonly image2D god_rays_out;
 #ifdef ENTRY_god_rays_cs
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+// An 8x8 half-resolution group covers 16x16 full-resolution pixels,
+// aligned to one light tile (16, 32 or 64 pixels). One lane per slice
+// compares adjacent lists for all rays in the group.
+shared uint same_as_next[64];
+
+// Equal cell memberships can share one ray/sphere intersection per
+// light. The allocator's overflow sentinel denotes the full light list.
+bool same_lights(uvec2 a, uvec2 b) {
+    if (a.x != b.x) { return false; }
+    if (a.y == b.y) { return true; }
+    if (a.y == 0xffffffffu || b.y == 0xffffffffu) { return false; }
+    for (uint i = 0u; i < a.x; ++i) {
+        if (cell_indices[a.y + i] != cell_indices[b.y + i]) { return false; }
+    }
+    return true;
+}
+
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
+    uint local_steps = min(gr.counts_and_flags.y, 16u);
+    bool local_on = local_steps > 0u && gr.light_grid_dims.x > 0u && gr.light_grid_dims.y > 0u;
+    // Froxels already own the near part of the ray. For the remaining
+    // tail go straight to its first cell instead of scanning the column.
+    bool merge = local_on && gr.light_grid_dims.z > 1u && (fog_u.vol_flags.x & STAGE_FROXEL_FOG) == 0u;
+    uint stride = gr.light_grid_dims.x * gr.light_grid_dims.y;
+    uvec2 tile = (gl_WorkGroupID.xy * 16u) >> uvec2(gr.light_grid_dims.w);
+    uint column = tile.y * gr.light_grid_dims.x + tile.x;
+    if (merge) {
+        uint z = gl_LocalInvocationIndex;
+        same_as_next[z] = 0u;
+        if (z + 1u < gr.light_grid_dims.z) {
+            uint cell = z * stride + column;
+            same_as_next[z] = same_lights(cell_headers[cell], cell_headers[cell + stride]) ? 1u : 0u;
+        }
+        // Edge lanes must load their slice before any early return.
+        barrier();
+    }
     uint hw = uint(gr.half_viewport.x);
     uint hh = uint(gr.half_viewport.y);
     if (gid.x >= hw || gid.y >= hh) {
@@ -252,10 +287,7 @@ void main() {
     vec3 inscatter = gr.sun_rad_ext.xyz * (accum_lit * phase * gr.camera_depth.w);
 
     // Analytically bounded [t_min, min(t_max, ray_len)] local spot/point light shafts.
-    uint local_steps = min(gr.counts_and_flags.y, 16u);
-    if (local_steps > 0u && gr.light_grid_dims.x > 0u && gr.light_grid_dims.y > 0u) {
-        uvec2 full_px = gid * 2u;
-        uvec2 tile_xy = min(full_px >> uvec2(gr.light_grid_dims.w), gr.light_grid_dims.xy - uvec2(1u));
+    if (local_on) {
         // A shaft can cross many light cells. Keep each light's quadrature
         // fixed over its sphere; a tap belongs to just one half-open cell.
         vec3 zp = gr.light_z_params.xyz;
@@ -263,13 +295,17 @@ void main() {
         uint first = min(uint(log2(first_z) * zp.z), gr.light_grid_dims.z - 1u);
         float cell_start = ray_start;
         for (uint z_slice = first; z_slice < gr.light_grid_dims.z; z_slice += 1u) {
+            // The quadrature is fixed over the sphere, not the cell. Removing
+            // an interior boundary keeps the same taps in this half-open range.
+            if (merge) {
+                while (same_as_next[z_slice] != 0u) { z_slice += 1u; }
+            }
             float cell_end = ray_len;
             if (z_slice + 1u < gr.light_grid_dims.z) {
                 float edge = (exp2(float(z_slice + 1u) / zp.z) - zp.y) / max(zp.x, 1e-7);
                 cell_end = min(edge / view_z_rate, ray_len);
             }
-            uint cell_idx = (z_slice * gr.light_grid_dims.y + tile_xy.y) * gr.light_grid_dims.x + tile_xy.x;
-            uvec2 header = cell_headers[cell_idx];
+            uvec2 header = cell_headers[z_slice * stride + column];
             uint lcount = header.x;
             uint lstart = header.y;
             for (uint li = 0u; li < lcount; li = li + 1u) {

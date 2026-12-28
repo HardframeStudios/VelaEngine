@@ -255,6 +255,71 @@ fn one_medium_across_shrinking_grid_sky_and_geometry() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn local_shafts_keep_both_lights_across_slice_and_tile_boundaries() -> Result<()> {
+    use vela::lighting::STAGE_CLUSTERED_LIGHTS;
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    // A partial workgroup on each edge still needs all 64 depth slices.
+    let target = support::target(&device, format, [130, 70]);
+    let view = target.create_view(&Default::default());
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 130, 70, 512);
+    pipe.settings.stages = STAGE_HDR | STAGE_GOD_RAYS | STAGE_CLUSTERED_LIGHTS;
+    pipe.settings.debug_view = DebugView::VolumetricInscatter;
+    pipe.settings.god_rays.max_distance = 40.;
+    pipe.settings.god_rays.extinction = 0.03;
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("eye")
+        .with(Camera::perspective(28., 0.2, 80.))
+        .id();
+    // Adjacent cells can have the same count but different light IDs.
+    scene
+        .add("near")
+        .at(-1., 0., -9.)
+        .with(PointLight::new(Vec3::X, 90., 6.));
+    scene
+        .add("far")
+        .at(2., 0., -23.)
+        .with(PointLight::new(Vec3::Z, 160., 8.));
+    let mut draw = |slices, shift, capacity, steps| -> Result<Vec<u8>> {
+        pipe.settings.light_grid.z_slices = slices;
+        pipe.settings.light_grid.pixel_size_shift = shift;
+        pipe.settings.light_grid.max_culled_entries = capacity;
+        pipe.settings.god_rays.local_light_steps = steps;
+        pipe.render(&queue, &mut scene, cam, &view)?;
+        support::read_pixels(&device, &queue, &target)
+    };
+    let off = draw(1, 4, 65536, 0)?;
+    let reference = draw(1, 4, 65536, 8)?;
+    for channel in [0, 2] {
+        assert!(
+            reference
+                .iter()
+                .zip(&off)
+                .skip(channel)
+                .step_by(4)
+                .any(|(&lit, &dark)| lit.saturating_sub(dark) > 16),
+            "no shaft in channel {channel}"
+        );
+    }
+    // With a full index pool, an overflowing cell evaluates every light.
+    for (slices, shift, capacity) in [(64, 4, 65536), (31, 5, 65536), (64, 6, 0)] {
+        let pixels = draw(slices, shift, capacity, 8)?;
+        for (i, (&a, &b)) in reference.iter().zip(&pixels).enumerate() {
+            assert!(
+                a.abs_diff(b) <= 1,
+                "{slices} slices, shift {shift}, byte {i}: {a} vs {b}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Fog under a roof is dark whichever layer of the shadow maps the roof is drawn into.
 #[test]
 fn casters_of_either_kind_shade_the_fog() -> Result<()> {

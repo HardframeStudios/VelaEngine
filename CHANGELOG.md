@@ -113,6 +113,10 @@ same bytes as before, except with `--profile astc`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
 
+- Ambient occlusion and contact shadows that are switched off hold no textures: 19 MB less at
+  1920x1080. `ScreenTargets::new` makes them one texel large, and `set_gtao` and `set_contact`
+  give them their size in the first frame that runs the stage.
+
 ### Fixed
 
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The

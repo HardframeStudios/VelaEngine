@@ -378,7 +378,8 @@ vec4 shutter_blur(vec2 uv) {
     vec3 sum = center;
     float count = 1.0;
     for (int i=1; i<=pairs; ++i) {
-        float part = (float(i)+phase)/(float(pairs)+abs(phase));
+        // The middles of equal parts of the way: taps at its ends would count for twice their part.
+        float part = (float(i)+phase)/(float(pairs)+0.5);
         vec2 offset = part*way*f.size.zw;
         for (int side=-1; side<=1; side+=2) {
             vec2 p = uv+float(side)*offset;

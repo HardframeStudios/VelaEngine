@@ -124,6 +124,8 @@ same bytes as before, except with `--profile astc`.
 - TAA no longer draws a dark rim beside the sun, lamps and highlights while the view moves.
 - Shutter blur fades the edge of a moving object over its way instead of cutting it off at one
   texel, so the edge no longer flickers with TAA.
+- Shutter blur is as long as the way that a surface goes while the shutter is open. It was up to
+  a pixel longer: 8.9 pixels for a way of 8, now 8.1.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.

@@ -515,7 +515,9 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
     s.temporal.shutter_degrees = 180.;
     let mut post = PostProcessor::new(&device, format, s);
     assert_eq!(render(&mut post)?, 0);
-    assert!(render(&mut post)? > 100);
+    // The shutter sees 1.49 pixels of the way inside the frame, 0.49 of them in the bright texel.
+    let blurred = render(&mut post)?;
+    assert!((78..=90).contains(&blurred), "{blurred}");
     post.settings.temporal.shutter_degrees = 0.;
     post.settings.bloom.strength = 1.;
     post.settings.bloom.threshold = 0.;
@@ -556,7 +558,9 @@ fn shutter_bloom_and_occluded_sun() -> Result<()> {
     });
     write(&visibility, &[0x8000_0006_u32.to_ne_bytes(); 81]);
     assert_eq!(sparse(&mut post, &rows)?, 0);
-    assert!(sparse(&mut post, &rows)? > 100);
+    // Two pixels of the way, 1.5 of them inside the frame, 0.5 of those in the bright texel.
+    let blurred = sparse(&mut post, &rows)?;
+    assert!((78..=90).contains(&blurred), "{blurred}");
     write(&visibility, &[3_u32.to_ne_bytes(); 81]);
     assert_eq!(
         sparse(&mut post, &rows)?,

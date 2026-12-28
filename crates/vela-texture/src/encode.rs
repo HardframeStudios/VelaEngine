@@ -234,34 +234,165 @@ fn unpack_rgb565(c: u16) -> [f32; 3] {
     ]
 }
 
-/// Encode one opaque 4x4 RGBA block into 8-byte BC1 using principal-axis endpoints.
+/// [`hold_bc1_mean`] looks this many steps of 5-6-5 around the chosen ends.
+pub const BC1_REACH: usize = 2;
+/// The error of the mean of a block counts as that of so many texels: from afar the mean is all
+/// that is seen of a surface. With 64 the blocks with some contrast lose more than the mean gains.
+pub const BC1_MEAN_WEIGHT: f32 = 16.0;
+
+/// Added to a small number, it leaves the nearest whole one in the lowest bits.
+pub const WHOLE: f32 = 8_388_608.0;
+
+/// Four sums at a time, which the compiler cannot do to a sum in order.
+#[inline]
+pub fn dot_16(a: &[f32; 16], b: &[f32; 16]) -> f32 {
+    let mut sums = [0.0f32; 4];
+    for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+        for ((sum, a), b) in sums.iter_mut().zip(a).zip(b) {
+            *sum += a * b;
+        }
+    }
+    sums.iter().sum()
+}
+
+/// What five and six bits of a colour stand for.
+pub const LEVELS_5: [f32; 32] = levels();
+pub const LEVELS_6: [f32; 64] = levels();
+
+/// All values of a channel with `N` levels, its highest bits repeated below.
+pub const fn levels<const N: usize>() -> [f32; N] {
+    let bits = N.trailing_zeros();
+    let mut levels = [0.0; N];
+    let mut v = 0;
+    while v < N {
+        levels[v] = (v << (8 - bits) | v >> (2 * bits - 8)) as f32;
+        v += 1;
+    }
+    levels
+}
+
+/// Squared error of a channel, texels and mean, by its two ends `a` and `b`, all less the mean:
+/// `aa a^2 + 2 ab a b + bb b^2 - 2 x (b - a)`, and the variance of the texels.
+#[derive(Clone, Copy)]
+pub struct Bc1Fit {
+    pub aa: f32,
+    pub ab: f32,
+    pub bb: f32,
+    pub x: [f32; 3],
+}
+
+impl Bc1Fit {
+    /// All texels a third of the way: their offsets from the mean add up to nothing.
+    pub const THIRD: Self = Self {
+        aa: (16.0 + BC1_MEAN_WEIGHT) * 4.0 / 9.0,
+        ab: (16.0 + BC1_MEAN_WEIGHT) * 2.0 / 9.0,
+        bb: (16.0 + BC1_MEAN_WEIGHT) / 9.0,
+        x: [0.0; 3],
+    };
+
+    /// For texels `thirds` thirds of the way from the first end to the second; `texels` are their
+    /// channels less the mean.
+    #[inline]
+    pub fn new(texels: &[[f32; 16]; 3], thirds: &[f32; 16]) -> Self {
+        let sum = thirds.iter().sum::<f32>() / 3.0;
+        let square = dot_16(thirds, thirds) / 9.0;
+        let t = sum / 16.0;
+        Self {
+            aa: 16.0 - 2.0 * sum + square + BC1_MEAN_WEIGHT * (1.0 - t) * (1.0 - t),
+            ab: sum - square + BC1_MEAN_WEIGHT * (1.0 - t) * t,
+            bb: square + BC1_MEAN_WEIGHT * t * t,
+            x: core::array::from_fn(|c| dot_16(&texels[c], thirds) / 3.0),
+        }
+    }
+
+    /// The best ends of channel `c` around `ends` and their error without the variance; `levels`
+    /// are the values the channel can store. Every first end has its best second one, so only the
+    /// first is tried.
+    #[inline]
+    pub fn search<const LEVELS: usize>(
+        &self,
+        levels: &[f32; LEVELS],
+        c: usize,
+        ends: [u16; 2],
+        mean: f32,
+    ) -> (f32, [u16; 2]) {
+        let top = LEVELS - 1;
+        let [a, b] = ends.map(|end| {
+            let end = usize::from(end);
+            (end.saturating_sub(BC1_REACH), (end + BC1_REACH).min(top))
+        });
+        let (low, high) = (b.0 as f32, b.1 as f32);
+        let scale = top as f32 / 255.0;
+        let (middle, turn) = (mean * scale, scale / self.bb.max(f32::MIN_POSITIVE));
+        let mut best = (f32::INFINITY, ends);
+        for (a, level) in (a.0..).zip(&levels[a.0..=a.1]) {
+            let from = level - mean;
+            let slope = self.ab * from - self.x[c];
+            let v = middle - slope * turn;
+            let v = if v > low { v } else { low };
+            let v = if v < high { v } else { high };
+            let v = (v + WHOLE).to_bits() as usize & top;
+            let to = levels[v] - mean;
+            let error =
+                (self.aa * from + 2.0 * self.x[c]) * from + (self.bb * to + 2.0 * slope) * to;
+            if error < best.0 {
+                best = (error, [a as u16, v as u16]);
+            }
+        }
+        best
+    }
+
+    /// [`Self::search`] in all channels around two 5-6-5 colours.
+    #[inline]
+    pub fn ends(&self, ends: [u16; 2], mean: [f32; 3]) -> (f32, [u16; 2]) {
+        let r = self.search(&LEVELS_5, 0, ends.map(|c| c >> 11), mean[0]);
+        let g = self.search(&LEVELS_6, 1, ends.map(|c| c >> 5 & 63), mean[1]);
+        let b = self.search(&LEVELS_5, 2, ends.map(|c| c & 31), mean[2]);
+        let pack = |i: usize| r.1[i] << 11 | g.1[i] << 5 | b.1[i];
+        (r.0 + g.0 + b.0, [pack(0), pack(1)])
+    }
+}
+
+/// A BC1 block with the ends `[c0, c1]` moved to where its texels and their mean come out best,
+/// with the indices of `mask`, whose error is `own`, or with all texels a third of the way. The
+/// colours between the ends hit a nearly flat block two or three times closer than the ends, whose
+/// steps are 8, 4 and 8.
+#[inline]
+pub fn hold_bc1_mean(own: Option<Bc1Fit>, mean: [f32; 3], ends: [u16; 2], mask: u32) -> [u8; 8] {
+    let own = own.map(|fit| fit.ends(ends, mean));
+    let (mut best, mut mask) = (own.unwrap_or((f32::INFINITY, ends)), mask);
+    // One colour for all texels leaves their whole variance, so its error here is never below 0.
+    if best.0 > 0.0 {
+        let third = Bc1Fit::THIRD.ends(ends, mean);
+        if third.0 < best.0 {
+            (best, mask) = (third, 0xAAAA_AAAA);
+        }
+    }
+    let [mut c0, mut c1] = best.1;
+    // Four colours are there only while the first end is the greater number.
+    if c0 < c1 {
+        core::mem::swap(&mut c0, &mut c1);
+        mask ^= 0x5555_5555;
+    } else if c0 == c1 {
+        mask = 0;
+    }
+    let ([a, b], [c, d], [e, f, g, h]) = (c0.to_le_bytes(), c1.to_le_bytes(), mask.to_le_bytes());
+    [a, b, c, d, e, f, g, h]
+}
+
+/// Encode one opaque 4x4 RGBA block into 8-byte BC1 using principal-axis endpoints, moved by
+/// [`hold_bc1_mean`].
 #[inline]
 pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
-    let mut mean = [0.0f32; 3];
-    for p in px {
-        mean[0] += f32::from(p[0]);
-        mean[1] += f32::from(p[1]);
-        mean[2] += f32::from(p[2]);
+    let mut texels: [[f32; 16]; 3] =
+        core::array::from_fn(|c| core::array::from_fn(|i| f32::from(px[i][c])));
+    let mean = texels.map(|channel| channel.iter().sum::<f32>() / 16.0);
+    for (channel, mean) in texels.iter_mut().zip(mean) {
+        channel.iter_mut().for_each(|v| *v -= mean);
     }
-    mean[0] *= 1.0 / 16.0;
-    mean[1] *= 1.0 / 16.0;
-    mean[2] *= 1.0 / 16.0;
+    let [r, g, b] = &texels;
 
-    let mut cov = [0.0f32; 6];
-    for p in px {
-        let r = f32::from(p[0]);
-        let g = f32::from(p[1]);
-        let b = f32::from(p[2]);
-        let dr = r - mean[0];
-        let dg = g - mean[1];
-        let db = b - mean[2];
-        cov[0] += dr * dr;
-        cov[1] += dr * dg;
-        cov[2] += dr * db;
-        cov[3] += dg * dg;
-        cov[4] += dg * db;
-        cov[5] += db * db;
-    }
+    let cov = [[r, r], [r, g], [r, b], [g, g], [g, b], [b, b]].map(|[a, b]| dot_16(a, b));
     // Start power iteration from the highest-variance component. An
     // unsigned range vector can be orthogonal to the entire color line.
     let mut axis = if cov[0] >= cov[3] && cov[0] >= cov[5] {
@@ -283,49 +414,44 @@ pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
         axis = [nx * inv, ny * inv, nz * inv];
     }
 
-    let mut min_t = f32::INFINITY;
-    let mut max_t = f32::NEG_INFINITY;
-    let mut ep0 = [0.0f32; 3];
-    let mut ep1 = [0.0f32; 3];
-    for p in px {
-        let c = [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])];
-        let t = c[0] * axis[0] + c[1] * axis[1] + c[2] * axis[2];
-        if t < min_t {
-            min_t = t;
-            ep0 = c;
+    let along: [f32; 16] =
+        core::array::from_fn(|i| r[i] * axis[0] + g[i] * axis[1] + b[i] * axis[2]);
+    let (mut min, mut max) = ((along[0], 0), (along[0], 0));
+    for (i, &t) in along.iter().enumerate() {
+        if t < min.0 {
+            min = (t, i);
         }
-        if t > max_t {
-            max_t = t;
-            ep1 = c;
+        if t > max.0 {
+            max = (t, i);
         }
     }
-
-    let mut c0 = pack_rgb565(ep1[0], ep1[1], ep1[2]);
-    let mut c1 = pack_rgb565(ep0[0], ep0[1], ep0[2]);
+    let end = |i: usize| {
+        let [r, g, b, _] = px[i].map(f32::from);
+        pack_rgb565(r, g, b)
+    };
+    let (mut c0, mut c1) = (end(max.1), end(min.1));
     if c0 < c1 {
         core::mem::swap(&mut c0, &mut c1);
     }
     if c0 == c1 {
-        let a = c0.to_le_bytes();
-        return [a[0], a[1], a[0], a[1], 0, 0, 0, 0];
+        // One colour, which a third of the way between the ends is too.
+        return hold_bc1_mean(None, mean, [c0, c1], 0);
     }
-    let a = unpack_rgb565(c0);
-    let b = unpack_rgb565(c1);
-    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    let inv_len2 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1e-6).recip();
-    let mut mask = 0u32;
-    for (i, p) in px.iter().enumerate() {
-        let t = ((f32::from(p[0]) - a[0]) * d[0]
-            + (f32::from(p[1]) - a[1]) * d[1]
-            + (f32::from(p[2]) - a[2]) * d[2])
-            * inv_len2;
-        let q = (t.clamp(0.0, 1.0) * 3.0 + 0.5) as usize;
-        mask |= u32::from(BC1_REMAP[q.min(3)]) << (i * 2);
-    }
-    let e0 = c0.to_le_bytes();
-    let e1 = c1.to_le_bytes();
-    let m = mask.to_le_bytes();
-    [e0[0], e0[1], e1[0], e1[1], m[0], m[1], m[2], m[3]]
+    let (from, to) = (unpack_rgb565(c0), unpack_rgb565(c1));
+    let d: [f32; 3] = core::array::from_fn(|c| to[c] - from[c]);
+    let scale = 3.0 / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1e-6);
+    let start: [f32; 3] = core::array::from_fn(|c| from[c] - mean[c]);
+    let near: [f32; 16] = core::array::from_fn(|i| {
+        let t = (r[i] - start[0]) * d[0] + (g[i] - start[1]) * d[1] + (b[i] - start[2]) * d[2];
+        let t = t * scale;
+        let t = if t > 0.0 { t } else { 0.0 };
+        (if t < 3.0 { t } else { 3.0 }) + WHOLE
+    });
+    let mask = near.iter().enumerate().fold(0, |mask, (i, v)| {
+        mask | u32::from(BC1_REMAP[v.to_bits() as usize & 3]) << (i * 2)
+    });
+    let own = Bc1Fit::new(&texels, &near.map(|v| v - WHOLE));
+    hold_bc1_mean(Some(own), mean, [c0, c1], mask)
 }
 
 /// Encode opaque RGBA8 image into 4bpp BC1 blocks (8 bytes per 4x4 block).

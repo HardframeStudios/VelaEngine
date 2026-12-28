@@ -268,24 +268,22 @@ impl Occlusion {
     }
     /// Consume any completed async GPU readback of skipped/drawn range counts.
     pub fn poll_stats(&mut self) -> OcclusionStats {
-        if let Some(mapped) = self.stats_readback.take() {
-            if mapped {
-                if let Ok(bytes) = self.counts_staging.get_mapped_range(..) {
-                    let [early_drawn, late_drawn] =
-                        bytemuck::pod_read_unaligned::<[u32; 2]>(&bytes);
-                    let candidates = self.inflight_candidates;
-                    let skipped = candidates.saturating_sub(early_drawn.saturating_add(late_drawn));
-                    self.sample_seq = self.sample_seq.wrapping_add(1);
-                    self.latest_stats = OcclusionStats {
-                        sample_seq: self.sample_seq,
-                        candidates,
-                        early_drawn,
-                        late_drawn,
-                        skipped,
-                    };
-                }
-                self.counts_staging.unmap();
+        if self.stats_readback.take() == Some(true) {
+            if let Ok(bytes) = self.counts_staging.get_mapped_range(..) {
+                let [early_drawn, late_drawn] =
+                    bytemuck::pod_read_unaligned::<[u32; 2]>(&bytes);
+                let candidates = self.inflight_candidates;
+                let skipped = candidates.saturating_sub(early_drawn.saturating_add(late_drawn));
+                self.sample_seq = self.sample_seq.wrapping_add(1);
+                self.latest_stats = OcclusionStats {
+                    sample_seq: self.sample_seq,
+                    candidates,
+                    early_drawn,
+                    late_drawn,
+                    skipped,
+                };
             }
+            self.counts_staging.unmap();
         }
         if !self.last_encoded_ran {
             self.latest_stats = OcclusionStats::default();

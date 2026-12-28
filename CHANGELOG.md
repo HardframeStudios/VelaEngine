@@ -111,6 +111,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- A glTF primitive without joints and weights on a node with a skin follows its node, with a
+  warning, instead of failing the bake to `.vanim`.
 - A glTF node whose rotation is far from length 1 no longer fails a bake, static or `.vanim`. The
   rotation is scaled, one of length 0 turns nothing, and a warning of the new
   `WarningKind::Node` names the node.

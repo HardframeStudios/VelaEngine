@@ -154,7 +154,17 @@ pub fn import_with_warnings(
                     format!("node {} mesh {mesh} primitive {}", node.index(), p.index())
                 };
                 let known = warnings.len();
-                let skin = node.skin();
+                let bound = p
+                    .attributes()
+                    .any(|(s, _)| matches!(s, Semantic::Joints(_) | Semantic::Weights(_)));
+                let skin = node.skin().filter(|_| bound);
+                if node.skin().is_some() && !bound {
+                    warnings.push(Warning::new(
+                        WarningKind::Animation,
+                        "",
+                        "without JOINTS_0 and WEIGHTS_0 it follows its node, not the skin",
+                    ));
+                }
                 let stored = primitive_with_warnings(&p, &buffers, binding, skin, warnings);
                 meshes.push(stored.with_context(place)?);
                 for warning in &mut warnings[known..] {

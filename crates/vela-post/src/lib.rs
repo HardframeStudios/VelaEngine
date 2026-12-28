@@ -85,6 +85,9 @@ pub struct Exposure {
     pub middle_grey: f32,
     /// Central portion of the center-weighted log luminance distribution to
     /// meter. `[0., 1.]` retains every sample, including black bars and sparks.
+    /// The meter reads 32x32 points of the picture, so a light of a few pixels falls on one of
+    /// them or between two: with `1.` exposure trembles while such lights move, by hundredths of
+    /// an EV before adaptation smooths it. Keep the high end below `1.` to leave them out.
     pub percentiles: [f32; 2],
     pub min_gain: f32,
     pub max_gain: f32,

@@ -117,6 +117,13 @@ same bytes as before, except with `--profile astc`.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
+- `gl_ClipDistance`, `gl_CullDistance` and `early_fragment_tests` in GLSL are an error. The first
+  two became a plain output at location 0 and the third was dropped, without a word. In place of
+  - `gl_ClipDistance`: pass the distance to the fragment shader and `discard` by it, or write WGSL
+    with `@builtin(clip_distances)` for a device with that feature;
+  - `gl_CullDistance`: move the vertices of the primitive out of view;
+  - `early_fragment_tests`: leave it out if the shader has no side effects, or write WGSL with
+    `@early_depth_test(force)` for a device with that feature.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.

@@ -251,7 +251,6 @@ impl CloudRenderer {
         let limit = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size);
-        let mut dirty = false;
 
         if w != self.width || h != self.height {
             let need = (u64::from(w) * u64::from(h)).saturating_mul(4);
@@ -264,7 +263,7 @@ impl CloudRenderer {
             self.width = w;
             self.height = h;
             self.micro_vis = create_micro_vis(&self.device, w, h);
-            dirty = true;
+            self.rebind();
         }
         let target_tiles = self.max_tiles.max(1);
         if target_tiles != self.allocated_tiles {
@@ -277,7 +276,7 @@ impl CloudRenderer {
             }
             self.work_tiles = create_work_tiles(&self.device, target_tiles);
             self.allocated_tiles = target_tiles;
-            dirty = true;
+            self.rebind();
         }
         let target_macro = self.max_macro.max(1);
         if target_macro != self.allocated_macro {
@@ -290,7 +289,7 @@ impl CloudRenderer {
             }
             self.macro_spheres = create_macro_spheres(&self.device, target_macro);
             self.allocated_macro = target_macro;
-            dirty = true;
+            self.rebind();
         }
         let target_orbital = self.max_orbital.max(1);
         if target_orbital != self.allocated_orbital {
@@ -303,7 +302,7 @@ impl CloudRenderer {
             }
             self.orbital_spheres = create_orbital_spheres(&self.device, target_orbital);
             self.allocated_orbital = target_orbital;
-            dirty = true;
+            self.rebind();
         }
         let need_inst = instances.max(1);
         if need_inst > self.instance_capacity {
@@ -317,7 +316,7 @@ impl CloudRenderer {
             }
             self.instance_capacity = cap;
             self.instance_buffer = create_instance_buffer(&self.device, cap);
-            dirty = true;
+            self.rebind();
         }
         let need_batches = batches.max(1);
         if need_batches > self.uniform_capacity {
@@ -332,13 +331,15 @@ impl CloudRenderer {
             }
             self.uniform_capacity = cap;
             self.uniform = create_uniform_buffer(&self.device, self.uniform_stride, cap);
-            dirty = true;
-        }
-        if dirty {
-            self.generation = self.generation.wrapping_add(1);
-            self.rend_bg = None;
+            self.rebind();
         }
         Ok(())
+    }
+
+    /// Bind the buffers anew. Call it for each one replaced: the next may be refused.
+    pub fn rebind(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.rend_bg = None;
     }
 
     pub fn ensure_render_bg(&mut self) {

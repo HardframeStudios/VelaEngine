@@ -215,7 +215,8 @@ pub fn render_scene_64(
 #[test]
 fn engine_contracts_validate_compiled_wgsl() -> TestResult {
     let root = shader::all_root_contracts();
-    let total = 4
+    let total = 2
+        + 2 * usize::from(cfg!(feature = "clouds"))
         + usize::from(cfg!(feature = "hud"))
         + usize::from(cfg!(feature = "particle-sprites"))
         + usize::from(cfg!(feature = "gpu-water"))
@@ -253,7 +254,9 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             #[cfg(feature = "crawler-view")]
             "crawlers" => Cow::Borrowed(vela::crawlers::render::SHADER),
             "instance_scatter" => Cow::Borrowed(gpu::pool::INSTANCE_SCATTER_SHADER),
+            #[cfg(feature = "clouds")]
             "cloud_compute" => Cow::Borrowed(gpu::CLOUD_COMPUTE_SHADER),
+            #[cfg(feature = "clouds")]
             "cloud_render" => Cow::Borrowed(gpu::CLOUD_RENDER_SHADER),
             #[cfg(feature = "hud")]
             "hud" => {
@@ -991,10 +994,7 @@ fn glsl_switch_return_parallax_reflection_and_common_material_preview() -> TestR
         proc::{BoundsCheckPolicies, BoundsCheckPolicy},
         valid::{Capabilities, ValidationFlags, Validator},
     };
-    use vela::shader::{
-        PARALLAX_GLSL, ShaderContract, StageMask, compile_glsl_str, compile_preprocessed,
-        preprocess_str_with_includes,
-    };
+    use vela::shader::{PARALLAX_GLSL, ShaderContract, StageMask, compile_glsl_str};
 
     let check_all_backends = |label: &str, wgsl: &str| -> TestResult {
         let module = naga::front::wgsl::parse_str(wgsl)
@@ -1136,6 +1136,7 @@ void main() {{
     // 4. Fullscreen procedural material preview using `vela_lighting::shader_include_dir()` + `common.glsl` + `ggx_interval`.
     #[cfg(feature = "lighting")]
     {
+        use vela::shader::{compile_preprocessed, preprocess_str_with_includes};
         let preview_glsl = r#"#version 450
 #ifdef ENTRY_vertex
 layout(location = 0) out vec2 v_uv;

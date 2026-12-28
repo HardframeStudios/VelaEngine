@@ -398,33 +398,36 @@ fn geometry_uvs_and_attributes_preserved_across_clustering_and_virtualization() 
     assert_eq!(custom.colors(), Some(colors.as_slice()));
     assert_eq!(custom.tangents(), Some(tangents.as_slice()));
 
-    let clustered = custom.clustered(16)?;
-    assert_eq!(
-        clustered.uvs().context("clustered uvs")?.len(),
-        clustered.vertices().len()
-    );
-    assert_eq!(
-        clustered.colors().context("clustered colors")?.len(),
-        clustered.vertices().len()
-    );
-    assert_eq!(
-        clustered.tangents().context("clustered tangents")?.len(),
-        clustered.vertices().len()
-    );
+    #[cfg(feature = "virtual-geometry")]
+    {
+        let clustered = custom.clustered(16)?;
+        assert_eq!(
+            clustered.uvs().context("clustered uvs")?.len(),
+            clustered.vertices().len()
+        );
+        assert_eq!(
+            clustered.colors().context("clustered colors")?.len(),
+            clustered.vertices().len()
+        );
+        assert_eq!(
+            clustered.tangents().context("clustered tangents")?.len(),
+            clustered.vertices().len()
+        );
 
-    let virtualized = custom.virtualized(16)?;
-    assert_eq!(
-        virtualized.uvs().context("virt uvs")?.len(),
-        virtualized.vertices().len()
-    );
-    assert_eq!(
-        virtualized.colors().context("virt colors")?.len(),
-        virtualized.vertices().len()
-    );
-    assert_eq!(
-        virtualized.tangents().context("virt tangents")?.len(),
-        virtualized.vertices().len()
-    );
+        let virtualized = custom.virtualized(16)?;
+        assert_eq!(
+            virtualized.uvs().context("virt uvs")?.len(),
+            virtualized.vertices().len()
+        );
+        assert_eq!(
+            virtualized.colors().context("virt colors")?.len(),
+            virtualized.vertices().len()
+        );
+        assert_eq!(
+            virtualized.tangents().context("virt tangents")?.len(),
+            virtualized.vertices().len()
+        );
+    }
     Ok(())
 }
 

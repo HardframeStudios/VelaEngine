@@ -313,6 +313,20 @@ fn light_above_one_reaches_every_profile() -> Result<()> {
     assert_eq!(brightest, 28.);
     let mean = |light: &[[f32; 3]]| light.as_flattened().iter().sum::<f32>() / light.len() as f32;
     for profile in TextureProfile::ALL {
+        if profile == TextureProfile::Astc && !cfg!(feature = "profile-astc") {
+            let err = format!(
+                "{:#}",
+                source
+                    .encode(&LightOptions {
+                        profile,
+                        ..LightOptions::default()
+                    })
+                    .err()
+                    .context("astc light should require profile-astc")?
+            );
+            ensure!(err.contains("profile-astc"), "{err}");
+            continue;
+        }
         let direct = source.encode(&LightOptions {
             profile,
             ..LightOptions::default()

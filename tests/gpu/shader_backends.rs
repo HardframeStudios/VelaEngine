@@ -141,7 +141,9 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 17] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 19] = [
+    ("cloud_compute", cfg!(feature = "clouds")),
+    ("cloud_render", cfg!(feature = "clouds")),
     ("hud", cfg!(feature = "hud")),
     ("hud_image", cfg!(feature = "hud-images")),
     ("debug_lines", cfg!(feature = "debug-draw")),
@@ -529,68 +531,54 @@ fn select_covering_masks(valid: &[u32], bits: usize, exhaustive: usize) -> Vec<u
     if valid.len() <= exhaustive || bits < 2 {
         return valid.to_vec();
     }
-    let mut pairs = Vec::with_capacity(bits * (bits - 1) * 2);
-    for i in 0..bits {
-        for j in (i + 1)..bits {
-            for vi in 0..2u32 {
-                for vj in 0..2u32 {
-                    let hit = |m: u32| ((m >> i) & 1) == vi && ((m >> j) & 1) == vj;
-                    if valid.iter().any(|&m| hit(m)) {
-                        pairs.push((i, j, vi, vj));
-                    }
-                }
-            }
+    // For a switch and its value, the later switches still to be seen off and on beside it.
+    let mut wanted = vec![[[0_u32; 2]; 2]; bits];
+    let later = |i: usize| ((1_u64 << bits) - (2_u64 << i)) as u32;
+    let value = |mask: u32, i: usize| (mask >> i & 1) as usize;
+    for &mask in valid {
+        for (i, wanted) in wanted.iter_mut().enumerate() {
+            let [off, on] = &mut wanted[value(mask, i)];
+            *off |= !mask & later(i);
+            *on |= mask & later(i);
         }
     }
-    let mut covered = vec![false; pairs.len()];
-    let mut chosen = Vec::new();
-    let add = |mask: u32, chosen: &mut Vec<u32>, covered: &mut [bool]| {
+    let gain = |mask: u32, wanted: &[[[u32; 2]; 2]]| -> u32 {
+        let pairs = wanted.iter().enumerate().map(|(i, wanted)| {
+            let [off, on] = wanted[value(mask, i)];
+            (off & !mask | on & mask).count_ones()
+        });
+        pairs.sum()
+    };
+    let mut chosen = Vec::with_capacity(64);
+    let mut add = |mask: u32, wanted: &mut [[[u32; 2]; 2]]| {
         if chosen.contains(&mask) {
             return;
         }
         chosen.push(mask);
-        for (idx, &(i, j, vi, vj)) in pairs.iter().enumerate() {
-            if !covered[idx] && ((mask >> i) & 1) == vi && ((mask >> j) & 1) == vj {
-                covered[idx] = true;
-            }
+        for (i, wanted) in wanted.iter_mut().enumerate() {
+            let [off, on] = &mut wanted[value(mask, i)];
+            *off &= mask;
+            *on &= !mask;
         }
     };
-    if let Some(&first) = valid.first() {
-        add(first, &mut chosen, &mut covered);
-    }
-    if let Some(&last) = valid.last() {
-        add(last, &mut chosen, &mut covered);
+    if let [first, .., last] = *valid {
+        add(first, &mut wanted);
+        add(last, &mut wanted);
         for b in 0..bits {
-            let loo = last & !(1u32 << b);
-            if valid.binary_search(&loo).is_ok() {
-                add(loo, &mut chosen, &mut covered);
+            let without = last & !(1 << b);
+            if valid.binary_search(&without).is_ok() {
+                add(without, &mut wanted);
             }
         }
     }
-    while covered.iter().any(|&c| !c) {
-        let mut best_mask = 0u32;
-        let mut best_gain = 0usize;
-        for &mask in valid {
-            if chosen.contains(&mask) {
-                continue;
-            }
-            let mut gain = 0usize;
-            for (idx, &(i, j, vi, vj)) in pairs.iter().enumerate() {
-                if !covered[idx] && ((mask >> i) & 1) == vi && ((mask >> j) & 1) == vj {
-                    gain += 1;
-                }
-            }
-            if gain > best_gain {
-                best_gain = gain;
-                best_mask = mask;
-            }
+    loop {
+        // The first of the best masks.
+        let best = (valid.iter().rev()).max_by_key(|&&mask| gain(mask, &wanted));
+        match best {
+            Some(&mask) if gain(mask, &wanted) > 0 => add(mask, &mut wanted),
+            _ => return chosen,
         }
-        if best_gain == 0 {
-            break;
-        }
-        add(best_mask, &mut chosen, &mut covered);
     }
-    chosen
 }
 
 /// Combinations of switches that naga translates one by one.

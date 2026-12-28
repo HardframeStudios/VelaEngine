@@ -249,8 +249,13 @@ pub const CULL_BOXES_PER_WORKER: usize = 8_192;
 pub unsafe fn plane_side<V: Lanes>(q: &[V; 7], c: [V; 3], h: [V; 3], inside: V::Mask) -> V::Mask {
     // SAFETY: the caller vouches for the instruction set.
     unsafe {
-        let dc = q[0].mul_add(c[0], q[1].mul_add(c[1], q[2].mul_add(c[2], q[3])));
-        let dh = q[4].mul_add(h[0], q[5].mul_add(h[1], q[6].mul(h[2])));
+        // The order of [`box_in_planes`], unfused: any other rounds to another side of the
+        // plane for some boxes, and the levels must agree on every bit.
+        let dc = q[0]
+            .mul(c[0])
+            .add(q[1].mul(c[1]))
+            .add(q[2].mul(c[2]).add(q[3]));
+        let dh = q[4].mul(h[0]).add(q[5].mul(h[1])).add(q[6].mul(h[2]));
         let d = dc.add(dh);
         V::and_mask(inside, d.ge_mask(V::splat(0.0)))
     }

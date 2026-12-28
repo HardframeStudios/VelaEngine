@@ -124,7 +124,7 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma)
     vec2 t = abs(jitter);
     vec3 aligned = mix(mix(center,right,t.x),mix(down,diagonal,t.x),t.y);
     // Standalone renderers may supply wider projection offsets.
-    if (max(t.x,t.y)>1.0) { aligned = source(uv+f.temporal.xy); }
+    if (max(t.x,t.y)>1.0) { aligned = storable(source(uv+f.temporal.xy)); }
 
     vec3 c0 = to_ycocg(center);
     vec3 c1 = to_ycocg(right);
@@ -215,7 +215,7 @@ bool nearest_around(inout float z, inout Raster r) {
 }
 // Without a history: the frame alone.
 vec4 first_frame(vec2 uv, vec3 center, float encoded_z, Raster r) {
-    return vec4(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45),encoded_z);
+    return vec4(storable(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45)),encoded_z);
 }
 bool on_screen(vec4 prev) {
     return prev.w > 0.0 && all(greaterThanEqual(prev.xyz,vec3(0.0))) &&
@@ -278,6 +278,14 @@ vec4 temporal_resolve(vec2 uv, float z, Raster r) {
     vec3 mean;
     vec3 sigma;
     vec3 current = neighborhood(uv,r,center,mean,sigma);
+    // One texel of NaN or infinity leaves no mean to clip against: keep the history as it is.
+    // One test for all the texels.
+    if (!finite(mean.x+mean.y+mean.z)) {
+        center = storable(center);
+        current = center;
+        mean = to_ycocg(hist.rgb);
+        sigma = vec3(65504.0);
+    }
     // Darker than both the plain history and the frame is ringing. A trough of fine detail
     // that the filter of the history blurred is still in the frame, so it stays.
     hist.rgb = max(hist.rgb,min(darkest,current));
@@ -300,7 +308,7 @@ vec4 temporal_resolve(vec2 uv, float z, Raster r) {
     if (f.rates.w > 1.5) { gain *= metered().x; }
     float old_weight = feedback*(1.0+gain*max(0.0,luma(current)));
     float new_weight = (1.0-feedback)*(1.0+gain*luma(clipped));
-    return vec4(min(vec3(65504.0),mix(current,clipped,old_weight/(old_weight+new_weight))),sqrt(z));
+    return vec4(clamp(mix(current,clipped,old_weight/(old_weight+new_weight)),vec3(0.0),vec3(65504.0)),sqrt(z));
 }
 
 #endif

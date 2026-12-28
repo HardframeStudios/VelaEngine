@@ -129,6 +129,9 @@ same bytes as before, except with `--profile astc`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
+- `HeightFogLayer::height` is an altitude of the world: the fog stays in place when
+  `Scene::rebase_origin` shifts the scene up or down. It rode along with the origin. An application
+  that moved the height itself stops doing so.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.

@@ -16,7 +16,7 @@ void main() {
     Raster r = raster_at(v_uv);
     float z = texelFetch(depth_tex,r.pixel,0).r;
 #ifdef ENTRY_taa_fs
-    o_color = temporal_resolve(v_uv,z,reproject(v_uv,z,r),r);
+    o_color = temporal_resolve(v_uv,z,r);
 #else
     vec4 prev = project_surface(v_uv,z,r);
     vec4 velocity = vec4(0.0);
@@ -25,7 +25,7 @@ void main() {
     }
 #ifdef ENTRY_taa_velocity_fs
     o_velocity = velocity;
-    o_color = temporal_resolve(v_uv,z,prev,r);
+    o_color = temporal_resolve(v_uv,z,r);
 #else
     o_color = velocity;
 #endif

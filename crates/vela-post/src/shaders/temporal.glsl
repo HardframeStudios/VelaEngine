@@ -110,10 +110,8 @@ vec3 from_ycocg(vec3 c) {
 // All Halton offsets lie inside one pixel. Orient the 3x3 neighborhood
 // toward the jitter, so its first four taps reconstruct the bilinear sample
 // as well as contributing to the variance bounds. Replicate border texels.
-// At the full resolution the bounds take those four and the rest of the cross, see
-// `widen_bounds` for the other three.
-// Lowers `darkest` to those four taps.
-vec3 neighborhood(vec2 uv, Raster r, vec3 center, inout vec3 darkest, out vec3 mean, out vec3 sigma) {
+// At the full resolution the bounds take those four and the rest of the cross.
+vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma) {
     ivec2 pixel = r.pixel;
     vec2 jitter = (uv-r.uv+f.temporal.xy)*r.size;
     ivec2 step_px = ivec2(jitter.x < 0.0 ? -1 : 1, jitter.y < 0.0 ? -1 : 1);
@@ -128,7 +126,6 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, inout vec3 darkest, out vec3 m
     // Standalone renderers may supply wider projection offsets.
     if (max(t.x,t.y)>1.0) { aligned = source(uv+f.temporal.xy); }
 
-    darkest = min(darkest,min(min(center,right),min(down,diagonal)));
     vec3 c0 = to_ycocg(center);
     vec3 c1 = to_ycocg(right);
     vec3 c2 = to_ycocg(down);
@@ -162,21 +159,6 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, inout vec3 darkest, out vec3 m
     return mix(center,aligned,0.45);
 }
 
-// Widens the bounds of `neighborhood` by the three texels it left out.
-void widen_bounds(vec2 uv, Raster r, inout vec3 mean, inout vec3 sigma) {
-    vec2 jitter = uv-r.uv+f.temporal.xy;
-    ivec2 step_px = ivec2(jitter.x < 0.0 ? -1 : 1, jitter.y < 0.0 ? -1 : 1);
-    ivec2 end_px = ivec2(r.size)-1;
-    ivec2 a = clamp(r.pixel+step_px,ivec2(0),end_px);
-    ivec2 b = clamp(r.pixel-step_px,ivec2(0),end_px);
-    vec3 c6 = to_ycocg(texelFetch(source_tex,ivec2(a.x,b.y),0).rgb);
-    vec3 c7 = to_ycocg(texelFetch(source_tex,ivec2(b.x,a.y),0).rgb);
-    vec3 c8 = to_ycocg(texelFetch(source_tex,b,0).rgb);
-    vec3 square = (sigma*sigma+mean*mean)*6.0+(c6*c6+c7*c7+c8*c8);
-    mean = (mean*6.0+(c6+c7+c8)) / 9.0;
-    sigma = sqrt(max(square / 9.0 - mean*mean,vec3(0.0)));
-}
-
 // How many times further from the mean than the bounds a color is, at least one.
 float beyond(vec3 delta, vec3 sigma) {
     vec3 deviation = abs(delta) / (sigma*f.temporal.w + 0.0001);
@@ -185,9 +167,9 @@ float beyond(vec3 delta, vec3 sigma) {
 
 // Separable Catmull-Rom with four tiny corner weights dropped. Keep the
 // original bilinear alpha for depth validation, never sharpen depth.
-// `darkest` is the least of the taps. Beside a surface much brighter than its
-// surroundings the negative lobes reach below that, down to black.
-vec3 moving_history(vec2 uv, out vec3 darkest) {
+// Beside a surface much brighter than its surroundings the negative lobes
+// reach down to black.
+vec3 moving_history(vec2 uv) {
     vec2 pixel = uv*f.size.xy-0.5;
     vec2 t = fract(pixel);
     vec2 base = floor(pixel)+0.5;
@@ -197,47 +179,37 @@ vec3 moving_history(vec2 uv, out vec3 darkest) {
     vec2 center = base+(0.5*t+2.0*t*t-1.5*t*t*t)/mid;
     vec2 inv = 1.0/f.size.xy;
     vec3 c = textureLod(sampler2D(aux_tex,bilinear),center*inv,0.0).rgb;
-    darkest = c;
     c *= mid.x*mid.y;
     // One tap at a time, so that few of them are held at once.
     vec3 tap = textureLod(sampler2D(aux_tex,bilinear),vec2(base.x-1.0,center.y)*inv,0.0).rgb;
-    darkest = min(darkest,tap);
     c += tap*(lo.x*mid.y);
     tap = textureLod(sampler2D(aux_tex,bilinear),vec2(base.x+2.0,center.y)*inv,0.0).rgb;
-    darkest = min(darkest,tap);
     c += tap*(hi.x*mid.y);
     tap = textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y-1.0)*inv,0.0).rgb;
-    darkest = min(darkest,tap);
     c += tap*(mid.x*lo.y);
     tap = textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y+2.0)*inv,0.0).rgb;
-    darkest = min(darkest,tap);
     c += tap*(mid.x*hi.y);
     return c/(mid.x+mid.y-mid.x*mid.y);
 }
 
-// Adds the depth of a neighbor to the nearest (x) and the farthest (y) around, and its texel
-// if it is the nearest.
-void add_neighbor(ivec2 q, inout vec2 span, inout ivec2 front_at) {
-    float d = texelFetch(depth_tex,q,0).r;
-    span.y = min(span.y,d);
-    if (d > span.x) { span.x = d; front_at = q; }
-}
-// The four diagonal neighbors, or the four along the axes. The diagonal ones alone find
-// every edge but that of a feature one texel in size.
-void add_ring(ivec2 pixel, vec2 size, bool axes, inout vec2 span, inout ivec2 front_at) {
-    ivec2 a = max(pixel-1,ivec2(0));
-    ivec2 b = min(pixel+1,ivec2(size)-1);
-    if (axes) {
-        add_neighbor(ivec2(pixel.x,a.y),span,front_at);
-        add_neighbor(ivec2(b.x,pixel.y),span,front_at);
-        add_neighbor(ivec2(a.x,pixel.y),span,front_at);
-        add_neighbor(ivec2(pixel.x,b.y),span,front_at);
-    } else {
-        add_neighbor(a,span,front_at);
-        add_neighbor(ivec2(b.x,a.y),span,front_at);
-        add_neighbor(ivec2(a.x,b.y),span,front_at);
-        add_neighbor(b,span,front_at);
+// Moves `z` and `r` to the nearest surface among a texel and its diagonal neighbors, which find
+// every edge but that of a feature one texel in size. True if there is another one behind it.
+bool nearest_around(inout float z, inout Raster r) {
+    ivec2 a = max(r.pixel-1,ivec2(0));
+    ivec2 b = min(r.pixel+1,ivec2(r.size)-1);
+    vec4 around = vec4(texelFetch(depth_tex,a,0).r,texelFetch(depth_tex,ivec2(b.x,a.y),0).r,
+                       texelFetch(depth_tex,ivec2(a.x,b.y),0).r,texelFetch(depth_tex,b,0).r);
+    vec2 column = max(around.xy,around.zw);
+    vec2 row = max(around.xz,around.yw);
+    float nearest = max(column.x,column.y);
+    float farthest = min(min(around.x,around.y),min(around.z,around.w));
+    if (depth_match(max(nearest,z),min(farthest,z),f.optics.yz)) { return false; }
+    if (nearest > z) {
+        z = nearest;
+        r.pixel = ivec2(column.x > column.y ? a.x : b.x,row.x > row.y ? a.y : b.y);
+        r.uv = (vec2(r.pixel)+0.5)/r.size;
     }
+    return true;
 }
 // Without a history: the frame alone.
 vec4 first_frame(vec2 uv, vec3 center, float encoded_z, Raster r) {
@@ -263,92 +235,53 @@ bool all_still() {
            same_column(m[2],vec4(0.0,0.0,1.0,0.0)) && same_column(m[3],vec4(0.0,0.0,0.0,1.0));
 }
 
-vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
-    ivec2 pixel = r.pixel;
-    vec3 center = texelFetch(source_tex,pixel,0).rgb;
-    float encoded_z = sqrt(z);
-    if (f.clock.w == 0.0) { return first_frame(uv,center,encoded_z,r); }
-    // Most texels have one surface around and find it in the history. Where nothing moves the
-    // history is enough, without a look around.
-    bool flat_around = true;
-    if (!all_still()) {
-        ivec2 lo = max(pixel-1,ivec2(0));
-        ivec2 hi = min(pixel+1,ivec2(r.size)-1);
-        vec4 corners = vec4(texelFetch(depth_tex,lo,0).r,texelFetch(depth_tex,ivec2(hi.x,lo.y),0).r,
-                            texelFetch(depth_tex,ivec2(lo.x,hi.y),0).r,texelFetch(depth_tex,hi,0).r);
-        float closest = max(z,max(max(corners.x,corners.y),max(corners.z,corners.w)));
-        float farthest = min(z,min(min(corners.x,corners.y),min(corners.z,corners.w)));
-        flat_around = depth_match(closest,farthest,f.optics.yz);
-    }
+vec4 temporal_resolve(vec2 uv, float z, Raster r) {
+    if (f.clock.w == 0.0) { return first_frame(uv,texelFetch(source_tex,r.pixel,0).rgb,sqrt(z),r); }
+    // The nearest surface around moves the texel. Which side of an edge a texel holds changes
+    // with the jitter, so the history of an edge is the blend of both sides, whatever its depth.
+    bool still = all_still();
+    float surface_z = z;
+    Raster surface = r;
     bool edge = false;
-    bool consistent = false;
-    vec4 nearest = vec4(0.0);
-    if (flat_around && on_screen(prev)) {
-        // Alpha stores sqrt(reverse Z), extending half-float range at distance.
-        // Never accept a bilinear depth synthesized between unrelated surfaces.
-        nearest = texelFetch(aux_tex,history_texel(prev.xy,r),0);
-        consistent = depth_match(nearest.a*nearest.a,prev.z,f.prior.zw);
-    }
-    if (!consistent) {
-        // Which side of an edge a texel holds changes with the jitter, so any texel around
-        // may be the one that saw it. If the history lacks the nearest surface and the other
-        // side moves apart from it, then the history has the surface which just left there.
-        // This is rare, so it reads the corners again: one copy of the search serves both rings
-        // and the common path keeps nothing for it.
-        vec2 span = vec2(z);
-        ivec2 front_at = pixel;
-        for (int ring=0; ring<2; ++ring) {
-            add_ring(pixel,r.size,ring == 1,span,front_at);
-            if (!depth_match(span.x,span.y,f.optics.yz)) {
-                Raster front_raster = Raster(front_at,(vec2(front_at)+0.5)/r.size,r.size,r.scaled);
-                vec4 front = reproject(uv,span.x,front_raster);
-                if (on_screen(front)) {
-                    ivec2 origin = history_texel(front.xy,r);
-                    for (int i=0; i<9; ++i) {
-                        int k = (i+4)%9; // the middle first
-                        ivec2 q = clamp(origin+ivec2(k%3-1,k/3-1),ivec2(0),ivec2(f.size.xy)-1);
-                        float d = texelFetch(aux_tex,q,0).a;
-                        if (depth_match(d*d,front.z,f.prior.zw)) { edge = true; break; }
-                    }
-                }
-                vec2 apart = (front.xy-prev.xy)*f.size.xy;
-                if (edge) { prev = front; break; }
-                if (dot(apart,apart) > 0.01) { break; }
-            }
-            if (ring == 0 && !flat_around && on_screen(prev)) {
-                nearest = texelFetch(aux_tex,history_texel(prev.xy,r),0);
-                consistent = depth_match(nearest.a*nearest.a,prev.z,f.prior.zw);
-                if (consistent) { break; }
-            }
-        }
-        if (!edge && !consistent) { return first_frame(uv,center,encoded_z,r); }
-    }
+    if (!still) { edge = nearest_around(surface_z,surface); }
+    vec4 prev = reproject(uv,surface_z,surface);
+    if (!on_screen(prev)) { return first_frame(uv,texelFetch(source_tex,r.pixel,0).rgb,sqrt(z),r); }
     vec4 hist = textureLod(sampler2D(aux_tex,bilinear),prev.xy,0.0);
     float motion = length((prev.xy-uv)*f.size.xy);
-    // The history of an edge is already the blend of its two sides, so it is filtered whole.
-    bool filtered = edge || depth_match(hist.a*hist.a,prev.z,f.prior.zw);
     vec3 darkest = vec3(0.0);
-    if (filtered && motion > 0.01) {
-        hist.rgb = moving_history(prev.xy,darkest);
-    } else if (!filtered && motion >= 0.5) {
-        hist = nearest;
+    // Alpha stores sqrt(reverse Z), extending half-float range at distance.
+    if (edge || depth_match(hist.a*hist.a,prev.z,f.prior.zw)) {
+        if (motion > 0.01) {
+            darkest = hist.rgb;
+            hist.rgb = moving_history(prev.xy);
+        }
+    } else {
+        // A depth between those of two surfaces. The nearest texel tells whether this one was
+        // there. Where nothing moves, any texel around may be the one that saw it.
+        ivec2 origin = history_texel(prev.xy,r);
+        vec4 nearest = texelFetch(aux_tex,origin,0);
+        bool found = depth_match(nearest.a*nearest.a,prev.z,f.prior.zw);
+        if (still) {
+            for (int i=0; i<9 && !found; ++i) {
+                ivec2 q = clamp(origin+ivec2(i%3-1,i/3-1),ivec2(0),ivec2(f.size.xy)-1);
+                float d = texelFetch(aux_tex,q,0).a;
+                found = depth_match(d*d,prev.z,f.prior.zw);
+            }
+        }
+        if (!found) { return first_frame(uv,texelFetch(source_tex,r.pixel,0).rgb,sqrt(z),r); }
+        if (motion >= 0.5) { hist = nearest; }
     }
 
+    vec3 center = texelFetch(source_tex,r.pixel,0).rgb;
     vec3 mean;
     vec3 sigma;
-    vec3 current = neighborhood(uv,r,center,darkest,mean,sigma);
-    // Darker than the history and the frame around is ringing. A trough of fine detail
-    // that the taps blurred is still in the frame, so it stays.
-    hist.rgb = max(hist.rgb,darkest);
+    vec3 current = neighborhood(uv,r,center,mean,sigma);
+    // Darker than both the plain history and the frame is ringing. A trough of fine detail
+    // that the filter of the history blurred is still in the frame, so it stays.
+    hist.rgb = max(hist.rgb,min(darkest,current));
     // Clip to the box along the color vector, preserving hue.
     vec3 delta = to_ycocg(hist.rgb) - mean;
     float scale = beyond(delta,sigma);
-    if (scale > 1.0 && !r.scaled) {
-        // Something thinner than a texel may lie in one of the texels left out alone.
-        widen_bounds(uv,r,mean,sigma);
-        delta = to_ycocg(hist.rgb) - mean;
-        scale = beyond(delta,sigma);
-    }
     vec3 clipped = max(from_ycocg(mean + delta/scale),vec3(0.0));
     float feedback = f.temporal.z / (1.0 + min(0.35,motion*0.025) + min(3.0,(scale-1.0)*0.3));
 #ifdef VELA_UPSCALE
@@ -365,7 +298,7 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
     if (f.rates.w > 1.5) { gain *= metered().x; }
     float old_weight = feedback*(1.0+gain*max(0.0,luma(current)));
     float new_weight = (1.0-feedback)*(1.0+gain*luma(clipped));
-    return vec4(min(vec3(65504.0),mix(current,clipped,old_weight/(old_weight+new_weight))),encoded_z);
+    return vec4(min(vec3(65504.0),mix(current,clipped,old_weight/(old_weight+new_weight))),sqrt(z));
 }
 
 #endif

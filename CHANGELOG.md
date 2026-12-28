@@ -32,10 +32,10 @@ same bytes as before, except with `--profile astc`.
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
-- TAA at the full resolution bounds its history by six texels, and by nine only where those would
-  clip it. It looks for edges only where the history does not fit the surface, or a neighbor is
-  another one. With the smoother edges (see Fixed) a frame in motion costs 0.14 ms more than
-  before on an Apple M1 at 1440x900, some 3 %.
+- TAA at the full resolution bounds its history by six texels in place of nine. It reads the
+  nearest texel of the history only where the depth of the filtered one does not fit. With the
+  smoother edges (see Fixed) post-processing takes 3.47 ms in place of 3.34 ms on an Apple M1
+  at 2560x1440.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
@@ -119,7 +119,7 @@ same bytes as before, except with `--profile astc`.
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
 - TAA smooths the edges of what moves. An edge now follows the nearest surface next to it and
-  finds that surface in the history at any texel around; before, moving edges came out rougher
+  keeps its history, which is the blend of both sides; before, moving edges came out rougher
   than without TAA. Where a velocity texture is given, edges take the velocity of that surface.
 - TAA no longer draws a dark rim beside the sun, lamps and highlights while the view moves.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.

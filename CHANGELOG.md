@@ -132,6 +132,7 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- Errors in a GLSL shader with atomics name the line of its source, not one 14 lines further.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

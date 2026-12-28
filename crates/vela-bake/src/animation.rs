@@ -48,7 +48,8 @@ pub fn import_with_warnings(
     root: Option<&Path>,
     warnings: &mut Vec<Warning>,
 ) -> Result<AnimationAsset> {
-    let (doc, buffers) = crate::gltf::document(bytes, root)?;
+    let opts = crate::BakeOptions::default();
+    let (doc, buffers) = crate::gltf::document_with_warnings(bytes, root, &opts, warnings)?;
     warnings.extend(crate::gltf::unsupported_extensions(&doc));
     if doc.textures().len() != 0 {
         warnings.push(Warning::new(
@@ -176,8 +177,14 @@ pub fn import_with_warnings(
     let mut clips = Vec::with_capacity(doc.animations().len());
     for anim in doc.animations() {
         let mut tracks = Vec::with_capacity(anim.channels().count());
-        for channel in anim.channels() {
-            let binding = bindings[channel.target().node().index()];
+        for (i, channel) in anim.channels().enumerate() {
+            // The gltf crate checks no targets and panics on a node that is not there.
+            let node = doc.as_json().animations[anim.index()].channels[i]
+                .target
+                .node;
+            let binding = *bindings.get(node.value()).with_context(|| {
+                format!("animation {} moves a node that is not there", anim.index())
+            })?;
             append_channel(channel, binding, &buffers, &mut tracks)?;
         }
         clips.push(Arc::new(AnimationClip::new(

@@ -111,6 +111,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- A glTF with an animation channel without a target node, or with a property or interpolation that
+  is not supported, no longer fails to bake or panics. The channel is left out with a warning, as
+  for `KHR_animation_pointer`. For `.vanim`, a channel of a node that is not in the file is an
+  error instead of a panic.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

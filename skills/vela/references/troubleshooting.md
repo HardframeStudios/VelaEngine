@@ -6,7 +6,7 @@
 | `Mat4::perspective_rh` / `look_at_rh` / `f32::lerp` missing | Use `Camera::perspective(fov, n, f).projection_matrix(aspect)?`, `vela::glam::camera::rh::view::look_at_mat4`, and `use vela::glam::FloatExt;` (`features.md`). |
 | `Sphere` or `button`/`row` collision | Physics: `vela::physics::Sphere as PhysSphere`; UI kit: `use vela::ui::kit::*;`. |
 | `vela::input::Input` not found | Use `Actions<A>` + `Control` (`input.md`). |
-| `git =` fails (`client sha1; server sha256`) | Use crates.io `vela-engine = "0.1.14"` or local `path`. |
+| `git =` fails (`client sha1; server sha256`) | Use crates.io `vela-engine = "0.1.15"` or local `path`. |
 | `clippy::chunks_exact_to_as_chunks` | Dynamic stride → `chunks_exact(stride)`; const `N` → `as_chunks::<N>()` (`capture.md`). |
 | `FnOnce` not general enough on overlay | Annotate `\|encoder: &mut w::CommandEncoder\|` (`capture.md`). |
 | `is_visible` `false` / `world_matrix` `None` | Call `scene.update_world()` first, or inspect `local_visibility(id)` (`scene.md`). |
@@ -14,8 +14,10 @@
 | `GeometryError::Deformable` | Call `.with_uvs`/`.with_colors`/`.with_tangents`/`.with_light_uvs`/`.virtualized*` **before** making a mesh deformable / `GpuSkin::new` (`geometry.md`, `animation.md`). |
 | `.vanim` untextured or scrambled UVs | `.vanim` V3/V4 preserve quantized `TEXCOORD_0` UVs (V4 also preserves `PrimitiveMaterial`; V2 strips UVs) in glTF DFS order; match `skeleton.joints[mesh.node].name` (`animation.md`). |
 | `GpuSkin` frozen in 2nd view | Call idempotent `gpu_skin.dispatch(...)` in every view's compute hook (`animation.md`). |
-| A mesh or cloud is missing, no error | `pipe.take_refused()`: over the device's buffer limit (`render.md`). |
+| A mesh, `InstancedMesh` or cloud is missing, no error | `pipe.take_refused()`: over the device's buffer limit (`render.md`). |
+| One object takes live instead of baked light, no error | `pipe.take_refused()` names the mistake, the map that is not loaded, or light without room (`lighting.md`). |
 | `Blend`/`Glass` turns into hard cutout | Enable feature `hdr-transparency` (OFF in `default`); without it `set_materials` downgrades `Blend`/`Glass` to `AlphaMode::Mask(0.5)` (`materials.md`). |
+| `UntexturedClusters`: a clustered mesh is drawn whole, slow | Its hierarchy has no UVs: enable feature `textured-geometry` (OFF in `default`) and call `.virtualized*` **after** `.with_uvs` (`features.md`). As `RenderError` from `prepare`: call `pipe.materials.fit_clusters(&mut list)` before capturing your own list. |
 | `Limit 'max_sampled_textures_per_shader_stage' value N > 16` | Enabled features bind `N` textures (`gpu::required_resources()`). Base Group 0 (7) + Group 1 (4) = 11: `ibl` (+1) + `texture-buckets` (+4) fits at 16 **only without `local-shadows` (17) or `spot-cookies` (17–18)**; all features without `texture-buckets*` fit in 16; `texture-buckets-4` (≥23) exceeds WebGPU's 16 (`embedding.md`, `web.md`). |
 | Panic `… (needs CUBE_ARRAY_TEXTURES, which this graphics card lacks …)` | The card is weaker than WebGPU asks. `gpu::check_adapter(&adapter)` lists the Cargo features to turn off or not to use; pick another adapter by it (`shaders.md`). |
 | `UnsupportedFormat` adding RGBA8 to BC7 `.vela` | Enable `texture-buckets` + `Asset::upload_materials_with_extra` (`material-arrays.md`). |

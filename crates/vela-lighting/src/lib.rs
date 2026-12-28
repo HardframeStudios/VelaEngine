@@ -133,6 +133,8 @@ pub mod gpu_vis;
 pub mod volumetric_layouts;
 
 #[cfg(feature = "gpu")]
+pub mod gpu_fog_targets;
+#[cfg(feature = "gpu")]
 pub mod gpu_volumetric;
 
 use glam::{Affine3A, Mat4, Vec3};
@@ -448,7 +450,8 @@ pub struct LightingTelemetry {
     pub timings: PassTimings,
     pub occlusion: OcclusionStats,
     pub lost_triangles: LostTriangles,
-    /// Meshes and clouds that are left out because the GPU has no room for them.
+    /// Meshes and clouds that are left out because the GPU has no room for them, and mistakes in
+    /// baked light.
     pub refused: u32,
     pub active_cascades: u32,
     pub cache_hits_frame: u32,

@@ -2,7 +2,7 @@
 //! known to fit, in one piece, into every buffer.
 
 use super::{ResidentGroupAlloc, VirtualStreamer};
-use crate::gpu::RangeFreeList;
+use crate::gpu::{GeometryPool, RangeFreeList, wgpu as w};
 
 /// Space of one growing buffer: its holes, its cursor and the most elements it can hold.
 #[derive(Clone, Debug, Default)]
@@ -134,5 +134,100 @@ impl VirtualStreamer {
     pub fn give_up(&mut self) -> bool {
         self.victims.clear();
         false
+    }
+}
+
+impl GeometryPool {
+    /// Evict what is in the way of the first cut of a hierarchy, which outranks any detail. Where
+    /// all leaves are not enough their parents follow, level by level. Returns how many pages
+    /// left: none if the cut would not fit without them either.
+    pub fn make_first_room(&mut self, queue: &w::Queue, limits: [u64; 3], need: [u64; 3]) -> u32 {
+        if !self.pages_hold(limits, need) {
+            return 0;
+        }
+        let request = PageRequest {
+            need,
+            asset: usize::MAX,
+            score: u64::MAX,
+            ..Default::default()
+        };
+        self.streamer.rank_leaves();
+        if let Some(count) = self.make_room(queue, limits, request) {
+            return count;
+        }
+        if !self.fits_without_pages(limits, need) {
+            return 0;
+        }
+        let mut evicted = 0;
+        loop {
+            let leaves = std::mem::take(&mut self.streamer.evict_scratch);
+            for &(_, ai, gid) in &leaves {
+                self.evict_leaf(queue, ai, gid);
+            }
+            let count = leaves.len() as u32;
+            self.streamer.evict_scratch = leaves;
+            evicted += count;
+            self.streamer.rank_leaves();
+            if let Some(count) = self.make_room(queue, limits, request) {
+                return evicted + count;
+            }
+            if count == 0 {
+                return evicted;
+            }
+        }
+    }
+
+    /// The pages that may leave sooner or later.
+    pub fn loose_pages(&self) -> impl Iterator<Item = &ResidentGroupAlloc> {
+        self.streamer
+            .assets
+            .iter()
+            .flat_map(|asset| asset.groups.iter().skip(asset.dag.pinned_group_count()))
+            .filter(|page| page.resident)
+    }
+
+    /// Whether the streamed pages and all holes together have the size of `need`. It costs far
+    /// less than a ranking, for a hierarchy without room asks again whenever a page left.
+    pub fn pages_hold(&self, limits: [u64; 3], need: [u64; 3]) -> bool {
+        let pages = self.loose_pages().fold([0; 3], |[c, v, t], page| {
+            [
+                c + u64::from(page.cluster_count),
+                v + u64::from(page.vert_count),
+                t + u64::from(page.tri_count),
+            ]
+        });
+        let slabs = self.payload_slabs().into_iter().zip(limits);
+        slabs
+            .zip(pages.into_iter().zip(need))
+            .all(|(((free, len), limit), (pages, need))| {
+                let holes = free.ranges.iter().map(|r| r[1]).sum::<u64>();
+                len + need <= limit + holes + pages
+            })
+    }
+
+    /// Whether `need` fits in one piece once all streamed pages are gone. `false` while one of
+    /// them has only just come and keeps its parents.
+    pub fn fits_without_pages(&mut self, limits: [u64; 3], need: [u64; 3]) -> bool {
+        let fresh = |page: &ResidentGroupAlloc| {
+            page.active_child_refs == 0 && !self.streamer.is_evictable(page)
+        };
+        if self.loose_pages().any(fresh) {
+            return false;
+        }
+        let mut room = std::mem::take(&mut self.streamer.room_scratch);
+        for ((room, (free, len)), limit) in room.iter_mut().zip(self.payload_slabs()).zip(limits) {
+            room.copy_from(free, len, limit);
+        }
+        for page in self.loose_pages() {
+            for (room, [start, len]) in room.iter_mut().zip(page.ranges()) {
+                room.free(start, len);
+            }
+        }
+        let fits = room
+            .iter()
+            .zip(need)
+            .all(|(room, need)| room.find(need).is_some());
+        self.streamer.room_scratch = room;
+        fits
     }
 }

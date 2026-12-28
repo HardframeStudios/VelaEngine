@@ -7,7 +7,10 @@ use super::{
     baked_gpu::{HeldPlane, MapOf, Pins, Plane},
 };
 #[cfg(feature = "baked-light")]
-use crate::asset::light::{LightGroup, MAX_ACTIVE_LAYERS};
+use crate::{
+    asset::light::{LightGroup, MAX_ACTIVE_LAYERS},
+    scene::Object,
+};
 use crate::{
     geometry::{Geometry, Mesh},
     gpu::{GeometryPool, PoolReserve, lock_scene, wgpu as w},
@@ -17,7 +20,7 @@ use crate::{
 };
 use std::collections::VecDeque;
 #[cfg(feature = "baked-light")]
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 /// What [`LightingPipeline::prepare_ahead`] did, and what is left for the next calls.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,6 +41,9 @@ pub struct AheadGeometry {
     pub geometry: Geometry,
     /// Drawn by clusters where the device can.
     pub clustered: bool,
+    /// `Mesh::base_map` of the meshes with it that have no material and ask for clusters.
+    #[cfg(feature = "advanced-lighting")]
+    pub base_maps: Vec<Option<u32>>,
     /// Materials of the meshes with it: one that blends draws the whole mesh.
     pub materials: Vec<u32>,
     pub bytes: u64,
@@ -47,7 +53,11 @@ impl AheadGeometry {
     pub fn parts(&self, pipe: &LightingPipeline) -> [bool; 2] {
         let paged =
             self.clustered && self.geometry.dag().is_some() && pipe.renderer.supports_gpu_cull;
-        [paged, !paged || pipe.blends(&self.materials)]
+        #[cfg(feature = "advanced-lighting")]
+        let [paged, whole] = pipe.drawn_as(self).map(|part| paged && part);
+        #[cfg(not(feature = "advanced-lighting"))]
+        let whole = false;
+        [paged, !paged || whole || pipe.blends(&self.materials)]
     }
 
     /// Which of [`Self::parts`] the pool lacks.
@@ -96,6 +106,18 @@ pub struct SceneAhead {
     pub planes: VecDeque<Plane>,
     #[cfg(feature = "baked-light")]
     pub pins: Arc<Pins>,
+    /// Mistakes in the baked light of the scene, known before it is drawn. The objects they are
+    /// about are drawn with the live light, so no baked light is sent for them.
+    #[cfg(feature = "baked-light")]
+    pub wrong: Vec<BakedLightError>,
+    /// The groups whose active layers need maps, with the light and the layer.
+    #[cfg(feature = "baked-light")]
+    pub weighed: Vec<(Object, MapOf)>,
+    /// Maps that the first frame would miss, as [`BakedLightError::Map`]: load them, or what
+    /// they light is drawn with the live light until they come. Brought up to date by
+    /// [`LightingPipeline::prepare_ahead`].
+    #[cfg(feature = "baked-light")]
+    pub missing_maps: Vec<BakedLightError>,
 }
 
 impl SceneAhead {
@@ -107,10 +129,17 @@ impl SceneAhead {
     }
 
     /// Look at the scene again after it has changed, be it meshes or light. Only what is new
-    /// will be sent, and what the scene no longer has loses its hold.
+    /// will be sent, and what the scene no longer has loses its hold. Wrong baked light stops
+    /// nothing, as in a frame: see [`Self::wrong`].
     pub fn follow(&mut self, scene: &Scene) -> Result<(), RenderError> {
         #[cfg(feature = "baked-light")]
-        let (levels, maps) = lit_levels(scene, self.all_layers)?;
+        let LitScene {
+            levels,
+            maps,
+            wrong,
+            weighed,
+            ..
+        } = lit_levels(scene, self.all_layers);
         let mut known = KeyMap::<usize>::default();
         let mut found: Vec<AheadGeometry> = Vec::with_capacity(self.geometries.len());
         let single = scene.iter::<Mesh>().map(|(_, mesh)| mesh);
@@ -122,6 +151,8 @@ impl SceneAhead {
                     found.push(AheadGeometry {
                         geometry: geometry.clone(),
                         clustered: false,
+                        #[cfg(feature = "advanced-lighting")]
+                        base_maps: Vec::new(),
                         materials: Vec::new(),
                         bytes: 0,
                     });
@@ -129,6 +160,13 @@ impl SceneAhead {
                 });
                 let known = &mut found[at];
                 known.clustered |= mesh.use_clusters;
+                #[cfg(feature = "advanced-lighting")]
+                if mesh.use_clusters
+                    && mesh.material_id.is_none()
+                    && !known.base_maps.contains(&mesh.base_map)
+                {
+                    known.base_maps.push(mesh.base_map);
+                }
                 #[cfg(feature = "pbr")]
                 if let Some(id) = mesh.material_id.filter(|id| !known.materials.contains(id)) {
                     known.materials.push(id);
@@ -146,6 +184,8 @@ impl SceneAhead {
                 self.pins.planes().clear();
             }
             self.levels = levels;
+            self.wrong = wrong;
+            self.weighed = weighed;
             self.planes.clear();
             *self.pins.maps() = maps;
         }
@@ -229,21 +269,68 @@ pub fn bytes(room: PoolReserve) -> u64 {
         + 4 * (room.indices + room.cluster_verts + room.cluster_tris)
 }
 
-/// The light of every lit level in `scene`, and the maps that belong to it.
+/// The light of a scene as [`lit_levels`] finds it.
 #[cfg(feature = "baked-light")]
-pub fn lit_levels(
-    scene: &Scene,
-    all_layers: bool,
-) -> Result<(Vec<LitLevel>, Vec<MapOf>), BakedLightError> {
-    let mut levels = Vec::new();
-    let mut maps: Vec<MapOf> = Vec::new();
-    let mut clusters = KeyMap::<usize>::default();
+#[derive(Default)]
+pub struct LitScene {
+    pub levels: Vec<LitLevel>,
+    /// The maps that belong to them.
+    pub maps: Vec<MapOf>,
+    /// Those of the active layers that have a weight, each with one of its groups.
+    pub weighed: Vec<(Object, MapOf)>,
+    /// Why objects have no part in it, each reason once.
+    pub wrong: Vec<BakedLightError>,
+    /// [`ClusterDag::light_vertices`](crate::dag::ClusterDag::light_vertices) by geometry.
+    pub clusters: KeyMap<usize>,
+}
+
+/// The light of every lit level in `scene`, without that of the objects that a frame would
+/// refuse.
+#[cfg(feature = "baked-light")]
+pub fn lit_levels(scene: &Scene, all_layers: bool) -> LitScene {
+    let mut out = LitScene::default();
     for (id, lit) in scene.iter::<BakedLight>() {
         let (mesh, rows) = match (scene.get::<Mesh>(id), scene.get::<InstancedMesh>(id)) {
             (Some(mesh), _) => (mesh, 1),
             (None, Some(many)) => (&many.mesh, many.transforms.len()),
             (None, None) => continue,
         };
+        let (levels, maps, weighed) = (out.levels.len(), out.maps.len(), out.weighed.len());
+        if let Err(error) = out.add(scene, all_layers, (id, lit, mesh, rows)) {
+            out.wrong.push(error);
+            out.levels.truncate(levels);
+            out.maps.truncate(maps);
+            out.weighed.truncate(weighed);
+        }
+    }
+    let mut seen = HashSet::new();
+    out.wrong.retain(|error| seen.insert(*error));
+    out
+}
+
+#[cfg(feature = "baked-light")]
+impl LitScene {
+    /// Take note of the layers of `group` that have a weight in `active`.
+    pub fn weigh(&mut self, group: &LitGroup, active: &LightGroup) {
+        for (layer, _) in active.layers().filter(|(_, weight)| *weight != 0.) {
+            let same = |(_, (light, known)): &(Object, MapOf)| {
+                *known == layer && Arc::ptr_eq(light, &group.light)
+            };
+            if !self.weighed.iter().any(same) {
+                let map = (Arc::clone(&group.light), layer);
+                self.weighed.push((group.object, map));
+            }
+        }
+    }
+
+    /// Add one object, which has so many rows. The rules are those of
+    /// [`BakedScene::add`](super::baked::BakedScene::add).
+    pub fn add(
+        &mut self,
+        scene: &Scene,
+        all_layers: bool,
+        (id, lit, mesh, rows): (Object, &BakedLight, &Mesh, usize),
+    ) -> Result<(), BakedLightError> {
         let group = scene.get::<BakedGroup>(lit.group);
         let group = group.ok_or(BakedLightError::Group(id))?;
         let layers = &group.light.layers;
@@ -260,6 +347,7 @@ pub fn lit_levels(
             replaced,
             mapped: false,
         };
+        let weights = group.active;
         let mut sets = vec![group.active];
         if all_layers {
             let ids: Vec<u32> = (1..=layers.len() as u32).collect();
@@ -273,12 +361,13 @@ pub fn lit_levels(
             }
         }
         for surfaces in lit.surfaces.chunks(each) {
+            let first = self.levels.len();
             let geometries = std::iter::once(&mesh.geometry).chain(mesh.lods().map(|(_, g)| g));
             for (geometry, surface) in geometries.zip(surfaces) {
                 let Some(surface) = surface else { continue };
                 let paged = mesh.use_clusters && geometry.dag().is_some();
                 let clusters = geometry.dag().map(|dag| {
-                    let known = clusters.entry(geometry.key());
+                    let known = self.clusters.entry(geometry.key());
                     *known.or_insert_with(|| dag.light_vertices())
                 });
                 for &set in &sets {
@@ -286,7 +375,10 @@ pub fn lit_levels(
                     let light = (group.level(geometry, (paged, clusters), surface))
                         .ok_or(BakedLightError::Geometry(id))?;
                     let mapped = matches!(light, LevelLight::Mapped { .. });
-                    levels.push(LitLevel {
+                    if mapped {
+                        self.weigh(&group, &weights);
+                    }
+                    self.levels.push(LitLevel {
                         geometry: geometry.key(),
                         vertices: geometry.vertices().len(),
                         paged,
@@ -296,15 +388,19 @@ pub fn lit_levels(
                         let holds = |(light, known): &MapOf| {
                             *known == layer && Arc::ptr_eq(light, &group.light)
                         };
-                        if !maps.iter().any(holds) {
-                            maps.push((Arc::clone(&group.light), layer));
+                        if !self.maps.iter().any(holds) {
+                            self.maps.push((Arc::clone(&group.light), layer));
                         }
                     }
                 }
             }
+            let mapped = |level: &LitLevel| matches!(level.light, LevelLight::Mapped { .. });
+            if (self.levels[first..].windows(2)).any(|pair| mapped(&pair[0]) != mapped(&pair[1])) {
+                return Err(BakedLightError::Surfaces(id));
+            }
         }
+        Ok(())
     }
-    Ok((levels, maps))
 }
 
 impl LightingPipeline {
@@ -354,6 +450,7 @@ impl LightingPipeline {
         }
         #[cfg(feature = "baked-light")]
         {
+            ahead.missing_maps = self.missing_ahead(ahead);
             if ahead.geometries.is_empty() && !ahead.levels.is_empty() {
                 ahead.plan_light(pool);
             }
@@ -414,6 +511,34 @@ impl LightingPipeline {
             self.baked.follow_buffer();
         }
         Ok(())
+    }
+
+    /// The maps that `ahead` needs at once and the pipeline does not have.
+    #[cfg(feature = "baked-light")]
+    pub fn missing_ahead(&self, ahead: &SceneAhead) -> Vec<BakedLightError> {
+        let maps = self.baked.maps.as_ref();
+        let missing = ahead.weighed.iter().filter(|(_, (light, layer))| {
+            maps.is_none_or(|maps| maps.place(light, *layer).is_none())
+        });
+        let name = |&(group, (_, layer)): &(Object, MapOf)| BakedLightError::Map { group, layer };
+        missing.map(name).collect()
+    }
+
+    /// Whether some of the meshes with it are drawn by clusters, and whether some are drawn
+    /// whole to keep their maps, see [`UntexturedClusters`](super::materials::UntexturedClusters).
+    #[cfg(feature = "advanced-lighting")]
+    pub fn drawn_as(&self, item: &AheadGeometry) -> [bool; 2] {
+        let lossy = |_: &&_| crate::view::mapped::loses_uvs(&item.geometry);
+        let Some(mapped) = self.materials.mapped.as_ref().filter(lossy) else {
+            return [true, false];
+        };
+        let by_material = item.materials.iter().map(|&id| (Some(id), None));
+        let by_layer = item.base_maps.iter().map(|&layer| (None, layer));
+        let mut reads = by_material
+            .chain(by_layer)
+            .map(|(id, layer)| mapped.read_by(id, layer).is_some());
+        let whole = reads.clone().any(|reads| reads);
+        [reads.any(|reads| !reads), whole]
     }
 
     /// Whether the table has a material among `ids` that blends.

@@ -2,7 +2,7 @@
 use crate::{OcclusionStats, gpu_prewarm::lazy_compute, gpu_pyramid::DepthPyramid};
 use glam::Mat4;
 use std::sync::mpsc::{self, Receiver, SyncSender};
-use vela_shader::LazyCompute;
+use vela_shader::{LazyCompute, Retired};
 use wgpu as w;
 
 pub const OCCLUSION_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/occlusion.wgsl"));
@@ -40,7 +40,6 @@ pub fn entry(binding: u32, buffer: &w::Buffer) -> w::BindGroupEntry<'_> {
 /// holds back is tested again in the late phase against this frame's depth, so
 /// nothing visible is ever missing, whatever the camera did.
 pub struct Occlusion {
-    pub pyramid: DepthPyramid,
     pub pipeline: LazyCompute,
     pub layout: w::BindGroupLayout,
     /// Parameters of the early and the late phase.
@@ -65,6 +64,8 @@ pub struct Occlusion {
     pub last_encoded_ran: bool,
     pub sample_seq: u64,
     pub latest_stats: OcclusionStats,
+    /// Takes what others replace, see [`crate::gpu::LitRenderer::free_replaced`].
+    pub retired: Retired,
 }
 impl Occlusion {
     pub fn new(device: &w::Device) -> Self {
@@ -115,7 +116,6 @@ impl Occlusion {
         });
         let (stats_tx, stats_rx) = mpsc::sync_channel(1);
         Self {
-            pyramid: DepthPyramid::new(device),
             pipeline,
             layout,
             params,
@@ -134,33 +134,32 @@ impl Occlusion {
             last_encoded_ran: false,
             sample_seq: 0,
             latest_stats: OcclusionStats::default(),
+            retired: Retired::default(),
         }
     }
-    /// Set up both phases for the candidates of a frame drawn with `clip` into a
-    /// depth target of `size` texels. Without candidates the frame runs no test.
+    /// Set up both phases for the candidates of a frame drawn with `clip`, and for the
+    /// [`crate::gpu_targets::ScreenTargets::depth_pyramid`] of the screen it goes to. Without
+    /// candidates the frame runs no test.
     pub fn prepare(
         &mut self,
         device: &w::Device,
         queue: &w::Queue,
-        candidates: Option<Candidates<'_>>,
-        (clip, size): (Mat4, [u32; 2]),
+        candidates: Option<(Candidates<'_>, &DepthPyramid)>,
+        clip: Mat4,
     ) {
         self.count = 0;
         self.groups = None;
         self.clip = clip;
-        let Some(candidates) = candidates.filter(|c| c.count > 0 && !size.contains(&0)) else {
+        let Some((candidates, pyramid)) = candidates.filter(|(c, _)| c.count > 0) else {
             return;
         };
-        if self.pyramid.source != size || self.pyramid.texture.is_none() {
-            self.pyramid.resize(device, size);
-        }
-        let Some(texture) = &self.pyramid.texture else {
+        let Some(texture) = &pyramid.texture else {
             return;
         };
         if self.draws.is_none() || self.capacity < candidates.count {
             self.capacity = candidates.count.next_power_of_two().max(256);
             let old = self.draws.iter().flatten();
-            old.for_each(|old| self.pyramid.retired.retire_after_next(old));
+            old.for_each(|old| self.retired.retire_after_next(old));
             self.draws = Some([0, 1].map(|_| {
                 device.create_buffer(&w::BufferDescriptor {
                     label: Some("vela-lighting occlusion draws"),
@@ -176,14 +175,14 @@ impl Occlusion {
             return;
         };
         let size_f = [
-            size[0] as f32,
-            size[1] as f32,
-            self.pyramid.levels.len() as f32,
+            pyramid.source[0] as f32,
+            pyramid.source[1] as f32,
+            pyramid.levels.len() as f32,
             0.,
         ];
         // Early: the camera and depth of the previous frame. Late: this frame's.
         let phases = [
-            (self.pyramid.clip, [0, u32::from(self.pyramid.valid)]),
+            (pyramid.clip, [0, u32::from(pyramid.valid)]),
             (clip, [1, 1]),
         ];
         for (buffer, (clip, [late, valid])) in self.params.iter().zip(phases) {

@@ -3,21 +3,25 @@
 use super::{LightingPipeline, LightingSettings, gpu::LitRenderer};
 #[cfg(feature = "hdr-transparency")]
 use crate::gpu::{StreamInput, lock_scene};
+pub use crate::view::mapped::{MappedMaterials, UntexturedClusters};
 use crate::{
     gpu::{BufferTooLarge, GeometryPool, GpuScene, pbr, wgpu as w},
     texture::{MaterialTable, Texture, TextureError},
     view::RenderList,
 };
+use std::sync::Arc;
 #[cfg(feature = "hdr-transparency")]
 use vela_shader::when_done;
 
 pub struct LightingMaterials {
     pub table: Option<MaterialTable>,
+    /// Which entries of [`Self::table`] read maps.
+    pub mapped: Option<Arc<MappedMaterials>>,
     pub records: w::Buffer,
     pub ids: w::Buffer,
     pub group: Option<w::BindGroup>,
     pub bound: Option<(w::Buffer, w::Buffer)>,
-    pub stamp: Option<(u32, u64, u64, usize)>,
+    pub stamp: Option<crate::view::rows::RowStamp>,
     /// Some material is not opaque. A program that compiles its pipelines before it has the
     /// table sets this first, see [`LightingPipeline::frame_needs`].
     pub has_cutouts: bool,
@@ -34,6 +38,7 @@ impl LightingMaterials {
         let device = &renderer.device;
         Self {
             table: None,
+            mapped: None,
             records: GeometryPool::storage_buffer(device, "vela scalar material", 32),
             ids: GeometryPool::storage_buffer(device, "vela material ids", 1024),
             group: None,
@@ -47,6 +52,31 @@ impl LightingMaterials {
             #[cfg(feature = "hdr-transparency")]
             tonemap: false,
         }
+    }
+
+    /// Have captures into `list` draw whole what would lose its maps by clusters, see
+    /// [`UntexturedClusters`]. The pipeline does it with its own list. Call it with
+    /// [`RenderList::fit_device`] for a list that you capture yourself: `prepare` returns an
+    /// error for one with such a mesh.
+    pub fn fit_clusters(&self, list: &mut RenderList) {
+        // Clusters culled on the CPU are drawn from the indices of the whole mesh.
+        let mapped = self.mapped.as_ref().filter(|_| list.gpu_clusters);
+        list.table.set_mapped(mapped);
+    }
+
+    /// Refuses a list without [`Self::fit_clusters`] in which a mesh would lose its maps. Looks
+    /// only when a mesh or the table changed.
+    pub fn check_clusters(&self, view: &RenderList) -> Result<(), UntexturedClusters> {
+        let Some(mapped) = self.mapped.as_ref().filter(|_| view.gpu_clusters) else {
+            return Ok(());
+        };
+        let fitted = view.table.kinds.mapped.as_ref();
+        if fitted.is_some_and(|fitted| Arc::ptr_eq(fitted, mapped))
+            || self.stamp == Some(view.table.row_stamp())
+        {
+            return Ok(());
+        }
+        view.find_untextured(mapped).map_or(Ok(()), Err)
     }
 
     pub fn bind<'a>(
@@ -146,12 +176,7 @@ impl LightingMaterials {
             self.bound = None;
         }
         if let Some(table) = &self.table {
-            let stamp = (
-                rows.scene_id,
-                rows.mesh_epoch,
-                rows.instanced_epoch,
-                rows.len(),
-            );
+            let stamp = rows.row_stamp();
             if self.stamp != Some(stamp) {
                 pbr::write_material_ids(queue, &self.ids, table, rows);
                 self.stamp = Some(stamp);
@@ -265,6 +290,7 @@ impl LightingPipeline {
         self.materials.has_cutouts =
             (table.entries.iter()).any(|m| m.alpha != crate::texture::AlphaMode::Opaque);
         self.renderer.set_map_wraps(table.wraps());
+        self.materials.mapped = Some(Arc::new(MappedMaterials::new(&table)));
         self.materials.table = Some(table);
         self.materials.stamp = None;
         self.materials.bound = None;

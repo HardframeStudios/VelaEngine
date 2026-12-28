@@ -5,6 +5,9 @@ use std::{fmt, sync::Arc};
 
 pub use crate::surface::SurfaceDetail;
 
+pub mod beveled;
+pub mod grid;
+pub use beveled::{BeveledBoxOptions, BoxFace};
 #[cfg(feature = "packed-vertices")]
 pub mod packed;
 
@@ -173,22 +176,22 @@ impl Geometry {
         if !indices.len().is_multiple_of(3) {
             return Err(GeometryError::IncompleteTriangle);
         }
-        if indices.iter().any(|&i| i as usize >= vertices.len()) {
+        if grid::max_index_simd(&indices) as usize >= vertices.len() {
             return Err(GeometryError::IndexOutOfRange);
         }
         let n = vertices.len();
         if let Some(uvs) = &attributes.uvs
-            && (uvs.len() != n || uvs.iter().any(|u| !u[0].is_finite() || !u[1].is_finite()))
+            && (uvs.len() != n || !grid::all_finite_f32_simd(uvs.as_flattened()))
         {
             return Err(GeometryError::InvalidVertex);
         }
         if let Some(colors) = &attributes.colors
-            && (colors.len() != n || colors.iter().any(|c| c.iter().any(|x| !x.is_finite())))
+            && (colors.len() != n || !grid::all_finite_f32_simd(colors.as_flattened()))
         {
             return Err(GeometryError::InvalidVertex);
         }
         if let Some(tangents) = &attributes.tangents
-            && (tangents.len() != n || tangents.iter().any(|t| t.iter().any(|x| !x.is_finite())))
+            && (tangents.len() != n || !grid::all_finite_f32_simd(tangents.as_flattened()))
         {
             return Err(GeometryError::InvalidVertex);
         }
@@ -196,22 +199,14 @@ impl Geometry {
         if attributes.light_uvs.as_ref().is_some_and(|v| v.len() != n) {
             return Err(GeometryError::InvalidVertex);
         }
-        let mut min = Vec3::splat(f32::INFINITY);
-        let mut max = -min;
-        for v in &vertices {
-            let p = Vec3::from(v.position);
-            if !p.is_finite() || Vec3::from(v.normal).try_normalize().is_none() {
-                return Err(GeometryError::InvalidVertex);
-            }
-            min = min.min(p);
-            max = max.max(p);
-        }
+        let bounds = grid::validate_vertices_and_bounds_simd(&vertices)
+            .ok_or(GeometryError::InvalidVertex)?;
         Ok(Self(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]
             pose_bounds: None,
             vertices: Arc::from(vertices),
             indices: Arc::from(indices),
-            bounds: Bounds::from_min_max(min, max),
+            bounds,
             attributes,
             #[cfg(feature = "virtual-geometry")]
             clusters: None,
@@ -515,45 +510,7 @@ impl Geometry {
         v: u32,
         mut sample: impl FnMut(f32, f32) -> Vertex,
     ) -> Result<Self, GeometryError> {
-        if u == 0 || v == 0 {
-            return Err(GeometryError::Empty);
-        }
-        if u as u64 * v as u64 > u32::MAX as u64 / 6 {
-            return Err(GeometryError::TooLarge);
-        }
-        let vert_count = ((u + 1) * (v + 1)) as usize;
-        let mut vertices = Vec::new();
-        let mut uvs = Vec::new();
-        let mut indices = Vec::new();
-        vertices
-            .try_reserve_exact(vert_count)
-            .map_err(|_| GeometryError::TooLarge)?;
-        uvs.try_reserve_exact(vert_count)
-            .map_err(|_| GeometryError::TooLarge)?;
-        indices
-            .try_reserve_exact((u * v * 6) as usize)
-            .map_err(|_| GeometryError::TooLarge)?;
-        for y in 0..=v {
-            let vf = y as f32 / v as f32;
-            for x in 0..=u {
-                let uf = x as f32 / u as f32;
-                vertices.push(sample(uf, vf));
-                uvs.push([uf, vf]);
-                if x < u && y < v {
-                    let a = y * (u + 1) + x;
-                    let b = a + u + 1;
-                    indices.extend([a, a + 1, b, b, a + 1, b + 1]);
-                }
-            }
-        }
-        Self::new_with_attributes(
-            vertices,
-            indices,
-            VertexAttributes {
-                uvs: Some(Arc::from(uvs)),
-                ..Default::default()
-            },
-        )
+        Self::surface_with_uvs(u, v, |uf, vf| (sample(uf, vf), [uf, vf]))
     }
     /// A sphere centered on the origin, like three.js
     /// `SphereGeometry(radius, widthSegments, heightSegments)`. Positive finite

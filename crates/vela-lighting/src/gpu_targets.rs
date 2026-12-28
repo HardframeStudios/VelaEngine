@@ -1,5 +1,9 @@
 //! GPU render targets, shadow map texture arrays, and 1x1 neutral fallback resources.
 
+use crate::{
+    gpu_fog_targets::FogTargets,
+    gpu_pyramid::{DepthPyramid, PyramidPipeline},
+};
 use std::sync::atomic::{AtomicU64, Ordering};
 use vela_shader::Retired;
 use wgpu as w;
@@ -161,6 +165,13 @@ pub struct ScreenTargets {
     pub contact_texture: w::Texture,
     #[cfg(feature = "contact-shadows")]
     pub contact_view: w::TextureView,
+    /// Third colour of the prepass, made by the first frame with baked light.
+    #[cfg(feature = "baked-light")]
+    pub baked_view: Option<w::TextureView>,
+    /// Farthest depths for occlusion culling and fog, see [`Self::depth_pyramid`].
+    pub pyramid: Option<DepthPyramid>,
+    /// Shafts and froxels with their history. Empty until a frame with fog.
+    pub fog: FogTargets,
     /// Takes what others replace, see [`LitRenderer::free_replaced`].
     pub retired: Retired,
 }
@@ -206,6 +217,31 @@ impl ScreenTargets {
         if let Some((texture, _)) = &self.hdr_snapshot {
             self.retired.retire_after_next(texture);
         }
+        #[cfg(feature = "baked-light")]
+        if let Some(view) = &self.baked_view {
+            self.retired.retire_after_next(view);
+        }
+        if let Some(pyramid) = &self.pyramid {
+            pyramid.retire();
+        }
+        self.fog.retire(&self.retired);
+    }
+
+    /// The pyramid of this screen, with its levels. The first call makes it.
+    pub fn depth_pyramid(
+        &mut self,
+        device: &w::Device,
+        pipeline: &PyramidPipeline,
+    ) -> &mut DepthPyramid {
+        let size = [self.width, self.height];
+        let pyramid = self
+            .pyramid
+            .get_or_insert_with(|| DepthPyramid::with_pipeline(pipeline.clone()));
+        if pyramid.source != size || pyramid.texture.is_none() {
+            pyramid.retired = self.retired.clone();
+            pyramid.resize(device, size);
+        }
+        pyramid
     }
 
     #[cfg(feature = "hdr")]
@@ -482,6 +518,10 @@ impl ScreenTargets {
             contact_texture,
             #[cfg(feature = "contact-shadows")]
             contact_view,
+            #[cfg(feature = "baked-light")]
+            baked_view: None,
+            pyramid: None,
+            fog: FogTargets::default(),
             retired: Retired::default(),
         }
     }

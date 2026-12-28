@@ -270,8 +270,8 @@ impl LitRenderer {
                 set.add(&pipelines.cutout);
             }
         }
-        if let Some(occlusion) = &self.occlusion {
-            set.add(&occlusion.pyramid.pipeline);
+        if self.occlusion.is_some() {
+            set.add(&self.pyramid_pipeline.pipeline);
         }
         #[cfg(feature = "gtao")]
         if settings.stage_enabled(crate::STAGE_GTAO) && settings.gtao.enabled {
@@ -301,7 +301,7 @@ impl LitRenderer {
                 set.add(&self.volumetric.god_rays_pipeline);
             }
             if (froxels || rays) && self.occlusion.is_none() {
-                set.add(&self.volumetric.vol_pyramid.pipeline);
+                set.add(&self.pyramid_pipeline.pipeline);
             }
         }
         let tonemapped = settings.hdr.linear_output;
@@ -479,12 +479,10 @@ impl LitRenderer {
         set.add(&self.volumetric.froxel_scatter_pipeline)
             .add(&self.volumetric.froxel_integrate_pipeline)
             .add(&self.volumetric.god_rays_pipeline);
-        match &self.occlusion {
-            Some(occlusion) => set
-                .add(&occlusion.pipeline)
-                .add(&occlusion.pyramid.pipeline),
-            None => set.add(&self.volumetric.vol_pyramid.pipeline),
-        };
+        if let Some(occlusion) = &self.occlusion {
+            set.add(&occlusion.pipeline);
+        }
+        set.add(&self.pyramid_pipeline.pipeline);
         set
     }
 }

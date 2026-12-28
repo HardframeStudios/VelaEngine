@@ -368,6 +368,8 @@ impl LightingPipeline {
         settings: LightingSettings,
         extent: [u32; 2],
     ) -> Result<(), RenderError> {
+        #[cfg(feature = "advanced-lighting")]
+        self.materials.check_clusters(view)?;
         extracted.telemetry.timings = self.renderer.poll_timings();
         extracted.telemetry.occlusion = self.renderer.poll_occlusion_stats();
         extracted.telemetry.lost_triangles = self.renderer.lost_triangles();
@@ -380,7 +382,7 @@ impl LightingPipeline {
         gpu.pool.release_dead();
         #[cfg(feature = "baked-light")]
         self.baked
-            .prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked)?;
+            .prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked);
         #[cfg(feature = "shadow-cache")]
         let cached = shadows::cached_shadow_cuts(&self.static_streams, &extracted.shadow_cache);
         #[cfg(not(feature = "shadow-cache"))]
@@ -592,11 +594,8 @@ impl LightingPipeline {
         };
         self.renderer.frame_cam = frame_cam;
 
-        if occ_active
-            && let Some(occ) = &mut self.renderer.occlusion
-            && (occ.pyramid.source != extent || occ.pyramid.texture.is_none())
-        {
-            occ.pyramid.resize(&device, extent);
+        if occ_active {
+            self.renderer.depth_pyramid();
         }
 
         let (cluster_budget, color_budget) = if self.reserve_dag_leaves {
@@ -622,11 +621,7 @@ impl LightingPipeline {
                 },
                 frame_counter: gpu.pool.streamer.frame_counter as u32,
             };
-            let pyr_ref = if occ_active {
-                self.renderer.occlusion.as_ref().map(|o| &o.pyramid)
-            } else {
-                None
-            };
+            let pyr_ref = self.renderer.screen.pyramid.as_ref().filter(|_| occ_active);
             gpu::GpuClusterCuller::prepare_geometry_slot(
                 &mut self.renderer.culler.main_clusters,
                 &device,
@@ -707,11 +702,7 @@ impl LightingPipeline {
             } else {
                 None
             };
-            let pyr_ref = if occ_active {
-                self.renderer.occlusion.as_ref().map(|o| &o.pyramid)
-            } else {
-                None
-            };
+            let pyr_ref = self.renderer.screen.pyramid.as_ref().filter(|_| occ_active);
             self.renderer.culler.prepare_whole_instances(
                 &device,
                 queue,
@@ -732,7 +723,12 @@ impl LightingPipeline {
                             boxes,
                             count,
                         });
-                occlusion.prepare(&device, queue, candidates, (self.frame_clip, extent));
+                let screen = &mut self.renderer.screen;
+                let candidates = candidates.filter(|c| c.count > 0).map(|c| {
+                    let pyramid = screen.depth_pyramid(&device, &self.renderer.pyramid_pipeline);
+                    (c, &*pyramid)
+                });
+                occlusion.prepare(&device, queue, candidates, self.frame_clip);
             }
         }
         self.sync_shadow_cache(extracted);

@@ -45,8 +45,16 @@ pub fn compile(
             "VELA_BUCKETS_4",
         ),
         (
-            cfg!(feature = "parallax") && name == "scene_pbr",
+            cfg!(feature = "pbr-parallax") && name == "scene_pbr",
             "VELA_PARALLAX",
+        ),
+        (
+            cfg!(feature = "pbr-glass") && name == "scene_pbr",
+            "VELA_FORWARD_GLASS",
+        ),
+        (
+            cfg!(feature = "instance-uv-phase") && name == "scene_pbr",
+            "VELA_UV_PHASE",
         ),
     ]);
     let compiled = vela_shader::glsl::compile_preprocessed(source, contract)

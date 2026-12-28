@@ -51,7 +51,7 @@ pub struct TextureBindings {
     pub ids: w::Buffer,
     pub group: w::BindGroup,
     /// Transform changes don't affect the row-to-map association.
-    pub stamp: Option<(u32, u64, u64, usize)>,
+    pub stamp: Option<crate::view::rows::RowStamp>,
 }
 
 impl TextureBindings {
@@ -88,12 +88,7 @@ impl TextureBindings {
         main: &w::RenderPipeline,
         table: &InstanceTable,
     ) {
-        let stamp = (
-            table.scene_id,
-            table.mesh_epoch,
-            table.instanced_epoch,
-            table.len(),
-        );
+        let stamp = table.row_stamp();
         if self.stamp == Some(stamp) {
             return;
         }

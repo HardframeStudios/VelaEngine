@@ -13,6 +13,13 @@ pub fn halved(size: [u32; 2]) -> [u32; 2] {
     size.map(|n| (n / 2).max(1))
 }
 
+/// The pipeline of a [`DepthPyramid`]. Those of one renderer share it.
+#[derive(Clone)]
+pub struct PyramidPipeline {
+    pub pipeline: LazyCompute,
+    pub layout: w::BindGroupLayout,
+}
+
 /// An `R32Float` mip chain over a reverse-Z depth texture. Level 0 is half the
 /// size of the depth; every texel holds the farthest (smallest) depth of the
 /// texels it covers, so a box whose nearest depth is smaller than the texel
@@ -43,7 +50,7 @@ pub struct DepthPyramid {
     /// Takes what others replace, see [`crate::gpu::LitRenderer::free_replaced`].
     pub retired: Retired,
 }
-impl DepthPyramid {
+impl PyramidPipeline {
     pub fn new(device: &w::Device) -> Self {
         // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::depth_pyramid_contract().
         let module = unsafe {
@@ -70,6 +77,16 @@ impl DepthPyramid {
             &module,
             "reduce",
         );
+        Self { pipeline, layout }
+    }
+}
+
+impl DepthPyramid {
+    pub fn new(device: &w::Device) -> Self {
+        Self::with_pipeline(PyramidPipeline::new(device))
+    }
+
+    pub fn with_pipeline(PyramidPipeline { pipeline, layout }: PyramidPipeline) -> Self {
         Self {
             pipeline,
             layout,
@@ -86,6 +103,12 @@ impl DepthPyramid {
             near_ortho: [0.1, 0.0, 0.0, 0.0],
             valid: false,
             retired: Retired::default(),
+        }
+    }
+    /// Hand the texture over to [`Self::retired`].
+    pub fn retire(&self) {
+        if let Some(texture) = &self.texture {
+            self.retired.retire_after_next(texture);
         }
     }
     /// Size of a level. Level 0 is half the source.

@@ -1,6 +1,10 @@
 //! Levels asked of a shadow map that the GLSL front end drops.
 
-use crate::{error::ShaderError, glsl::glsl_tokens, ir_remap::collect_calls};
+use crate::{
+    error::ShaderError,
+    glsl::{glsl_tokens, place_in},
+    ir_remap::collect_calls,
+};
 use naga::{Block, Expression, FastHashMap, Function, Module, SampleLevel};
 use pp_rs::token::{Punct, Token, TokenValue};
 use std::collections::HashSet;
@@ -23,9 +27,10 @@ pub fn reject_shadow_levels(
             && let Some(level) = shadow_level(&tokens, at)
             && constant_at(&tokens, level) != Some(0.)
         {
-            return Err(ShaderError::Validation(
-                "textureLod of a shadow sampler: WGSL compares depth at level 0 only; write the level as the constant 0.0".into(),
-            ));
+            return Err(ShaderError::Validation(format!(
+                "{}textureLod of a shadow sampler: WGSL compares depth at level 0 only; write the level as the constant 0.0",
+                place_in(source, token.location.start as usize)
+            )));
         }
     }
     Ok(())
@@ -70,7 +75,9 @@ pub fn shadow_level(tokens: &[Token], at: usize) -> Option<usize> {
         word(tokens, at)?,
         "textureLod" | "textureLodOffset" | "textureProjLod" | "textureProjLodOffset"
     );
-    let shadow = word(tokens, at + 2)?.ends_with("Shadow");
+    // `textureLod((sampler2DShadow(…)), …)` is the same call.
+    let sampler = (at + 2..).find(|&i| punct(tokens, i) != Some(Punct::LeftParen))?;
+    let shadow = word(tokens, sampler)?.ends_with("Shadow");
     if !with_level || !shadow {
         return None;
     }

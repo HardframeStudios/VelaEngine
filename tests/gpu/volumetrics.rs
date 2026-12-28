@@ -488,7 +488,8 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
                 pipe.render(&queue, &mut scene, cam, &view)?;
                 assert_eq!(pipe.renderer.vis_resolve.edge_aa, filter);
                 if stages & STAGE_GOD_RAYS != 0 {
-                    assert_eq!(pipe.renderer.volumetric.god_rays_size, [81, 46]);
+                    let rays = pipe.renderer.screen.fog.god_rays.as_ref();
+                    assert_eq!(rays.map(|rays| rays.size), Some([81, 46]));
                 }
             }
             device.poll(vela::gpu::wgpu::PollType::wait_indefinitely())?;

@@ -5,6 +5,7 @@
 #[cfg(feature = "baked-light")]
 pub use crate::gpu_baked::{BakedInputs, BakedState};
 pub use crate::gpu_cull::*;
+pub use crate::gpu_fog_targets::*;
 pub use crate::gpu_layouts::*;
 pub use crate::gpu_occlusion::*;
 pub use crate::gpu_prewarm::*;
@@ -51,6 +52,10 @@ pub struct LitRenderer {
     #[cfg(feature = "csm")]
     pub sunless_frames: u32,
     pub screen: ScreenTargets,
+    /// [`ScreenTargets::generation`] that the bind groups are made for.
+    pub bound_screen: u64,
+    /// Of [`ScreenTargets::pyramid`].
+    pub pyramid_pipeline: PyramidPipeline,
     pub fallback: FallbackResources,
     pub shadow_sampler: w::Sampler,
     #[cfg(feature = "ibl")]
@@ -682,9 +687,9 @@ impl LitRenderer {
                 fog_uniform: &volumetric.fog_ubo,
                 lfv_instances: &volumetric.lfv_instances,
                 lfv_tiles: &volumetric.lfv_tiles,
-                froxel_lut: volumetric.froxel_lut_view(),
-                god_rays_view: volumetric.god_rays_view(),
-                half_depth_view: volumetric.half_depth_view(),
+                froxel_lut: &volumetric.dummy_3d_view,
+                god_rays_view: &volumetric.dummy_2d_view,
+                half_depth_view: &volumetric.dummy_r32_view,
             })
         };
 
@@ -719,7 +724,9 @@ impl LitRenderer {
             shadow_targets,
             #[cfg(feature = "csm")]
             sunless_frames: 0,
+            bound_screen: screen.generation,
             screen,
+            pyramid_pipeline: PyramidPipeline::new(device),
             fallback,
             shadow_sampler,
             linear_sampler,

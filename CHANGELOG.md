@@ -132,6 +132,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `Water::shift_origin`, `WaterPatch::shift_origin` and `HdrWaterConfig::shift_origin` keep the
+  waves in place after `Scene::rebase_origin`: pass the old origin less the new one. New fields
+  `WaterPatch::pattern` and `HdrWaterConfig::wave_origin` hold where the fine pattern begins.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

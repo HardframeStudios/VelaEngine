@@ -41,6 +41,21 @@ impl LightingPipeline {
             let pipelines = self.deferred.clouds(device, format, linear).clone();
             crate::gpu::CloudRenderer::with_pipelines(device, linear, pipelines)
         });
+        #[cfg(feature = "post")]
+        {
+            // Only a cloud that moved on its own, or a new one, needs its pixels told apart.
+            let tracked = self.post.as_ref().is_some_and(|post| {
+                post.previous.is_some() && post.settings.temporal.tracks_motion()
+            });
+            let old = &self.motion.clouds;
+            cloud.micro_owners = linear
+                && tracked
+                && view
+                    .cloud_objects()
+                    .iter()
+                    .zip(view.cloud_instances())
+                    .any(|(id, pose)| old.get(id) != Some(pose));
+        }
         cloud.encode(
             queue,
             encoder,

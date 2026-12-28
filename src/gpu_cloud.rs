@@ -31,6 +31,8 @@ pub const STATE_BYTES: u64 = 112;
 pub const DEFAULT_MAX_TILES: u32 = 65_536;
 pub const DEFAULT_MAX_MACRO: u32 = 262_144;
 pub const DEFAULT_MAX_ORBITAL: u32 = 32_768;
+/// Instances that a micro pixel can name in the 15 bits below its depth.
+pub const MAX_MICRO_OWNERS: usize = 0x7FFF;
 
 /// Uniform block shared by `cloud_compute.glsl` and `cloud_render.glsl` (304 bytes).
 #[repr(C)]
@@ -122,6 +124,9 @@ pub struct CloudRenderer {
     pub time_seconds: f32,
     /// Write linear HDR radiance instead of ACES-tonemapped output.
     pub linear_output: bool,
+    /// Tell which of several instances a micro pixel belongs to, for the visibility attachment
+    /// of [`Self::composite`]. Costs a second word a pixel and another atomic a splat.
+    pub micro_owners: bool,
     pub active_batches: u32,
     pub stat_staging: w::Buffer,
     pub stat_tx: SyncSender<bool>,
@@ -138,7 +143,8 @@ impl CloudRenderer {
     /// The lighting HDR target also carries visibility when post is enabled.
     pub fn with_output(device: &w::Device, format: w::TextureFormat, linear_output: bool) -> Self {
         let pipelines = Self::pipelines(device, format, linear_output);
-        pipelines.all().ahead();
+        // `micro_owners` is off here; its pass is built when first used.
+        pipelines.frame(false).ahead();
         Self::with_pipelines(device, linear_output, pipelines)
     }
 
@@ -228,6 +234,7 @@ impl CloudRenderer {
             split_px: 7.0,
             time_seconds: 0.0,
             linear_output,
+            micro_owners: false,
             active_batches: 0,
             stat_staging,
             stat_tx,
@@ -265,6 +272,13 @@ impl CloudRenderer {
             self.height = h;
             self.micro_vis = create_micro_vis(&self.device, w, h);
             dirty = true;
+        }
+        // Without room for the owners micro pixels move with the camera alone.
+        let owned = 2 * self.micro_bytes();
+        if self.micro_owners && instances > 1 && self.micro_vis.size() < owned && owned <= limit {
+            self.micro_vis = create_micro_vis(&self.device, w, 2 * h);
+            self.generation = self.generation.wrapping_add(1);
+            self.rend_bg = None;
         }
         let target_tiles = self.max_tiles.max(1);
         if target_tiles != self.allocated_tiles {
@@ -591,6 +605,7 @@ impl CloudRenderer {
         let proj = pass.list.projection_matrix();
         let sun_dir = pass.light.direction.normalize_or_zero();
         let sun_view = view_mat.transform_vector3(sun_dir).normalize_or_zero();
+        let owner = self.micro_owner_mode(instances.len());
         let ortho = if pass.list.parallel().is_some() {
             1.0
         } else {
@@ -618,12 +633,7 @@ impl CloudRenderer {
                     pass.list.near.max(1e-5),
                     pass.list.far.max(pass.list.near + 1e-4),
                 ],
-                sun_view: [
-                    sun_view.x,
-                    sun_view.y,
-                    sun_view.z,
-                    f32::from(instances.len() == 1),
-                ],
+                sun_view: sun_view.extend(owner).to_array(),
                 radiance: pass.light.radiance.extend(0.0).to_array(),
                 sky: pass.light.sky.extend(0.0).to_array(),
                 ground: pass.light.ground.extend(0.0).to_array(),
@@ -658,7 +668,12 @@ impl CloudRenderer {
         }
 
         // Native fill avoids a screen-sized compute dispatch (and its 1D limit).
-        encoder.clear_buffer(&self.micro_vis, 0, None);
+        let used = self.micro_bytes() * if owner > 1. { 2 } else { 1 };
+        encoder.clear_buffer(&self.micro_vis, 0, Some(used));
+        let expand = match &self.pipelines.owners_pipe {
+            Some(pipe) if owner > 1. => pipe,
+            _ => &self.pipelines.expand_pipe,
+        };
         let total_dispatches = self.dispatches.len();
         for (bi, dispatch) in self.dispatches.iter().enumerate() {
             let key = batches[dispatch.batch].cloud.key();
@@ -699,7 +714,7 @@ impl CloudRenderer {
                     timestamp_writes: ts,
                 });
                 cp.set_bind_group(0, bg, &[dyn_off]);
-                cp.set_pipeline(&self.pipelines.expand_pipe);
+                cp.set_pipeline(expand);
                 cp.dispatch_workgroups_indirect(&self.work_indirect, 0);
             }
         }
@@ -723,6 +738,26 @@ impl CloudRenderer {
         pass.draw_indirect(&self.state, 16);
         pass.set_pipeline(&self.pipelines.orbital_pipe);
         pass.draw_indirect(&self.state, 80);
+    }
+
+    /// Bytes of `micro_vis` for one word a pixel.
+    pub fn micro_bytes(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 4
+    }
+
+    /// How the shaders learn the instance of a micro pixel: `CloudFrame::sun_view.w`.
+    pub fn micro_owner_mode(&self, instances: usize) -> f32 {
+        match instances {
+            1 => 1.,
+            2..=MAX_MICRO_OWNERS
+                if self.micro_owners
+                    && self.pipelines.owners_pipe.is_some()
+                    && self.micro_vis.size() >= 2 * self.micro_bytes() =>
+            {
+                2.
+            }
+            _ => 0.,
+        }
     }
 
     /// Composite over an existing reverse-Z target. Supply the visibility

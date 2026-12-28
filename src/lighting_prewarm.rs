@@ -43,6 +43,18 @@ impl Deferred {
 }
 
 impl LightingPipeline {
+    /// Whether the post chain has a pass that needs the motion of every pixel.
+    pub fn tracks_motion(&self) -> bool {
+        #[cfg(feature = "post")]
+        let tracks = self
+            .post
+            .as_ref()
+            .is_some_and(|post| post.settings.temporal.tracks_motion());
+        #[cfg(not(feature = "post"))]
+        let tracks = false;
+        tracks
+    }
+
     /// What `scene` and the current settings ask of the renderer.
     pub fn frame_needs(&self, scene: &Scene) -> FrameNeeds {
         #[cfg(feature = "post")]
@@ -197,7 +209,9 @@ impl LightingPipeline {
             self.add_glass_pipelines(&mut set, scene);
         }
         #[cfg(feature = "clouds")]
-        if scene.iter::<crate::cloud::SphereCloud>().next().is_some() {
+        let clouds = scene.iter::<crate::cloud::SphereCloud>().take(2).count();
+        #[cfg(feature = "clouds")]
+        if clouds > 0 {
             #[cfg(feature = "hdr")]
             let linear = hdr && (needs.intermediate || needs.settings.hdr.linear_output);
             #[cfg(not(feature = "hdr"))]
@@ -208,7 +222,8 @@ impl LightingPipeline {
                 self.renderer.surface_format
             };
             let device = &self.renderer.device;
-            set.append(self.deferred.clouds(device, format, linear).all());
+            let owners = clouds > 1 && self.tracks_motion();
+            set.append(self.deferred.clouds(device, format, linear).frame(owners));
         }
         set
     }

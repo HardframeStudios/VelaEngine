@@ -179,20 +179,24 @@ layout(location = 0) out vec4 o_color;
 layout(location = 1) out uvec2 o_visibility;
 #endif
 void main() {
-#ifdef ENTRY_micro_motion_fs
-    // Packed depth/RGB micro hits lack an instance index. Only assign an
-    // owner if unambiguous; never reuse visibility from behind the sphere.
-    o_visibility = uvec2(frame.sun_view.w > 0.0 ? 0x40000001u : 0u, 0u);
-#endif
     uint px = uint(gl_FragCoord.x);
     uint py = uint(gl_FragCoord.y);
     if (px >= frame.config.x || py >= frame.config.y) {
         discard;
     }
-    uint mv = micro_vis[py * frame.config.x + px];
+    uint pidx = py * frame.config.x + px;
+    uint mv = micro_vis[pidx];
     if (mv == 0u) {
         discard;
     }
+#ifdef ENTRY_micro_motion_fs
+    // Instance + 1. Zero moves with the camera alone: never reuse visibility from behind the sphere.
+    uint owner = uint(frame.sun_view.w);
+    if (owner == 2u) {
+        owner = micro_vis[frame.config.x * frame.config.y + pidx] & 0x7FFFu;
+    }
+    o_visibility = uvec2(owner > 0u ? 0x40000000u + owner : 0u, 0u);
+#endif
     float rev_z = unpack_micro_depth(mv);
     vec3 rgb = unpack_rgb555(mv & 0x7FFFu);
     o_color = vec4(rgb, 1.0);

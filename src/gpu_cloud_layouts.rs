@@ -9,6 +9,13 @@ use crate::{
     },
 };
 
+/// [`FAST_PIPELINE_OPTIONS`] for the splats that also write which instance a pixel belongs to.
+pub const OWNER_PIPELINE_OPTIONS: w::PipelineCompilationOptions<'static> =
+    w::PipelineCompilationOptions {
+        constants: &[("103", 1.)],
+        zero_initialize_workgroup_memory: false,
+    };
+
 #[derive(Clone)]
 pub struct CloudPipelines {
     pub comp_bgl: w::BindGroupLayout,
@@ -18,6 +25,8 @@ pub struct CloudPipelines {
     pub classify_pipe: LazyCompute,
     pub prepare_pipe: LazyCompute,
     pub expand_pipe: LazyCompute,
+    /// `expand_pipe` for [`crate::gpu::CloudRenderer::micro_owners`], with a visibility attachment.
+    pub owners_pipe: Option<LazyCompute>,
     pub macro_pipe: LazyRender,
     pub micro_pipe: LazyRender,
     pub orbital_pipe: LazyRender,
@@ -25,7 +34,12 @@ pub struct CloudPipelines {
 
 impl CloudPipelines {
     pub fn all(&self) -> PipelineSet {
-        let mut set = PipelineSet::with_capacity(8);
+        self.frame(true)
+    }
+
+    /// What a frame draws with; `owners` if it has several clouds and a pass that needs motion.
+    pub fn frame(&self, owners: bool) -> PipelineSet {
+        let mut set = PipelineSet::with_capacity(9);
         set.add(&self.reset_pipe)
             .add(&self.reset_batch_pipe)
             .add(&self.classify_pipe)
@@ -34,6 +48,9 @@ impl CloudPipelines {
             .add(&self.macro_pipe)
             .add(&self.micro_pipe)
             .add(&self.orbital_pipe);
+        if let Some(pipe) = self.owners_pipe.as_ref().filter(|_| owners) {
+            set.add(pipe);
+        }
         set
     }
 }
@@ -115,7 +132,7 @@ pub fn cloud_pipelines(
         bind_group_layouts: &[Some(&comp_bgl)],
         immediate_size: 0,
     });
-    let mk_comp = |label: &'static str, entry: &'static str| {
+    let mk_comp = |label: &'static str, entry: &'static str, owners: bool| {
         let (layout, module) = (comp_pl.clone(), comp_mod.clone());
         LazyPipeline::new(device, move |device| {
             device.create_compute_pipeline(&w::ComputePipelineDescriptor {
@@ -123,16 +140,22 @@ pub fn cloud_pipelines(
                 layout: Some(&layout),
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: FAST_PIPELINE_OPTIONS,
+                compilation_options: if owners {
+                    OWNER_PIPELINE_OPTIONS
+                } else {
+                    FAST_PIPELINE_OPTIONS
+                },
                 cache: vela_shader::pipeline_cache!(device),
             })
         })
     };
-    let reset_pipe = mk_comp("vela cloud reset", "reset_frame");
-    let reset_batch_pipe = mk_comp("vela cloud reset batch", "reset_batch_tiles");
-    let classify_pipe = mk_comp("vela cloud classify", "classify_instances");
-    let prepare_pipe = mk_comp("vela cloud prepare", "prepare_work_dispatch");
-    let expand_pipe = mk_comp("vela cloud expand", "expand_cull_and_splat");
+    let reset_pipe = mk_comp("vela cloud reset", "reset_frame", false);
+    let reset_batch_pipe = mk_comp("vela cloud reset batch", "reset_batch_tiles", false);
+    let classify_pipe = mk_comp("vela cloud classify", "classify_instances", false);
+    let prepare_pipe = mk_comp("vela cloud prepare", "prepare_work_dispatch", false);
+    let expand_pipe = mk_comp("vela cloud expand", "expand_cull_and_splat", false);
+    let owners_pipe =
+        motion.then(|| mk_comp("vela cloud expand owners", "expand_cull_and_splat", true));
 
     let rend_bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: Some("vela cloud rend bgl"),
@@ -304,6 +327,7 @@ pub fn cloud_pipelines(
         classify_pipe,
         prepare_pipe,
         expand_pipe,
+        owners_pipe,
         macro_pipe,
         micro_pipe,
         orbital_pipe,

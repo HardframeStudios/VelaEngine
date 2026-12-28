@@ -45,6 +45,7 @@ layout(std430, set = 0, binding = 4) buffer WorkTilesBuf {
 layout(std430, set = 0, binding = 5) buffer MacroSpheresBuf {
     Sphere macro_spheres[];
 };
+// Depth and color of every pixel, then depth and instance of every pixel if sun_view.w is 2.
 layout(std430, set = 0, binding = 6) buffer MicroVisBuf {
     uint micro_vis[];
 };
@@ -232,6 +233,16 @@ void main() {
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 shared uint wg_micro_count;
+// The pipeline that writes the instance of every pixel. The usual one has no trace of it.
+layout(constant_id = 103) const bool MICRO_OWNERS = false;
+
+// Call it for what has just won the pixel. Depth is in the same high bits as beside the color,
+// so the nearest instance wins here too.
+void own_micro_pixel(uint pidx, uint z17, uint inst_idx) {
+    if (MICRO_OWNERS) {
+        atomicMax(micro_vis[frame.config.x * frame.config.y + pidx], (z17 << 15u) | (inst_idx + 1u));
+    }
+}
 
 void main() {
     uvec3 wid = gl_WorkGroupID;
@@ -350,6 +361,7 @@ void main() {
                                     uint cand = (z17 << 15u) | pack_rgb555(rgb);
                                     if (cand > micro_vis[pidx]) {
                                         atomicMax(micro_vis[pidx], cand);
+                                        own_micro_pixel(pidx, z17, tile.inst_idx);
                                     }
                                     wrote = true;
                                 }
@@ -416,6 +428,7 @@ void main() {
                                                     uint cand = (z17 << 15u) | pack_rgb555(rgb);
                                                     if (cand > micro_vis[pidx]) {
                                                         atomicMax(micro_vis[pidx], cand);
+                                                        own_micro_pixel(pidx, z17, tile.inst_idx);
                                                     }
                                                     wrote = true;
                                                 }
@@ -467,6 +480,7 @@ void main() {
                                                     uint cand = (z17 << 15u) | pack_rgb555(rgb);
                                                     if (cand > micro_vis[pidx]) {
                                                         atomicMax(micro_vis[pidx], cand);
+                                                        own_micro_pixel(pidx, z17, tile.inst_idx);
                                                     }
                                                     wrote = true;
                                                 }

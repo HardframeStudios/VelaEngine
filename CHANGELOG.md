@@ -30,6 +30,11 @@ same bytes as before, except with `--profile astc`.
   are drawn or none, in the order of the scene. `take_refused()` has the shapes that are left out
   as `Refused::Clouds`. The buffer grows to its limit now and not only to the last power of two
   below it.
+- And with clouds on a screen of more pixels than a buffer holds, 33 million with 128 MiB, or with
+  `max_tiles`, `max_macro` or `max_orbital` of `CloudRenderer` over that limit: the picture is
+  drawn without clouds, and `take_refused()` returns each of them once as `Refused::Cloud`.
+  `CloudRenderer::encode` returns `Ok` then, look into `CloudRenderer::refused`. The clouds are
+  back as soon as the buffers fit.
 - Wrong baked light of one object (`BakedLightError::Group`, `Layers`, `Surfaces`, `Geometry`) no
   longer makes `LightingPipeline::render` and `prepare` return an error in every frame. The object
   takes the live light, the others keep their baked light, and `take_refused()` returns the

@@ -121,7 +121,8 @@ pub struct CloudRenderer {
     /// Write linear HDR radiance instead of ACES-tonemapped output.
     pub linear_output: bool,
     pub active_batches: u32,
-    /// Clouds with more spheres than one pass or buffer takes. They are not drawn.
+    /// Clouds with more spheres than one pass or buffer takes, or all of them when a buffer that
+    /// they share is too small. They are not drawn.
     pub refused: Refusals<CloudData, ()>,
     pub stat_staging: w::Buffer,
     pub stat_readback: Readback,
@@ -529,7 +530,6 @@ impl CloudRenderer {
                 self.refused.add(key, &b.cloud.data, what, ());
                 continue;
             }
-            self.refused.lift(b.cloud.key());
             let chunk = limit / tiles as u32;
             let mut start = b.instances.start;
             while start < b.instances.end {
@@ -544,8 +544,23 @@ impl CloudRenderer {
         Ok(limit)
     }
 
+    /// Leave out every cloud that has a dispatch: a buffer that all of them share is too small.
+    pub fn refuse_planned(&mut self, batches: &[CloudBatch], error: BufferTooLarge) {
+        for dispatch in &self.dispatches {
+            let cloud = &batches[dispatch.batch].cloud;
+            let (key, len) = (cloud.key(), cloud.spheres().len());
+            let what = Refused::Cloud(NoRoom { key, len, error });
+            self.refused.add(key, &cloud.data, what, ());
+        }
+        self.dispatches.clear();
+    }
+
     /// Upload visible `CloudInstance` transforms, sync any newly changed `Arc<CloudData>`
     /// templates, and encode the QAVR v3 indirect compute pipeline.
+    ///
+    /// Clouds that do not fit into the buffers of the GPU are left out and get an entry in
+    /// [`Self::refused`]. That is all of them when there is no room for the pixels of the screen
+    /// or for [`Self::max_tiles`], [`Self::max_macro`] or [`Self::max_orbital`].
     pub fn encode(
         &mut self,
         queue: &w::Queue,
@@ -611,12 +626,11 @@ impl CloudRenderer {
         if self.dispatches.is_empty() {
             return Ok(());
         }
-        self.ensure_resources(
-            pass.width,
-            pass.height,
-            instances.len() as u32,
-            self.dispatches.len() as u32,
-        )?;
+        let counts = (instances.len() as u32, self.dispatches.len() as u32);
+        if let Err(error) = self.ensure_resources(pass.width, pass.height, counts.0, counts.1) {
+            self.refuse_planned(batches, error);
+            return Ok(());
+        }
         self.ensure_render_bg();
         queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(instances));
 
@@ -636,12 +650,13 @@ impl CloudRenderer {
             [-proj.z_axis.x, -proj.z_axis.y]
         };
 
-        for b in batches {
-            if self.refused.map.contains_key(&b.cloud.key()) {
-                continue;
-            }
-            self.ensure_template(queue, b.cloud.key(), &b.cloud.data)?;
+        let dispatches = std::mem::take(&mut self.dispatches);
+        for drawn in dispatches.chunk_by(|a, b| a.batch == b.batch) {
+            let cloud = &batches[drawn[0].batch].cloud;
+            self.refused.lift(cloud.key());
+            self.ensure_template(queue, cloud.key(), &cloud.data)?;
         }
+        self.dispatches = dispatches;
         for (bi, dispatch) in self.dispatches.iter().enumerate() {
             let b = &batches[dispatch.batch];
             let bounds = b.cloud.bounds();

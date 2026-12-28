@@ -611,6 +611,9 @@ impl AtomDemo {
             },
             self.timer.as_mut(),
         )?;
+        for refused in self.cloud.refused.take() {
+            eprintln!("{refused}");
+        }
         self.cloud.request_stats(&mut encoder);
 
         let s = self.frames.summary();

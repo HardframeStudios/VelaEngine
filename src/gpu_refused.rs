@@ -63,7 +63,9 @@ pub struct NoRoom {
     pub key: usize,
     /// Vertices of the mesh or spheres of the cloud.
     pub len: usize,
-    /// The size that the buffer would need, together with what lives in it.
+    /// The size that the buffer would need, together with what lives in it. For a cloud it may be
+    /// one that all clouds share: 4 bytes for every pixel of the screen, or what the `max_*` of
+    /// [`CloudRenderer`](crate::gpu::CloudRenderer) ask for.
     pub error: BufferTooLarge,
 }
 

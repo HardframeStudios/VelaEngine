@@ -125,6 +125,7 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- `vela-lighting` builds for a browser without warnings about unused variables.
 
 ### Added
 

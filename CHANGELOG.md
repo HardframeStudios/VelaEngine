@@ -20,6 +20,11 @@ same bytes as before, except with `--profile astc`.
   that passes straight below or above the lamp the picture flips there, which it did not without a
   shadow: aim by rotation instead, or turn the node so that its `+Y` is level. Code that packs
   lights itself can call `GpuLocalLight::set_cookie_up`.
+  The cookie now fills the cone exactly. With a shadow it filled the slightly wider shadow map, so
+  there it gets smaller: by 1 % up to an `angle` of 0.6, 2.4 % at the default of 60 degrees and
+  9 % at 1.3, with maps of 512 texels.
+  A shader of your own reads the layer as `uint(light.attenuation.z)`, without adding 0.5: the
+  fraction is the turn of the cookie.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.

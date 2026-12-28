@@ -81,6 +81,12 @@ vec2 axis_bounds(float ca, float cz, float r, float near_z) {
     return vec2(lo, hi);
 }
 
+// Bounds from low to high. A camera with a flipped axis has a negative projection scale,
+// which swaps them.
+vec2 ordered(vec2 range) {
+    return vec2(min(range.x, range.y), max(range.x, range.y));
+}
+
 // Deterministic PCG32 per-particle hash in [0, 1) for stable sub-pixel stochastic coverage.
 float subpixel_hash(uint inst_idx, uint sphere_idx) {
     uint h = inst_idx * 747796405u + sphere_idx * 2891336453u + 277803737u;

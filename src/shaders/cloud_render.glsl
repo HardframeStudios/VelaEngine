@@ -58,12 +58,12 @@ void main() {
     float cz = -c_view.z;
     float near_z = frame.viewport.z;
     bool is_ortho = frame.tuning.w > 0.5;
-    vec2 bx = is_ortho
+    vec2 bx = ordered(is_ortho
         ? (vec2(c_view.x - r, c_view.x + r) * frame.proj_params.x)
-        : (axis_bounds(c_view.x, cz, r, near_z) * frame.proj_params.x);
-    vec2 by = is_ortho
+        : (axis_bounds(c_view.x, cz, r, near_z) * frame.proj_params.x));
+    vec2 by = ordered(is_ortho
         ? (vec2(c_view.y - r, c_view.y + r) * frame.proj_params.y)
-        : (axis_bounds(c_view.y, cz, r, near_z) * frame.proj_params.y);
+        : (axis_bounds(c_view.y, cz, r, near_z) * frame.proj_params.y));
     vec2 shift = cloud_ndc_shift();
     float pad_x = 1.0 / frame.viewport.x;
     float pad_y = 1.0 / frame.viewport.y;
@@ -220,8 +220,8 @@ void main() {
     float r = s.center_radius.w;
     float cz = -c_view.z;
     float near_z = frame.viewport.z;
-    vec2 bx = axis_bounds(c_view.x, cz, r, near_z) * frame.proj_params.x;
-    vec2 by = axis_bounds(c_view.y, cz, r, near_z) * frame.proj_params.y;
+    vec2 bx = ordered(axis_bounds(c_view.x, cz, r, near_z) * frame.proj_params.x);
+    vec2 by = ordered(axis_bounds(c_view.y, cz, r, near_z) * frame.proj_params.y);
     vec2 shift = cloud_ndc_shift();
     float pad_x = 1.0 / frame.viewport.x;
     float pad_y = 1.0 / frame.viewport.y;

@@ -446,12 +446,16 @@ pub fn slice_overlaps_any_box_simd(slice: &CascadeSlice, boxes: BoxStreams<'_>) 
     if n == 0 {
         return false;
     }
-    let bx = slice.basis.x_axis;
-    let by = slice.basis.y_axis;
-    let bz = slice.basis.z_axis;
-    let abx = bx.abs();
-    let aby = by.abs();
-    let abz = bz.abs();
+    // Only the blocks below read these: a target without one of them would warn.
+    #[cfg(any(
+        target_arch = "aarch64",
+        target_arch = "x86_64",
+        all(target_arch = "wasm32", target_feature = "simd128")
+    ))]
+    let (bx, by, bz, abx, aby, abz) = {
+        let (bx, by, bz) = (slice.basis.x_axis, slice.basis.y_axis, slice.basis.z_axis);
+        (bx, by, bz, bx.abs(), by.abs(), bz.abs())
+    };
     let mut i = 0usize;
 
     #[cfg(target_arch = "aarch64")]

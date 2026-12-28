@@ -597,17 +597,30 @@ pub fn integrate_plane_avx2(
         _mm256_storeu_ps,
     };
 
+    let first = prev.iter().all(|v| v.is_empty());
     let prev = prev.map(|v| v.as_chunks::<8>().0);
     let src = src.map(|v| v.as_chunks::<8>().0);
     let [r, g, b, t] = dst.map(|v| v.as_chunks_mut::<8>().0);
     let (scales, _) = inv_cos.as_chunks::<8>();
+    let mut packets = scales.len();
+    for s in src {
+        packets = packets.min(s.len());
+    }
+    for d in [r.len(), g.len(), b.len(), t.len()] {
+        packets = packets.min(d);
+    }
+    if !first {
+        for p in prev {
+            packets = packets.min(p.len());
+        }
+    }
     // SAFETY: all loads and stores operate on checked eight-float chunks,
     // without alignment assumptions. The whole loop enables AVX2 and FMA.
     unsafe {
         let load = |chunk: &[f32; 8]| _mm256_loadu_ps(chunk.as_ptr());
         let zero = _mm256_setzero_ps();
-        for (i, scale) in scales.iter().enumerate() {
-            let [ar, ag, ab, at] = if prev[3].is_empty() {
+        for (i, scale) in scales[..packets].iter().enumerate() {
+            let [ar, ag, ab, at] = if first {
                 [zero, zero, zero, _mm256_set1_ps(1.)]
             } else {
                 prev.map(|v| load(&v[i]))
@@ -622,7 +635,7 @@ pub fn integrate_plane_avx2(
             _mm256_storeu_ps(t[i].as_mut_ptr(), _mm256_mul_ps(at, fade));
         }
     }
-    scales.len() * 8
+    packets * 8
 }
 
 /// CPU SoA 3D Froxel Scattering & Integration Grid (SIMD parity for Implementation 5).

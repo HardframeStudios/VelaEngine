@@ -126,9 +126,9 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
     let mut gpu = Vec::with_capacity(expected);
     let mut cpu = Vec::with_capacity(expected);
     // The first run of a build pays for its pipelines and is not counted.
-    let quiet = accepts_no_hud(old)?;
+    let quiet = accepts_no_hud(old)? && accepts_no_hud(new)?;
     run(old, options.frames, quiet)?;
-    run(new, options.frames, accepts_no_hud(new)?)?;
+    run(new, options.frames, quiet)?;
     loop {
         // The order alternates, or the second place itself would look like a difference.
         let (a, b) = if gpu.len() % 2 == 0 {
@@ -222,14 +222,14 @@ fn accepts_no_hud(program: &Path) -> Outcome<bool> {
 /// What others do on the GPU, in percent, where the system tells. The counters still show the
 /// runs that just ended, so the least of a few looks counts.
 fn foreign_load() -> Option<u32> {
-    (0..LOOKS)
-        .filter_map(|look| {
-            if look > 0 {
-                thread::sleep(LOOK_PAUSE);
-            }
-            gpu_load()
-        })
-        .min()
+    let mut lowest = gpu_load()?;
+    for _ in 1..LOOKS {
+        thread::sleep(LOOK_PAUSE);
+        if let Some(load) = gpu_load() {
+            lowest = lowest.min(load);
+        }
+    }
+    Some(lowest)
 }
 
 /// AMDGPU exposes the SMU's utilization counter on the DRM device. Only
@@ -241,7 +241,11 @@ fn amdgpu_load() -> Option<u32> {
         .flatten()
         .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"renderD"));
     let device = nodes.next()?.path().join("device");
-    if nodes.next().is_some() || fs::read_to_string(device.join("vendor")).ok()?.trim() != "0x1002"
+    if nodes.next().is_some()
+        || !fs::read_to_string(device.join("vendor"))
+            .ok()?
+            .trim()
+            .eq_ignore_ascii_case("0x1002")
     {
         return None;
     }
@@ -278,6 +282,9 @@ fn gpu_load() -> Option<u32> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let text = String::from_utf8(output.stdout).ok()?;
     let rest = &text[text.find(key)? + key.len()..];
     let end = rest

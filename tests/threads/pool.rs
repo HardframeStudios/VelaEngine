@@ -128,9 +128,15 @@ fn instanced_chunks_keep_parent_offsets_partial_colors_and_shared_kinds() -> Res
     mesh.mesh.environment = 2;
     mesh.mesh.surface_detail = SurfaceDetail::Bark;
     scene.add("base").with(mesh.mesh.clone());
-    scene
-        .add("empty")
-        .with(InstancedMesh::new(cube.clone(), Vec3::ONE, 0));
+    let mut empty = InstancedMesh::new(cube.clustered(12)?, Vec3::ONE, 0);
+    empty.mesh = empty.mesh.with_lod(cube.clone(), 0.1)?;
+    empty.mesh.layers = 1 << 7;
+    empty.mesh.use_clusters = true;
+    #[cfg(feature = "instance-uv-phase")]
+    {
+        empty.uv_phases = Some(Vec::new());
+    }
+    scene.add("empty").with(empty);
     scene
         .add("prefix")
         .with(InstancedMesh::new(cube, Vec3::ONE, 3));
@@ -146,6 +152,10 @@ fn instanced_chunks_keep_parent_offsets_partial_colors_and_shared_kinds() -> Res
     scene.update_world();
     let mut table = vela::view::InstanceTable::default();
     assert_eq!(table.sync(&scene), count + 4);
+    assert_eq!(table.kinds.kinds.len(), 2);
+    assert!(!table.any_clustered && !table.any_lod);
+    #[cfg(feature = "instance-uv-phase")]
+    assert!(table.uv_phases.is_empty());
     assert_eq!(table.kind_of(0).rows as usize, count + 4);
     for i in 0..count {
         let row = i + 4;
@@ -177,7 +187,7 @@ fn dense_lods_keep_serial_draw_order_across_parallel_chunks() -> Result<()> {
 
     let rows = vela::view::kinds::PARALLEL_VISIBLE + 127;
     let mut scene = Scene::new();
-    scene.reserve(rows + 2);
+    scene.reserve(rows + 3);
     let camera = scene
         .add("view")
         .with(Camera::orthographic(64., 0.1, 200.))
@@ -190,6 +200,11 @@ fn dense_lods_keep_serial_draw_order_across_parallel_chunks() -> Result<()> {
         }
         scene.add("patch").at(0., 0., -50.).with(m);
     }
+    // An off-screen instanced row also exercises the mixed-column table and placement.
+    scene
+        .add("offscreen")
+        .at(1000., 0., 0.)
+        .with(InstancedMesh::new(mesh.geometry().clone(), Vec3::ONE, 1));
     let mut list = RenderList {
         gpu_clusters: true,
         skip_cpu_instances: true,
@@ -204,11 +219,6 @@ fn dense_lods_keep_serial_draw_order_across_parallel_chunks() -> Result<()> {
             .map(|b| (b.geometry.key(), b.instances.clone(), b.clustered))
             .collect::<Vec<_>>()
     };
-    // An off-screen instanced row also exercises the mixed-column table and placement.
-    scene
-        .add("offscreen")
-        .at(1000., 0., 0.)
-        .with(InstancedMesh::new(mesh.geometry().clone(), Vec3::ONE, 1));
     let mut serial = RenderList {
         gpu_clusters: true,
         skip_cpu_instances: true,

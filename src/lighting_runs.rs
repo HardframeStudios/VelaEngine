@@ -88,13 +88,16 @@ impl WholeBatches {
         let shared = shared_material(view, rows.len());
         #[cfg(not(feature = "gpu-driven"))]
         let shared = Some(0);
-        let all_solid = self.all_solid;
+        let all_solid = self.all_solid && coverages.split && !coverages.by_material();
         let split_coverage = coverages.split && !all_solid;
         batches.reserve(if shared.is_some() && !split_coverage {
             color.draws.len()
         } else {
             rows.len()
         });
+        if split_coverage {
+            cutouts.reserve(color.draws.len());
+        }
         for (d, &(lc, lh)) in color.draws.iter().zip(&color.draw_bounds) {
             let Some(slot) = pool.slot(d.key) else {
                 continue;

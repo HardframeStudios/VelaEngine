@@ -443,3 +443,71 @@ fn height_fog_simd_matches_scalar_across_tails_masks_and_visibility() {
         }
     }
 }
+
+#[test]
+fn height_fog_infinite_ray_with_dark_sun_stays_finite() {
+    let mut fog = FogSettings::dual_layer_valley(0.015, 2.0, 0.11, 12.0);
+    fog.cutoff_distance = 0.0;
+    let ctx = SimdHeightFogCtx::new(
+        fog,
+        6.0,
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(4.0, 3.0, 2.0),
+        Vec3::new(0.3, 0.5, 0.8),
+        0.0,
+    );
+    let dx = [0.0f32; 9];
+    let dy = [-0.2f32; 9];
+    let dz = [-0.98f32; 9];
+    let dist = [f32::INFINITY; 9];
+    let rays = SimdRayPacket {
+        dir_x: &dx,
+        dir_y: &dy,
+        dir_z: &dz,
+        dist: &dist,
+    };
+    let vis = |_p: Vec3| 0.75f32;
+    for visibility in [None, Some(&vis as &(dyn Fn(Vec3) -> f32 + Sync))] {
+        let paths = HeightFogPaths {
+            visibility,
+            ..Default::default()
+        };
+        let mut simd_l = [[0.0f32; 3]; 9];
+        let mut simd_t = [1.0f32; 9];
+        let mut scalar_l = [[0.0f32; 3]; 9];
+        let mut scalar_t = [1.0f32; 9];
+        eval_height_fog_paths::<true>(&ctx, &rays, &paths, &mut simd_l, &mut simd_t);
+        eval_height_fog_paths::<false>(&ctx, &rays, &paths, &mut scalar_l, &mut scalar_t);
+        for i in 0..9 {
+            assert!(simd_t[i].is_finite(), "transmittance NaN at {i}");
+            assert!((simd_t[i] - scalar_t[i]).abs() <= 1e-5);
+            for c in 0..3 {
+                assert!(simd_l[i][c].is_finite(), "inscatter NaN at {i}[{c}]");
+                assert!((simd_l[i][c] - scalar_l[i][c]).abs() <= 1e-5);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        use vela::lighting::simd_fog_cull::integrate_plane_avx2;
+        let inv_cos = [1.0f32; 16];
+        let short = [0.5f32; 4];
+        let src = [1.0f32; 8];
+        let mut dst = [[0.0f32; 8]; 4];
+        let [dr, dg, db, dt] = dst.each_mut();
+        // A non-empty `prev` shorter than one AVX2 packet must integrate 0 packets,
+        // never misinterpret the plane as plane 0 or panic out of bounds.
+        let done = unsafe {
+            integrate_plane_avx2(
+                0.5,
+                &inv_cos,
+                [&short; 4],
+                [&src; 4],
+                [dr.as_mut_slice(), dg, db, dt],
+            )
+        };
+        assert_eq!(done, 0);
+        assert_eq!(dst, [[0.0f32; 8]; 4]);
+    }
+}

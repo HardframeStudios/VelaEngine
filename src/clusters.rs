@@ -187,11 +187,7 @@ impl<'a> ClusterPackState<'a> {
 
         let pts = self.scratch_pts.as_slice();
         let (sphere, min, max) = match pts {
-            [] => (
-                BoundingSphere::default(),
-                Vec3::INFINITY,
-                Vec3::NEG_INFINITY,
-            ),
+            [] => (BoundingSphere::default(), Vec3::ZERO, Vec3::ZERO),
             &[p] => (BoundingSphere::new(p.into(), 0.), p.into(), p.into()),
             _ => {
                 // The first three EPOS pairs are the Cartesian extrema.

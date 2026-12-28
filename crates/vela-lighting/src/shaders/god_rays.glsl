@@ -126,12 +126,21 @@ bool same_lights(uvec2 a, uvec2 b) {
 void main() {
     uvec2 gid = gl_GlobalInvocationID.xy;
     uint local_steps = min(gr.counts_and_flags.y, 16u);
-    bool local_on = local_steps > 0u && gr.light_grid_dims.x > 0u && gr.light_grid_dims.y > 0u;
+    bool local_on = local_steps > 0u
+        && gr.light_grid_dims.x > 0u
+        && gr.light_grid_dims.y > 0u
+        && gr.light_grid_dims.z > 0u;
     // Froxels already own the near part of the ray. For the remaining
     // tail go straight to its first cell instead of scanning the column.
-    bool merge = local_on && gr.light_grid_dims.z > 1u && (fog_u.vol_flags.x & STAGE_FROXEL_FOG) == 0u;
+    bool merge = local_on
+        && gr.light_grid_dims.z > 1u
+        && gr.light_grid_dims.z <= 64u
+        && (fog_u.vol_flags.x & STAGE_FROXEL_FOG) == 0u;
     uint stride = gr.light_grid_dims.x * gr.light_grid_dims.y;
-    uvec2 tile = (gl_WorkGroupID.xy * 16u) >> uvec2(gr.light_grid_dims.w);
+    uvec2 tile = min(
+        (gl_WorkGroupID.xy * 16u) >> uvec2(gr.light_grid_dims.w),
+        max(gr.light_grid_dims.xy, uvec2(1u)) - uvec2(1u)
+    );
     uint column = tile.y * gr.light_grid_dims.x + tile.x;
     if (merge) {
         uint z = gl_LocalInvocationIndex;

@@ -192,7 +192,7 @@ shared ivec2 positions[tile_size];
 void main() {
     ivec2 full_size = ivec2(u.viewport.xy);
     ivec2 raw_size = ivec2(u.viewport.zw);
-    int ds = max(int(u.counts.z), 1);
+    int ds = clamp(int(u.counts.z), 1, 2);
     bool is_ortho = u.tuning.w > 0.5;
     ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
     for (int k = int(gl_LocalInvocationIndex); k < tile_size; k += 64) {

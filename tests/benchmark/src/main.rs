@@ -48,12 +48,23 @@ fn main() -> Outcome {
     }
     env::set_current_dir(ROOT)?;
     let target = build()?;
-    let release = target.join("release");
+    let release = match env::var_os("CARGO_BUILD_TARGET") {
+        Some(triple) if !triple.is_empty() => target.join(triple).join("release"),
+        _ => target.join("release"),
+    };
     let scratch = target.join("benchmark");
     fs::create_dir_all(&scratch)?;
     let asset = scratch.join("plain.vela");
+    let preview = scratch.join("preview.png");
     let bake_report = scratch.join("bake.json");
     let native_report = scratch.join("volumetrics.json");
+    for stale in [&asset, &preview, &bake_report, &native_report] {
+        if let Err(error) = fs::remove_file(stale)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            return Err(error.into());
+        }
+    }
     let example = |name: &str| Command::new(binary(&release.join("examples"), name));
     let mut failures = Vec::with_capacity(NATIVE.len() + HEADLESS.len() + 2);
     let mut wall = Vec::with_capacity(HEADLESS.len() + 1);
@@ -63,12 +74,7 @@ fn main() -> Outcome {
         bake.arg("--report").arg(&bake_report);
     }
     if run(&mut bake, &mut failures).is_some() {
-        if let Some(ms) = run(
-            example("baked")
-                .arg(&asset)
-                .arg(scratch.join("preview.png")),
-            &mut failures,
-        ) {
+        if let Some(ms) = run(example("baked").arg(&asset).arg(&preview), &mut failures) {
             wall.push(("baked", 1, ms));
         }
     } else {
@@ -84,7 +90,7 @@ fn main() -> Outcome {
     for &(name, args) in NATIVE {
         let mut cmd = example(name);
         cmd.arg("--benchmark").args(args);
-        if save {
+        if save && failures.is_empty() {
             cmd.arg("--save");
             // Use the native probe's adapter, driver, CPU, revision and date, not a second probe.
             if name == "volumetrics" && args.is_empty() {
@@ -224,7 +230,9 @@ fn supplemental(native: &Path, bake: &Path, wall: &[(&str, u32, f64)]) -> Outcom
         }
     }
     let result = json!({"metadata": meta, "cases": cases, "bake": {"input": INPUT, "metrics": bake["metrics"], "sample": bake["sample"]}});
-    fs::write(format!("{stem}.json"), serde_json::to_vec_pretty(&result)?)?;
+    let mut json = serde_json::to_vec_pretty(&result)?;
+    json.push(b'\n');
+    fs::write(format!("{stem}.json"), json)?;
     fs::write(format!("{stem}.md"), page)?;
     println!("Saved {stem}.json and {stem}.md");
     Ok(())

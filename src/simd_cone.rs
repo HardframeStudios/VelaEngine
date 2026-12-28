@@ -26,7 +26,7 @@ pub fn with_normals<T>(
         let [p0, p1, p2] = t.map(Vec3::from);
         let mut n = (p1 - p0).cross(p2 - p0);
         let len2 = n.length_squared();
-        if len2 <= 1e-24 {
+        if !(len2 > 1e-24 && len2.is_finite()) {
             continue;
         }
         n *= len2.sqrt().recip();

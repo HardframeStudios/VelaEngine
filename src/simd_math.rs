@@ -849,7 +849,7 @@ pub fn fit_normal_cone(normals: &[[f32; 3]]) -> Option<(Vec3, f32)> {
     }
     let c = compute_sphere_epos14(normals).center_vec();
     let clen2 = c.length_squared();
-    if clen2 <= 1e-10 {
+    if !(clen2 > 1e-10 && clen2.is_finite()) {
         return None;
     }
     let mut axis = c * rcp_nr_f32(clen2.sqrt());
@@ -883,10 +883,10 @@ pub fn fit_normal_cone(normals: &[[f32; 3]]) -> Option<(Vec3, f32)> {
 
     // Each candidate was tested against every normal. Reuse the minimum
     // from the winning iteration instead of scanning again.
-    let min_dot = best_min_dot.min(1.0);
-    if min_dot <= 0.05 {
+    if !(best_min_dot > 0.05 && best_min_dot <= 1.5 && best_axis.is_finite()) {
         return None;
     }
+    let min_dot = best_min_dot.min(1.0);
     let cutoff = ((1.0 - min_dot * min_dot).max(0.0).sqrt() + 1e-4).min(1.0);
     (cutoff < 0.999).then_some((best_axis, cutoff))
 }
@@ -921,6 +921,9 @@ pub fn compute_normal_cone(
 
 /// Compute the perspective apex using the nondegenerate face normals in triangle order.
 pub fn perspective_cone(tris: &[[[f32; 3]; 3]], normals: &[[f32; 3]]) -> NormalCone {
+    if tris.is_empty() {
+        return NormalCone::UNCULLABLE;
+    }
     let Some((best_axis, cutoff)) = fit_normal_cone(normals) else {
         return NormalCone::UNCULLABLE;
     };
@@ -934,19 +937,28 @@ pub fn perspective_cone(tris: &[[[f32; 3]; 3]], normals: &[[f32; 3]]) -> NormalC
         let p0 = Vec3::from(t[0]);
         let p1 = Vec3::from(t[1]);
         let p2 = Vec3::from(t[2]);
-        if normals.len() != tris.len() && (p1 - p0).cross(p2 - p0).length_squared() <= 1e-24 {
-            continue;
+        if normals.len() != tris.len() {
+            let len2 = (p1 - p0).cross(p2 - p0).length_squared();
+            if !(len2 > 1e-24 && len2.is_finite()) {
+                continue;
+            }
         }
-        let n = Vec3::from(normals[n_idx]);
+        let Some(&na) = normals.get(n_idx) else {
+            return NormalCone::UNCULLABLE;
+        };
+        let n = Vec3::from(na);
         n_idx += 1;
         let denom = best_axis.dot(n);
-        if denom <= 1e-5 {
+        if denom <= 1e-5 || !denom.is_finite() {
             return NormalCone::UNCULLABLE;
         }
         let plane_t = (p0 - sc).dot(n) * rcp_nr_f32(denom);
         if plane_t < min_t {
             min_t = plane_t;
         }
+    }
+    if !min_t.is_finite() {
+        return NormalCone::UNCULLABLE;
     }
     let apex = sc + best_axis * min_t;
     NormalCone {

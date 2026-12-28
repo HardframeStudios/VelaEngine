@@ -105,17 +105,11 @@ pub fn measure(fixture: Fixture) -> Result<LightTiming> {
 
 pub fn sweep() -> Result<Vec<LightTiming>> {
     use Fixture::*;
-    [
-        Local,
-        Point,
-        Spot,
-        Area,
-        AreaTransformed,
-        Mixed,
-        AllCulled,
-        AllVisible,
-    ]
-    .into_iter()
-    .map(measure)
-    .collect()
+    let mut fixtures = Vec::with_capacity(8);
+    fixtures.extend([Local, Point, Spot]);
+    if cfg!(feature = "area-lights") {
+        fixtures.extend([Area, AreaTransformed]);
+    }
+    fixtures.extend([Mixed, AllCulled, AllVisible]);
+    fixtures.into_iter().map(measure).collect()
 }

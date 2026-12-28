@@ -521,8 +521,11 @@ impl InstanceTable {
             }
         }
         #[cfg(feature = "instance-uv-phase")]
-        let has_uv_phases =
-            instanced.is_some_and(|col| col.values.iter().any(|im| im.uv_phases.is_some()));
+        let has_uv_phases = instanced.is_some_and(|col| {
+            col.values
+                .iter()
+                .any(|im| !im.is_empty() && im.uv_phases.is_some())
+        });
         #[cfg(feature = "instance-uv-phase")]
         if has_uv_phases {
             self.uv_phases.clear();
@@ -532,8 +535,10 @@ impl InstanceTable {
         }
         let mut cursor = base_rows;
         if let Some(col) = instanced {
-            let ptrs = self.rebuild_ptrs();
             for (im_row, (&id, im)) in col.ids.iter().zip(&col.values).enumerate() {
+                if im.is_empty() {
+                    continue;
+                }
                 #[cfg(feature = "instance-uv-phase")]
                 if has_uv_phases && let Some(phases) = &im.uv_phases {
                     let count = im.transforms.len().min(phases.len());
@@ -557,6 +562,7 @@ impl InstanceTable {
                 self.instanced_meta.resize(end - base_rows, (id, im_row));
                 any_clustered |= im.mesh.use_clusters && im.mesh.geometry.has_clusters();
                 any_lod |= im.mesh.has_lod();
+                let ptrs = self.rebuild_ptrs();
                 let fill = |first, last| {
                     // SAFETY: the table was sized for all transforms. Workers own
                     // disjoint chunks of cursor..end and join before cursor advances.
@@ -761,6 +767,7 @@ impl InstanceTable {
     /// Row streams for a rebuild. They must not be resized during the job.
     #[inline]
     pub fn rebuild_ptrs(&mut self) -> RebuildPtrs {
+        let len = self.len();
         RebuildPtrs {
             boxes: [
                 self.cx.as_mut_ptr(),
@@ -774,7 +781,7 @@ impl InstanceTable {
             double_sided: self.double_sided.as_mut_ptr(),
             kind: self.kind.as_mut_ptr(),
             lod_scale: self.lod_scale.as_mut_ptr(),
-            len: self.len(),
+            len,
         }
     }
 
@@ -814,9 +821,9 @@ impl InstanceTable {
         }
         let chunk = rows.div_ceil(workers).max(1);
         let active = rows.div_ceil(chunk).min(workers);
-        let ptrs = self.rebuild_ptrs();
         // Workers intern into their own sets; their indices are remapped below.
         self.rebuild_kinds.resize_with(active, Mutex::default);
+        let ptrs = self.rebuild_ptrs();
         let found = &mut self.rebuild_kinds;
         let any_clustered = AtomicBool::new(false);
         let any_lod = AtomicBool::new(false);
@@ -831,6 +838,7 @@ impl InstanceTable {
             let part = unsafe { ptrs.rows_mut(r0, r1) };
             let mut scratch = found[wid].lock().unwrap_or_else(PoisonError::into_inner);
             let mut kinds = std::mem::take(&mut *scratch);
+            kinds.clear();
             let (c, l) = Rows {
                 kind: &mut *part.kind,
                 ..part

@@ -712,12 +712,14 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
     let mut culler_s = FogVolumeTileCuller::new();
     let mut culler_v = FogVolumeTileCuller::new();
     let mut time_cull = |width, height, shift, iters: u32| {
+        culler_s.cull_tiles_scalar(&cam, width, height, shift, &vols);
         let start = Instant::now();
         for _ in 0..iters {
             culler_s.cull_tiles_scalar(&cam, width, height, shift, &vols);
         }
         black_box(&culler_s.packed_tiles);
         let scalar_ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        culler_v.cull_tiles_simd(&cam, width, height, shift, &vols);
         let start = Instant::now();
         for _ in 0..iters {
             culler_v.cull_tiles_simd(&cam, width, height, shift, &vols);
@@ -741,6 +743,7 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
         720,
     );
     let f_iters = 10u32;
+    grid.integrate_scalar();
     let t6 = Instant::now();
     for _ in 0..f_iters {
         grid.integrate_scalar();
@@ -748,6 +751,7 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
     black_box(&grid.integ_t);
     let fx_scalar_ms = t6.elapsed().as_secs_f64() * 1000.0 / f64::from(f_iters);
 
+    grid.integrate_simd();
     let t7 = Instant::now();
     for _ in 0..f_iters {
         grid.integrate_simd();

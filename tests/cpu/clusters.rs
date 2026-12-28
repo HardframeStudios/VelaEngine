@@ -484,3 +484,32 @@ fn clustered_and_virtualized_picking_report_original_source_triangle_ids() -> Re
     );
     Ok(())
 }
+
+#[test]
+fn nonfinite_and_mismatched_cone_inputs_stay_uncullable_without_panicking() {
+    let uncullable = simd::NormalCone::UNCULLABLE;
+    let packed_uncullable = uncullable.pack_snorm8x4();
+
+    let nan_tris = [[[f32::NAN; 3]; 3]; 4];
+    assert_eq!(
+        simd::compute_packed_normal_cone(&nan_tris, None),
+        packed_uncullable
+    );
+    assert_eq!(simd::compute_normal_cone(&nan_tris, None), uncullable);
+
+    let inf_tris = [[[0., 0., 0.], [1e30, 0., 0.], [0., 1e30, 0.]]; 2];
+    assert_eq!(
+        simd::compute_packed_normal_cone(&inf_tris, None),
+        packed_uncullable
+    );
+    assert_eq!(simd::compute_normal_cone(&inf_tris, None), uncullable);
+
+    assert!(simd::fit_normal_cone(&[[f32::NAN; 3]; 8]).is_none());
+    assert_eq!(simd::perspective_cone(&[], &[[0., 0., 1.]]), uncullable);
+
+    let valid_tris = [[[0., 0., 0.], [1., 0., 0.], [0., 1., 0.]]; 3];
+    assert_eq!(
+        simd::perspective_cone(&valid_tris, &[[0., 0., 1.]]),
+        uncullable
+    );
+}

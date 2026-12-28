@@ -8,8 +8,8 @@ use super::x86::{
 use crate::volumetric::FogFalloffCurve;
 use core::arch::x86_64::{
     _CMP_EQ_OQ, _CMP_GT_OQ, _CMP_LE_OQ, _CMP_LT_OQ, _mm256_add_ps, _mm256_and_ps, _mm256_blendv_ps,
-    _mm256_cmp_ps, _mm256_div_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_movemask_ps,
-    _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps, _mm256_sub_ps,
+    _mm256_cmp_ps, _mm256_div_ps, _mm256_loadu_ps, _mm256_max_ps, _mm256_min_ps,
+    _mm256_movemask_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_storeu_ps, _mm256_sub_ps,
 };
 use glam::Vec3;
 
@@ -107,7 +107,7 @@ pub unsafe fn eval_height_fog_paths_avx2(
                     std::array::from_fn(|j| paths.origins.get(base + j).map_or(ctx.eye_y, |p| p.y));
                 _mm256_loadu_ps(heights.as_ptr())
             };
-            let v_eye = core::arch::x86_64::_mm256_min_ps(v_oy, _mm256_set1_ps(max_obs));
+            let v_eye = _mm256_min_ps(v_oy, _mm256_set1_ps(max_obs));
             let end_gt_start = _mm256_cmp_ps::<_CMP_GT_OQ>(v_end, v_start);
             let active_mask = if cutoff_all {
                 end_gt_start
@@ -223,12 +223,12 @@ pub unsafe fn eval_height_fog_paths_avx2(
                     _mm256_mul_ps(_mm256_set1_ps(s.sun_inscatter_intensity), v_phase),
                     _mm256_mul_ps(v_lit_tau, v_phi),
                 );
-                let lit_mask =
-                    _mm256_and_ps(active_mask, _mm256_cmp_ps::<_CMP_LT_OQ>(v_lit, v_end));
+                let lit_mask = _mm256_and_ps(
+                    _mm256_and_ps(active_mask, _mm256_cmp_ps::<_CMP_LT_OQ>(v_lit, v_end)),
+                    _mm256_cmp_ps::<_CMP_GT_OQ>(v_beam, zero),
+                );
                 let intensity = if let Some(sample) = paths.visibility {
-                    let visible =
-                        _mm256_and_ps(lit_mask, _mm256_cmp_ps::<_CMP_GT_OQ>(v_beam, zero));
-                    let mut bits = (_mm256_movemask_ps(visible) as u32) & lane_mask;
+                    let mut bits = (_mm256_movemask_ps(lit_mask) as u32) & lane_mask;
                     let mut vis = [0.; 8];
                     let distance = unpack(mid);
                     while bits != 0 {

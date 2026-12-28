@@ -415,8 +415,6 @@ uint select_cascade(float view_depth, uint count) {
     return min(idx, count);
 }
 
-const int STATIC_SHADOW_LAYER = 4;
-
 // Coordinates are in texels, with sample centres at half integers. The
 // reversed-Z receiver plane must be evaluated at the *actual* sample, even
 // when the footprint is clipped by the edge of a map.
@@ -492,7 +490,7 @@ float shadow_layer(vec3 p, vec3 n, float cam_dist, uint c, bool pinned, bool thi
     float bias = frame.movable_depth_bias[c];
     int layer = int(c);
     if (pinned) {
-        layer += STATIC_SHADOW_LAYER;
+        layer += int(STATIC_SHADOW_LAYER);
         vp = frame.cascade_vp[c];
         texel = frame.cascade_texel[c];
         bias = frame.cascade_depth_bias[c];

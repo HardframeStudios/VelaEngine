@@ -147,6 +147,8 @@ pub struct SpotLight {
     /// Enable local shadow casting when `local-shadows` is enabled (default `false`).
     pub cast_shadow: bool,
     /// Optional 0-based layer in the spotlight cookie 2D texture array (`spot-cookies` feature).
+    /// The top of the picture is the local `+Y` of the node, also with a [`SpotLight::target`].
+    /// Where the light shines along that axis, the local `+Z` takes its place.
     pub cookie_map: Option<u32>,
 }
 impl Default for SpotLight {

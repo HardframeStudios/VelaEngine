@@ -162,7 +162,9 @@ impl SceneLightingExtractor {
                         } else {
                             Vec3::NEG_Y
                         };
-                        let packed = light.pack_gpu(pos, dir, view_affine);
+                        let mut packed = light.pack_gpu(pos, dir, view_affine);
+                        let axes = world.matrix3;
+                        packed.set_cookie_up(axes.y_axis.into(), axes.z_axis.into());
                         #[cfg(feature = "local-shadows")]
                         let light_index = out.len();
                         out.push(packed);
@@ -243,7 +245,9 @@ impl SceneLightingExtractor {
                             Some(target) => target - pos,
                             None => -Vec3::from(world.matrix3.z_axis),
                         };
-                        let packed = ll.pack_gpu(pos, dir, view_affine);
+                        let mut packed = ll.pack_gpu(pos, dir, view_affine);
+                        let axes = world.matrix3;
+                        packed.set_cookie_up(axes.y_axis.into(), axes.z_axis.into());
                         #[cfg(feature = "local-shadows")]
                         let light_index = out.len();
                         out.push(packed);

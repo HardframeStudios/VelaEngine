@@ -22,6 +22,7 @@ pub struct LocalLight {
     /// Enable local shadow casting when `local-shadows` is enabled (default `false`).
     pub cast_shadow: bool,
     /// Optional 0-based layer in the spotlight cookie 2D texture array (`spot-cookies` feature).
+    /// The top of the picture is the local `+Y` of the node, also with a [`Self::spot_direction`].
     pub cookie_map: Option<u32>,
 }
 
@@ -113,7 +114,7 @@ impl LocalLight {
         } else {
             Vec3::NEG_Y
         };
-        GpuLocalLight {
+        let mut packed = GpuLocalLight {
             world_pos_radius: [world_pos.x, world_pos.y, world_pos.z, self.radius],
             color_falloff: [
                 self.color.x,
@@ -128,7 +129,9 @@ impl LocalLight {
                 self.cookie_map.map_or(0.0, |c| (c + 1) as f32),
                 self.spot_inv_cos_diff,
             ],
-        }
+        };
+        packed.set_cookie_up(Vec3::Y, Vec3::Z);
+        packed
     }
 }
 
@@ -144,7 +147,8 @@ pub struct GpuLocalLight {
     pub color_falloff: [f32; 4],
     /// `xyz` = unit world emission axis, `w` = `cos(outer)` (`-2` = point, `-3` = rect area).
     pub spot_dir_cos: [f32; 4],
-    /// Point/Spot: `x` = decay, `y` = shadow slot+1 bits, `z` = 0, `w` = `1 / (cos_inner - cos_outer)`.
+    /// Point/Spot: `x` = decay, `y` = shadow slot+1 bits, `z` = cookie layer+1 and, as its
+    /// fraction, the turn of the cookie ([`Self::set_cookie_up`]), `w` = `1 / (cos_inner - cos_outer)`.
     /// Rect area (`spot_dir_cos.w < -2.5`): `x` = half_w, `y` = shadow slot+1 bits, `z` = half_h,
     /// `w` = octahedral-packed unit right axis bits.
     pub attenuation: [f32; 4],
@@ -205,6 +209,34 @@ impl GpuLocalLight {
     #[inline]
     pub fn is_rect_area(&self) -> bool {
         self.spot_dir_cos[3] < -2.5
+    }
+
+    /// Turn the cookie of a spot light about its axis until `up` points to the top of the picture,
+    /// or `spare` where the light shines along `up`. [`LocalLight::pack_gpu`] uses the world's
+    /// `+Y` and `+Z`. Does nothing without a cookie.
+    pub fn set_cookie_up(&mut self, up: Vec3, spare: Vec3) {
+        let [x, y, z, cos_outer] = self.spot_dir_cos;
+        let layer = self.attenuation[2].trunc();
+        if layer < 1.0 || cos_outer < -1.5 {
+            return;
+        }
+        let dir = Vec3::new(x, y, z);
+        let side = dir.cross(up.normalize_or(Vec3::Y));
+        let side = if side.length_squared() > 1e-6 {
+            side
+        } else {
+            dir.cross(spare)
+        };
+        // The basis of `spot_cookie_axes` in `local_lights.glsl`.
+        let sign = if z > -1e-30 { 1.0 } else { -1.0 };
+        let a = -1.0 / (sign + z);
+        let b = x * y * a;
+        let across = Vec3::new(1.0 + sign * x * x * a, sign * b, -sign * x);
+        let along = Vec3::new(b, sign + y * y * a, -y);
+        let turn = side.dot(along).atan2(side.dot(across)) / std::f32::consts::TAU;
+        let packed = layer + turn.rem_euclid(1.0);
+        // A turn just below one may round up to the next layer.
+        self.attenuation[2] = if packed < layer + 1.0 { packed } else { layer };
     }
 
     /// Encode optional 0-based local shadow slot index as an exact `f32` integer

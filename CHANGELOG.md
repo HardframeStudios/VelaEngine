@@ -11,6 +11,15 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- The cookie of a spot light keeps its place on the lamp. It was mirrored and turned by up to 170
+  degrees whenever the lamp got or lost a shadow slot, which happens as the camera moves. The top
+  of the picture is now the local `+Y` of the lamp's node, so the cookie rolls with the lamp. That
+  is how lamps with a shadow drew it, but for those that are rolled, that shine within 8 degrees
+  of straight up or down, or whose `angle` is above 1.3. These wide lamps and lamps without a
+  shadow drew it mirrored: mirror your texture back if you had made up for that. With a target
+  that passes straight below or above the lamp the picture flips there, which it did not without a
+  shadow: aim by rotation instead, or turn the node so that its `+Y` is level. Code that packs
+  lights itself can call `GpuLocalLight::set_cookie_up`.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.

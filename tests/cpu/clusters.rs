@@ -45,6 +45,69 @@ fn epos_preserves_first_extrema_and_ignores_unordered_projections() {
 }
 
 #[test]
+fn cone_scan_keeps_the_first_worst_normal_across_lanes_and_tails() {
+    let mut normals = [Vec3::Z.to_array(); 139];
+    normals[3] = [f32::NAN; 3];
+    normals[7] = [0.6, 0., 0.8];
+    normals[16] = [0., 0.6, 0.8];
+    normals[64] = [-0.8, 0., 0.6];
+    normals[73] = [0., -0.8, 0.6];
+    normals[138] = [1., 0., 0.];
+    for axis in [Vec3::Z, Vec3::new(0.3, 0.1, 0.7).normalize()] {
+        let mut expected = (2., Vec3::ZERO);
+        for (i, &n) in normals.iter().enumerate() {
+            let face = Vec3::from(n);
+            let dot = face.dot(axis);
+            if dot < expected.0 {
+                expected = (dot, face);
+            }
+            assert_eq!(
+                simd::cone::least_aligned(&normals[..=i], axis),
+                expected,
+                "face {i}"
+            );
+        }
+    }
+}
+
+#[test]
+fn packed_cones_match_perspective_bounds_with_mixed_winding_and_degenerate_faces() {
+    let up = [[0., 0., 1.]; 3];
+    let authored = [up; 137];
+    let mut tris = [[[0.; 3]; 3]; 137];
+    for (i, face) in tris.iter_mut().enumerate().skip(1) {
+        if i % 13 == 0 {
+            continue;
+        }
+        let x = i as f32;
+        *face = [
+            [x, 0., 0.],
+            [x + 1., 0., (x * 0.17).sin() * 0.4],
+            [x, 1., 0.],
+        ];
+        if i % 2 == 0 {
+            face.swap(1, 2);
+        }
+    }
+    let uncullable = simd::NormalCone::UNCULLABLE.pack_snorm8x4();
+    assert_eq!(simd::compute_packed_normal_cone(&tris, None), uncullable);
+    assert_ne!(
+        simd::compute_packed_normal_cone(&tris, Some(&authored)),
+        uncullable
+    );
+    for end in [0, 1, 2, 63, 64, 65, 127, 128, 129, 137] {
+        for vns in [None, Some(&authored[..end]), Some(&authored[..end / 2])] {
+            let full = simd::compute_normal_cone(&tris[..end], vns);
+            let packed = simd::compute_packed_normal_cone(&tris[..end], vns);
+            assert_eq!(packed, full.pack_snorm8x4(), "prefix {end}");
+            if end <= 1 {
+                assert_eq!(packed, uncullable);
+            }
+        }
+    }
+}
+
+#[test]
 fn clustering_keeps_every_triangle_and_boxes_its_runs() -> Result<()> {
     let source = hills(40)?;
     let geometry = source.clustered(50)?;

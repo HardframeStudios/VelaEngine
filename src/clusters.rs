@@ -3,7 +3,7 @@
 //! for GPU-driven culling and virtual-cluster indexed compaction.
 use crate::{
     geometry::{Bounds, Data, Geometry, GeometryError},
-    simd::{self, BoundingSphere, Boxes, compute_normal_cone, compute_sphere_epos14},
+    simd::{self, BoundingSphere, Boxes, compute_packed_normal_cone, compute_sphere_epos14},
 };
 use glam::{Affine3A, Vec3, Vec4};
 use std::sync::Arc;
@@ -213,7 +213,7 @@ impl<'a> ClusterPackState<'a> {
         }
 
         let sphere = compute_sphere_epos14(&self.scratch_pts);
-        let cone = compute_normal_cone(&self.scratch_tris, Some(&self.scratch_vns)).pack_snorm8x4();
+        let cone = compute_packed_normal_cone(&self.scratch_tris, Some(&self.scratch_vns));
         let (center, half) = (min * 0.5 + max * 0.5, max * 0.5 - min * 0.5);
         let mut box_r2 = 0.0_f32;
         for &p in &self.scratch_pts {

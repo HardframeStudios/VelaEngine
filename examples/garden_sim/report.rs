@@ -526,15 +526,16 @@ pub fn render_terrain_md(out: &mut String, title: &str, section: &Field<'_>) {
         );
         let _ = writeln!(
             out,
-            "| EPOS-14 scan (ns) | Bounding sphere (ns) | Normal cone (ns) |"
+            "| EPOS-14 scan (ns) | Bounding sphere (ns) | Normal cone (ns) | Packed cone (ns) |"
         );
-        let _ = writeln!(out, "| ---: | ---: | ---: |");
+        let _ = writeln!(out, "| ---: | ---: | ---: | ---: |");
         let _ = writeln!(
             out,
-            "| {} | {} | {} |",
+            "| {} | {} | {} | {} |",
             opt_f(b.get("extremals_ns"), 1),
             opt_f(b.get("sphere_ns"), 1),
             opt_f(b.get("cone_ns"), 1),
+            opt_f(b.get("packed_cone_ns"), 1),
         );
     }
     if let Some(micro) = section.get("cluster_micro").and_then(Field::as_array)

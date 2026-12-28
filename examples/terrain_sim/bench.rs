@@ -269,6 +269,7 @@ pub struct BoundsTimings {
     pub extremals_ns: f64,
     pub sphere_ns: f64,
     pub cone_ns: f64,
+    pub packed_cone_ns: f64,
 }
 
 /// Time the construction kernels on consecutive groups of terrain triangles.
@@ -304,6 +305,9 @@ pub fn bench_bounds(geometry: &Geometry) -> BoundsTimings {
         }),
         cone_ns: measure(|group| {
             black_box(simd::compute_normal_cone(group, None));
+        }),
+        packed_cone_ns: measure(|group| {
+            black_box(simd::compute_packed_normal_cone(group, None));
         }),
     }
 }
@@ -562,6 +566,7 @@ pub fn terrain_payload(
             "extremals_ns": round3(b.extremals_ns),
             "sphere_ns": round3(b.sphere_ns),
             "cone_ns": round3(b.cone_ns),
+            "packed_cone_ns": round3(b.packed_cone_ns),
         })),
     })
 }
@@ -694,8 +699,8 @@ pub fn run(demo: &mut TerrainDemo, info: &w::AdapterInfo, view: &w::TextureView)
     let bounds = (!micro_rows.is_empty()).then(|| {
         let b = bench_bounds(&demo.geometry);
         println!(
-            "  Bounds ({} triangles): EPOS scan {:.1} ns | sphere {:.1} ns | cone {:.1} ns",
-            b.triangles, b.extremals_ns, b.sphere_ns, b.cone_ns
+            "  Bounds ({} triangles): EPOS scan {:.1} ns | sphere {:.1} ns | cone {:.1} ns | packed {:.1} ns",
+            b.triangles, b.extremals_ns, b.sphere_ns, b.cone_ns, b.packed_cone_ns
         );
         b
     });

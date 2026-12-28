@@ -8,7 +8,7 @@ use crate::{
         radix_sort_morton,
     },
     geometry::{Bounds, Vertex},
-    simd::{BoundingSphere, compute_normal_cone, compute_sphere_epos14},
+    simd::{BoundingSphere, compute_packed_normal_cone, compute_sphere_epos14},
 };
 use glam::Vec3;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -362,8 +362,7 @@ pub fn build_meshlets_slice_with_scratch(
         }
         let box_radius = box_r2.sqrt() * (1.0 + 4.0 * f32::EPSILON);
         let sphere = compute_sphere_epos14(&scratch.scratch_pts);
-        let cone =
-            compute_normal_cone(&scratch.scratch_tpos, Some(&scratch.scratch_tnrm)).pack_snorm8x4();
+        let cone = compute_packed_normal_cone(&scratch.scratch_tpos, Some(&scratch.scratch_tnrm));
         out.push(MeshletRaw {
             tris: m_tris,
             source_tris: m_src_tris,
@@ -538,8 +537,7 @@ pub fn spatial_meshlets(
             center,
             box_radius: r2.sqrt() * (1.0 + 4.0 * f32::EPSILON),
             sphere: compute_sphere_epos14(&scratch.scratch_pts),
-            cone: compute_normal_cone(&scratch.scratch_tpos, Some(&scratch.scratch_tnrm))
-                .pack_snorm8x4(),
+            cone: compute_packed_normal_cone(&scratch.scratch_tpos, Some(&scratch.scratch_tnrm)),
             aabb_min: lo,
             aabb_max: hi,
             generating_group: INVALID_GROUP,

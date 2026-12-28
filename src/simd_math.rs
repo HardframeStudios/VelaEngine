@@ -707,17 +707,23 @@ impl NormalCone {
     /// Pack `(axis.xyz, safe_cutoff)` into 4 signed bytes (`snorm8x4`). Byte 3 == 127 disables culling.
     #[inline]
     pub fn pack_snorm8x4(&self) -> u32 {
-        if self.cutoff >= 1.0 {
+        Self::pack_axis_cutoff(self.axis, self.cutoff)
+    }
+
+    /// Encode the angular bound without requiring a perspective apex.
+    #[inline]
+    pub fn pack_axis_cutoff(axis: [f32; 3], cutoff: f32) -> u32 {
+        if cutoff >= 1.0 {
             return 0x7F00_0000;
         }
         let enc = |v: f32| -> u32 { (v.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8 as u32 };
         // Inflate cutoff slightly to absorb 8-bit axis + cutoff quantization error.
-        let safe_cut = (self.cutoff + 0.025).min(1.0);
+        let safe_cut = (cutoff + 0.025).min(1.0);
         if safe_cut >= 0.995 {
             return 0x7F00_0000;
         }
         let cut_byte = (safe_cut * 127.0).ceil().clamp(0.0, 126.0) as u8 as u32;
-        enc(self.axis[0]) | (enc(self.axis[1]) << 8) | (enc(self.axis[2]) << 16) | (cut_byte << 24)
+        enc(axis[0]) | (enc(axis[1]) << 8) | (enc(axis[2]) << 16) | (cut_byte << 24)
     }
 
     /// Division-free & `sqrt`-free perspective backface cull test in instance local space.
@@ -738,69 +744,33 @@ impl NormalCone {
     }
 }
 
-/// Compute a conservative normal cone and apex over triangles on S^2.
-///
-/// If `vertex_normals` is `Some`, each triangle's geometric face normal is oriented to match
-/// the sum of its three vertex normals (handles heightfields whose triangle winding differs
-/// from authored shading normals).
-pub fn compute_normal_cone(
-    tris: &[[[f32; 3]; 3]],
-    vertex_normals: Option<&[[[f32; 3]; 3]]>,
-) -> NormalCone {
-    if tris.is_empty() {
-        return NormalCone::UNCULLABLE;
-    }
-    let mut normals = Vec::with_capacity(tris.len());
-    for (idx, t) in tris.iter().enumerate() {
-        let p0 = Vec3::from(t[0]);
-        let p1 = Vec3::from(t[1]);
-        let p2 = Vec3::from(t[2]);
-        let mut n = (p1 - p0).cross(p2 - p0);
-        let len2 = n.length_squared();
-        if len2 <= 1e-24 {
-            continue;
-        }
-        n *= rcp_nr_f32(len2.sqrt());
-        if let Some(vns) = vertex_normals
-            && let Some(vn) = vns.get(idx)
-        {
-            let avg = Vec3::from(vn[0]) + Vec3::from(vn[1]) + Vec3::from(vn[2]);
-            if n.dot(avg) < 0.0 {
-                n = -n;
-            }
-        }
-        normals.push(n.to_array());
-    }
-    if normals.is_empty() {
-        return NormalCone::UNCULLABLE;
-    }
+#[path = "simd_cone.rs"]
+pub mod cone;
 
-    // Seed cone axis from EPOS-14 bounding sphere center of unit face normals.
-    let nsphere = compute_sphere_epos14(&normals);
-    let c = nsphere.center_vec();
+/// Fit the axis and guarded sine cutoff, or `None` for an un-cullable cap.
+pub fn fit_normal_cone(normals: &[[f32; 3]]) -> Option<(Vec3, f32)> {
+    if normals.is_empty() {
+        return None;
+    }
+    let c = compute_sphere_epos14(normals).center_vec();
     let clen2 = c.length_squared();
     if clen2 <= 1e-10 {
-        return NormalCone::UNCULLABLE;
+        return None;
     }
     let mut axis = c * rcp_nr_f32(clen2.sqrt());
 
-    // 10 farthest-point tangent-ascent steps on S^2 for tight Chebyshev spherical cap.
+    // Only the first nine candidates need a step towards the next axis.
+    const CANDIDATES: u32 = 10;
     let mut best_axis = axis;
     let mut best_min_dot = -2.0_f32;
-    for iter in 0..10u32 {
-        let mut min_dot = 2.0_f32;
-        let mut worst = Vec3::ZERO;
-        for &na in &normals {
-            let n = Vec3::from(na);
-            let dp = n.dot(axis);
-            if dp < min_dot {
-                min_dot = dp;
-                worst = n;
-            }
-        }
+    for iter in 0..CANDIDATES {
+        let (min_dot, worst) = cone::least_aligned(normals, axis);
         if min_dot > best_min_dot {
             best_min_dot = min_dot;
             best_axis = axis;
+        }
+        if iter + 1 == CANDIDATES {
+            break;
         }
         let tang = worst - axis * min_dot;
         let tlen2 = tang.length_squared();
@@ -816,18 +786,49 @@ pub fn compute_normal_cone(
         axis = next * rcp_nr_f32(nlen2.sqrt());
     }
 
-    // Exact conservative minimum dot over all normals.
-    let mut min_dot = 1.0_f32;
-    for &na in &normals {
-        min_dot = min_dot.min(Vec3::from(na).dot(best_axis));
-    }
+    // Each candidate was tested against every normal. Reuse the minimum
+    // from the winning iteration instead of scanning again.
+    let min_dot = best_min_dot.min(1.0);
     if min_dot <= 0.05 {
-        return NormalCone::UNCULLABLE;
+        return None;
     }
     let cutoff = ((1.0 - min_dot * min_dot).max(0.0).sqrt() + 1e-4).min(1.0);
-    if cutoff >= 0.999 {
+    (cutoff < 0.999).then_some((best_axis, cutoff))
+}
+
+/// Fit the cluster's packed angular bound without computing a perspective apex.
+pub fn compute_packed_normal_cone(
+    tris: &[[[f32; 3]; 3]],
+    vertex_normals: Option<&[[[f32; 3]; 3]]>,
+) -> u32 {
+    if tris.is_empty() {
+        return NormalCone::UNCULLABLE.pack_snorm8x4();
+    }
+    match cone::with_normals(tris, vertex_normals, fit_normal_cone) {
+        Some((axis, cutoff)) => NormalCone::pack_axis_cutoff(axis.to_array(), cutoff),
+        None => NormalCone::UNCULLABLE.pack_snorm8x4(),
+    }
+}
+
+/// Compute a conservative normal cone and apex over triangles on S².
+/// Authored vertex normals override inconsistent triangle winding.
+pub fn compute_normal_cone(
+    tris: &[[[f32; 3]; 3]],
+    vertex_normals: Option<&[[[f32; 3]; 3]]>,
+) -> NormalCone {
+    if tris.is_empty() {
         return NormalCone::UNCULLABLE;
     }
+    cone::with_normals(tris, vertex_normals, |normals| {
+        perspective_cone(tris, normals)
+    })
+}
+
+/// Compute the perspective apex using the nondegenerate face normals in triangle order.
+pub fn perspective_cone(tris: &[[[f32; 3]; 3]], normals: &[[f32; 3]]) -> NormalCone {
+    let Some((best_axis, cutoff)) = fit_normal_cone(normals) else {
+        return NormalCone::UNCULLABLE;
+    };
 
     // Compute exact cone apex behind every triangle plane along `best_axis`.
     let sphere = compute_sphere_epos14(tris.as_flattened());
@@ -838,7 +839,7 @@ pub fn compute_normal_cone(
         let p0 = Vec3::from(t[0]);
         let p1 = Vec3::from(t[1]);
         let p2 = Vec3::from(t[2]);
-        if (p1 - p0).cross(p2 - p0).length_squared() <= 1e-24 {
+        if normals.len() != tris.len() && (p1 - p0).cross(p2 - p0).length_squared() <= 1e-24 {
             continue;
         }
         let n = Vec3::from(normals[n_idx]);

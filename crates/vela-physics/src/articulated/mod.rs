@@ -298,18 +298,18 @@ pub struct ArticulatedBody {
     /// Reusable preallocated scratch buffers (zero steady-state allocations).
     pub aabb_scratch: Vec<Aabb>,
     pub shape_scratch: Vec<Option<Shape>>,
-    /// Shape and bounds of each link a tick ago, which tell the side of a triangle to push it to.
-    /// For a link that is past a triangle they stay where it was before that, and go along with
-    /// the triangle.
+    /// Shape and bounds of each link a tick ago: the side of a triangle to push it to. Of a link
+    /// past a triangle they stay where it was before that, and go along with the triangle.
     pub from_shapes: Vec<Option<Shape>>,
     pub from_bounds: Vec<Aabb>,
     /// Bounds of the way of each link in this tick.
     pub sweep_scratch: Vec<Aabb>,
     /// Links that are past a triangle, with where they came from.
     pub crossed: Vec<(usize, Shape)>,
-    /// Floors the links touched or came near in this tick and the last one: they tell its speed.
+    /// Floors the links touched in this tick and the last one, and those near them if it `looked`.
     pub floors: Vec<FloorMove>,
     pub last_floors: Vec<FloorMove>,
+    pub looked: bool,
     /// [`crate::SpatialWorld::epoch`] of the last step.
     pub last_epoch: u64,
     /// Where the last step left the root.
@@ -374,6 +374,7 @@ impl ArticulatedBody {
             crossed: Vec::with_capacity(n),
             floors: Vec::with_capacity(n * 4 + NEAR),
             last_floors: Vec::with_capacity(n * 4 + NEAR),
+            looked: false,
             last_epoch: 0,
             last_root: None,
             contacts: Vec::with_capacity(n * 4),

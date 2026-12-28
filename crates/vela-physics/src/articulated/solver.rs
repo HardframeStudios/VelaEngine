@@ -155,7 +155,7 @@ impl ArticulatedBody {
             [Vec3::ZERO; 2]
         };
         let moving = down != up;
-        let flies = self.contacts.is_empty();
+        let loose = moving || self.contacts.is_empty();
         self.sweep_scratch.clear();
         let ways = self.from_bounds.iter().zip(&self.aabb_scratch);
         self.sweep_scratch
@@ -177,6 +177,7 @@ impl ArticulatedBody {
         let crossed = &mut self.crossed;
         let floors = &mut self.floors;
         let last_floors = &self.last_floors;
+        let sure = self.looked;
         let mut way: (usize, Option<LinkWay>) = (usize::MAX, None);
         world.query_batch(&self.sweep_scratch, filter, |li, col, _leaf_bounds| {
             let Some(link_shape) = shapes[li] else {
@@ -193,7 +194,7 @@ impl ArticulatedBody {
             let way = way.1;
             let floor = if moving {
                 (floor_corners(col.shape))
-                    .and_then(|now| floor_move(last_floors, col.id, now))
+                    .and_then(|now| floor_move(last_floors, sure, col.id, now))
                     .filter(|floor| floor.restless())
             } else {
                 None
@@ -270,22 +271,17 @@ impl ArticulatedBody {
         // Near floors tell how they move before a link touches them, in a world where they may.
         let ahead = if changes {
             (self.links.iter().zip(&self.aabb_scratch))
-                .filter(|(link, bounds)| bounds.half.x >= 0.0 && (flies || is_fast(link)))
-                .map(|(link, &bounds)| look_ahead(link, bounds, flies, dt))
-                .reduce(joined_bounds)
+                .filter(|(link, bounds)| bounds.half.x >= 0.0 && (loose || is_fast(link)))
+                .map(|(link, &bounds)| look_ahead(link, bounds, loose, dt))
+                .reduce(|(a, far), (b, other)| (joined_bounds(a, b), far.max(other)))
         } else {
             None
         };
         if let Some(ahead) = ahead {
-            let known = &self.last_floors;
-            note_near(
-                world,
-                filter,
-                ahead,
-                (self.root_pos, known),
-                &mut self.floors,
-            );
+            let known = (self.root_pos, &self.last_floors[..], self.looked);
+            note_near(world, filter, ahead, known, &mut self.floors);
         }
+        self.looked = ahead.is_some();
 
         // A body that hopped off a moving floor meets it again.
         if self.contacts.is_empty() && self.floors.is_empty() {

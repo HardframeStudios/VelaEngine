@@ -199,14 +199,15 @@ same bytes as before, except with `--profile astc`.
   that went down at 2 m/s it hopped by 4 to 30 cm, on one that went up it stood up to 34 cm deep
   in the floor, and a platform that went sideways slid away under it. Now a body lies still at
   4.8 cm on a lift at 0.5 and 2 m/s, at 30 to 240 Hz. On a platform that sets off at 1 m/s it
-  slips 9 to 12 cm and then goes along. It bounces off a lift as off the ground.
+  slips 9 to 12 cm and then goes along. It bounces off a lift as off the ground. The ground
+  beside a lift stands: a body that hops off onto it does not get the speed of the lift.
   - When a lift that goes up stops at once, the body flies on: 1 cm at 0.5 m/s, 20 cm at 2 m/s.
   - A floor that jumps for one tick lifts the body and gives it no speed, however far it jumps.
     One that moves on in the next tick travels: a jump of 10 cm in each of two ticks at 60 Hz
     throws the body 1.9 m high.
   - A step of 32 dolls that lie on a floor takes -0.5 to 1 % more. Where the world is rebuilt every
     tick, or `dynamic` is not empty, a body that falls takes 2-3 % more over triangles 2 m wide
-    and 8 % over 0.25 m. A body takes 10 to 15 KB more.
+    and 8-9 % over 0.25 m. A body takes 19 to 24 KB more.
 - New in `articulated`: `Ride`, `LinkTouch`, `floor_corners`, `shifted`, `remember`, `note_near`,
   `look_ahead`, `is_fast`, `LinkWay::ending`, `FloorMove::{before, share, restless, back,
   followed, stride, ride, seen}` and the constants `FAST`, `RISE`, `AHEAD` and `NEAR`.

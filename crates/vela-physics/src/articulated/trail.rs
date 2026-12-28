@@ -160,14 +160,14 @@ pub fn shape_core(shape: Shape) -> Option<OrientedCapsule> {
     }
 }
 
-/// Speed in m/s from which a link looks ahead for floors, if the body touches something.
+/// Speed in m/s from which a link looks ahead for floors, if the body lies on one that stands.
 pub const FAST: f32 = 0.5;
-/// Fastest floor in m/s that a body in the air sees coming.
+/// Fastest floor in m/s that a body in the air, or on a floor that moves, sees coming.
 pub const RISE: f32 = 5.0;
 /// How many ticks ahead a link looks: a floor has to be seen in two to tell how it moves.
 pub const AHEAD: f32 = 3.0;
-/// How many floors a body remembers beside those it touches.
-pub const NEAR: usize = 32;
+/// How many floors a body remembers beside those it touches, the nearest first.
+pub const NEAR: usize = 64;
 
 /// Whether a link moves faster than [`FAST`].
 #[inline]
@@ -175,15 +175,18 @@ pub fn is_fast(link: &Link) -> bool {
     link.world_vel.lin.length_squared() > FAST * FAST
 }
 
-/// Where a link may meet a floor in the next [`AHEAD`] ticks; `flies` tells that the body touches
-/// nothing.
+/// Where a link goes in the next [`AHEAD`] ticks, with how far a floor may come towards it by then:
+/// at up to [`RISE`] if the body is `loose`, in the air or on a floor that moves, or else at the
+/// speed of the link.
 #[inline]
-pub fn look_ahead(link: &Link, bounds: Aabb, flies: bool, dt: f32) -> Aabb {
-    let rise = if flies { RISE } else { 0.0 };
-    Aabb {
+pub fn look_ahead(link: &Link, bounds: Aabb, loose: bool, dt: f32) -> (Aabb, f32) {
+    let ahead = Aabb {
         center: bounds.center + Vec3::from(link.world_vel.lin) * (dt * AHEAD),
-        half: bounds.half + Vec3::splat(rise * dt * AHEAD),
-    }
+        ..bounds
+    };
+    let speed = link.world_vel.lin.length();
+    let rise = if loose { RISE } else { speed };
+    (joined_bounds(bounds, ahead), rise * dt * AHEAD)
 }
 
 /// Note a floor for the next tick. `known` is what the last tick knew of it, `share` the part of
@@ -211,23 +214,53 @@ pub fn remember(
     }));
 }
 
-/// Note the floors in `ahead` until [`NEAR`] are noted, to know how they move before a link touches
-/// them. `at` is where the body is, `known` what the last tick knew.
+/// Note the floors up to `margin` from `path`, to know how they move before a link touches them: the
+/// [`NEAR`] nearest. `at` is where the body is; `known` and `sure` are as in [`floor_move`].
 pub fn note_near(
     world: &SpatialWorld,
     filter: Filter,
-    ahead: Aabb,
-    (at, known): (Vec3, &[FloorMove]),
+    (path, margin): (Aabb, f32),
+    (at, known, sure): (Vec3, &[FloorMove], bool),
     floors: &mut Vec<FloorMove>,
 ) {
-    world.query(ahead, filter, |col| {
-        if floors.len() < NEAR {
-            let known = (floor_corners(col.shape))
-                .and_then(|now| floor_move(known, col.id, now))
-                .filter(|floor| floor.restless());
-            let share = known.map_or(0.0, |floor| floor.stride(at).1);
-            let index = world.colliders.element_offset(col);
-            remember(floors, (col, index), false, known, share);
+    let touched = floors.len();
+    let moves = known.iter().any(FloorMove::restless);
+    let mut gaps = [0.0f32; NEAR];
+    let mut farthest = None;
+    let area = Aabb {
+        half: path.half + Vec3::splat(margin),
+        ..path
+    };
+    world.query(area, filter, |col| {
+        let bounds = col.shape.bounds();
+        let gap = (bounds.center - path.center).abs() - bounds.half - path.half;
+        let gap = gap.max(Vec3::ZERO).length_squared();
+        let noted = floors.len();
+        let mut place = noted - touched;
+        if place == NEAR {
+            // Full: the farthest one gives way.
+            let far = farthest.unwrap_or_else(|| {
+                (gaps.iter().enumerate())
+                    .fold(0, |far, (i, &gap)| if gap > gaps[far] { i } else { far })
+            });
+            farthest = Some(far);
+            if gap >= gaps[far] {
+                return;
+            }
+            place = far;
+        }
+        let known = (floor_corners(col.shape).filter(|_| moves))
+            .and_then(|now| floor_move(known, sure, col.id, now))
+            .filter(|floor| floor.restless());
+        let share = known.map_or(0.0, |floor| floor.stride(at).1);
+        let index = world.colliders.element_offset(col);
+        remember(floors, (col, index), false, known, share);
+        if floors.len() > noted {
+            gaps[place] = gap;
+            farthest = None;
+            if touched + place < noted {
+                floors.swap_remove(touched + place);
+            }
         }
     });
 }
@@ -525,25 +558,34 @@ pub fn shifted(shape: Shape, shift: Vec3) -> Shape {
     }
 }
 
-/// How a floor moved since the last tick: as far as it is known, or else as the nearest known one.
-pub fn floor_move(floors: &[FloorMove], id: u32, corners: [Vec3; 3]) -> Option<&FloorMove> {
+/// How a floor moved since the last tick. One that is not known goes along with the nearest known
+/// one. If the body is `sure` to have noted all floors near it, only with one that moves and shares
+/// a corner with it: a lift does not take the ground beside it along.
+pub fn floor_move(
+    floors: &[FloorMove],
+    sure: bool,
+    id: u32,
+    corners: [Vec3; 3],
+) -> Option<&FloorMove> {
     let exact = floors
         .iter()
         .find(|floor| floor.id == id && floor.now == corners);
-    exact.or_else(|| {
-        // Of two that touch it the one that moves counts: the other may be a neighbour it left.
-        let apart = |floor: &FloorMove| {
-            let pairs = floor
-                .now
-                .iter()
-                .flat_map(|&from| corners.iter().map(move |&to| from.distance_squared(to)));
-            (pairs.fold(f32::MAX, f32::min), !floor.restless())
-        };
-        floors.iter().min_by(|a, b| {
-            let ((near_a, still_a), (near_b, still_b)) = (apart(a), apart(b));
-            near_a.total_cmp(&near_b).then(still_a.cmp(&still_b))
-        })
-    })
+    if exact.is_some() {
+        return exact;
+    }
+    if sure {
+        let mut moving = floors.iter().filter(|floor| floor.restless());
+        return moving.find(|floor| floor.now.iter().any(|corner| corners.contains(corner)));
+    }
+    let apart = |floor: &FloorMove| {
+        let pairs = (floor.now.iter())
+            .flat_map(|&from| corners.iter().map(move |&to| from.distance_squared(to)));
+        pairs.fold(f32::MAX, f32::min)
+    };
+    // Of two that touch it the one that moves counts: the other may be a neighbour it left.
+    (floors.iter().map(|floor| (apart(floor), floor)))
+        .min_by(|(a, one), (b, other)| a.total_cmp(b).then(other.restless().cmp(&one.restless())))
+        .map(|(_, floor)| floor)
 }
 
 /// Where a point goes with a triangle that moves: it keeps its place over the edges and its height.

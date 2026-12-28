@@ -313,37 +313,88 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 own, Raster r) {
 
 #endif
 #ifdef ENTRY_shutter_fs
+// The nearest surface around a texel.
+struct Outline {
+    Raster front; // its texel
+    float closest;
+};
+// Adds the four texels at `arm` from this one, turned by quarters.
+void widen(inout Outline o, ivec2 pixel, ivec2 arm) {
+    for (int i=0; i<4; ++i) {
+        int side = (i&2)-1;
+        ivec2 q = i == 0 || i == 3 ? arm : ivec2(-arm.y,arm.x);
+        q = clamp(pixel+side*q,ivec2(0),ivec2(o.front.size)-1);
+        float d = texelFetch(depth_tex,q,0).r;
+        if (d > o.closest) { o.closest = d; o.front.pixel = q; }
+    }
+}
+
+// How far, in pixels, the surface at raster texel `q` goes to each side of `uv` while the
+// shutter is open.
+vec2 sweep(vec2 uv, ivec2 q, float z, Raster r) {
+    vec4 prev;
+    if (f.shutter.w > 1.5) {
+        ivec2 end_px = ivec2(f.size.xy)-1;
+        vec4 velocity = texelFetch(velocity_tex,clamp(ivec2(uv*f.size.xy),ivec2(0),end_px),0);
+        prev = vec4(uv-velocity.xy,velocity.zw);
+    } else {
+        prev = reproject(uv,z,Raster(q,(vec2(q)+0.5)/r.size,r.size,r.scaled));
+    }
+    if (prev.w <= 0.0) { return vec2(0.0); }
+    vec2 way = (uv-prev.xy)*f.size.xy*(0.5*f.shutter.x);
+    return way*min(1.0,f.shutter.y/max(length(way),1e-6));
+}
+
+// Averages what passes this pixel while the shutter is open. A tap counts if its surface gets
+// here, or if the surface here moves off and shows it. For the rest of the time the pixel
+// holds what it has, so an edge fades over its way instead of ending at one texel, which
+// would jump with the jitter.
 vec4 shutter_blur(vec2 uv) {
-    Raster raster = raster_at(uv);
-    float z = texelFetch(depth_tex,raster.pixel,0).r;
-    vec4 prev = reproject(uv,z,raster);
     vec3 center = texelFetch(source_tex,ivec2(gl_FragCoord.xy),0).rgb;
-    vec2 radius = (uv-prev.xy)*(0.5*f.shutter.x);
-    vec2 r = radius*f.size.xy;
-    float squared = dot(r,r);
-    if (f.clock.w == 0.0 || prev.w <= 0.0 || squared < 0.16) { return vec4(center,1.0); }
-    float pixels = sqrt(squared);
-    radius *= min(1.0,f.shutter.y/pixels);
-    int pairs = min(int(ceil(min(pixels,f.shutter.y))),(int(f.shutter.z)-1)/2);
+    if (f.clock.w == 0.0) { return vec4(center,1.0); }
+    Raster r = raster_at(uv);
+    float z = texelFetch(depth_tex,r.pixel,0).r;
+    vec2 way = sweep(uv,r.pixel,z,r);
+    float own = length(way);
+    // A nearer surface may pass here from some way off.
+    Outline o = Outline(r,z);
+    widen(o,r.pixel,ivec2(1));
+    widen(o,r.pixel,ivec2(4,1));
+    widen(o,r.pixel,ivec2(8,6));
+    if (!depth_match(o.closest,z,f.optics.yz)) {
+        vec2 at = (vec2(o.front.pixel)+0.5)/r.size-f.temporal.xy;
+        vec2 front = sweep(at,o.front.pixel,o.closest,r);
+        if (dot(front,front) > own*own) { way = front; }
+    }
+    float pixels = length(way);
+    if (pixels < 0.4) { return vec4(center,1.0); }
+    int pairs = min(int(ceil(pixels)),(int(f.shutter.z)-1)/2);
     // Stratify undersampled long exposures to avoid comb-like copies of
     // highlights. Mirror the offsets so a stationary centroid never drifts.
     float phase = 0.0;
-    if (min(pixels,f.shutter.y) > float(pairs)) {
+    if (pixels > float(pairs)) {
         phase = fract(52.982*fract(dot(gl_FragCoord.xy,vec2(0.06711,0.005837))))-0.5;
     }
     vec3 sum = center;
-    float weight = 1.0;
+    float count = 1.0;
     for (int i=1; i<=pairs; ++i) {
-        vec2 offset = radius*((float(i)+phase)/(float(pairs)+abs(phase)));
+        float part = (float(i)+phase)/(float(pairs)+abs(phase));
+        vec2 offset = part*way*f.size.zw;
         for (int side=-1; side<=1; side+=2) {
             vec2 p = uv+float(side)*offset;
-            if (all(greaterThanEqual(p,vec2(0.0))) && all(lessThan(p,vec2(1.0))) &&
-                depth_match(depth_at(p+f.temporal.xy),z,f.optics.yz)) {
-                sum += source(p);
-                weight += 1.0;
+            // Nothing is known of what is off the screen, so it does not count at all.
+            if (all(greaterThanEqual(p,vec2(0.0))) && all(lessThan(p,vec2(1.0)))) {
+                ivec2 q = clamp(ivec2((p+f.temporal.xy)*r.size),ivec2(0),ivec2(r.size)-1);
+                float d = texelFetch(depth_tex,q,0).r;
+                float reach = own;
+                if (d > z) {
+                    if (!depth_match(d,z,f.optics.yz)) { reach = length(sweep(p,q,d,r)); }
+                }
+                sum += mix(center,source(p),clamp(1.0+reach-part*pixels,0.0,1.0));
+                count += 1.0;
             }
         }
     }
-    return vec4(sum/weight,1.0);
+    return vec4(sum/count,1.0);
 }
 #endif

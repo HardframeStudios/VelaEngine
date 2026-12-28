@@ -130,7 +130,7 @@ float visibility(vec3 p, vec3 n, float nl) {
     vec2 uv = ndc.xy * vec2(0.5, -0.5) + 0.5;
     return texture(
         sampler2DShadow(shadow_map, shadow_sampler),
-        vec3(uv, min(ndc.z + frame.sun.w * 0.5, 1.0))
+        vec3(uv, min(ndc.z + frame.sun.w * 0.5 / q.w, 1.0))
     );
 }
 

@@ -125,6 +125,8 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- `geometry::grid::push_grid_indices_simd` wrote past the end of its list when `u * v * 6` did not
+  fit into `usize`. It panics now, as `Vec` does when its capacity overflows.
 
 ### Added
 

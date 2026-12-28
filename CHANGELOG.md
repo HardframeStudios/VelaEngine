@@ -24,6 +24,10 @@ same bytes as before, except with `--profile astc`.
   the others come while it runs (`LightingPipeline::splits_cutouts`, `splits_shadow_cutouts`).
   Pipelines come in pairs: `prepass_pipeline.solid` and `.cutout`, `shadow_virtual` and
   `shadow_virtual_masked`.
+- SIMD culling keeps exactly the boxes that `simd::box_in_planes` keeps: that test and
+  `box_inside_planes` add in the order of the vectors now, and fuse on aarch64 as NEON does.
+  Before, a box that touches a plane could get another answer. It still can between aarch64
+  and x86-64.
 - `SurfaceDetail` has a variant with a field, so `as u8` is now `code()`.
 - `asset::Surface::double_sided` is a `u16`: the upper half of its word is now `wrap`. Files
   baked before read as they did. An older engine refuses a file with a mirrored or clamped

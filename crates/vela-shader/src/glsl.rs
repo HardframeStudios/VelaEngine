@@ -6,6 +6,7 @@ use crate::{
     error::ShaderError,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_calls::lower_partial_pointer_arguments,
+    ir_globals::store_initial_values,
     ir_interface::{reject_hidden_names, reject_repeated_names},
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
 };
@@ -443,6 +444,7 @@ pub fn compile_preprocessed(
         let mut module = frontend
             .parse(&opts, &source)
             .and_then(reject_repeated_names)
+            .and_then(store_initial_values)
             .and_then(reject_hidden_names)
             .map_err(|errors| ShaderError::GlslParse {
                 entry: ep_spec.name.to_string(),

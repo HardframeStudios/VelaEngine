@@ -1,7 +1,7 @@
 //! Names that a GLSL entry point declares outside its functions.
 
 use naga::{
-    ArraySize, Expression, Function, GlobalVariable, Handle, Module, Span, StructMember, TypeInner,
+    ArraySize, Expression, Function, GlobalVariable, Module, Span, StructMember, TypeInner,
     compact::{KeepUnused, compact},
     front::glsl::{Error, ErrorKind, ParseErrors},
 };
@@ -96,7 +96,6 @@ pub fn named_block_members<'a>(
 
 /// A global name that the front end took for the member of a block.
 pub struct BareMember<'a> {
-    pub expression: Handle<Expression>,
     pub block: &'a str,
     pub name: &'a str,
     /// Where the block is declared.
@@ -121,7 +120,6 @@ pub fn bare_members<'a>(
         let block = &module.global_variables[block];
         let member = named_block_members(module, block).get(index as usize)?;
         (expressions.get_span(expression) == place).then_some(BareMember {
-            expression,
             block: block.name.as_deref()?,
             name: member.name.as_deref()?,
             place,
@@ -133,7 +131,9 @@ pub fn bare_members<'a>(
 ///
 /// The front end puts the members of a block into the global scope even if the block has an instance
 /// name. After `in vec4 x; uniform A { vec4 x; } a;` it takes `x` for `a.x`. A global that comes
-/// after the block, or that nothing uses, does no harm.
+/// after the block, or that nothing uses, does no harm. Runs after
+/// [`store_initial_values`](crate::ir_globals::store_initial_values), which makes the values of
+/// global variables used.
 pub fn reject_hidden_names(module: Module) -> Result<Module, ParseErrors> {
     let globals: HashMap<_, _> = (global_names(&module).into_iter())
         .map(|(span, name)| (name, span))
@@ -149,23 +149,15 @@ pub fn reject_hidden_names(module: Module) -> Result<Module, ParseErrors> {
     // What is left of a function without the expressions that it does not use.
     let mut used = module.clone();
     compact(&mut used, KeepUnused::No);
-    let in_functions =
-        (used.functions.iter()).flat_map(|(_, function)| bare_members(&used, function));
-    // The entry point holds the values of global variables, and loses one that is not constant.
-    let in_values = module.entry_points.iter().flat_map(|entry| {
-        let function = &entry.function;
-        bare_members(&module, function).filter(|member| {
-            function.expressions.iter().any(|(_, user)| {
-                matches!(user, Expression::Load { pointer: used }
-                    | Expression::Access { base: used, .. }
-                    | Expression::AccessIndex { base: used, .. } if *used == member.expression)
-            })
-        })
-    });
+    let functions = used.functions.iter().map(|(_, function)| function);
+    // The entry point holds the values of global variables.
+    let entries = used.entry_points.iter().map(|entry| &entry.function);
     let mut errors: Vec<Error> = Vec::new();
     for BareMember {
         block, name, place, ..
-    } in in_functions.chain(in_values)
+    } in functions
+        .chain(entries)
+        .flat_map(|function| bare_members(&used, function))
     {
         let global = globals.get(name).copied();
         let Some(meta) = global.filter(|&global| start(global) < start(place)) else {

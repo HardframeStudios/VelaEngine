@@ -103,6 +103,8 @@ same bytes as before, except with `--profile astc`.
 
 - glTF cameras without `zfar` see 2000 km, not 1000 times their near
   distance. Set `BakeOptions::open_far` to choose another one.
+- TAA and motion blur follow a turning object far from the origin. The place it came from was off
+  by 0.6 pixels at 16 km, 0.05 at 1 km, for one 5 m from the camera; now by 0.0001.
 
 - `vela_devtools::Hub::send`, `Stream::next_frame` and `Hub::comic` of future frames
   answer with an error in a browser, which cannot wait for its host, instead of

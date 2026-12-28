@@ -115,6 +115,8 @@ same bytes as before, except with `--profile astc`.
   went from full volume to silence and back between two samples. It now fades over 4 ms
   (`VoiceBudget::fade_seconds`; `0` cuts as before), so for that time `VoiceStats::audible` may
   exceed the limit. Within the budget nothing changes.
+- A sound at the end of its stop fade kept its place in the voice budget against louder ones,
+  which stayed silent until it ended. The budget now ranks it by what is left of it.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

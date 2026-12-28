@@ -53,7 +53,8 @@ pub struct Candidate {
 
 /// Preallocate two batches of winners. Compact in place by linear selection
 /// whenever the scratch fills, so logical voice count is not limited by RAM
-/// reserved here. Priorities run high to low, then louder, then [`TieBreaker`].
+/// reserved here. Priorities run high to low, then louder, then [`TieBreaker`]. A voice that stops
+/// is as loud as what is left of its fade.
 pub struct VoiceBudget {
     pub limit: usize,
     /// Voices no louder than this are left out at once, without a fade.
@@ -170,7 +171,9 @@ impl VoiceBudget {
                     TieBreaker::SlotIndex => u64::MAX - slot as u64,
                     TieBreaker::NewestOnset => voice.onset,
                 };
-                // Nonnegative finite f32 bits sort as unsigned integers.
+                // What is left of a voice that stops, not what it had. Nonnegative finite f32 bits
+                // sort as unsigned integers.
+                let peak = peak * voice.fade_gain();
                 self.candidates.push(Candidate {
                     slot,
                     rank: (voice.priority, peak.to_bits(), tie),
@@ -238,6 +241,7 @@ impl VoiceBudget {
                     TieBreaker::SlotIndex => u64::MAX - slot as u64,
                     TieBreaker::NewestOnset => voice.onset,
                 };
+                let peak = peak * voice.fade_gain();
                 self.candidates.push(Candidate {
                     slot,
                     rank: (voice.priority, peak.to_bits(), tie),

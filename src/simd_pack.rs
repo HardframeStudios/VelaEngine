@@ -254,3 +254,157 @@ pub fn pack2x16f(a: f32, b: f32) -> u32 {
 pub fn unpack2x16f(v: u32) -> [f32; 2] {
     [f16_to_f32(v as u16), f16_to_f32((v >> 16) as u16)]
 }
+
+/// Pack a UV translation `[u, v]` (repeat-addressed into `[0, 1)`) into `unorm16x2` (`u32`,
+/// low 16 bits = U, high 16 bits = V), matching GLSL `unpackUnorm2x16` / WGSL `unpack2x16unorm`.
+#[inline]
+pub fn pack_uv_phase(phase: glam::Vec2) -> u32 {
+    #[inline]
+    fn lane(x: f32) -> u32 {
+        if !x.is_finite() {
+            return 0;
+        }
+        let mut f = x - x.floor();
+        if !(0.0..1.0).contains(&f) {
+            f = 0.0;
+        }
+        ((f * 65535.0 + 0.5) as u32).min(65535)
+    }
+    lane(phase.x) | (lane(phase.y) << 16)
+}
+
+/// Unpack a `unorm16x2` (`u32`) UV phase back into `[0.0, 1.0]` coordinates.
+#[inline]
+pub fn unpack_uv_phase(packed: u32) -> glam::Vec2 {
+    glam::Vec2::new(
+        (packed & 0xFFFF) as f32 * (1.0 / 65535.0),
+        (packed >> 16) as f32 * (1.0 / 65535.0),
+    )
+}
+
+/// Scalar reference for [`pack_uv_phases_unorm16x2`].
+pub fn pack_uv_phases_scalar(dst: &mut [u32], src: &[glam::Vec2]) {
+    for (out, &phase) in dst.iter_mut().zip(src) {
+        *out = pack_uv_phase(phase);
+    }
+}
+
+/// Batch-pack per-instance UV phase translations (`Vec2`) into `unorm16x2` (`u32`) words using
+/// 4-float SIMD (`aarch64` NEON `vrndmq_f32` + `vqmovn_u32`, `x86_64` SSE2, `wasm32` simd128)
+/// with bit-exact scalar tail fallback.
+pub fn pack_uv_phases_unorm16x2(dst: &mut [u32], src: &[glam::Vec2]) {
+    let n = dst.len().min(src.len());
+    let mut i = 0usize;
+
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::*;
+        // SAFETY: NEON is mandatory on aarch64; `i + 2 <= n` keeps both Vec2 loads (4 f32s)
+        // and both packed u32 stores (4 u16s) strictly in-bounds.
+        unsafe {
+            let zero = vdupq_n_f32(0.0);
+            let one = vdupq_n_f32(1.0);
+            let half = vdupq_n_f32(0.5);
+            let scale = vdupq_n_f32(65535.0);
+            let max_u32 = vdupq_n_u32(65535);
+            while i + 2 <= n {
+                let raw = [
+                    src.get_unchecked(i).x,
+                    src.get_unchecked(i).y,
+                    src.get_unchecked(i + 1).x,
+                    src.get_unchecked(i + 1).y,
+                ];
+                let v = vld1q_f32(raw.as_ptr());
+                let fin = vceqq_f32(vsubq_f32(v, v), zero);
+                let clean = vbslq_f32(fin, v, zero);
+                let frac_raw = vsubq_f32(clean, vrndmq_f32(clean));
+                let in_unit = vandq_u32(vcgeq_f32(frac_raw, zero), vcltq_f32(frac_raw, one));
+                let frac = vbslq_f32(in_unit, frac_raw, zero);
+                let scaled = vfmaq_f32(half, frac, scale);
+                let u32s = vminq_u32(vcvtq_u32_f32(scaled), max_u32);
+                let u16s = vqmovn_u32(u32s);
+                vst1_u16(dst.as_mut_ptr().add(i).cast::<u16>(), u16s);
+                i += 2;
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    {
+        use core::arch::x86_64::*;
+        // SAFETY: SSE2 is mandatory on x86_64; `i + 2 <= n` keeps loads and stores in-bounds.
+        unsafe {
+            let zero = _mm_setzero_ps();
+            let one = _mm_set1_ps(1.0);
+            let half = _mm_set1_ps(0.5);
+            let scale = _mm_set1_ps(65535.0);
+            let max_flt = _mm_set1_ps(8388608.0); // 2^23: integers above this have zero fractional part
+            let sign_mask = _mm_set1_ps(-0.0);
+            while i + 2 <= n {
+                let v = _mm_setr_ps(
+                    src.get_unchecked(i).x,
+                    src.get_unchecked(i).y,
+                    src.get_unchecked(i + 1).x,
+                    src.get_unchecked(i + 1).y,
+                );
+                let fin = _mm_cmpeq_ps(_mm_sub_ps(v, v), zero);
+                let abs_v = _mm_andnot_ps(sign_mask, v);
+                let small = _mm_and_ps(fin, _mm_cmplt_ps(abs_v, max_flt));
+                let clean = _mm_and_ps(small, v);
+                // Exact SSE2 floor for |x| < 2^23: trunc(x) - (trunc(x) > x ? 1 : 0).
+                let trunc = _mm_cvtepi32_ps(_mm_cvttps_epi32(clean));
+                let adjust = _mm_and_ps(_mm_cmpgt_ps(trunc, clean), one);
+                let fl = _mm_sub_ps(trunc, adjust);
+                let frac_raw = _mm_sub_ps(clean, fl);
+                let in_unit = _mm_and_ps(_mm_cmpge_ps(frac_raw, zero), _mm_cmplt_ps(frac_raw, one));
+                let frac = _mm_and_ps(in_unit, frac_raw);
+                let scaled = _mm_add_ps(_mm_mul_ps(frac, scale), half);
+                let ints = _mm_cvttps_epi32(scaled);
+                let mut lanes = [0u32; 4];
+                _mm_storeu_si128(lanes.as_mut_ptr().cast(), ints);
+                *dst.get_unchecked_mut(i) = lanes[0].min(65535) | (lanes[1].min(65535) << 16);
+                *dst.get_unchecked_mut(i + 1) = lanes[2].min(65535) | (lanes[3].min(65535) << 16);
+                i += 2;
+            }
+        }
+    }
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::*;
+        let zero = f32x4_splat(0.0);
+        let one = f32x4_splat(1.0);
+        let half = f32x4_splat(0.5);
+        let scale = f32x4_splat(65535.0);
+        while i + 2 <= n {
+            // SAFETY: `simd128` is enabled; `i + 2 <= n` keeps indices in-bounds.
+            unsafe {
+                let v = f32x4(
+                    src.get_unchecked(i).x,
+                    src.get_unchecked(i).y,
+                    src.get_unchecked(i + 1).x,
+                    src.get_unchecked(i + 1).y,
+                );
+                let fin = f32x4_eq(f32x4_sub(v, v), zero);
+                let clean = v128_bitselect(v, zero, fin);
+                let frac_raw = f32x4_sub(clean, f32x4_floor(clean));
+                let in_unit = v128_and(f32x4_ge(frac_raw, zero), f32x4_lt(frac_raw, one));
+                let frac = v128_bitselect(frac_raw, zero, in_unit);
+                let scaled = f32x4_add(f32x4_mul(frac, scale), half);
+                let ints = u32x4_trunc_sat_f32x4(scaled);
+                let u0 = u32x4_extract_lane::<0>(ints).min(65535);
+                let v0 = u32x4_extract_lane::<1>(ints).min(65535);
+                let u1 = u32x4_extract_lane::<2>(ints).min(65535);
+                let v1 = u32x4_extract_lane::<3>(ints).min(65535);
+                *dst.get_unchecked_mut(i) = u0 | (v0 << 16);
+                *dst.get_unchecked_mut(i + 1) = u1 | (v1 << 16);
+            }
+            i += 2;
+        }
+    }
+
+    while i < n {
+        dst[i] = pack_uv_phase(src[i]);
+        i += 1;
+    }
+}

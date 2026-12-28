@@ -1,6 +1,6 @@
 //! What the engine asks a device for is what its passes bind: no less, or a pipeline fails
 //! where only the guaranteed minimum is offered, and no more, or a device is refused in vain.
-#![cfg(all(feature = "lighting", not(target_arch = "wasm32")))]
+#![cfg(all(feature = "gpu", feature = "lighting", not(target_arch = "wasm32")))]
 use crate::support;
 use anyhow::{Result, ensure};
 use std::sync::{Arc, Mutex, PoisonError};

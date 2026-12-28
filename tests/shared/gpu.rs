@@ -41,7 +41,19 @@ pub fn lease() -> Option<Lease> {
             );
             eprintln!("skipping GPU tests: {error}");
         }
-        result.ok()
+        let adapter = result.ok()?;
+        #[cfg(any(feature = "csm", feature = "hdr"))]
+        if adapter.get_info().backend == w::Backend::Metal
+            && adapter.features().contains(w::Features::TIMESTAMP_QUERY)
+        {
+            // Metal on M3 allows 32 live counter sample buffers across devices. A test
+            // comparing two renderers holds two timer rings; exceeding the limit loses
+            // the device and the next buffer write fails with an unrelated error.
+            const COUNTER_BUFFERS: usize = 32;
+            const PER_TEST: usize = 2 * vela::lighting::gpu_timers::TIMER_RING;
+            *lock(&FREE_SLOTS) = (COUNTER_BUFFERS / PER_TEST).clamp(1, DEVICES);
+        }
+        Some(adapter)
     });
     let adapter = ADAPTER.clone()?;
     let mut free = lock(&FREE_SLOTS);
@@ -66,6 +78,11 @@ impl Lease {
         descriptor: &w::DeviceDescriptor,
     ) -> Result<(w::Device, w::Queue, Pipelines)> {
         let (device, queue) = pollster::block_on(self.adapter.request_device(descriptor))?;
+        device.set_device_lost_callback(|reason, message| {
+            if reason != w::DeviceLostReason::Destroyed {
+                eprintln!("GPU device lost: {reason:?}: {message}");
+            }
+        });
         let pipelines = Pipelines {
             #[cfg(feature = "pipeline-cache")]
             shared: pipelines::Shared::install(&self.adapter, &device),

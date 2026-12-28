@@ -70,10 +70,26 @@ pub struct Bounds {
     pub half_size: Vec3,
 }
 impl Bounds {
+    /// The box of two corners. Far from the origin the centre is rounded, and `half_size` is
+    /// then large enough to hold both corners all the same.
     pub fn from_min_max(min: Vec3, max: Vec3) -> Self {
+        let center = min * 0.5 + max * 0.5;
+        let half = max * 0.5 - min * 0.5;
+        let reach = |axis: usize| {
+            let middle = f64::from(center[axis]);
+            let exact = (f64::from(max[axis]) - middle).max(middle - f64::from(min[axis]));
+            let near = exact as f32;
+            let up = if f64::from(near) < exact {
+                near.next_up()
+            } else {
+                near
+            };
+            // Of an empty box the reach is NaN, and `half` stays.
+            half[axis].max(up)
+        };
         Self {
-            center: min * 0.5 + max * 0.5,
-            half_size: max * 0.5 - min * 0.5,
+            center,
+            half_size: Vec3::new(reach(0), reach(1), reach(2)),
         }
     }
     pub fn union(self, other: Self) -> Self {

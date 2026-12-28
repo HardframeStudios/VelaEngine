@@ -1,7 +1,7 @@
 //! What the shadow maps of the sun hold of every mesh row, followed row by row. A birth, a
 //! death or a move costs what it touches, and drops only the pages that show it.
 #[cfg(feature = "shadow-cache")]
-use vela_lighting::cache::slice_overlaps_box;
+use vela_lighting::cache::{ShadowCache, slice_overlaps_box};
 
 use crate::{
     geometry::{Bounds, Mesh},
@@ -110,6 +110,8 @@ pub struct CasterRow {
     /// Extraction that saw it first.
     pub born: u32,
     pub fresh: bool,
+    /// A full [`InstanceTable`] had no place for it.
+    pub left_out: bool,
 }
 
 /// The rows drawn into each static page: [`SceneLightingExtractor::static_pages`] and
@@ -171,6 +173,9 @@ pub struct CasterRows {
     pub born: Vec<u32>,
     /// Movers that came into a scene already followed, and have not moved since.
     pub fresh: Vec<u64>,
+    /// Rows for which the table of the last extraction had no place: nothing draws them.
+    pub left_out: Vec<u64>,
+    pub any_left_out: bool,
     /// Draws of fresh movers over each page since it was drawn, and what it took to draw it.
     pub owed: [u32; PAGES],
     pub price: [u32; PAGES],
@@ -209,6 +214,7 @@ impl CasterRows {
             &mut self.deformable,
             &mut self.moved,
             &mut self.fresh,
+            &mut self.left_out,
         ]
         .into_iter()
         .chain(&mut *pages.statics)
@@ -233,6 +239,7 @@ impl CasterRows {
             moved: bit(&self.moved, row),
             born: self.born[row],
             fresh: bit(&self.fresh, row),
+            left_out: bit(&self.left_out, row),
         }
     }
 
@@ -247,6 +254,7 @@ impl CasterRows {
         set_bit(&mut self.deformable, row, deformable);
         set_bit(&mut self.moved, row, to.moved);
         set_bit(&mut self.fresh, row, to.fresh);
+        set_bit(&mut self.left_out, row, to.left_out);
         if to.moved {
             self.widen_moved(row >> 6);
         }
@@ -302,6 +310,7 @@ impl CasterRows {
             moved: false,
             born: self.frame,
             fresh: meta.is_mover(),
+            left_out: false,
         }
     }
 
@@ -370,6 +379,54 @@ impl CasterRows {
             }
         }
         found.pages |= found.woken;
+        found
+    }
+
+    /// Only the first `shown` rows have a place in the table. Who lost it is still on its pages,
+    /// and who got one is on none.
+    pub fn show(
+        &mut self,
+        scene: &Scene,
+        values: &[Mesh],
+        shown: usize,
+        pages: &mut PageRows,
+        touches: impl Fn(Bounds) -> u8,
+    ) -> Followed {
+        let mut found = Followed::default();
+        let rows = self.len();
+        if shown >= rows && !self.any_left_out {
+            return found;
+        }
+        self.any_left_out = shown < rows;
+        for word in 0..self.left_out.len() {
+            let below = |end: usize| match end.saturating_sub(word * 64) {
+                n @ 0..64 => (1u64 << n) - 1,
+                _ => u64::MAX,
+            };
+            let left_out = below(rows) & !below(shown);
+            let mut crossed = self.left_out[word] ^ left_out;
+            while crossed != 0 {
+                let row = word * 64 + crossed.trailing_zeros() as usize;
+                crossed &= crossed - 1;
+                let old = self.row(row, pages);
+                let left_out = bit(&[left_out], row & 63);
+                found.pages |= old.baked;
+                if old.meta.static_caster {
+                    found.statics = true;
+                    if !left_out {
+                        found.pages |=
+                            world_bounds(scene, old.id, &values[row]).map_or(0, &touches);
+                    }
+                }
+                let new = CasterRow {
+                    baked: 0,
+                    loose: if old.meta.is_mover() { ALL_PAGES } else { 0 },
+                    left_out,
+                    ..old
+                };
+                self.set_row(row, new, pages);
+            }
+        }
         found
     }
 
@@ -564,6 +621,15 @@ pub fn world_bounds(scene: &Scene, id: Object, mesh: &Mesh) -> Option<Bounds> {
     bounds.center.is_finite().then_some(bounds)
 }
 
+/// The drawn pages that a box in the world reaches, a bit each.
+#[cfg(feature = "shadow-cache")]
+pub fn pages_around(cache: &ShadowCache, bounds: Bounds) -> u8 {
+    (cache.entries.iter().enumerate())
+        .filter(|(_, page)| page.static_valid)
+        .filter(|(_, page)| slice_overlaps_box(&page.cached_slice, bounds.center, bounds.half_size))
+        .fold(0, |mask, (c, _)| mask | 1 << c)
+}
+
 impl SceneLightingExtractor {
     /// True when cascade `cascade`'s static page currently holds non-static row `row`.
     #[inline]
@@ -669,24 +735,9 @@ impl SceneLightingExtractor {
                     && t.prev_graph_epoch == self.last_graph_epoch
             });
             #[cfg(feature = "shadow-cache")]
-            let entries = &self.shadow_cache.entries;
-            let touches = |bounds: Bounds| {
-                #[cfg(feature = "shadow-cache")]
-                {
-                    (entries.iter().enumerate())
-                        .filter(|(_, page)| page.static_valid)
-                        .filter(|(_, page)| {
-                            let slice = &page.cached_slice;
-                            slice_overlaps_box(slice, bounds.center, bounds.half_size)
-                        })
-                        .fold(0, |mask, (c, _)| mask | 1 << c)
-                }
-                #[cfg(not(feature = "shadow-cache"))]
-                {
-                    let _ = bounds;
-                    0
-                }
-            };
+            let touches = |bounds: Bounds| pages_around(&self.shadow_cache, bounds);
+            #[cfg(not(feature = "shadow-cache"))]
+            let touches = |_: Bounds| 0;
             if let Some(table) = moved {
                 let dirty = if table.refreshed > 0 {
                     &table.dirty[..]
@@ -711,6 +762,40 @@ impl SceneLightingExtractor {
                 woken: 0,
             }
         };
+        self.redraw(found);
+        self.last_scene_id = Some(scene.id);
+        self.last_graph_epoch = scene.graph.epoch;
+        self.last_mesh_epoch = mesh_epoch;
+        self.last_origin_generation = scene.origin_generation;
+        self.initialized = true;
+        self.static_revision
+    }
+
+    /// Keep the pages to what `table` draws: a full one leaves the last meshes out. Returns
+    /// true if [`Self::static_revision`] changed.
+    pub fn follow_table(&mut self, scene: &Scene, table: &InstanceTable) -> bool {
+        let Some(meshes) = scene.components.get::<Mesh>() else {
+            return false;
+        };
+        if meshes.ids.len() != self.casters.len() {
+            return false;
+        }
+        #[cfg(feature = "shadow-cache")]
+        let touches = |bounds: Bounds| pages_around(&self.shadow_cache, bounds);
+        #[cfg(not(feature = "shadow-cache"))]
+        let touches = |_: Bounds| 0;
+        let mut pages = PageRows {
+            statics: &mut self.static_pages,
+            settled: &mut self.settled_pages,
+        };
+        let shown = table.base_mesh_rows;
+        let found = (self.casters).show(scene, &meshes.values, shown, &mut pages, touches);
+        self.redraw(found);
+        found.statics
+    }
+
+    /// Mark the pages stale that no longer show what is there.
+    pub fn redraw(&mut self, found: Followed) {
         for cascade in 0..PAGES {
             if found.pages & (1 << cascade) != 0 {
                 self.invalidate_static_page(cascade);
@@ -730,11 +815,5 @@ impl SceneLightingExtractor {
                 self.static_revision,
             );
         }
-        self.last_scene_id = Some(scene.id);
-        self.last_graph_epoch = scene.graph.epoch;
-        self.last_mesh_epoch = mesh_epoch;
-        self.last_origin_generation = scene.origin_generation;
-        self.initialized = true;
-        self.static_revision
     }
 }

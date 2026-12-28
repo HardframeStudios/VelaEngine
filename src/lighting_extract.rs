@@ -273,6 +273,7 @@ impl SceneLightingExtractor {
         self.extract_local_lights(scene, view, settings, width, height);
         #[cfg(feature = "local-shadows")]
         {
+            let static_rev = self.static_revision;
             if view.table.is_current(scene) {
                 self.local_shadows
                     .extract(local_shadows::LocalShadowExtractInput {
@@ -327,6 +328,11 @@ impl SceneLightingExtractor {
         static_rev: u64,
         table: &InstanceTable,
     ) {
+        let static_rev = if self.follow_table(scene, table) {
+            self.static_revision
+        } else {
+            static_rev
+        };
         let sun_active = sun.radiance.max_element() > 1e-6;
         let sun_debug = matches!(
             settings.debug_view,
@@ -586,7 +592,9 @@ impl SceneLightingExtractor {
             // Only what some page does not account for: a scene at rest costs nothing.
             let loose = &self.casters.loose;
             self.mov_valid_rows.clear();
-            for word in 0..self.casters.movers.len() {
+            // A full table has fewer rows than the scene has meshes.
+            let words = self.casters.movers.len().min(table.len().div_ceil(64));
+            for word in 0..words {
                 let mut rows = (loose.iter().take(count)).fold(0, |rows, page| rows | page[word]);
                 while rows != 0 {
                     self.mov_valid_rows
@@ -594,6 +602,8 @@ impl SceneLightingExtractor {
                     rows &= rows - 1;
                 }
             }
+            let drawn = (self.mov_valid_rows).partition_point(|&row| (row as usize) < table.len());
+            self.mov_valid_rows.truncate(drawn);
             let capacity = self.mov_valid_rows.len();
             if capacity != 0 {
                 for (axis, from) in [

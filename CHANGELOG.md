@@ -122,6 +122,8 @@ same bytes as before, except with `--profile astc`.
 - An object that is added, removed or edited no longer makes the lighting look at every other
   one, nor draw all shadows of the sun again: only the pages of the shadow cache that show it.
   Objects at rest that are not marked static no longer cost time in every frame.
+  With more meshes than the instance table has rows, the pages of the sun show exactly the
+  meshes that have one: who loses its row leaves them, and who gets one comes in.
 - A static caster that moves after another object was removed or added leaves no shadow behind
   in the cascades it stood in. They could keep it since 0.1.15, until something else redrew them.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The

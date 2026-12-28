@@ -329,7 +329,7 @@ pub struct RenderList {
     /// Layers of the instances of a copy without a `table`, a [`RenderList::snapshot`] or
     /// [`RenderList::copy_pick_from`]: one for each, or a single one that all have. Ask
     /// [`RenderList::layers_at`].
-    pub layers: Vec<u32>,
+    pub instance_layers: Vec<u32>,
     pub batches: Vec<Batch>,
     #[cfg(feature = "clouds")]
     pub cloud_batches: Vec<CloudBatch>,
@@ -417,9 +417,9 @@ impl RenderList {
     }
     /// [`Self::layers_at`] for many instances: where to look is decided once.
     pub fn layers_by_index(&self) -> impl Fn(usize) -> Option<u32> {
-        let own = self.layers.is_empty() && self.has_own_table();
+        let own = self.instance_layers.is_empty() && self.has_own_table();
         let rows = if own { &self.rows[..] } else { &[] };
-        move |index| match self.layers[..] {
+        move |index| match self.instance_layers[..] {
             [] => {
                 let &row = rows.get(index)?;
                 Some(self.table.kind_of((row & lod::ROW_MASK) as usize).layers)
@@ -428,10 +428,10 @@ impl RenderList {
             ref each => each.get(index).copied(),
         }
     }
-    /// Write what [`Self::layers`] of a copy of this list has to be.
+    /// Write what [`Self::instance_layers`] of a copy of this list has to be.
     pub fn copy_layers(&self, to: &mut Vec<u32>) {
         to.clear();
-        to.extend_from_slice(&self.layers);
+        to.extend_from_slice(&self.instance_layers);
         if !to.is_empty() || !self.has_own_table() {
             return;
         }
@@ -446,8 +446,8 @@ impl RenderList {
     /// rendering, not extraction scratch space. A snapshot has no `rows` and no
     /// `table`, so the GPU renderers draw none of its meshes.
     pub fn snapshot(&self) -> Self {
-        let mut layers = Vec::new();
-        self.copy_layers(&mut layers);
+        let mut instance_layers = Vec::new();
+        self.copy_layers(&mut instance_layers);
         let instances = if self.instances.is_empty() && !self.rows.is_empty() {
             let mut out = Vec::with_capacity(self.rows.len());
             for &r in &self.rows {
@@ -478,7 +478,7 @@ impl RenderList {
             parallel: self.parallel,
             instances,
             objects: self.objects.clone(),
-            layers,
+            instance_layers,
             batches: self.batches.clone(),
             clusters: self.clusters.clone(),
             #[cfg(feature = "clouds")]
@@ -698,7 +698,7 @@ impl RenderList {
         self.clusters.clear();
         self.cluster_boxes.clear();
         self.partial.clear();
-        self.layers.clear();
+        self.instance_layers.clear();
         #[cfg(feature = "clouds")]
         {
             self.cloud_groups.clear();

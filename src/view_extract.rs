@@ -255,7 +255,7 @@ impl RenderList {
         }
         self.objects.clear();
         self.objects.extend_from_slice(&src.objects);
-        src.copy_layers(&mut self.layers);
+        src.copy_layers(&mut self.instance_layers);
         self.batches.clear();
         self.batches.extend(src.batches.iter().cloned());
         #[cfg(feature = "clouds")]
@@ -312,7 +312,7 @@ impl RenderList {
         self.clusters.clear();
         self.cluster_boxes.clear();
         self.partial.clear();
-        self.layers.clear();
+        self.instance_layers.clear();
         #[cfg(feature = "clouds")]
         {
             self.cloud_groups.clear();

@@ -113,7 +113,7 @@ same bytes as before, except with `--profile astc`.
 
 - A ray narrowed by `Raycaster::layers` hit every sphere cloud, and every mesh of a
   `RenderList::snapshot` or of a list filled by `copy_pick_from`. These lists now carry their
-  layers (`RenderList::layers`, `cloud_layers`, `layers_at`).
+  layers (`RenderList::instance_layers`, `cloud_layers`, `layers_at`).
 - An `OcclusionCacheConfig::ray_budget` of 1 to 4 never checked a source with a radius, and
   under any limited budget a source could wait forever when cheaper ones overtook it or the
   command queue was full on every call. The next call now resumes at the first that waited.

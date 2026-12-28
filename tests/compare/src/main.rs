@@ -16,7 +16,8 @@
 //! - `example`: default `garden`. Without a `gpu` time the time of its whole frames decides,
 //!   which holds the CPU and every wait too: it says nothing of the GPU alone.
 //!
-//! Builds of a commit are kept in `target/compare`. The exit code is 1 when something is slower.
+//! Everything is built before the first run. Builds of a commit are kept in `target/compare`, the
+//! working copy is built in its own `target`. The exit code is 1 when something is slower.
 mod times;
 mod verdict;
 
@@ -124,17 +125,21 @@ fn compare() -> Outcome<bool> {
         None => Some(commit(&root, "HEAD")?),
     };
     let store = Store::open(&root, &options)?;
-    let mut slower = false;
+    let mut builds = Vec::with_capacity(options.examples.len());
     for example in &options.examples {
         let old = store.build(&base, example)?;
         let fresh = match &new {
             Some(new) => store.build(new, example)?,
             None => store.build_working_copy(example)?,
         };
+        builds.push((example, old, fresh));
+    }
+    let mut slower = false;
+    for (example, old, fresh) in &builds {
         if options.build_only {
             println!("{example}: both builds are ready");
         } else {
-            slower |= judge(example, &old, &fresh, &options)?;
+            slower |= judge(example, old, fresh, &options)?;
         }
     }
     Ok(slower)
@@ -327,6 +332,10 @@ fn gpu_load() -> Option<u32> {
 }
 
 /// Keeps one build per commit and example, and one source tree the commits are built in.
+///
+/// That tree and the working copy never share a target folder. Cargo names a crate by its place in
+/// the workspace and rebuilds it only when a source is newer than the library, so a working copy
+/// edited before the base was built would be linked with the crates of the base.
 struct Store<'a> {
     root: &'a Path,
     folder: PathBuf,
@@ -336,7 +345,7 @@ struct Store<'a> {
 impl<'a> Store<'a> {
     fn open(root: &'a Path, options: &'a Options) -> Outcome<Self> {
         let folder = root.join("target/compare");
-        fs::create_dir_all(folder.join("bin"))?;
+        fs::create_dir_all(folder.join("builds"))?;
         Ok(Self {
             root,
             folder,
@@ -349,7 +358,10 @@ impl<'a> Store<'a> {
             "{sha}-{example}-{}",
             self.options.features.replace(',', "+")
         );
-        let kept = self.folder.join("bin").join(name + env::consts::EXE_SUFFIX);
+        let kept = self
+            .folder
+            .join("builds")
+            .join(name + env::consts::EXE_SUFFIX);
         if kept.exists() {
             return Ok(kept);
         }
@@ -365,15 +377,15 @@ impl<'a> Store<'a> {
             )?;
         }
         println!("building {example} at {}", &sha[..sha.len().min(7)]);
-        self.cargo(&tree, &self.folder.join("target"), example, &kept)?;
+        self.cargo(&tree, &self.folder.join("commits"), example, &kept)?;
         Ok(kept)
     }
 
     fn build_working_copy(&self, example: &str) -> Outcome<PathBuf> {
         let name = format!("working-{example}{}", env::consts::EXE_SUFFIX);
-        let built = self.folder.join("bin").join(name);
+        let built = self.folder.join("builds").join(name);
         println!("building {example} from the working copy");
-        self.cargo(self.root, &self.folder.join("target"), example, &built)?;
+        self.cargo(self.root, &self.root.join("target"), example, &built)?;
         Ok(built)
     }
 

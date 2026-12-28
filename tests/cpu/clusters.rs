@@ -6,6 +6,45 @@ use anyhow::{Context, Result};
 use vela::{prelude::*, simd, view::ClusterDraw};
 
 #[test]
+fn epos_preserves_first_extrema_and_ignores_unordered_projections() {
+    let points = [
+        [f32::NAN, 1., -0.],
+        [1., -2., 3.],
+        [2., -1., -4.],
+        [-3., 2., 1.],
+        [1., -2., 3.],
+        [0., f32::NAN, -4.],
+        [-3., 2., 1.],
+        [0., -0., 0.],
+        [f32::INFINITY, 1., 0.],
+        [f32::NEG_INFINITY, 0., 1.],
+    ];
+    for len in 0..=points.len() {
+        let mut expected = [0; 14];
+        let mut low = [f32::INFINITY; 7];
+        let mut high = [f32::NEG_INFINITY; 7];
+        for (i, &[x, y, z]) in points[..len].iter().enumerate() {
+            let directions = [x, y, z, x + y + z, x + y - z, x - y + z, -x + y + z];
+            for (axis, value) in directions.into_iter().enumerate() {
+                if value < low[axis] {
+                    low[axis] = value;
+                    expected[axis * 2] = i;
+                }
+                if value > high[axis] {
+                    high[axis] = value;
+                    expected[axis * 2 + 1] = i;
+                }
+            }
+        }
+        assert_eq!(
+            simd::epos14_extremals(&points[..len]),
+            expected,
+            "prefix {len}"
+        );
+    }
+}
+
+#[test]
 fn clustering_keeps_every_triangle_and_boxes_its_runs() -> Result<()> {
     let source = hills(40)?;
     let geometry = source.clustered(50)?;

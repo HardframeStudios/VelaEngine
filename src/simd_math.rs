@@ -144,8 +144,63 @@ impl BoundingSphere {
     }
 }
 
+/// Track all seven projections of each point in parallel. Visiting points in
+/// input order preserves the first index on ties without a horizontal reduction.
+///
+/// # Panics
+/// For more than `u32::MAX` points, use [`epos14_extremals`] instead.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub fn epos14_extremals_avx2(points: &[[f32; 3]]) -> [usize; 14] {
+    use core::arch::x86_64::*;
+    assert!(
+        u32::try_from(points.len()).is_ok(),
+        "EPOS indices must fit in u32"
+    );
+    let mut lo = _mm256_set1_ps(f32::INFINITY);
+    let mut hi = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut min_idx = _mm256_setzero_ps();
+    let mut max_idx = _mm256_setzero_ps();
+    for (i, &[x, y, z]) in points.iter().enumerate() {
+        let sum = x + y;
+        let diff = x - y;
+        let p = _mm256_setr_ps(x, y, z, 0., sum + z, sum - z, diff + z, z - diff);
+        let index = _mm256_castsi256_ps(_mm256_set1_epi32(i as i32));
+        min_idx = _mm256_blendv_ps(min_idx, index, _mm256_cmp_ps::<_CMP_LT_OQ>(p, lo));
+        max_idx = _mm256_blendv_ps(max_idx, index, _mm256_cmp_ps::<_CMP_GT_OQ>(p, hi));
+        // MINPS/MAXPS select their second operand on NaNs and ties.
+        lo = _mm256_min_ps(p, lo);
+        hi = _mm256_max_ps(p, hi);
+    }
+    let mut mins = [0u32; 8];
+    let mut maxs = [0u32; 8];
+    // SAFETY: each unaligned store writes exactly eight 32-bit indices.
+    unsafe {
+        _mm256_storeu_si256(mins.as_mut_ptr().cast(), _mm256_castps_si256(min_idx));
+        _mm256_storeu_si256(maxs.as_mut_ptr().cast(), _mm256_castps_si256(max_idx));
+    }
+    let mut out = [0; 14];
+    for (pair, lane) in out
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip([0, 1, 2, 4, 5, 6, 7])
+    {
+        *pair = [mins[lane] as usize, maxs[lane] as usize];
+    }
+    out
+}
+
 /// EPOS-14 direction scan (7 zero-multiply axes) returning up to 14 extremal point indices.
 pub fn epos14_extremals(points: &[[f32; 3]]) -> [usize; 14] {
+    #[cfg(target_arch = "x86_64")]
+    if u32::try_from(points.len()).is_ok() && crate::simd::avx2() {
+        // SAFETY: both the CPU and the index range were checked above.
+        return unsafe { epos14_extremals_avx2(points) };
+    }
     let mut min_v = [f32::INFINITY; 7];
     let mut max_v = [f32::NEG_INFINITY; 7];
     let mut min_i = [0usize; 7];
@@ -344,6 +399,7 @@ pub fn epos14_extremals(points: &[[f32; 3]]) -> [usize; 14] {
 
 /// Compute a tight, conservatively enclosing bounding sphere via Larsson's EPOS-14
 /// extremal projection followed by a `sqrt`-free SIMD Ritter refinement pass.
+#[inline]
 pub fn compute_sphere_epos14(points: &[[f32; 3]]) -> BoundingSphere {
     if points.is_empty() {
         return BoundingSphere::default();
@@ -356,13 +412,20 @@ pub fn compute_sphere_epos14(points: &[[f32; 3]]) -> BoundingSphere {
     }
 
     let ext = epos14_extremals(points);
-    let mut best_a = Vec3::from(points[ext[0]]);
-    let mut best_b = Vec3::from(points[ext[1]]);
+    sphere_from_extremals(points, ext)
+}
+
+/// Refine a sphere seeded by the 14 indices from [`epos14_extremals`].
+///
+/// # Panics
+/// Any seed index outside `points` is invalid, including for empty inputs.
+pub fn sphere_from_extremals(points: &[[f32; 3]], indices: [usize; 14]) -> BoundingSphere {
+    let ext = indices.map(|i| Vec3::from(points[i]));
+    let mut best_a = ext[0];
+    let mut best_b = ext[1];
     let mut best_d2 = best_a.distance_squared(best_b);
-    for ia in 0..14 {
-        let pa = Vec3::from(points[ext[ia]]);
-        for ib in (ia + 1)..14 {
-            let pb = Vec3::from(points[ext[ib]]);
+    for (i, &pa) in ext.iter().enumerate() {
+        for &pb in &ext[i + 1..] {
             let d2 = pa.distance_squared(pb);
             if d2 > best_d2 {
                 best_d2 = d2;
@@ -575,9 +638,20 @@ pub fn compute_sphere_epos14(points: &[[f32; 3]]) -> BoundingSphere {
     }
 
     // Final exact conservative sweep so IEEE-754 rounding never leaves a vertex outside.
-    let mut max_d2 = radius * radius;
-    for p_arr in points {
-        let d2 = (Vec3::from(*p_arr) - center).length_squared();
+    // Four independent maxima let the compiler vectorize without reassociating distances.
+    let (blocks, tail) = points.as_chunks::<4>();
+    let mut maxima = [radius_sq; 4];
+    for block in blocks {
+        for (max, &point) in maxima.iter_mut().zip(block) {
+            let d2 = Vec3::from(point).distance_squared(center);
+            if d2 > *max {
+                *max = d2;
+            }
+        }
+    }
+    let mut max_d2 = maxima.into_iter().fold(radius_sq, f32::max);
+    for &point in tail {
+        let d2 = Vec3::from(point).distance_squared(center);
         if d2 > max_d2 {
             max_d2 = d2;
         }
@@ -677,14 +751,10 @@ pub fn compute_normal_cone(
         return NormalCone::UNCULLABLE;
     }
     let mut normals = Vec::with_capacity(tris.len());
-    let mut pts = Vec::with_capacity(tris.len() * 3);
     for (idx, t) in tris.iter().enumerate() {
         let p0 = Vec3::from(t[0]);
         let p1 = Vec3::from(t[1]);
         let p2 = Vec3::from(t[2]);
-        pts.push(t[0]);
-        pts.push(t[1]);
-        pts.push(t[2]);
         let mut n = (p1 - p0).cross(p2 - p0);
         let len2 = n.length_squared();
         if len2 <= 1e-24 {
@@ -760,7 +830,7 @@ pub fn compute_normal_cone(
     }
 
     // Compute exact cone apex behind every triangle plane along `best_axis`.
-    let sphere = compute_sphere_epos14(&pts);
+    let sphere = compute_sphere_epos14(tris.as_flattened());
     let sc = sphere.center_vec();
     let mut min_t = f32::INFINITY;
     let mut n_idx = 0usize;

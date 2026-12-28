@@ -515,6 +515,28 @@ pub fn render_terrain_md(out: &mut String, title: &str, section: &Field<'_>) {
             opt_f(gpu.get("total"), 2),
         );
     }
+    if let Some(b) = section
+        .get("bounds_micro")
+        .filter(|v| matches!(v, Field::Object(_)))
+    {
+        let _ = writeln!(
+            out,
+            "\n### Terrain bounds per {} triangles (CPU p50)\n",
+            b.count("triangles")
+        );
+        let _ = writeln!(
+            out,
+            "| EPOS-14 scan (ns) | Bounding sphere (ns) | Normal cone (ns) |"
+        );
+        let _ = writeln!(out, "| ---: | ---: | ---: |");
+        let _ = writeln!(
+            out,
+            "| {} | {} | {} |",
+            opt_f(b.get("extremals_ns"), 1),
+            opt_f(b.get("sphere_ns"), 1),
+            opt_f(b.get("cone_ns"), 1),
+        );
+    }
     if let Some(micro) = section.get("cluster_micro").and_then(Field::as_array)
         && !micro.is_empty()
     {

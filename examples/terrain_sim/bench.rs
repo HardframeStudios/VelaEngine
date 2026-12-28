@@ -263,6 +263,51 @@ pub fn measure_mode(
     })
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct BoundsTimings {
+    pub triangles: usize,
+    pub extremals_ns: f64,
+    pub sphere_ns: f64,
+    pub cone_ns: f64,
+}
+
+/// Time the construction kernels on consecutive groups of terrain triangles.
+/// Gather vertices once so indexing and allocation are outside the samples.
+pub fn bench_bounds(geometry: &Geometry) -> BoundsTimings {
+    let indices = geometry.indices().as_chunks::<3>().0;
+    let triangles = vela::clusters::MAX_GPU_CLUSTER_TRIANGLES.min(indices.len());
+    let vertices = geometry.vertices();
+    let faces: Vec<_> = indices
+        .iter()
+        .take(64 * triangles)
+        .map(|face| face.map(|i| vertices[i as usize].position))
+        .collect();
+    let groups = faces.chunks_exact(triangles);
+    let measure = |kernel: fn(&[[[f32; 3]; 3]])| {
+        let mut samples = [0.; 31];
+        for ns in &mut samples {
+            let start = Instant::now();
+            for group in groups.clone() {
+                kernel(black_box(group));
+            }
+            *ns = start.elapsed().as_secs_f64() * 1e9 / groups.len() as f64;
+        }
+        Stats::compute(&mut samples).p50
+    };
+    BoundsTimings {
+        triangles,
+        extremals_ns: measure(|group| {
+            black_box(simd::epos14_extremals(group.as_flattened()));
+        }),
+        sphere_ns: measure(|group| {
+            black_box(simd::compute_sphere_epos14(group.as_flattened()));
+        }),
+        cone_ns: measure(|group| {
+            black_box(simd::compute_normal_cone(group, None));
+        }),
+    }
+}
+
 pub fn synthetic_clusters(count: usize) -> Clusters {
     let mut clusters = Clusters::with_capacity(count);
     let side = (count as f32).sqrt().ceil().max(1.0);
@@ -487,6 +532,7 @@ pub fn terrain_payload(
     demo: &TerrainDemo,
     modes: &[ModeResult],
     micro: &[ClusterMicroRow],
+    bounds: Option<BoundsTimings>,
 ) -> Value {
     let mode_vals: Vec<Value> = modes.iter().map(row_to_json).collect();
     let micro_vals: Vec<Value> = micro
@@ -511,6 +557,12 @@ pub fn terrain_payload(
         "shadows": demo.opts.shadows,
         "modes": mode_vals,
         "cluster_micro": micro_vals,
+        "bounds_micro": bounds.map(|b| json!({
+            "triangles": b.triangles,
+            "extremals_ns": round3(b.extremals_ns),
+            "sphere_ns": round3(b.sphere_ns),
+            "cone_ns": round3(b.cone_ns),
+        })),
     })
 }
 
@@ -639,6 +691,15 @@ pub fn run(demo: &mut TerrainDemo, info: &w::AdapterInfo, view: &w::TextureView)
         Vec::with_capacity(0)
     };
 
+    let bounds = (!micro_rows.is_empty()).then(|| {
+        let b = bench_bounds(&demo.geometry);
+        println!(
+            "  Bounds ({} triangles): EPOS scan {:.1} ns | sphere {:.1} ns | cone {:.1} ns",
+            b.triangles, b.extremals_ns, b.sphere_ns, b.cone_ns
+        );
+        b
+    });
+
     if let Some(compare_path) = demo.opts.compare.clone()
         && !mode_rows.is_empty()
     {
@@ -650,7 +711,7 @@ pub fn run(demo: &mut TerrainDemo, info: &w::AdapterInfo, view: &w::TextureView)
         } else {
             "terrain_no_shadows"
         };
-        let payload = terrain_payload(demo, &mode_rows, &micro_rows);
+        let payload = terrain_payload(demo, &mode_rows, &micro_rows, bounds);
         report::save_section(report::SaveRequest {
             info,
             resolution: [WIDTH, HEIGHT],

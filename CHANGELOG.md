@@ -128,6 +128,8 @@ same bytes as before, except with `--profile astc`.
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
+- `FogSettings::sky_max_distance = f32::INFINITY` means no limit instead of a black sky, and
+  `f32::MAX` no longer blackens the horizon. Values above 1e9 count as 1e9.
 - Node matrices with a zero axis are imported.
 
 ### Added

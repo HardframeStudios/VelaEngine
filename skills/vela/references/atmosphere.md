@@ -15,7 +15,7 @@ Features (`hdr` required except `mesh-fade`): `height-fog`, `volumetric-fog`, `a
 FogSettings         { curve: Exponential /* | Gaussian | Linear | Aerial */,
                       layers: [HeightFogLayer { density: 0., height: 0., falloff: 0.08, albedo: ONE }; 2],
                       inscatter_color: (0.42, 0.54, 0.72), start_distance: 0., cutoff_distance: 0., max_opacity: 1.,
-                      sky_dissolve: 0., sky_max_distance: 600., sky_fade_start: 0., sun_angular_radius: 0.,
+                      sky_dissolve: 0., sky_max_distance: 600. /* INFINITY = no limit */, sky_fade_start: 0., sun_angular_radius: 0.,
                       sun_inscatter_intensity: 0.85, sun_inscatter_start: 4., phase: JendersieDeonMie { droplet_diameter_um: 12. },
                       #[cfg(feature="sunset-clouds")] sunset: Option<SunsetClouds> }
 FroxelFogConfig     { tile_pixel_shift: 4 /*3..=5*/, z_slices: 64 /*16..=128*/, log_z_scale: 16., max_distance: 160.,

@@ -481,9 +481,10 @@ pub fn emit_expr_inline(arena: &TslArena, analysis: &EntryAnalysis, id: NodeId, 
             if !v.is_finite() {
                 let _ = write!(out, "bitcast<f32>({bits}u)");
             } else if v.is_sign_negative() {
-                let _ = write!(out, "({v:?})");
+                let _ = write!(out, "({v:?}f)");
             } else {
-                let _ = write!(out, "{v:?}");
+                // Without the suffix, literals among themselves are computed with 64 bits.
+                let _ = write!(out, "{v:?}f");
             }
         }
         NodeOp::Ident(name) => out.push_str(name),

@@ -1,18 +1,17 @@
-//! Names of the inputs and the outputs of a GLSL entry point.
+//! Names that a GLSL entry point declares outside its functions.
 
-use crate::ir_calls::{BaseVariable, base_variable};
 use naga::{
-    Expression, GlobalVariable, Handle, Module, Statement, TypeInner,
+    ArraySize, GlobalVariable, Module, TypeInner,
     front::glsl::{Error, ErrorKind, ParseErrors},
 };
+use std::collections::HashSet;
 
 /// Names that a declaration puts into the scope of the shader: its own one, or those of the
 /// members of a block without an instance name.
-pub fn declared_names(
-    module: &Module,
-    variable: Handle<GlobalVariable>,
-) -> impl Iterator<Item = &str> {
-    let variable = &module.global_variables[variable];
+pub fn declared_names<'a>(
+    module: &'a Module,
+    variable: &'a GlobalVariable,
+) -> impl Iterator<Item = &'a str> {
     let members = match (&variable.name, &module.types[variable.ty].inner) {
         (None, TypeInner::Struct { members, .. }) => members.as_slice(),
         _ => &[],
@@ -21,66 +20,47 @@ pub fn declared_names(
     variable.name.as_deref().into_iter().chain(members)
 }
 
-/// Pass on a parsed `module` unless an entry point declares one name as an input and as an output.
+/// Pass on a parsed `module` unless its entry point declares a global name twice.
 ///
-/// The front end lets the later declaration hide the earlier one, so the shader reads an output
-/// that nothing has written instead of its input.
-pub fn reject_in_out_names(module: Module) -> Result<Module, ParseErrors> {
-    let mut errors = Vec::new();
-    for entry in &module.entry_points {
-        // The front end stores the arguments into the inputs first and returns the outputs last.
-        let function = &entry.function;
-        let global = |pointer| match base_variable(&function.expressions, pointer)? {
-            BaseVariable::Global(variable) => Some(variable),
-            _ => None,
-        };
-        let mut inputs: Vec<_> = function
-            .body
-            .iter()
-            .filter_map(|statement| match *statement {
-                Statement::Store { pointer, value } => {
-                    let argument = &function.expressions[value];
-                    matches!(argument, Expression::FunctionArgument(_)).then_some(pointer)
-                }
-                _ => None,
-            })
-            .filter_map(global)
-            .collect();
-        inputs.dedup();
-        let result = match function.body.last() {
-            Some(&Statement::Return { value: Some(value) }) => &function.expressions[value],
-            _ => continue,
-        };
-        let Expression::Compose { components, .. } = result else {
-            continue;
-        };
-        let mut outputs: Vec<_> = components
-            .iter()
-            .filter_map(|&component| match function.expressions[component] {
-                Expression::Load { pointer } => global(pointer),
-                _ => None,
-            })
-            .collect();
-        outputs.dedup();
-        for output in outputs {
-            for name in declared_names(&module, output) {
-                let same = |&&input: &&_| declared_names(&module, input).any(|other| other == name);
-                let Some(&input) = inputs.iter().find(same) else {
-                    continue;
-                };
-                errors.push(Error {
-                    kind: ErrorKind::SemanticError(
-                        format!(
-                            "`{name}` is an input and an output of one entry point: \
-                             the later declaration hides the earlier one"
-                        )
-                        .into(),
-                    ),
-                    meta: module.global_variables.get_span(input.max(output)),
-                });
+/// The front end checks this for local variables only. Of two inputs, outputs, buffers, variables
+/// or constants of one name it uses the later one, so the shader reads something else than it says.
+/// GLSL lets a shader declare a built-in variable again, and an array that had no size.
+pub fn reject_repeated_names(module: Module) -> Result<Module, ParseErrors> {
+    let variables = &module.global_variables;
+    let count = variables.len() + module.constants.len() + module.overrides.len();
+    let mut declared = Vec::with_capacity(count);
+    for (handle, variable) in variables.iter() {
+        let unsized_array = matches!(
+            module.types[variable.ty].inner,
+            TypeInner::Array {
+                size: ArraySize::Dynamic,
+                ..
             }
+        );
+        if !unsized_array {
+            let span = variables.get_span(handle);
+            declared.extend(declared_names(&module, variable).map(|name| (span, name)));
         }
     }
+    declared.extend(module.constants.iter().filter_map(|(handle, constant)| {
+        Some((module.constants.get_span(handle), constant.name.as_deref()?))
+    }));
+    declared.extend(module.overrides.iter().filter_map(|(handle, constant)| {
+        Some((module.overrides.get_span(handle), constant.name.as_deref()?))
+    }));
+    declared.retain(|(_, name)| !name.starts_with("gl_"));
+    // Three lists, each in the order of the source.
+    declared.sort_by_key(|(span, _)| span.to_range().map(|range| range.start));
+
+    let mut names = HashSet::with_capacity(declared.len());
+    let errors: Vec<_> = declared
+        .iter()
+        .filter(|&&(_, name)| !names.insert(name))
+        .map(|&(meta, name)| Error {
+            kind: ErrorKind::VariableAlreadyDeclared(name.into()),
+            meta,
+        })
+        .collect();
     if errors.is_empty() {
         Ok(module)
     } else {

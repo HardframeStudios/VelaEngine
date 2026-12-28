@@ -6,7 +6,7 @@ use crate::{
     error::ShaderError,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_calls::lower_partial_pointer_arguments,
-    ir_interface::reject_in_out_names,
+    ir_interface::reject_repeated_names,
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
 };
 use std::{
@@ -442,7 +442,7 @@ pub fn compile_preprocessed(
 
         let mut module = frontend
             .parse(&opts, &source)
-            .and_then(reject_in_out_names)
+            .and_then(reject_repeated_names)
             .map_err(|errors| ShaderError::GlslParse {
                 entry: ep_spec.name.to_string(),
                 errors: if pp.included_files.is_empty() {

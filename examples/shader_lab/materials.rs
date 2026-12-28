@@ -16,7 +16,7 @@ use vela::{
     },
 };
 
-/// Shared Vela lighting helpers (`tonemap`, `karis_approx`) included by [`CUSTOM_GLSL_SHADER`].
+/// Shared Vela lighting helpers (`tonemap`, `brdf_energy`, `specular_sky_weight`) included by [`CUSTOM_GLSL_SHADER`].
 pub const LIGHTING_GLSL: &str = vela::shader::LIGHTING_GLSL;
 
 /// Custom animated procedural surface shader authored in GLSL `#version 450` targeting

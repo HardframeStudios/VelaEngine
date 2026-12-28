@@ -306,8 +306,8 @@ pub struct ArticulatedBody {
     pub crossed: Vec<(usize, Shape)>,
     /// Triangles the links touched in this tick and the last one, by [`crate::Collider::id`]: a
     /// floor that moves takes the way along.
-    pub floors: Vec<(u32, [Vec3; 3])>,
-    pub last_floors: Vec<(u32, [Vec3; 3])>,
+    pub floors: Vec<FloorMove>,
+    pub last_floors: Vec<FloorMove>,
     /// [`crate::SpatialWorld::epoch`] of the last step.
     pub last_epoch: u64,
     /// Where the last step left the root.

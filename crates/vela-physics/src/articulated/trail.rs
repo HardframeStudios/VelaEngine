@@ -1,6 +1,6 @@
 //! Which side of a triangle a link comes from. A triangle has no inside: a link that ends a tick
 //! past it looks as if it had always been there, and would be pushed on through.
-use crate::{Aabb, Contact, OrientedBox, OrientedCapsule, Shape};
+use crate::{Aabb, Collider, Contact, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
 use glam::{Quat, Vec3};
 
 /// Way of a link through a tick, as the capsules it starts and ends at.
@@ -147,23 +147,113 @@ pub fn shape_core(shape: Shape) -> Option<OrientedCapsule> {
     }
 }
 
-/// Where a triangle was in the last tick, if it is among those touched then. All triangles of an
-/// object may share its id, so it is the nearest one, and none if a corner is farther off than
-/// half the shortest edge: that is a neighbour.
-pub fn last_place(floors: &[(u32, [Vec3; 3])], id: u32, triangle: [Vec3; 3]) -> Option<[Vec3; 3]> {
-    let [a, b, c] = triangle;
-    let edge = (a.distance_squared(b))
-        .min(b.distance_squared(c))
-        .min(c.distance_squared(a));
-    let mut nearest = (edge * 0.25, None);
-    for &(_, last) in floors.iter().filter(|floor| floor.0 == id) {
-        let moved = (last.iter().zip(triangle))
-            .fold(0.0f32, |far, (from, to)| far.max(from.distance_squared(to)));
-        if moved < nearest.0 {
-            nearest = (moved, Some(last));
+/// A triangle that a link touched, and where it is a tick later.
+#[derive(Clone, Copy, Debug)]
+pub struct FloorMove {
+    /// [`crate::Collider::id`] of the triangle.
+    pub id: u32,
+    /// Its place in [`SpatialWorld::colliders`]; `None` in [`SpatialWorld::dynamic`].
+    pub index: Option<usize>,
+    pub last: [Vec3; 3],
+    pub now: [Vec3; 3],
+    /// The farthest a corner may have moved, squared: half the shortest edge. Farther off it is a
+    /// neighbour, for all triangles of an object may share its id. Less once the triangle is found.
+    pub reach: f32,
+}
+
+impl FloorMove {
+    /// A triangle that has not moved.
+    pub fn still(id: u32, index: Option<usize>, triangle: [Vec3; 3]) -> Self {
+        let [a, b, c] = triangle;
+        let edge = (a.distance_squared(b))
+            .min(b.distance_squared(c))
+            .min(c.distance_squared(a));
+        Self {
+            id,
+            index,
+            last: triangle,
+            now: triangle,
+            reach: edge * 0.25,
         }
     }
-    nearest.1
+
+    #[inline]
+    pub fn moved(&self) -> bool {
+        self.now != self.last
+    }
+
+    /// Take `col` for this triangle if it is the nearest one so far.
+    #[inline]
+    pub fn follow(&mut self, col: &Collider) {
+        if let Shape::Triangle(now) = col.shape
+            && col.id == self.id
+        {
+            let far = (self.last.iter().zip(now))
+                .fold(0.0f32, |far, (from, to)| far.max(from.distance_squared(to)));
+            if far < self.reach {
+                (self.now, self.reach) = (now, far);
+            }
+        }
+    }
+}
+
+/// Find where the triangles touched in the last tick are now. Returns how far they went at most
+/// along each axis, down and up: a link they passed is that far from them. `rebuilt` tells that
+/// [`SpatialWorld::colliders`] may have changed since.
+pub fn follow_floors(
+    world: &SpatialWorld,
+    filter: Filter,
+    rebuilt: bool,
+    floors: &mut [FloorMove],
+) -> [Vec3; 2] {
+    let mut area: Option<Aabb> = None;
+    for floor in floors.iter_mut() {
+        // Most floors stand still: look first where the triangle was in the list.
+        let stands = floor.index.is_some_and(|index| {
+            !rebuilt
+                || world.colliders.get(index).is_some_and(|col| {
+                    col.id == floor.id
+                        && matches!(col.shape, Shape::Triangle(now) if now == floor.last)
+                })
+        });
+        if stands {
+            floor.reach = 0.0;
+        } else if rebuilt {
+            let bounds = Shape::Triangle(floor.last).bounds();
+            let around = Aabb {
+                half: bounds.half + Vec3::splat(floor.reach.sqrt()),
+                ..bounds
+            };
+            area = Some(area.map_or(around, |area| joined_bounds(area, around)));
+        } else {
+            for col in world.dynamic.iter().filter(|col| filter.accepts(col)) {
+                floor.follow(col);
+            }
+        }
+    }
+    if let Some(area) = area {
+        world.query(area, filter, |col| {
+            for floor in floors.iter_mut() {
+                floor.follow(col);
+            }
+        });
+    }
+    let shifts = (floors.iter().filter(|floor| floor.moved()))
+        .flat_map(|floor| (floor.now.iter().zip(floor.last)).map(|(&now, last)| now - last));
+    shifts.fold([Vec3::ZERO; 2], |[low, high], shift| {
+        [low.min(shift), high.max(shift)]
+    })
+}
+
+/// How a triangle moved since the last tick, if that is known from those touched then.
+pub fn floor_move(floors: &[FloorMove], id: u32, triangle: [Vec3; 3]) -> Option<&FloorMove> {
+    let exact = floors
+        .iter()
+        .find(|floor| floor.id == id && floor.now == triangle);
+    exact.or_else(|| {
+        let joins = |floor: &&FloorMove| floor.now.iter().any(|corner| triangle.contains(corner));
+        floors.iter().filter(|floor| floor.moved()).find(joins)
+    })
 }
 
 /// Where a point goes with a triangle that moves: it keeps its place over the edges and its height.

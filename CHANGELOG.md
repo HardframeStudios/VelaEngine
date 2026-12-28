@@ -121,7 +121,10 @@ same bytes as before, except with `--profile astc`.
   triangle was by the id of its collider and by its corners, so a triangle that moves farther
   than half its shortest edge in a tick counts as standing still. That holds from the first
   tick a floor moves after standing still, and for triangles in `SpatialWorld::dynamic`. Links
-  that did not touch the floor before may still end up under it if it passes them in one tick.
+  that did not touch the floor are taken along too if a link of the same body did: of 200 dolls
+  on a floor of triangles 1 m wide that jumps up by 10 to 45 cm in one tick, none is left under
+  it. A floor that moves farther in a tick than half the shortest edge of its triangles still
+  goes through the doll: on triangles 0.25 m wide up to 6 are left after 10 cm, all after 20 cm.
 
 ### Fixed
 

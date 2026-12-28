@@ -1,8 +1,8 @@
 //! Contact collection (`SpatialWorld::query_batch`), 3×3 Coulomb friction PGS solver,
 //! and pose integration for [`super::ArticulatedBody`].
 use super::{
-    ArticulatedBody, ArticulatedContact, JointKind, JointLimits, LinkWay, SpatialMat, SpatialVec,
-    joined_bounds, last_place, same_pose, shape_core,
+    ArticulatedBody, ArticulatedContact, FloorMove, JointKind, JointLimits, LinkWay, SpatialMat,
+    SpatialVec, floor_move, follow_floors, joined_bounds, same_pose, shape_core,
 };
 use crate::{Aabb, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
@@ -52,7 +52,7 @@ impl ArticulatedBody {
         self.crossed.clear();
         core::mem::swap(&mut self.floors, &mut self.last_floors);
         self.floors.clear();
-        let moving = world.epoch != self.last_epoch || !world.dynamic.is_empty();
+        let rebuilt = world.epoch != self.last_epoch;
         self.last_epoch = world.epoch;
 
         // 1. Forward kinematics + world shapes + AABBs. The query covers the whole way of a link,
@@ -78,11 +78,24 @@ impl ArticulatedBody {
             self.from_bounds.clone_from(&self.aabb_scratch);
             self.last_floors.clear();
         }
+        // A floor that moved may have passed links that did not touch it.
+        let [down, up] = if rebuilt || !world.dynamic.is_empty() {
+            follow_floors(world, filter, rebuilt, &mut self.last_floors)
+        } else {
+            [Vec3::ZERO; 2]
+        };
+        let moving = down != up;
         self.sweep_scratch.clear();
-        self.sweep_scratch.extend(
-            (self.from_bounds.iter().zip(&self.aabb_scratch))
-                .map(|(&from, &to)| joined_bounds(from, to)),
-        );
+        self.sweep_scratch
+            .extend(
+                (self.from_bounds.iter().zip(&self.aabb_scratch)).map(|(&from, &to)| {
+                    let carried = Aabb {
+                        center: from.center + (down + up) * 0.5,
+                        half: from.half + (up - down) * 0.5,
+                    };
+                    joined_bounds(carried, to)
+                }),
+            );
 
         // 2. Single batched SIMD BVH query for all links + self-collisions
         self.contacts.clear();
@@ -107,14 +120,15 @@ impl ArticulatedBody {
                     return;
                 };
                 if moving
-                    && let Some(last) = last_place(last_floors, col.id, triangle)
-                    && last != triangle
+                    && let Some(floor) = floor_move(last_floors, col.id, triangle)
+                    && floor.moved()
                 {
-                    way = way.carried(last, triangle);
+                    way = way.carried(floor.last, floor.now);
                 }
                 way.contact(triangle).map(|(ct, pt, through)| {
                     if ct.depth > 0.0 {
-                        floors.push((col.id, triangle));
+                        let index = world.colliders.element_offset(col);
+                        floors.push(FloorMove::still(col.id, index, triangle));
                     }
                     if through {
                         let from = Shape::OrientedCapsule(way.from);

@@ -18,14 +18,15 @@ impl SpatialHash3D {
     ) {
         let len = self.sorted_len();
         assert!(range.end <= len, "a range ends past the particles");
-        // SAFETY: checked above.
-        unsafe { self.scan_pure_range_unchecked(a, r2, range, on_hit) }
+        let start = range.start.min(range.end);
+        // SAFETY: checked above, and `start` is no larger than `len`.
+        unsafe { self.scan_pure_range_unchecked(a, r2, start..range.end, on_hit) }
     }
 
     /// [`Self::scan_pure_range`] without the check, for a loop that has made it.
     ///
     /// # Safety
-    /// `range.end <= self.sorted_len()`.
+    /// `range.end <= self.sorted_len()`, and `range.start + 8` does not overflow.
     #[inline(always)]
     pub unsafe fn scan_pure_range_unchecked(
         &self,

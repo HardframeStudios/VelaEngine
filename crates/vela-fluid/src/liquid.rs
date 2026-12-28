@@ -6,6 +6,9 @@ use std::f32::consts::PI;
 #[derive(Clone, Copy, Debug)]
 pub struct Parcel {
     pub position: Vec3,
+    /// Velocity at the end of the last step, not the mean over it. Water that lies still reads
+    /// about half a step of its weight downwards, 0.08 m/s at 60 Hz, and does not move: leave
+    /// room for that in a threshold for foam or sleep.
     pub velocity: Vec3,
     pub tag: u64,
 }
@@ -463,9 +466,10 @@ impl Liquid {
     pub fn step(&mut self, dt: f32, acceleration: impl Fn(Vec3) -> Vec3) {
         self.step_with_parcel(dt, |p| acceleration(p.position));
     }
-    /// One fixed substep with a per-parcel acceleration callback evaluated at
-    /// prediction time. Exposes stable `tag`, `position` and `velocity` without
-    /// a separate pass or dependence on storage order.
+    /// One fixed substep with a per-parcel acceleration callback evaluated once,
+    /// in the middle of the step: `position` is half a step ahead. Exposes stable
+    /// `tag`, `position` and `velocity` without a separate pass or dependence on
+    /// storage order.
     pub fn step_with_parcel(&mut self, dt: f32, mut acceleration: impl FnMut(&Parcel) -> Vec3) {
         if dt <= 0. || !dt.is_finite() {
             return;
@@ -478,10 +482,13 @@ impl Liquid {
         let inv_h = h.recip();
         let inv_dt = dt.recip();
         let inv_spacing = self.spacing.recip();
+        // Half of the path before the push and half after it: a throw lands on its parabola at any
+        // `dt`, and a field that pulls back, like a spring or a planet, adds no energy.
+        let half = 0.5 * dt;
         for (p, s) in self.parcels.iter_mut().zip(&mut self.scratch[..n]) {
-            let accel = acceleration(p);
-            p.velocity += accel * dt;
-            s.predicted = p.position + p.velocity * dt;
+            p.position += p.velocity * half;
+            p.velocity += acceleration(p) * dt;
+            s.predicted = p.position + p.velocity * half;
         }
         self.neighbors();
         let rows = &mut self.scratch[..n];

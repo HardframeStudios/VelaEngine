@@ -19,6 +19,14 @@ impl Block {
     pub fn top(self) -> Vec3A {
         Vec3A::new(self.center.x, self.height, self.center.y)
     }
+    /// This block moved by `delta`, whose `y` raises the top.
+    pub fn shifted(self, delta: Vec3A) -> Self {
+        Self {
+            center: self.center + Vec2::new(delta.x, delta.z),
+            half: self.half,
+            height: self.height + delta.y,
+        }
+    }
     /// Signed distance and outward unit normal, ignoring the buried underside.
     pub fn surface(self, p: Vec3A) -> (f32, Vec3A) {
         let offset = p - self.top();
@@ -42,6 +50,8 @@ impl Block {
     }
 }
 
+/// Walls, floor and block mask of an arena, around its own zero: a world position is passed
+/// relative to [`super::Colony::arena`], and so are the blocks.
 pub struct Field {
     pub cells: Vec<u32>,
     pub limit: f32,

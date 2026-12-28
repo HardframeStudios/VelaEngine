@@ -296,18 +296,22 @@ impl Aetherloom {
                     self.lost_events += 1;
                 }
             };
+            if !collide {
+                e.pool.live.retain(|p| {
+                    let dead = p.age >= p.lifetime;
+                    if dead {
+                        send(Trigger::Death, *p, Vec3::ZERO, 0);
+                    }
+                    !dead
+                });
+                continue;
+            }
             let prev_slice = self.prev_positions.as_slice();
             let mut idx = 0usize;
             e.pool.live.retain_mut(|p| {
-                let from = if collide {
-                    let v = prev_slice.get(idx).copied().unwrap_or(p.position);
-                    idx += 1;
-                    v
-                } else {
-                    p.position
-                };
-                if collide
-                    && p.position.y.min(from.y) <= ceiling
+                let from = prev_slice.get(idx).copied().unwrap_or(p.position);
+                idx += 1;
+                if p.position.y.min(from.y) <= ceiling
                     && let Some(contact) = fields.sweep(from, p.position)
                 {
                     p.position = contact.position;

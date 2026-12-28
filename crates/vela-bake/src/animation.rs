@@ -230,7 +230,41 @@ impl std::fmt::Display for UnplayableKeys {
 }
 impl std::error::Error for UnplayableKeys {}
 
-/// [`AnimationTrack::compress`] that tells what is wrong with the keys.
+/// Keys that share one time are a jump: playback comes from the first of them and goes on from the
+/// last. A track needs growing times, so the first moves to the number before. `None` if no keys
+/// share a time or the times go back.
+pub fn split_jumps(
+    times: &[f32],
+    values: &[Vec4],
+    per_key: usize,
+) -> Option<(Vec<f32>, Vec<Vec4>)> {
+    if values.len() != times.len() * per_key
+        || !times.is_sorted()
+        || times.windows(2).all(|w| w[0] < w[1])
+    {
+        return None;
+    }
+    let mut out = (
+        Vec::with_capacity(times.len()),
+        Vec::with_capacity(values.len()),
+    );
+    let mut key = 0;
+    for same in times.chunk_by(|a, b| a == b) {
+        let (time, last) = (same[0], key + same.len() - 1);
+        let before = time.next_down();
+        if last != key && time > 0. && out.0.last().is_none_or(|&t| t < before) {
+            out.0.push(before);
+            out.1.extend_from_slice(&values[key * per_key..][..per_key]);
+        }
+        out.0.push(time);
+        out.1
+            .extend_from_slice(&values[last * per_key..][..per_key]);
+        key = last + 1;
+    }
+    Some(out)
+}
+
+/// [`AnimationTrack::compress`] that takes jumps and tells what is wrong with other keys.
 pub fn track(
     channel: Channel,
     index: u32,
@@ -238,16 +272,22 @@ pub fn track(
     times: &[f32],
     values: &[Vec4],
 ) -> Result<AnimationTrack, UnplayableKeys> {
-    AnimationTrack::compress(channel, index, kind, times, values).map_err(|_| {
-        let per_key = if kind == Interpolation::Cubic { 3 } else { 1 };
+    let per_key = if kind == Interpolation::Cubic { 3 } else { 1 };
+    let mut track = AnimationTrack::compress(channel, index, kind, times, values);
+    if track.is_err()
+        && let Some((times, values)) = split_jumps(times, values, per_key)
+    {
+        track = AnimationTrack::compress(channel, index, kind, &times, &values);
+    }
+    track.map_err(|_| {
         UnplayableKeys(if values.len() != times.len() * per_key {
             "its values are more or fewer than its keys need"
         } else if !times.iter().all(|t| t.is_finite()) || !values.iter().all(|v| v.is_finite()) {
             "it has keys that are no finite numbers"
         } else if times.iter().any(|t| *t < 0.) {
             "it has key times below 0"
-        } else if times.windows(2).any(|w| w[0] >= w[1]) {
-            "its key times do not grow"
+        } else if !times.is_sorted() {
+            "its key times go back"
         } else {
             "it has a rotation of length 0 or values out of range"
         })

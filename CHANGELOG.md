@@ -111,6 +111,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Keys of a glTF animation that share one time, which is a jump, play instead of failing the bake
+  to `.vanim`.
 - One animation channel of a glTF whose keys cannot be played, such as key times that go back or
   below 0, no longer fails the bake to `.vanim`. It is left out with a warning that names the
   animation, the node and the reason. A channel with accessors of the wrong type is still an

@@ -2,7 +2,8 @@
 //! `Stage::Extract`). Rendering never borrows the scene or the collision world.
 use crate::{
     audio::{
-        AudioCommand, AudioControl, AudioError, AudioHandle, AudioListener, AudioSource,
+        AudioCommand, AudioControl, AudioError, AudioHandle, AudioListener, AudioShift,
+        AudioSource,
         spatial::{Emitter, Listener},
     },
     large_world::shifted,
@@ -97,6 +98,8 @@ pub struct AudioScene {
     pub prev_listener_pos: Option<Vec3>,
     /// Scene and [`Scene::origin`] that the previous positions belong to.
     pub prev_origin: Option<(NonZeroU32, [f64; 3])>,
+    /// Scene and [`Scene::origin`] that the positions sent to the renderer belong to.
+    pub sent_origin: Option<(NonZeroU32, [f64; 3])>,
     pub smoothed_listener_vel: Vec3,
     #[cfg(feature = "audio-occlusion")]
     pub occlusion_cache: OcclusionCacheConfig,
@@ -123,6 +126,7 @@ impl AudioScene {
             doppler_smoothing: 0.25,
             prev_listener_pos: None,
             prev_origin: None,
+            sent_origin: None,
             smoothed_listener_vel: Vec3::ZERO,
             #[cfg(feature = "audio-occlusion")]
             occlusion_cache: OcclusionCacheConfig::default(),
@@ -295,6 +299,48 @@ impl AudioScene {
         self.extract_ordered(scene, start_offset, false, transmission)
     }
 
+    /// After a shift of the origin, move everything the renderer already holds with one command.
+    /// Sent one by one, the listener would hear the rest from the far side of the shift until
+    /// their turn in the queue came.
+    pub fn shift_sent(&mut self, scene: &Scene) -> Result<(), AudioError> {
+        let origin = Some((scene.id, scene.origin));
+        if self.sent_origin == origin {
+            return Ok(());
+        }
+        if let Some((id, old)) = self.sent_origin
+            && id == scene.id
+        {
+            let by = std::array::from_fn(|i| (old[i] - scene.origin[i]) as f32);
+            let mut ears = scene.iter::<AudioListener>();
+            let mut shift = AudioShift {
+                by: Vec3::from_array(by),
+                listener: ears.next().is_some_and(|(ear, _)| scene.is_anchored(ear)),
+                ..Default::default()
+            };
+            for (object, source) in scene.iter::<AudioSource>() {
+                let h = source.handle;
+                let sent = |b: &Binding| b.handle == Some(h) && b.sent.is_some();
+                if self.control.contains(h)
+                    && sent(&self.bindings[h.slot])
+                    && scene.is_anchored(object)
+                {
+                    shift.insert(h.slot);
+                }
+            }
+            self.control.send(AudioCommand::Shift(shift))?;
+            if shift.listener {
+                self.listener.position += shift.by;
+            }
+            for (slot, binding) in self.bindings.iter_mut().enumerate() {
+                if let Some((emitter, _)) = binding.sent.as_mut().filter(|_| shift.contains(slot)) {
+                    emitter.position += shift.by;
+                }
+            }
+        }
+        self.sent_origin = origin;
+        Ok(())
+    }
+
     /// Single-column extraction pass. When `prioritize_uncached` is true, newly spawned/uncached
     /// sources evaluate before rotated cached loops so fresh one-shots never get deferred behind
     /// cached ambience when `ray_budget` is tight.
@@ -306,6 +352,7 @@ impl AudioScene {
         mut transmission: impl FnMut(&mut Binding, Object, Vec3, &crate::audio::spatial::Emitter) -> f32,
     ) -> Result<(), AudioError> {
         self.control.collect();
+        let shifted_all = self.shift_sent(scene);
         let mut listener = Self::listener_pose(scene);
         // A shift of the origin is not a motion: what it moved has its previous position moved too.
         let origin = Some((scene.id, scene.origin));
@@ -432,6 +479,8 @@ impl AudioScene {
             }
         }
 
+        // Until the shift is in the queue the renderer goes on in the old coordinates.
+        shifted_all?;
         let count = self.bindings.len() + 1;
         for _ in 0..count {
             if self.next == 0 {

@@ -185,6 +185,9 @@ impl SpatialWorld {
     }
     /// Rebuild after modifying `colliders`. IDs survive reordering. Supply
     /// finite geometry, nonnegative extents and unique IDs for deterministic ties.
+    ///
+    /// Until then queries do not see a collider that was added, and skip the
+    /// place of one that is gone. A world without colliders is never hit.
     pub fn rebuild(&mut self) {
         self.epoch = self.epoch.wrapping_add(1);
         self.nodes.clear();
@@ -266,14 +269,16 @@ impl SpatialWorld {
         while len != 0 {
             len -= 1;
             // SAFETY: every slot below `len` was written when it was pushed.
-            let node = &self.nodes[unsafe { stack[len].assume_init() }];
+            let Some(node) = self.nodes.get(unsafe { stack[len].assume_init() }) else {
+                continue;
+            };
             let mut hits = node.bounds.mask(min, max) & ((1 << node.count) - 1);
             if node.leaf {
                 while hits != 0 {
                     let lane = hits.trailing_zeros() as usize;
                     hits &= hits - 1;
-                    let c = &self.colliders[node.links[lane]];
-                    if filter.accepts(c) {
+                    let c = self.colliders.get(node.links[lane]);
+                    if c.is_some_and(|c| filter.accepts(c)) {
                         return true;
                     }
                 }
@@ -327,6 +332,8 @@ impl SpatialWorld {
             }
         }
     }
+    /// Visit the accepted static colliders below node `index` (`0` is the root)
+    /// whose bounds meet `min..=max`. Nothing if there is no such node.
     pub fn traverse(
         &self,
         index: usize,
@@ -345,14 +352,17 @@ impl SpatialWorld {
             len -= 1;
             // SAFETY: every slot below `len` was written when it was pushed.
             let idx = unsafe { stack[len].assume_init() };
-            let node = &self.nodes[idx];
+            let Some(node) = self.nodes.get(idx) else {
+                continue;
+            };
             let mut hits = node.bounds.mask(min, max) & ((1 << node.count) - 1);
             if node.leaf {
                 while hits != 0 {
                     let lane = hits.trailing_zeros() as usize;
                     hits &= hits - 1;
-                    let c = &self.colliders[node.links[lane]];
-                    if filter.accepts(c) {
+                    if let Some(c) = self.colliders.get(node.links[lane])
+                        && filter.accepts(c)
+                    {
                         visit(c);
                     }
                 }

@@ -360,17 +360,19 @@ impl SpatialWorld {
             top -= 1;
             // SAFETY: every slot in `0..top` was initialized before `top` was incremented.
             let index = unsafe { stack[top].assume_init() };
-            // SAFETY: `index` is always 0 or a valid child index from `node.links[lane]`.
-            let node = unsafe { self.nodes.get_unchecked(index) };
+            let Some(node) = self.nodes.get(index) else {
+                continue;
+            };
             let lanes = (1u32 << node.count) - 1;
             let mut hits = node.bounds.ray_mask_prepared(prep, limit) & lanes;
             if node.leaf {
                 while hits != 0 {
                     let lane = hits.trailing_zeros() as usize;
                     hits &= hits - 1;
-                    // SAFETY: leaf `links[lane]` is always in `0..self.colliders.len()`.
-                    let c = unsafe { self.colliders.get_unchecked(node.links[lane]) };
-                    if filter.accepts(c) && ray.hit(c, limit).is_some() {
+                    if let Some(c) = self.colliders.get(node.links[lane])
+                        && filter.accepts(c)
+                        && ray.hit(c, limit).is_some()
+                    {
                         return true;
                     }
                 }
@@ -385,6 +387,10 @@ impl SpatialWorld {
         }
         false
     }
+    /// Visit the static colliders below node `index` (`0` is the root) whose
+    /// bounds the ray meets within `limit`; `dynamic` is not looked at. `visit`
+    /// returns the new limit, and so does this. A node that does not exist,
+    /// like the root of an empty world, leaves `limit` as it is.
     pub fn trace(
         &self,
         index: usize,
@@ -394,6 +400,7 @@ impl SpatialWorld {
     ) -> f32 {
         self.trace_prepared(index, PreparedRay::new(ray), limit, visit)
     }
+    /// [`Self::trace`] with the reciprocals of the ray computed beforehand.
     pub fn trace_prepared(
         &self,
         index: usize,
@@ -401,8 +408,9 @@ impl SpatialWorld {
         mut limit: f32,
         visit: &mut impl FnMut(&Collider, f32) -> f32,
     ) -> f32 {
-        // SAFETY: `index` is always 0 or a valid child index from `node.links[lane]`.
-        let node = unsafe { self.nodes.get_unchecked(index) };
+        let Some(node) = self.nodes.get(index) else {
+            return limit;
+        };
         let lanes = (1 << node.count) - 1;
         let mut hits = node.bounds.ray_mask_prepared(prep, limit) & lanes;
         while hits != 0 {
@@ -411,8 +419,10 @@ impl SpatialWorld {
             let link = node.links[lane];
             let before = limit;
             limit = if node.leaf {
-                // SAFETY: Leaf `link` is always in `0..self.colliders.len()`.
-                visit(unsafe { self.colliders.get_unchecked(link) }, limit)
+                match self.colliders.get(link) {
+                    Some(c) => visit(c, limit),
+                    None => limit,
+                }
             } else {
                 self.trace_prepared(link, prep, limit, visit)
             };

@@ -270,8 +270,7 @@ impl Occlusion {
     pub fn poll_stats(&mut self) -> OcclusionStats {
         if self.stats_readback.take() == Some(true) {
             if let Ok(bytes) = self.counts_staging.get_mapped_range(..) {
-                let [early_drawn, late_drawn] =
-                    bytemuck::pod_read_unaligned::<[u32; 2]>(&bytes);
+                let [early_drawn, late_drawn] = bytemuck::pod_read_unaligned::<[u32; 2]>(&bytes);
                 let candidates = self.inflight_candidates;
                 let skipped = candidates.saturating_sub(early_drawn.saturating_add(late_drawn));
                 self.sample_seq = self.sample_seq.wrapping_add(1);

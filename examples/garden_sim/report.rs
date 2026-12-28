@@ -378,6 +378,21 @@ pub fn render_garden_md(out: &mut String, garden: &Field<'_>) {
             "| `Scene::get_mut::<Mesh>` | -- | {} ns/op | -- |",
             opt_f(m.get("scene_get_mut_ns"), 2),
         );
+        if let Some(rows) = m.get("local_light_extraction").and_then(Field::as_array) {
+            let _ = writeln!(out, "\n### Local light extraction\n");
+            let _ = writeln!(out, "| Fixture | Lights | Visible | CPU p50 (µs) |");
+            let _ = writeln!(out, "| --- | ---: | ---: | ---: |");
+            for row in rows {
+                let _ = writeln!(
+                    out,
+                    "| {} | {} | {} | {} |",
+                    row.text("fixture", "--"),
+                    row.count("count"),
+                    row.count("visible"),
+                    opt_f(row.get("p50_us"), 3),
+                );
+            }
+        }
     }
     if let Some(sh) = garden
         .get("shaders")

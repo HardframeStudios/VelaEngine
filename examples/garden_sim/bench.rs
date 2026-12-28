@@ -20,6 +20,8 @@ use vela::{
 
 #[path = "bench_instances.rs"]
 pub mod instances;
+#[path = "bench_lights.rs"]
+pub mod light_bench;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Stats {
@@ -126,6 +128,7 @@ pub struct MicroResults {
     pub table_sync_kinetic_ms: f64,
     pub instanced_rebuild_ms: f64,
     pub uv: instances::UvTimings,
+    pub light_timings: Vec<light_bench::LightTiming>,
     pub simd_cull_boxes_scalar_ms: f64,
     pub simd_cull_boxes_active_ms: f64,
     pub simd_cull_boxes_speedup: f64,
@@ -545,6 +548,7 @@ pub fn run_micro(scale: usize, lights: usize) -> Result<MicroResults> {
         table_sync_kinetic_ms: Stats::compute(&mut sync_samples).p50,
         instanced_rebuild_ms: instances::instanced_rebuild_ms()?,
         uv: instances::uv_timings()?,
+        light_timings: light_bench::sweep()?,
         simd_cull_boxes_scalar_ms,
         simd_cull_boxes_active_ms,
         simd_cull_boxes_speedup: simd_cull_boxes_scalar_ms / simd_cull_boxes_active_ms.max(1e-9),
@@ -640,6 +644,15 @@ pub fn print_micro(m: &MicroResults) {
         "  UV packing (65537 pairs):    {:>7.3} ms scalar -> {:>6.3} ms {} ({:.2}x)",
         m.uv.scalar_ms, m.uv.active_ms, m.simd_level, m.uv.speedup
     );
+    for row in &m.light_timings {
+        println!(
+            "  Local light extraction ({:?}): {:.3} us | {}/{} visible",
+            row.fixture,
+            row.p50_us,
+            row.visible,
+            light_bench::LIGHT_COUNT
+        );
+    }
     println!(
         "  simd::cull_boxes:            {:>7.3} ms scalar -> {:>6.3} ms {} ({:.2}x)",
         m.simd_cull_boxes_scalar_ms,
@@ -750,6 +763,7 @@ pub fn garden_payload(
             "uv_pack_scalar_ms": round3(m.uv.scalar_ms),
             "uv_pack_active_ms": round3(m.uv.active_ms),
             "uv_pack_speedup": (m.uv.speedup * 100.).round() / 100.,
+            "local_light_extraction": m.light_timings.iter().map(light_bench::LightTiming::json).collect::<Vec<_>>(),
             "simd_cull_boxes_scalar_ms": round3(m.simd_cull_boxes_scalar_ms),
             "simd_cull_boxes_active_ms": round3(m.simd_cull_boxes_active_ms),
             "simd_cull_boxes_speedup": (m.simd_cull_boxes_speedup * 100.0).round() / 100.0,

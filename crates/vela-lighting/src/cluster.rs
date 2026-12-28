@@ -33,6 +33,7 @@ impl Default for LocalLight {
 
 impl LocalLight {
     /// Omnidirectional point light with physically-based inverse-square smooth cutoff.
+    #[inline]
     pub fn point(color: Vec3, radius: f32) -> Self {
         Self {
             color,
@@ -48,6 +49,7 @@ impl LocalLight {
     }
 
     /// Directional cone spotlight (`inner_angle` and `outer_angle` are half-angles in radians).
+    #[inline]
     pub fn spot(color: Vec3, radius: f32, inner_angle: f32, outer_angle: f32) -> Self {
         let outer = outer_angle.clamp(0.02, std::f32::consts::FRAC_PI_2 - 0.01);
         let inner = inner_angle.clamp(0.0, outer - 0.005);
@@ -76,6 +78,7 @@ impl LocalLight {
         self
     }
 
+    #[inline]
     pub fn with_decay(mut self, decay: f32) -> Self {
         self.decay = decay.max(0.0);
         self
@@ -99,6 +102,7 @@ impl LocalLight {
     ///
     /// The view is accepted for compatibility. Only the column culler needs it;
     /// camera motion alone must not invalidate an otherwise identical upload.
+    #[inline]
     pub fn pack_gpu(&self, world_pos: Vec3, world_dir: Vec3, _view: Affine3A) -> GpuLocalLight {
         let dir = if self.is_spot() {
             let raw = self.spot_direction.unwrap_or(world_dir);

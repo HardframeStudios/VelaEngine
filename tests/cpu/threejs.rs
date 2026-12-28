@@ -377,6 +377,64 @@ fn point_and_spot_lights_extract_through_lighting_extractor() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "lighting")]
+#[test]
+fn packed_lights_follow_filtered_sources_and_world_positions() -> Result<()> {
+    use vela::lighting::{LightingSettings, SceneLightingExtractor, cluster::LocalLight};
+
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(55., 0.1, 100.))
+        .id();
+    // Different indices in the component column, culling streams and visible output.
+    scene
+        .add("behind")
+        .at(0., 0., 20.)
+        .with(LocalLight::point(Vec3::ONE, 1.));
+    scene.add("off").with(PointLight::new(Vec3::ONE, 0., 2.));
+    let point = scene
+        .add("point")
+        .at(1., 2., -8.)
+        .with(PointLight::new(Vec3::X, 4., 0.).with_shadows(true))
+        .id();
+    scene
+        .add("spot")
+        .at(0., 1., -6.)
+        .with(SpotLight::new(Vec3::Y, 1., 3., 0.5, 0.2));
+    scene
+        .add("area")
+        .at(0., 0., -4.)
+        .with(RectAreaLight::new(Vec3::ONE, 1., 6., 8.).with_distance(2.));
+    scene.update_world();
+    let mut view = RenderList::new();
+    view.extract(&scene, camera, 320, 180)?;
+    let mut extractor = SceneLightingExtractor::new();
+    let settings = LightingSettings::default();
+    extractor.extract_local_lights(&scene, &view, &settings, 320, 180);
+    let packed = &extractor.local_lights;
+    assert_eq!(packed.len(), 3);
+    assert_eq!(packed[0].world_pos_radius, [1., 2., -8., 20.]);
+    assert_eq!(packed[0].color_falloff, [4., 0., 0., 0.]);
+    assert_eq!(packed[1].world_pos_radius, [0., 1., -6., 3.]);
+    assert_eq!(packed[2].world_pos_radius, [0., 0., -4., 7.]);
+    #[cfg(feature = "local-shadows")]
+    {
+        let candidate = &extractor.local_shadow_candidates[0];
+        assert_eq!(candidate.key_id as u32, point.slot);
+        assert_eq!(candidate.light_index, 0);
+    }
+    scene.remove(point)?;
+    scene.update_world();
+    extractor.extract_local_lights(&scene, &view, &settings, 320, 180);
+    assert_eq!(extractor.local_lights.len(), 2);
+    assert_eq!(
+        extractor.local_lights[0].world_pos_radius,
+        [0., 1., -6., 3.]
+    );
+    Ok(())
+}
+
 #[test]
 fn geometry_uvs_and_attributes_preserved_across_clustering_and_virtualization() -> Result<()> {
     let b = Geometry::box_geometry(1.0, 1.0, 1.0)?;

@@ -335,10 +335,13 @@ pub fn main() -> Result<()> {
         });
     }
     let instance = w::Instance::new(gpu::instance_descriptor());
-    let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-        power_preference: w::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))?;
+    let adapter = pollster::block_on(gpu::request_adapter(
+        &instance,
+        &w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            ..Default::default()
+        },
+    ))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let mut demo = Demo::new(&adapter, format, SIZE, &opts)?;
     let target = demo.device.create_texture(&w::TextureDescriptor {

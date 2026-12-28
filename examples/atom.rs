@@ -654,10 +654,13 @@ impl AtomDemo {
 
 pub fn run_headless(opts: Options) -> Result<()> {
     let instance = w::Instance::new(vela::gpu::instance_descriptor());
-    let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-        power_preference: w::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))?;
+    let adapter = pollster::block_on(vela::gpu::request_adapter(
+        &instance,
+        &w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            ..Default::default()
+        },
+    ))?;
     let info = adapter.get_info();
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let total = opts.frames.unwrap_or(120);

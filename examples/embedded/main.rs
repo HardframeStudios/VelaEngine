@@ -382,7 +382,7 @@ impl Demo {
 
 pub fn headless(options: Options) -> Result<()> {
     let instance = w::Instance::new(gpu::instance_descriptor());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let adapter = pollster::block_on(gpu::request_adapter(&instance, &Default::default()))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let mut demo = Demo::new_with_mode(&adapter, format, SIZE, true)?;
     let target = graph::image_with_usage(

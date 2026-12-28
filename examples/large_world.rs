@@ -661,7 +661,7 @@ pub fn main() -> Result<()> {
         return window::run(opts);
     }
     let instance = w::Instance::new(gpu::instance_descriptor());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let adapter = pollster::block_on(gpu::request_adapter(&instance, &Default::default()))?;
     let mut survey = Survey::new(opts, &adapter, w::TextureFormat::Rgba8UnormSrgb)?;
     let start = Instant::now();
     while survey.time.frame < survey.opts.frames {

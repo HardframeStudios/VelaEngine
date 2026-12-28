@@ -269,7 +269,10 @@ pub fn main() -> Result<()> {
     };
     #[cfg(not(feature = "animation-asset"))]
     let rig = reef()?;
-    let adapter = pollster::block_on(w::Instance::default().request_adapter(&Default::default()))?;
+    let adapter = pollster::block_on(gpu::request_adapter(
+        &w::Instance::default(),
+        &Default::default(),
+    ))?;
     let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
     let [width, height] = SIZE;
     let format = w::TextureFormat::Rgba8UnormSrgb;

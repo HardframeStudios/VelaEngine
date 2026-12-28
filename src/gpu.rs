@@ -685,6 +685,10 @@ pub use renderer::*;
 pub mod adapter;
 pub use adapter::{AdapterLack, check_adapter, warn_adapter};
 
+#[path = "gpu_fit.rs"]
+pub mod fit;
+pub use fit::{NoAdapter, UnfitAdapter, check_fit, request_adapter};
+
 #[path = "gpu_refused.rs"]
 pub mod refused;
 pub use refused::{NoRoom, Refused};

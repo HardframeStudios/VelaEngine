@@ -262,6 +262,13 @@ same bytes as before, except with `--profile astc`.
 - `LightingTelemetry::lost_triangles`: how many triangles of clustered meshes the camera and the
   shadows left out because their buffers were full. DevTools show it when there are any
   (`devtools::lost_triangle_metrics`). `GpuDagJobsRef` has the new field `over_budget`.
+- `gpu::request_adapter` gives an adapter that Vela can draw with. Without a Vulkan driver
+  `wgpu` often offers OpenGL 3.3, where the first pipeline of the engine panicked. Now such an
+  adapter is passed over for the next one that fits. If there is none, the error `gpu::NoAdapter`
+  names each one found and what it lacks. Desktop OpenGL needs version 4.3, or 4.2 without the
+  Cargo features `csm` and `hdr`. The previews and the examples use it. Applications that call
+  `instance.request_adapter` get a warning from `gpu::request_device`; replace the call with
+  `gpu::request_adapter(&instance, &options)`. `gpu::check_fit` checks one adapter.
 - `gpu::check_adapter` says what a graphics card lacks of the needs that the shaders of the
   engine have, and which Cargo features bring those needs. `gpu::request_device` still opens
   the device and says it once, to the standard error output and to DevTools. A refused shader

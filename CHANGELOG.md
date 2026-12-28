@@ -121,6 +121,9 @@ same bytes as before, except with `--profile astc`.
   outputs, constants, variables, buffers and members of a block without an instance name. The later
   declaration hid the earlier one, so a shader could read an output that nothing had written. Entry
   points and stages may still use one name for different things.
+- A GLSL global that shares its name with a member of a later block is an error that names the line,
+  if the shader uses it: after `in vec4 x; uniform A { vec4 x; } a;` the compiler takes `x` for
+  `a.x`. Rename one of them, or declare the block first.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.

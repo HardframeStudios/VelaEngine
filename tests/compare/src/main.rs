@@ -16,8 +16,9 @@
 //! - `example`: default `garden`. Without a `gpu` time the time of its whole frames decides,
 //!   which holds the CPU and every wait too: it says nothing of the GPU alone.
 //!
-//! Everything is built before the first run. Builds of a commit are kept in `target/compare`, the
-//! working copy is built in its own `target`. The exit code is 1 when something is slower.
+//! Everything is built before the first run: the base of every example, then every new build.
+//! Builds of a commit are kept in `target/compare`, the working copy is built in its own `target`.
+//! The exit code is 1 when something is slower.
 mod times;
 mod verdict;
 
@@ -125,17 +126,18 @@ fn compare() -> Outcome<bool> {
         None => Some(commit(&root, "HEAD")?),
     };
     let store = Store::open(&root, &options)?;
-    let mut builds = Vec::with_capacity(options.examples.len());
-    for example in &options.examples {
-        let old = store.build(&base, example)?;
-        let fresh = match &new {
-            Some(new) => store.build(new, example)?,
-            None => store.build_working_copy(example)?,
-        };
-        builds.push((example, old, fresh));
-    }
+    // All of one side, then all of the other. The commits share one source tree, and each switch
+    // between them builds again what they change.
+    let examples = &options.examples;
+    let old = examples.iter().map(|example| store.build(&base, example));
+    let old = old.collect::<Outcome<Vec<_>>>()?;
+    let fresh = examples.iter().map(|example| match &new {
+        Some(new) => store.build(new, example),
+        None => store.build_working_copy(example),
+    });
+    let fresh = fresh.collect::<Outcome<Vec<_>>>()?;
     let mut slower = false;
-    for (example, old, fresh) in &builds {
+    for ((example, old), fresh) in examples.iter().zip(&old).zip(&fresh) {
         if options.build_only {
             println!("{example}: both builds are ready");
         } else {

@@ -84,6 +84,9 @@ pub fn import_with_options(bytes: &[u8], root: Option<&Path>, opts: &BakeOptions
 }
 
 pub type Buffers<'a> = Vec<Cow<'a, [u8]>>;
+
+/// [`document_with_options`] with the default ones. It does not tell of unsupported extensions
+/// either: ask [`unsupported_extensions`].
 pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, Buffers<'a>)> {
     document_with_options(bytes, root, &BakeOptions::default())
 }
@@ -92,6 +95,10 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
 ///
 /// Compressed buffer views come out decoded: the document points to the decoded
 /// data, and extensions with nothing left to read are gone from the required ones.
+///
+/// So are the [`is_dispensable`] ones, and this function says nothing of them: an importer of
+/// your own asks [`unsupported_extensions`] with the document. Animation channels that are left
+/// out are told only by [`document_with_warnings`].
 pub fn document_with_options<'a>(
     bytes: &'a [u8],
     root: Option<&Path>,
@@ -100,7 +107,8 @@ pub fn document_with_options<'a>(
     document_with_warnings(bytes, root, opts, &mut Vec::new())
 }
 
-/// [`document_with_options`] that adds the animation channels it leaves out to `warnings`.
+/// [`document_with_options`] that adds the animation channels it leaves out to `warnings`, and
+/// nothing else: ask [`unsupported_extensions`] for the extensions.
 pub fn document_with_warnings<'a>(
     bytes: &'a [u8],
     root: Option<&Path>,

@@ -115,7 +115,9 @@ same bytes as before, except with `--profile astc`.
   of materials, such as `KHR_materials_unlit`, bakes with a warning instead of an error, and
   `--strict` still refuses it. The warning about animation channels that are left out names them.
   Extensions about geometry and textures, such as `KHR_draco_mesh_compression`, are still errors
-  with their name.
+  with their name. A model that requires `KHR_materials_pbrSpecularGlossiness` can come out almost
+  white: its colour and textures are in the extension. An importer of your own that calls
+  `gltf::document` gets no error for these files any more: ask `gltf::unsupported_extensions`.
 - `vela-bake` wrote a `.vanim` that does not load for a glTF skin with an inverse bind matrix
   without an inverse, such as one of zeros. Such a matrix is now left out with a warning if no
   vertex follows its joint. Else the bake fails and names the skin, the joint and the node.

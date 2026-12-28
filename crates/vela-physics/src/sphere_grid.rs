@@ -75,7 +75,7 @@ impl SphereGrid {
     /// once. Corrections can create new contacts, so rebuild on each solver pass.
     ///
     /// # Panics
-    /// If there are more than `u32::MAX - 1` positions.
+    /// If there are more than `u32::MAX - 1` positions, or like [`Self::project`].
     pub fn separate(&mut self, points: &mut [Vec3A]) -> usize {
         let diameter = self.diameter;
         self.project(points, |_, _, delta, _| {
@@ -86,6 +86,10 @@ impl SphereGrid {
     /// Custom equal-mass response for overlapping pairs. Receives `(i, j,
     /// p[i] - p[j], distance_squared)`; its return value is added to i and
     /// subtracted from j. Return zero to ignore a bonded pair.
+    ///
+    /// # Panics
+    /// If there are more than `u32::MAX - 1` positions, or if `size`, `heads` or
+    /// `occupied` were changed so that they no longer fit each other.
     pub fn project(
         &mut self,
         points: &mut [Vec3A],
@@ -93,11 +97,15 @@ impl SphereGrid {
     ) -> usize {
         assert!(points.len() < u32::MAX as usize);
         let heads = self.heads.as_mut_slice();
+        let cells = self.size.into_iter().try_fold(1, usize::checked_mul);
+        assert!(
+            self.size.iter().all(|&n| n >= 3) && cells.is_some_and(|n| n <= heads.len()),
+            "a sphere grid of {:?} cells has {} heads",
+            self.size,
+            heads.len()
+        );
         for &cell in &self.occupied {
-            // SAFETY: Every entry in `occupied` came from `self.cell(p)` in `0..heads.len()`.
-            unsafe {
-                *heads.get_unchecked_mut(cell) = 0;
-            }
+            heads[cell] = 0;
         }
         self.occupied.clear();
         self.next.clear();
@@ -119,7 +127,8 @@ impl SphereGrid {
 
             for layer in [first, first + slice, first + 2 * slice] {
                 for row in [layer, layer + width, layer + 2 * width] {
-                    // SAFETY: `cell` has a 1-cell border on all 6 faces, so `row + 2 < heads.len()`.
+                    // SAFETY: `cell` has a 1-cell border on all 6 faces of `size`, which fits in
+                    // `heads`, so `row + 2 < heads.len()`.
                     let (h0, h1, h2) = unsafe {
                         (
                             *heads_ptr.add(row),
@@ -130,10 +139,17 @@ impl SphereGrid {
                     if (h0 | h1 | h2) == 0 {
                         continue;
                     }
+                    // The one check of what `heads` holds: `next` is filled from it below.
+                    assert!(
+                        h0.max(h1).max(h2) as usize <= i,
+                        "a sphere grid holds a bead that was not put in"
+                    );
                     for mut entry in [h0, h1, h2] {
                         while entry != 0 {
                             let j = (entry - 1) as usize;
-                            // SAFETY: Every stored `entry` encodes `j + 1` with `j < i == self.next.len() == earlier.len()`.
+                            // SAFETY: `entry <= i` for a head, checked above, and for a link, which
+                            // was a checked head when it was pushed: `j < i`, the length of `next`
+                            // and `earlier`. A link names an earlier bead, so the list ends.
                             unsafe {
                                 entry = *next_ptr.add(j);
                                 pairs += 1;
@@ -151,14 +167,12 @@ impl SphereGrid {
                 }
             }
             rest[0] = p;
-            // SAFETY: `cell < self.heads.len()`.
-            let old = unsafe { *self.heads.get_unchecked(cell) };
+            // SAFETY: `cell < heads.len()` as above.
+            let old =
+                unsafe { std::mem::replace(self.heads.get_unchecked_mut(cell), i as u32 + 1) };
             self.next.push(old);
             if old == 0 {
                 self.occupied.push(cell);
-            }
-            unsafe {
-                *self.heads.get_unchecked_mut(cell) = i as u32 + 1;
             }
         }
         pairs

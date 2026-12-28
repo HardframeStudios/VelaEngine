@@ -326,7 +326,13 @@ fn simd_transcendentals_height_fog_culler_and_froxel_parity() -> Result<()> {
     }
 
     // 3. Check bit-exact parity between SIMD and scalar Z -> Y -> X tile culling.
-    use vela::lighting::simd_fog_cull::find_convex_x_span_simd;
+    use vela::lighting::simd_fog_cull::{eval_plane_dots_simd, find_convex_x_span_simd};
+    // A small plane offset must survive cancellation in the dot product in
+    // both the four-wide loop and its scalar tail.
+    let planes = [Vec4::new(1.0, 0.0, -1.0, 0.5); 5];
+    let mut distances = [0.0; 5];
+    eval_plane_dots_simd(&planes, Vec3::splat(16_777_216.0), &mut distances);
+    assert_eq!(distances, [0.5; 5]);
     for width in [0, 3, 16, 17, 63, 64, 65, 127, 129] {
         for center in [-5., 0., 7., 63.5, 64., 128., 150.] {
             let planes: Vec<_> = (0..=width).map(|i| center - i as f32).collect();
@@ -364,16 +370,26 @@ fn simd_transcendentals_height_fog_culler_and_froxel_parity() -> Result<()> {
     vols.sort_unstable_by_key(|v| v.sort_key);
     let mut cs = FogVolumeTileCuller::new();
     let mut cv = FogVolumeTileCuller::new();
-    cs.cull_tiles_scalar(&cam, 640, 360, 5, &vols);
-    cv.cull_tiles_simd(&cam, 640, 360, 5, &vols);
-    assert_eq!(
-        cs.tile_masks, cv.tile_masks,
-        "SIMD LFV tile masks must match scalar bit-for-bit"
-    );
-    assert_eq!(
-        cs.packed_tiles, cv.packed_tiles,
-        "2D deduplicated packed tiles must match bit-for-bit"
-    );
+    // Grow each dimension past 128 tiles independently, then shrink both.
+    for (width, height, shift) in [
+        (4096, 360, 5),
+        (4097, 360, 5),
+        (640, 4097, 5),
+        (3840, 2160, 4),
+        (640, 360, 5),
+    ] {
+        cs.cull_tiles_scalar(&cam, width, height, shift, &vols);
+        cv.cull_tiles_simd(&cam, width, height, shift, &vols);
+        assert_eq!(
+            cs.tile_masks, cv.tile_masks,
+            "tile masks at {width}x{height}"
+        );
+        assert_eq!(
+            cs.packed_tiles, cv.packed_tiles,
+            "packed tiles at {width}x{height}"
+        );
+        assert_eq!(cs.dedup_hits, cv.dedup_hits, "dedup at {width}x{height}");
+    }
     assert!(
         cv.dedup_hits > 0,
         "expected 2D horizontal/vertical deduplication hits"

@@ -114,6 +114,15 @@ pub fn render_volumetrics_md(out: &mut String, section: &Field<'_>) {
             opt_f(s.get("lfv_cull_simd_ms"), 3),
             opt_f(s.get("lfv_cull_speedup"), 2),
         );
+        if let Some(ms) = s.get("lfv_4k_simd_ms") {
+            let _ = writeln!(
+                out,
+                "| LFV 4K Tile Cull (240x135 tiles, 256 vols) | {} | {} | {}x |",
+                opt_f(s.get("lfv_4k_scalar_ms"), 3),
+                opt_f(Some(ms), 3),
+                opt_f(s.get("lfv_4k_speedup"), 2),
+            );
+        }
         let _ = writeln!(
             out,
             "| Froxel `phi1(-u)` Integration (80x45x64) | {} | {} | {}x |",

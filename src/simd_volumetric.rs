@@ -559,6 +559,9 @@ pub struct VolumetricSimdBench {
     pub lfv_cull_simd_ms: f64,
     pub lfv_cull_speedup: f64,
     pub lfv_dedup_hits: u32,
+    pub lfv_4k_scalar_ms: f64,
+    pub lfv_4k_simd_ms: f64,
+    pub lfv_4k_speedup: f64,
     pub froxel_integrate_scalar_ms: f64,
     pub froxel_integrate_simd_ms: f64,
     pub froxel_integrate_speedup: f64,
@@ -708,20 +711,24 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
     vols.sort_unstable_by_key(|v| v.sort_key);
     let mut culler_s = FogVolumeTileCuller::new();
     let mut culler_v = FogVolumeTileCuller::new();
-    let iters = 20u32;
-    let t4 = Instant::now();
-    for _ in 0..iters {
-        culler_s.cull_tiles_scalar(&cam, 1280, 720, 5, &vols);
-    }
-    black_box(&culler_s.packed_tiles);
-    let cull_scalar_ms = t4.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
-
-    let t5 = Instant::now();
-    for _ in 0..iters {
-        culler_v.cull_tiles_simd(&cam, 1280, 720, 5, &vols);
-    }
-    black_box(&culler_v.packed_tiles);
-    let cull_simd_ms = t5.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+    let mut time_cull = |width, height, shift, iters: u32| {
+        let start = Instant::now();
+        for _ in 0..iters {
+            culler_s.cull_tiles_scalar(&cam, width, height, shift, &vols);
+        }
+        black_box(&culler_s.packed_tiles);
+        let scalar_ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        let start = Instant::now();
+        for _ in 0..iters {
+            culler_v.cull_tiles_simd(&cam, width, height, shift, &vols);
+        }
+        black_box(&culler_v.packed_tiles);
+        let simd_ms = start.elapsed().as_secs_f64() * 1000.0 / f64::from(iters);
+        (scalar_ms, simd_ms, culler_v.dedup_hits)
+    };
+    let (cull_scalar_ms, cull_simd_ms, lfv_dedup_hits) = time_cull(1280, 720, 5, 20);
+    // 240 x 135 tiles: both dimensions exceed the old 128-tile SIMD limit.
+    let (lfv_4k_scalar_ms, lfv_4k_simd_ms, _) = time_cull(3840, 2160, 4, 5);
 
     // 4. Software 3D Froxel Integration (80x45x64 = 230,400 froxels, 10 iters).
     let mut grid = SoftwareFroxelGrid::new();
@@ -762,7 +769,10 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
         lfv_cull_scalar_ms: cull_scalar_ms,
         lfv_cull_simd_ms: cull_simd_ms,
         lfv_cull_speedup: cull_scalar_ms / cull_simd_ms.max(1e-9),
-        lfv_dedup_hits: culler_v.dedup_hits,
+        lfv_dedup_hits,
+        lfv_4k_scalar_ms,
+        lfv_4k_simd_ms,
+        lfv_4k_speedup: lfv_4k_scalar_ms / lfv_4k_simd_ms.max(1e-9),
         froxel_integrate_scalar_ms: fx_scalar_ms,
         froxel_integrate_simd_ms: fx_simd_ms,
         froxel_integrate_speedup: fx_scalar_ms / fx_simd_ms.max(1e-9),

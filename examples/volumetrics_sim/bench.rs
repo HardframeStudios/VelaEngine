@@ -367,6 +367,10 @@ pub fn print_simd_bench(b: &VolumetricSimdBench) {
         b.lfv_cull_scalar_ms, b.lfv_cull_simd_ms, b.lfv_cull_speedup, b.lfv_dedup_hits
     );
     println!(
+        "  LFV 4K (240x135 tiles):        scalar {:>7.3} ms | SIMD {:>7.3} ms | {:>5.2}x speedup",
+        b.lfv_4k_scalar_ms, b.lfv_4k_simd_ms, b.lfv_4k_speedup
+    );
+    println!(
         "  Froxel phi1 integ (80x45x64):   scalar {:>7.3} ms | SIMD {:>7.3} ms | {:>5.2}x speedup",
         b.froxel_integrate_scalar_ms, b.froxel_integrate_simd_ms, b.froxel_integrate_speedup
     );
@@ -408,6 +412,9 @@ fn build_payload(rows: &[VolumetricGpuRow], simd: &VolumetricSimdBench) -> Value
             "lfv_cull_simd_ms": round3(simd.lfv_cull_simd_ms),
             "lfv_cull_speedup": (simd.lfv_cull_speedup * 100.0).round() / 100.0,
             "lfv_dedup_hits": simd.lfv_dedup_hits,
+            "lfv_4k_scalar_ms": round3(simd.lfv_4k_scalar_ms),
+            "lfv_4k_simd_ms": round3(simd.lfv_4k_simd_ms),
+            "lfv_4k_speedup": (simd.lfv_4k_speedup * 100.0).round() / 100.0,
             "froxel_integrate_scalar_ms": round3(simd.froxel_integrate_scalar_ms),
             "froxel_integrate_simd_ms": round3(simd.froxel_integrate_simd_ms),
             "froxel_integrate_speedup": (simd.froxel_integrate_speedup * 100.0).round() / 100.0,

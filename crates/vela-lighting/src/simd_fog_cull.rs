@@ -81,6 +81,8 @@ pub struct FogVolumeTileCuller {
     pub planes_x: Vec<Vec4>,
     /// Precomputed inward horizontal tile boundary planes in view space (`N_y + 1`).
     pub planes_y: Vec<Vec4>,
+    /// Reused X and Y signed distances, one float per tile boundary.
+    pub plane_distances: Vec<f32>,
     /// Preallocated SoA view-space bounding spheres for sorted volumes (`<= 256`).
     pub view_x: Vec<f32>,
     pub view_y: Vec<f32>,
@@ -102,6 +104,7 @@ impl FogVolumeTileCuller {
             tile_shift: 5,
             planes_x: Vec::with_capacity(129),
             planes_y: Vec::with_capacity(129),
+            plane_distances: Vec::with_capacity(258),
             view_x: Vec::with_capacity(MAX_LOCAL_FOG_VOLUMES),
             view_y: Vec::with_capacity(MAX_LOCAL_FOG_VOLUMES),
             view_z: Vec::with_capacity(MAX_LOCAL_FOG_VOLUMES),
@@ -252,15 +255,11 @@ impl FogVolumeTileCuller {
         sorted_volumes: &[ExtractedFogVolume],
     ) {
         self.prepare_frustum(camera.projection, width, height, tile_shift);
-        // Larger viewports exceed the fixed SIMD plane scratch. The scalar culler
-        // works directly from the dynamically sized plane buffers.
-        if self.tiles_x > 128 || self.tiles_y > 128 {
-            self.cull_tiles_scalar(camera, width, height, tile_shift, sorted_volumes);
-            return;
-        }
         let count = self.load_volumes(&camera.view, sorted_volumes);
         let nx = self.tiles_x as usize;
         let ny = self.tiles_y as usize;
+        self.plane_distances.resize(nx + ny + 2, 0.0);
+        let (x_dists, y_dists) = self.plane_distances.split_at_mut(nx + 1);
         let near = camera.near.max(1e-4);
         let far = camera.far.max(near + 1.0);
 
@@ -274,9 +273,7 @@ impl FogVolumeTileCuller {
             let word = idx >> 6;
             let bit = 1u64 << (idx & 63);
 
-            // Compute signed distances to all `ny + 1` horizontal tile planes in SIMD batches of 4.
-            let mut y_dists = [0.0f32; 129];
-            eval_plane_dots_simd(&self.planes_y, c, &mut y_dists[..=ny]);
+            eval_plane_dots_simd(&self.planes_y, c, y_dists);
 
             for iy in 0..ny {
                 let d_top = y_dists[iy];
@@ -298,10 +295,8 @@ impl FogVolumeTileCuller {
                 }
                 let cy_r = cy_r2.sqrt();
 
-                let mut x_dists = [0.0f32; 129];
-                eval_plane_dots_simd(&self.planes_x, cy, &mut x_dists[..=nx]);
-
-                let (bx, ex) = find_convex_x_span_simd(&x_dists[..=nx], cy_r);
+                eval_plane_dots_simd(&self.planes_x, cy, x_dists);
+                let (bx, ex) = find_convex_x_span_simd(x_dists, cy_r);
                 if bx < ex {
                     let row = &mut self.tile_masks[iy * nx + bx..iy * nx + ex];
                     for mask in row {
@@ -322,25 +317,23 @@ impl FogVolumeTileCuller {
         self.packed_tiles.resize(total_tiles.max(1), 0u32);
         self.dedup_hits = 0;
 
-        let mut prev_mask = [0u64; 4];
+        let mut prev_mask = &[0u64; 4];
         let mut prev_header = 0u32;
 
-        for tile_idx in 0..total_tiles {
-            let mask = self.tile_masks[tile_idx];
-            if mask == [0u64; 4] {
-                self.packed_tiles[tile_idx] = 0;
+        for (tile_idx, mask) in self.tile_masks[..total_tiles].iter().enumerate() {
+            if *mask == [0u64; 4] {
+                // Empty headers are already zero.
                 prev_mask = mask;
-                prev_header = 0;
                 continue;
             }
             // Horizontal RLE reuse.
-            if tile_idx > 0 && mask == prev_mask {
+            if mask == prev_mask {
                 self.packed_tiles[tile_idx] = prev_header;
                 self.dedup_hits = self.dedup_hits.saturating_add(1);
                 continue;
             }
             // Reuse the tile directly above when its mask matches.
-            if tile_idx >= nx && mask == self.tile_masks[tile_idx - nx] {
+            if tile_idx >= nx && *mask == self.tile_masks[tile_idx - nx] {
                 let header = self.packed_tiles[tile_idx - nx];
                 self.packed_tiles[tile_idx] = header;
                 prev_mask = mask;
@@ -412,6 +405,7 @@ impl FogVolumeTileCuller {
 }
 
 /// Vectorized plane dot-product evaluator `out[k] = dot(planes[k].xyz, p) + planes[k].w`.
+/// Match the scalar sum order, including on planes with a nonzero offset.
 #[inline]
 pub fn eval_plane_dots_simd(planes: &[Vec4], p: Vec3, out: &mut [f32]) {
     let n = planes.len().min(out.len());
@@ -420,14 +414,15 @@ pub fn eval_plane_dots_simd(planes: &[Vec4], p: Vec3, out: &mut [f32]) {
     {
         // SAFETY: NEON is mandatory on aarch64; `i + 4 <= n` verified.
         unsafe {
-            use core::arch::aarch64::{vdupq_n_f32, vfmaq_f32, vld4q_f32, vst1q_f32};
+            use core::arch::aarch64::{vaddq_f32, vdupq_n_f32, vld4q_f32, vmulq_f32, vst1q_f32};
             let vx = vdupq_n_f32(p.x);
             let vy = vdupq_n_f32(p.y);
             let vz = vdupq_n_f32(p.z);
             let ptr = planes.as_ptr().cast::<f32>();
             while i + 4 <= n {
                 let pl = vld4q_f32(ptr.add(i * 4));
-                let d = vfmaq_f32(vfmaq_f32(vfmaq_f32(pl.3, pl.0, vx), pl.1, vy), pl.2, vz);
+                let xy = vaddq_f32(vmulq_f32(pl.0, vx), vmulq_f32(pl.1, vy));
+                let d = vaddq_f32(vaddq_f32(xy, vmulq_f32(pl.2, vz)), pl.3);
                 vst1q_f32(out.as_mut_ptr().add(i), d);
                 i += 4;
             }
@@ -452,16 +447,12 @@ pub fn eval_plane_dots_simd(planes: &[Vec4], p: Vec3, out: &mut [f32]) {
                 let ny = [p0.y, p1.y, p2.y, p3.y];
                 let nz = [p0.z, p1.z, p2.z, p3.z];
                 let nw = [p0.w, p1.w, p2.w, p3.w];
-                let d = _mm_add_ps(
-                    _mm_add_ps(
-                        _mm_mul_ps(_mm_loadu_ps(nx.as_ptr()), vx),
-                        _mm_mul_ps(_mm_loadu_ps(ny.as_ptr()), vy),
-                    ),
-                    _mm_add_ps(
-                        _mm_mul_ps(_mm_loadu_ps(nz.as_ptr()), vz),
-                        _mm_loadu_ps(nw.as_ptr()),
-                    ),
+                let xy = _mm_add_ps(
+                    _mm_mul_ps(_mm_loadu_ps(nx.as_ptr()), vx),
+                    _mm_mul_ps(_mm_loadu_ps(ny.as_ptr()), vy),
                 );
+                let xyz = _mm_add_ps(xy, _mm_mul_ps(_mm_loadu_ps(nz.as_ptr()), vz));
+                let d = _mm_add_ps(xyz, _mm_loadu_ps(nw.as_ptr()));
                 _mm_storeu_ps(out.as_mut_ptr().add(i), d);
                 i += 4;
             }

@@ -111,6 +111,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- A vertex of a glTF skin without weights follows its first joint, with a warning, instead of
+  failing the bake to `.vanim`. Weights a little below 0 count as 0, and a joint outside the skin
+  does not matter where its weight is 0.
 - Keys of a glTF animation that share one time, which is a jump, play instead of failing the bake
   to `.vanim`.
 - One animation channel of a glTF whose keys cannot be played, such as key times that go back or

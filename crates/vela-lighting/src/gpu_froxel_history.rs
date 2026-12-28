@@ -7,7 +7,17 @@ use crate::{
 use glam::{Mat4, Vec3};
 use std::num::NonZeroU32;
 
+/// More than rounding turns a sun by when its place and its target get new coordinates, for
+/// a target at least four metres away and a kilometre from the origin. The disk is 90 times wider.
+pub const SHIFTED_SUN_SLACK: f32 = 1e-4;
+
 impl FroxelHistoryKey {
+    /// Whether the sun of the history shines from `next`.
+    pub fn same_sun(&self, next: Vec3) -> bool {
+        let old = self.sun.direction;
+        old == next || self.sun_slack > 0. && old.distance(next) <= self.sun_slack
+    }
+
     /// Whether the history holds the same fog as `next`.
     pub fn same_fog(&self, next: &FogSettings) -> bool {
         let mut fog = self.fog;
@@ -37,6 +47,7 @@ impl VolumetricGpuState {
         self.prev_clip *= Mat4::from_translation(shift);
         if let Some(key) = &mut self.history_key {
             key.camera.eye -= shift;
+            key.sun_slack = SHIFTED_SUN_SLACK;
             for layer in &mut key.fog.layers {
                 let old = layer.height;
                 layer.height -= shift.y;

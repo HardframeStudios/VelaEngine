@@ -11,6 +11,7 @@ pub mod dag_residency;
 pub mod environments;
 pub mod fog_gpu_intervals;
 pub mod glass;
+pub mod gtao;
 pub mod light_grid;
 pub mod limits;
 #[cfg(all(feature = "gpu-liquid", not(target_arch = "wasm32")))]

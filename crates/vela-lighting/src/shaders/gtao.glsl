@@ -181,39 +181,43 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(set = 0, binding = 4) uniform texture2D raw_gtao;
 
-// One invocation per raw texel. The `ds x ds` full-resolution pixels over it read the
-// same 3x3 raw neighbourhood and the same guide depth and normal at each tap: fetch those
-// 27 texels once and weigh them per pixel, instead of 27 fetches for every pixel.
+// The 3x3 neighbourhoods of 8x8 raw texels cover a 10x10 tile including its halo.
+// Load and decode each guide once rather than keeping nine sets live per lane.
+const int pitch = 8 + 2;
+const int tile_size = pitch * pitch;
+shared vec4 guide[tile_size];
+shared vec4 occlusion[tile_size];
+shared ivec2 positions[tile_size];
+
 void main() {
-    uvec3 gid = gl_GlobalInvocationID;
-    ivec2 full_size = ivec2(int(u.viewport.x), int(u.viewport.y));
-    ivec2 raw_size = ivec2(int(u.viewport.z), int(u.viewport.w));
-    ivec2 base_p = ivec2(gid.xy);
-    if (base_p.x >= raw_size.x || base_p.y >= raw_size.y) {
-        return;
-    }
+    ivec2 full_size = ivec2(u.viewport.xy);
+    ivec2 raw_size = ivec2(u.viewport.zw);
     int ds = max(int(u.counts.z), 1);
     bool is_ortho = u.tuning.w > 0.5;
-    float inv_sigma2 = 0.72134752 / max(float(ds) * float(ds) * 2.25, 1.0);
-
-    ivec2 tap_px[9];
-    bool tap_ok[9];
-    float tap_d[9];
-    vec3 tap_n[9];
-    vec4 tap_raw[9];
-    for (int k = 0; k < 9; k = k + 1) {
-        ivec2 p = clamp(base_p + ivec2(k % 3 - 1, k / 3 - 1), ivec2(0), raw_size - ivec2(1));
+    ivec2 origin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
+    for (int k = int(gl_LocalInvocationIndex); k < tile_size; k += 64) {
+        ivec2 p = clamp(origin + ivec2(k % pitch, k / pitch), ivec2(0), raw_size - ivec2(1));
         ivec2 fpx = min(p * ds + ivec2(ds >> 1), full_size - ivec2(1));
         float sz = texelFetch(depth_tex, fpx, 0).r;
-        tap_px[k] = fpx;
-        tap_ok[k] = sz > 0.0;
-        tap_d[k] = view_depth_from_ndc(max(sz, 1e-30), u.proj_params.z, u.proj_params.w, is_ortho);
-        tap_n[k] = unpack_oct_normal(texelFetch(vis_tex, fpx, 0).y);
-        tap_raw[k] = texelFetch(raw_gtao, p, 0);
+        float d = view_depth_from_ndc(max(sz, 1e-30), u.proj_params.z, u.proj_params.w, is_ortho);
+        vec3 n = unpack_oct_normal(texelFetch(vis_tex, fpx, 0).y);
+        // A sky guide has zero normal weight for every centre.
+        guide[k] = vec4(sz > 0.0 ? n : vec3(0.0), d);
+        positions[k] = fpx;
+        vec4 raw = texelFetch(raw_gtao, p, 0);
+        occlusion[k] = vec4(raw.rgb * 2.0 - vec3(1.0), raw.a);
     }
+    barrier();
 
+    ivec2 base_p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(base_p, raw_size))) {
+        return;
+    }
+    int top_left = int(gl_LocalInvocationID.y) * pitch + int(gl_LocalInvocationID.x);
+    float inv_sigma2 = 0.72134752 / max(float(ds) * float(ds) * 2.25, 1.0);
     for (int q = 0; q < ds * ds; q = q + 1) {
-        ivec2 center_px = base_p * ds + ivec2(q % ds, q / ds);
+        // ds is 1 or 2: visit the top-left pixel alone or all four in the quad.
+        ivec2 center_px = base_p * ds + ivec2(q & 1, q >> 1);
         if (center_px.x >= full_size.x || center_px.y >= full_size.y) {
             continue;
         }
@@ -230,18 +234,18 @@ void main() {
         float sum_ao = 0.0;
         float w_sum = 0.0;
         for (int k = 0; k < 9; k = k + 1) {
-            if (!tap_ok[k]) {
-                continue;
-            }
-            float nd = max(dot(center_n, tap_n[k]), 0.0);
+            int index = top_left + (k / 3) * pitch + k % 3;
+            vec4 tap = guide[index];
+            vec4 raw = occlusion[index];
+            float nd = max(dot(center_n, tap.xyz), 0.0);
             float nd2 = nd * nd;
             float nd4 = nd2 * nd2;
             float w_n = nd4 * nd4;
-            vec2 dxy = vec2(tap_px[k] - center_px);
+            vec2 dxy = vec2(positions[index] - center_px);
             // Depth and distance falloff share one exponential.
-            float w = w_n * exp2(-(abs(tap_d[k] - center_d) * depth_scale + dot(dxy, dxy) * inv_sigma2));
-            sum_bn = sum_bn + (tap_raw[k].rgb * 2.0 - vec3(1.0)) * w;
-            sum_ao = sum_ao + tap_raw[k].a * w;
+            float w = w_n * exp2(-(abs(tap.w - center_d) * depth_scale + dot(dxy, dxy) * inv_sigma2));
+            sum_bn = sum_bn + raw.rgb * w;
+            sum_ao = sum_ao + raw.a * w;
             w_sum = w_sum + w;
         }
 

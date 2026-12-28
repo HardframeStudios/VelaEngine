@@ -20,6 +20,7 @@ pub mod archive;
     feature = "wav"
 ))]
 pub mod decode;
+pub mod downmix;
 #[cfg(feature = "efx")]
 pub mod efx;
 pub mod fade;
@@ -123,6 +124,9 @@ pub struct Ramps {
     pub step_from: f64,
     pub gain_left: u32,
     pub step_left: u32,
+    /// Whether the channels go to one, and their share when the gain ramp began.
+    pub mono: bool,
+    pub mono_from: f32,
 }
 impl Ramps {
     pub const FRAMES: u32 = 128;
@@ -154,7 +158,7 @@ impl Ramps {
         let n = dst.len().min(src.len()).min(self.gain_left as usize);
         for (d, &s) in dst[..n].iter_mut().zip(src) {
             self.gain_left -= 1;
-            let frame = if spatial { [s[0].midpoint(s[1]); 2] } else { s };
+            let frame = self.downmix(s, s[0].midpoint(s[1]));
             simd::add_frame(d, frame, self.gain(target));
         }
         if spatial {
@@ -403,8 +407,11 @@ impl Voice {
         } else if self.obstruction.rate != 0 {
             self.obstruction = Default::default();
         }
+        let mono = self.joins_channels();
         if let Some(previous) = self.previous.replace((target, ticks)) {
-            self.ramps.retarget(previous, target, ticks);
+            self.ramps.retarget_mono(previous, target, ticks, mono);
+        } else {
+            self.ramps.mono = mono;
         }
         Some(MixParams {
             target,
@@ -505,6 +512,11 @@ impl Voice {
                         #[cfg(not(feature = "hrtf"))]
                         let frame = [mono; 2];
                         self.ramps.gain_left = self.ramps.gain_left.saturating_sub(1);
+                        let frame = if binaural {
+                            frame
+                        } else {
+                            self.ramps.downmix([l, r], frame[0])
+                        };
                         simd::add_frame(d, frame, self.ramps.gain(target));
                     }
                 }
@@ -606,6 +618,8 @@ impl Voice {
                 [0.; 2]
             };
             #[cfg(feature = "spatial")]
+            let stereo = frame;
+            #[cfg(feature = "spatial")]
             let frame = if self.emitter.is_some() {
                 [frame[0].midpoint(frame[1]); 2]
             } else {
@@ -617,6 +631,13 @@ impl Voice {
             #[cfg(feature = "occlusion")]
             let frame = if self.obstruction.active() {
                 [self.obstruction.process(frame[0], active); 2]
+            } else {
+                frame
+            };
+            #[cfg(feature = "spatial")]
+            let frame = if self.ramps.gain_left > 0 {
+                let point = frame[0].midpoint(frame[1]);
+                self.ramps.downmix(stereo, point)
             } else {
                 frame
             };

@@ -77,6 +77,17 @@ pub trait Lanes: Copy {
     }
 }
 
+/// `a * b + c`, rounded as [`Lanes::mul_add`] of the vectors of the target rounds it: once on
+/// aarch64, where NEON fuses the two, and twice elsewhere.
+#[inline(always)]
+pub fn mul_add(a: f32, b: f32, c: f32) -> f32 {
+    if cfg!(target_arch = "aarch64") {
+        a.mul_add(b, c)
+    } else {
+        a * b + c
+    }
+}
+
 /// Scalar lanes: the reference instantiation and the fallback for other targets.
 impl Lanes for f32 {
     const N: usize = 1;
@@ -106,6 +117,10 @@ impl Lanes for f32 {
     #[inline(always)]
     unsafe fn mul(self, o: Self) -> Self {
         self * o
+    }
+    #[inline(always)]
+    unsafe fn mul_add(self, a: Self, b: Self) -> Self {
+        mul_add(self, a, b)
     }
     #[inline(always)]
     unsafe fn all_true_mask() -> Self::Mask {

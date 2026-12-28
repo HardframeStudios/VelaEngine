@@ -862,6 +862,20 @@ fn simd_uv_phase_packing_matches_scalar_across_edge_values_and_tails() {
         pack_uv_phases_unorm16x2(&mut simd, &src);
         assert_eq!(simd, scalar, "UV phase SIMD mismatch at len={len}");
     }
+    // Offset both streams, and end on every possible partial block. Distinct
+    // pairs expose swaps across 128-bit lanes; sentinels catch excess stores.
+    let phases: [Vec2; 36] =
+        std::array::from_fn(|i| Vec2::new((i as f32 + 0.5) / 65535., -(i as f32 + 1.) / 64.));
+    for n in 0..=32 {
+        for (inputs, outputs) in [(n, n + 2), (n + 2, n)] {
+            let mut expected = [0xdead_beef; 36];
+            let mut actual = expected;
+            let src = &phases[1..1 + inputs];
+            pack_uv_phases_scalar(&mut expected[1..1 + outputs], src);
+            pack_uv_phases_unorm16x2(&mut actual[1..1 + outputs], src);
+            assert_eq!(actual, expected, "input={inputs} output={outputs}");
+        }
+    }
     let packed = pack_uv_phase(Vec2::new(0.0, 0.5));
     let unpacked = unpack_uv_phase(packed);
     assert!(unpacked.x.abs() < 1e-5);

@@ -351,6 +351,15 @@ pub fn render_garden_md(out: &mut String, garden: &Field<'_>) {
             opt_f(m.get("table_rebuild_ms"), 3),
             opt_f(m.get("table_sync_kinetic_ms"), 3),
         );
+        if let Some(ms) = m.get("uv_pack_active_ms") {
+            let _ = writeln!(
+                out,
+                "| `pack_uv_phases_unorm16x2` (65,537 pairs) | {} ms | {} ms | {}x |",
+                opt_f(m.get("uv_pack_scalar_ms"), 3),
+                opt_f(Some(ms), 3),
+                opt_f(m.get("uv_pack_speedup"), 2),
+            );
+        }
         if let Some(ms) = m.get("instanced_rebuild_ms") {
             let _ = writeln!(
                 out,

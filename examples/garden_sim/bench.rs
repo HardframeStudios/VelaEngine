@@ -18,6 +18,9 @@ use vela::{
     simd,
 };
 
+#[path = "bench_instances.rs"]
+pub mod instances;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Stats {
     pub p50: f64,
@@ -122,6 +125,7 @@ pub struct MicroResults {
     pub table_rebuild_ms: f64,
     pub table_sync_kinetic_ms: f64,
     pub instanced_rebuild_ms: f64,
+    pub uv: instances::UvTimings,
     pub simd_cull_boxes_scalar_ms: f64,
     pub simd_cull_boxes_active_ms: f64,
     pub simd_cull_boxes_speedup: f64,
@@ -419,33 +423,6 @@ pub fn measure_row(
     })
 }
 
-/// Rebuild one colored instanced mesh, including an uneven final worker chunk.
-pub fn instanced_rebuild_ms() -> Result<f64> {
-    let mut scene = Scene::new();
-    let cube = Geometry::box_geometry(1., 1., 1.)?;
-    let mut mesh = InstancedMesh::new(cube, Vec3::ONE, 65_537);
-    for (i, transform) in mesh.transforms.iter_mut().enumerate() {
-        *transform = Affine3A::from_translation(Vec3::new((i % 256) as f32, 0., -(i as f32)));
-    }
-    mesh.colors = Some(
-        (0..mesh.len())
-            .map(|i| Vec3::splat((i % 256) as f32 / 255.))
-            .collect(),
-    );
-    let mut table = vela::view::InstanceTable::with_capacity(mesh.len());
-    scene.add("stock").at(1., 2., 3.).with(mesh);
-    scene.update_world();
-    table.force_rebuild = true;
-    table.sync(&scene);
-    let mut samples = [0.; 30];
-    for ms in &mut samples {
-        let start = Instant::now();
-        black_box(table.sync(&scene));
-        *ms = start.elapsed().as_secs_f64() * 1000.;
-    }
-    Ok(Stats::compute(&mut samples).p50)
-}
-
 pub fn run_micro(scale: usize, lights: usize) -> Result<MicroResults> {
     let mut world = build_world_with(scale, lights, None)?;
     let mut view = RenderList::new();
@@ -566,7 +543,8 @@ pub fn run_micro(scale: usize, lights: usize) -> Result<MicroResults> {
         scene_get_mut_ns,
         table_rebuild_ms: Stats::compute(&mut rebuild_samples).p50,
         table_sync_kinetic_ms: Stats::compute(&mut sync_samples).p50,
-        instanced_rebuild_ms: instanced_rebuild_ms()?,
+        instanced_rebuild_ms: instances::instanced_rebuild_ms()?,
+        uv: instances::uv_timings()?,
         simd_cull_boxes_scalar_ms,
         simd_cull_boxes_active_ms,
         simd_cull_boxes_speedup: simd_cull_boxes_scalar_ms / simd_cull_boxes_active_ms.max(1e-9),
@@ -657,6 +635,10 @@ pub fn print_micro(m: &MicroResults) {
     println!(
         "  InstancedMesh (65537 colored): {:>7.3} ms",
         m.instanced_rebuild_ms
+    );
+    println!(
+        "  UV packing (65537 pairs):    {:>7.3} ms scalar -> {:>6.3} ms {} ({:.2}x)",
+        m.uv.scalar_ms, m.uv.active_ms, m.simd_level, m.uv.speedup
     );
     println!(
         "  simd::cull_boxes:            {:>7.3} ms scalar -> {:>6.3} ms {} ({:.2}x)",
@@ -765,6 +747,9 @@ pub fn garden_payload(
             "table_rebuild_ms": round3(m.table_rebuild_ms),
             "table_sync_kinetic_ms": round3(m.table_sync_kinetic_ms),
             "instanced_rebuild_ms": round3(m.instanced_rebuild_ms),
+            "uv_pack_scalar_ms": round3(m.uv.scalar_ms),
+            "uv_pack_active_ms": round3(m.uv.active_ms),
+            "uv_pack_speedup": (m.uv.speedup * 100.).round() / 100.,
             "simd_cull_boxes_scalar_ms": round3(m.simd_cull_boxes_scalar_ms),
             "simd_cull_boxes_active_ms": round3(m.simd_cull_boxes_active_ms),
             "simd_cull_boxes_speedup": (m.simd_cull_boxes_speedup * 100.0).round() / 100.0,

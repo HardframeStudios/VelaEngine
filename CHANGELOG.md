@@ -127,6 +127,8 @@ same bytes as before, except with `--profile astc`.
 - Node matrices with a zero axis are imported.
 - `Liquid::step` wrote to its working rows through a pointer no longer valid by the rules of
   Rust. No wrong result is known, but a compiler was free to make one.
+- `Liquid::step` and `refresh_neighbors` read and wrote outside of the `csr_*` tables when a
+  program had changed them. They start the tables anew, or panic if parcels are missing.
 
 ### Added
 

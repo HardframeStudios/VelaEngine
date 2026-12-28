@@ -29,6 +29,8 @@ for p in &mut liq.parcels {
 }
 ```
 
+- **Tables:** leave `csr_*` and `sx`…`sorig` to `step`/`refresh_neighbors`. Tables of different lengths are started anew; changed `csr_counts`/`csr_non_empty` that lose a parcel panic.
+
 ## Standalone 3D Spatial Hash (Swarms / PBD Chains)
 
 For large or unbounded point swarms without SPH state, prefer `vela::physics::spatial_hash::SpatialHash3D` (zero steady-state allocs, unbounded coords). For bounded `Liquid`-backed hashing:

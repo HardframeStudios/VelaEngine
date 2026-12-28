@@ -108,6 +108,8 @@ same bytes as before, except with `--profile astc`.
   answer with an error in a browser, which cannot wait for its host, instead of
   panicking. `Hub::await_fresh` and the HTTP server (`vela_devtools::web`) are not
   built there.
+- Occlusion culling without fog no longer keeps the depth pyramid of the old frame size in
+  memory after a resize.
 - Bindings 18 and 19 of the lighting group are an array of cubes and an array of 16 records.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;

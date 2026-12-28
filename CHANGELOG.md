@@ -84,6 +84,9 @@ same bytes as before, except with `--profile astc`.
 - Base maps of `BLEND` materials weight colour by alpha, and so do those of `MASK`
   materials when capped. The dark fringe around soft edges in the distance is
   gone. The colour of `OPAQUE` materials ignores alpha, as glTF asks.
+- Dynamic resolution judges a new window size or budget only by frames drawn since the change.
+  The late GPU times of a heavy old view could leave the new one below full resolution for good.
+  `StageTimers::frame_view` numbers the views, `ResolutionController::is_view` tells a change.
 - Cut-out textures keep their coverage in the distance as closely as each mip
   allows, also when a texture is stretched to share an array with a larger one.
   Dense foliage no longer closes into solid cards; sparse foliage still does not

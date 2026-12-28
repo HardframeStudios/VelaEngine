@@ -412,7 +412,10 @@ fn mobile_profiles_keep_rgba_mips_and_validate_tags() -> Result<()> {
             Profile::Etc2 => {
                 assert_eq!(block[0], 83);
                 assert_eq!(block[1], 0);
-                assert_eq!(block[11] & 3, 0);
+                // One colour is a plane: the step of blue leaves its range.
+                let step = i32::from(block[10] << 5) - ((i32::from(block[10]) & 4) << 6);
+                assert_eq!(block[11] & 2, 2);
+                assert!(!(0..32).contains(&(i32::from(block[10] >> 3) + step / 32)));
             }
             Profile::Bc | Profile::Plain => anyhow::bail!("wrong profile"),
         }

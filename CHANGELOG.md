@@ -7,7 +7,7 @@
 Bake assets again to get these changes, except to mips built while loading. Files
 baked before still load and look as they did. Without a size limit, colour maps
 without transparency, normal maps and ORM maps without a normal map bake to the
-same bytes as before, except with `--profile astc`.
+same bytes as before, except with `--profile astc` or `--profile etc2`.
 
 ### Changed
 
@@ -111,6 +111,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- `--profile etc2` moved the colour of nearly flat blocks by up to 10 of 255, and with them the
+  far mips: 8% on average, 12% at worst. Flat blocks and gradients now use the planar mode,
+  which leaves 2.5% on average.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

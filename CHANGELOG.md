@@ -115,6 +115,9 @@ same bytes as before, except with `--profile astc` or `--compress-bc1`.
   plain cloth, plaster and paint: linen came out 3% redder and 2% less green. Blocks now keep
   their mean within 1.4 of 255 where they have one colour, baked and encoded while loading, and
   colour maps gain 1 dB at full size and 1.8 dB at 64 texels.
+- BC7 encoded while loading moved blocks of one colour by up to 1 of 255 and could make them
+  slightly see-through. They are now exact in all four channels, and nearly flat blocks keep
+  their mean closer.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

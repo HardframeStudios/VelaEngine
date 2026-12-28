@@ -587,8 +587,13 @@ impl SpatialHash3D {
             if st == BUCKET_EMPTY || (pure && *self.bucket_cell.get_unchecked(h) != cell) {
                 return None;
             }
-            let start = *self.starts.get_unchecked(h) as usize;
-            Some((start..*self.ends.get_unchecked(h) as usize, pure))
+            let mut start = *self.starts.get_unchecked(h) as usize;
+            let end = *self.ends.get_unchecked(h) as usize;
+            // Only where `usize` is as wide as the table can a scan wrap from a start too large.
+            if usize::BITS <= u32::BITS {
+                start = start.min(end);
+            }
+            Some((start..end, pure))
         }
     }
 

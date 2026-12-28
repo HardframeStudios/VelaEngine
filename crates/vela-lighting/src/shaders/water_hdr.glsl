@@ -19,7 +19,7 @@ layout(std140, set = 1, binding = 0) uniform WaterHdrUniform {
     vec4 ambient_ssr;    // ambient_reflect_rgb.xyz, ssr_max_roughness
     vec4 wave_meta;      // wave_count, wave_fade_start, wave_fade_end, ceiling_bounce
     vec4 waves_a[4];     // [dir.x, dir.y, k, amplitude]
-    vec4 waves_b[4];     // [omega, phase, 0, 0]
+    vec4 waves_b[4];     // [omega, phase, phase of capillary wave 0..3, 0]
     vec4 extra_spot_pos; // pos.xyz, inv_range (<=0 disables)
     vec4 extra_spot_dir; // dir.xyz, cos_outer
     vec4 extra_spot_col; // rgb, cos_inner
@@ -188,9 +188,9 @@ void main() {
     float amp = water.height_params.z;
     float freq = water.height_params.w;
     if (amp > 0.0 && freq > 0.0) {
-        float a1 = dot(xz, vec2(1.0, 0.37)) * freq + t * 1.9;
-        float a2 = dot(xz, vec2(-0.53, 0.85)) * (freq * 1.47) - t * 2.3;
-        float a3 = dot(xz, vec2(0.29, -0.96)) * (freq * 2.13) + t * 2.9;
+        float a1 = dot(xz, vec2(1.0, 0.37)) * freq + t * 1.9 + water.waves_b[0].z;
+        float a2 = dot(xz, vec2(-0.53, 0.85)) * (freq * 1.47) - t * 2.3 + water.waves_b[1].z;
+        float a3 = dot(xz, vec2(0.29, -0.96)) * (freq * 2.13) + t * 2.9 + water.waves_b[2].z;
         grad += vec2(1.0, 0.37) * (cos(a1) * amp * freq);
         grad += vec2(-0.53, 0.85) * (cos(a2) * amp * freq * 0.72);
         grad += vec2(0.29, -0.96) * (cos(a3) * amp * freq * 0.48);

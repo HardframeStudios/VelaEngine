@@ -126,6 +126,8 @@ same bytes as before, except with `--profile astc`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
+- A stereo clip goes to one channel and back over 128 frames when its voice gets or loses an
+  emitter. That was a click.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.

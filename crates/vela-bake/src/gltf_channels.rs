@@ -27,13 +27,21 @@ pub fn parse(json: &[u8], warnings: &mut Vec<Warning>) -> Result<Root> {
         }
     };
     for (i, animation) in root.animations.iter_mut().enumerate() {
-        let before = animation.channels.len();
+        let mut left_out = Vec::new();
         let samplers = &mut animation.samplers;
         animation.channels.retain(|c| {
             // A sampler that is not there is left for the check of the gltf crate.
             let sampler = samplers.get(c.sampler.value());
-            matches!(c.target.path, Checked::Valid(_))
-                && sampler.is_none_or(|s| matches!(s.interpolation, Checked::Valid(_)))
+            let known = matches!(c.target.path, Checked::Valid(_))
+                && sampler.is_none_or(|s| matches!(s.interpolation, Checked::Valid(_)));
+            if !known {
+                let node = c.target.node.value();
+                left_out.push(match c.target.path {
+                    Checked::Valid(path) => format!("{path:?} of node {node}"),
+                    Checked::Invalid => format!("an unknown one of node {node}"),
+                });
+            }
+            known
         });
         // Nothing uses these any more, and the crate would refuse the file for them.
         for sampler in samplers {
@@ -41,7 +49,7 @@ pub fn parse(json: &[u8], warnings: &mut Vec<Warning>) -> Result<Root> {
                 sampler.interpolation = Checked::Valid(Interpolation::Linear);
             }
         }
-        warn(i, before - animation.channels.len(), warnings);
+        warn(i, &left_out, warnings);
     }
     Ok(root)
 }
@@ -54,28 +62,43 @@ pub fn drop_unknown(root: &mut Value, warnings: &mut Vec<Warning>) -> bool {
         let Some(channels) = animation.get_mut("channels").and_then(Value::as_array_mut) else {
             continue;
         };
-        let before = channels.len();
+        let mut left_out = Vec::new();
         channels.retain(|channel| {
             let Some(target) = channel.get("target").and_then(Value::as_object) else {
                 return true;
             };
             let known = |path: &Value| path.as_str().is_none_or(|path| PATHS.contains(&path));
-            target.contains_key("node") && target.get("path").is_none_or(known)
+            let kept = target.contains_key("node") && target.get("path").is_none_or(known);
+            if !kept {
+                let text = |value: Option<&Value>| value.and_then(Value::as_str).map(String::from);
+                let pointer = channel.pointer("/target/extensions/KHR_animation_pointer/pointer");
+                let name = text(pointer).or_else(|| text(target.get("path")));
+                left_out.push(name.unwrap_or_else(|| "one without a property".into()));
+            }
+            kept
         });
-        any |= channels.len() < before;
-        warn(i, before - channels.len(), warnings);
+        any |= !left_out.is_empty();
+        warn(i, &left_out, warnings);
     }
     any
 }
 
-pub fn warn(animation: usize, channels: usize, warnings: &mut Vec<Warning>) {
-    if channels != 0 {
+/// Channels that a warning names before it only counts them.
+pub const NAMED: usize = 8;
+
+pub fn warn(animation: usize, channels: &[String], warnings: &mut Vec<Warning>) {
+    if !channels.is_empty() {
+        let named = channels[..channels.len().min(NAMED)].join(", ");
+        let more = match channels.len().saturating_sub(NAMED) {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
         warnings.push(Warning::new(
             WarningKind::Animation,
             format!("animation {animation}"),
             format!(
                 "channels without a node, or with a property or interpolation that is not \
-                 supported, are left out: {channels}"
+                 supported, are left out: {named}{more}"
             ),
         ));
     }

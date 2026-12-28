@@ -141,7 +141,7 @@ pub fn document_with_warnings<'a>(
     }
     for ext in &model.extensions_required {
         ensure!(
-            supported(ext) || is_material_look(ext),
+            supported(ext) || is_dispensable(ext),
             "unsupported required extension: {ext}"
         );
         // The warning about it comes from the used ones, where a file may have forgotten it.
@@ -152,7 +152,7 @@ pub fn document_with_warnings<'a>(
     // The gltf crate rejects the ones it does not read itself.
     model
         .extensions_required
-        .retain(|ext| !is_unpacked(ext) && !is_material_look(ext));
+        .retain(|ext| !is_unpacked(ext) && !is_dispensable(ext));
     #[cfg(feature = "meshopt")]
     let packed = meshopt::Streams::detach(&mut model, opts.max_decompressed_size)?;
     let doc = Document::from_json(model)?;
@@ -210,13 +210,18 @@ pub fn is_unpacked(extension: &str) -> bool {
 }
 
 /// Extensions that change only the look of a material, such as `KHR_materials_unlit`, by their
-/// names. The geometry and the basic material can be read without them, so an unsupported one is
-/// a warning even where the file requires it.
+/// names. The geometry and the basic material can be read without them.
 pub fn is_material_look(extension: &str) -> bool {
     !supported(extension)
         && extension
             .split_once('_')
             .is_some_and(|(_, name)| name.starts_with("materials_"))
+}
+
+/// Unsupported extensions without which the whole model can still be read: a warning even where the
+/// file requires them. The channels of `KHR_animation_pointer` are left out, see [`channels`].
+pub fn is_dispensable(extension: &str) -> bool {
+    is_material_look(extension) || matches!(extension, "KHR_animation_pointer" | "KHR_xmp_json_ld")
 }
 
 pub fn supported(extension: &str) -> bool {
@@ -228,7 +233,7 @@ pub fn supported(extension: &str) -> bool {
         || (cfg!(feature = "scene") && extension == "KHR_lights_punctual")
 }
 
-/// Extensions the import ignores: optional ones and [`is_material_look`].
+/// Extensions the import ignores: optional ones and [`is_dispensable`].
 pub fn unsupported_extensions(doc: &Document) -> impl Iterator<Item = Warning> {
     doc.extensions_used().filter(|e| !supported(e)).map(|e| {
         Warning::new(

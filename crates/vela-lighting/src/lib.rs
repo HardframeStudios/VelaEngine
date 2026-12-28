@@ -133,6 +133,8 @@ pub mod gpu_vis;
 pub mod volumetric_layouts;
 
 #[cfg(feature = "gpu")]
+pub mod gpu_froxel_history;
+#[cfg(feature = "gpu")]
 pub mod gpu_volumetric;
 
 use glam::{Affine3A, Mat4, Vec3};

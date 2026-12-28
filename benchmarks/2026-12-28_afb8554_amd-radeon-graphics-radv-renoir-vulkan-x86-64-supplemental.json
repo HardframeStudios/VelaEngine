@@ -1,0 +1,124 @@
+{
+  "bake": {
+    "input": "crates/vela-bake/tests/fixtures/plain.glb",
+    "metrics": {
+      "fingerprint_ns": {
+        "p50": 2876.0,
+        "p95": 2886.0
+      },
+      "geometry_bytes": 50356,
+      "geometry_decoded_bytes": 49688,
+      "geometry_packed_bytes": 49688,
+      "materials": 3,
+      "meshlets": 9,
+      "native_read_ns": {
+        "p50": 7895.0,
+        "p95": 10881.0
+      },
+      "texture_arrays": 1,
+      "texture_buckets": [
+        {
+          "bc1_blocked_by": [],
+          "bucket": 0,
+          "bytes": 48,
+          "codec": "bc7",
+          "height": 4,
+          "layers": 1,
+          "mips": 3,
+          "slot": "base",
+          "upscale_waste_bytes": 0,
+          "width": 4
+        }
+      ],
+      "texture_bytes": 48,
+      "warm_request_ns": {
+        "p50": 130.0,
+        "p95": 150.0
+      },
+      "warnings": [
+        {
+          "detail": "1 animations are left out, bake them to .vanim",
+          "kind": "animation",
+          "place": "glTF"
+        },
+        {
+          "detail": "COLOR_0 is stored but the standard renderer does not draw it (2 primitives)",
+          "kind": "vertex_color",
+          "place": "mesh 0 primitive 0"
+        }
+      ]
+    },
+    "sample": {
+      "alpha": 0.0,
+      "capture": 0,
+      "capture_ms": 0.0,
+      "clamped_ms": 0.0,
+      "considered": 0,
+      "culled": 0,
+      "draws": 0,
+      "dt_ms": 0.0,
+      "elapsed_ms": 0.0,
+      "extract_ms": 0.0,
+      "fixed_steps": 0,
+      "frame": 0,
+      "geometry_bytes": 50356,
+      "objects": 5,
+      "render_ms": 0.0,
+      "simplified": 0,
+      "skipped_ticks": 0,
+      "step_ms": 0.0,
+      "stream_bytes": 50404,
+      "tick": 0,
+      "transforms": 0,
+      "triangles": 1056,
+      "visible": 0,
+      "wall_ms": 1.110581,
+      "warnings": 0
+    }
+  },
+  "cases": [
+    {
+      "example": "baked",
+      "frames": 1,
+      "whole_process_wall_ms": 283.362421
+    },
+    {
+      "example": "large_world",
+      "frames": 60,
+      "whole_process_wall_ms": 1394.509131
+    },
+    {
+      "example": "atom",
+      "frames": 60,
+      "whole_process_wall_ms": 484.675753
+    },
+    {
+      "example": "afterlight",
+      "frames": 60,
+      "whole_process_wall_ms": 782.883075
+    },
+    {
+      "example": "embedded",
+      "frames": 60,
+      "whole_process_wall_ms": 285.13468800000004
+    }
+  ],
+  "metadata": {
+    "commit": "afb855487c9b62fd1a412851a878009aca72d91690ea65f7c2b0a04b25fcfe4d",
+    "commit_short": "afb8554",
+    "date": "2026-12-28",
+    "dirty": false,
+    "hardware": {
+      "adapter": "AMD Radeon Graphics (RADV RENOIR)",
+      "arch": "x86_64",
+      "backend": "Vulkan",
+      "cores": 16,
+      "cpu": "AMD Ryzen 7 5800U with Radeon Graphics",
+      "device_type": "IntegratedGpu",
+      "driver": "radv (Mesa 26.2.4-1ubuntu1~26.04.1)",
+      "os": "linux",
+      "simd": "AVX2 x8",
+      "slug": "amd-radeon-graphics-radv-renoir-vulkan-x86-64"
+    }
+  }
+}

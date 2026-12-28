@@ -568,6 +568,15 @@ impl SpatialHash3D {
         let cy = (p[1] * inv).floor() as i32;
         let cz = (p[2] * inv).floor() as i32;
         let reach = (radius * inv).ceil() as i32;
+        // With more cells in reach than particles it is quicker to look at every particle. A
+        // radius of a thousand cells would otherwise visit billions of them.
+        let side = 2. * f64::from(reach) + 1.;
+        if side.powi(3) > self.sx.len() as f64 {
+            self.scan_pure_range(p, r2, 0..self.sx.len(), |b, d, d2| {
+                visit(self.sorig[b] as usize, Vec3::from_array(d), d2);
+            });
+            return;
+        }
         for dz in -reach..=reach {
             for dy in -reach..=reach {
                 for dx in -reach..=reach {

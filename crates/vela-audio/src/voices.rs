@@ -146,6 +146,7 @@ impl VoiceBudget {
         for slot in 0..voices.len() {
             let voice = &mut voices[slot];
             let Some(params) = voice.prepare(bus) else {
+                voice.heard = false;
                 continue;
             };
             let [l, r] = params.target;
@@ -216,6 +217,7 @@ impl VoiceBudget {
         for slot in 0..voices.len() {
             let voice = &mut voices[slot];
             let Some(params) = voice.prepare(bus) else {
+                voice.heard = false;
                 continue;
             };
             let [dry_g, rev_g] = voice.send.finite();

@@ -109,7 +109,7 @@ pub fn lit_group0_contract_with(
             "frame",
             StageMask::VERTEX_FRAGMENT,
             Some(
-                960 + 32 * u64::from(flags.ssr)
+                976 + 32 * u64::from(flags.ssr)
                     + 16 * u64::from(flags.mip_blur)
                     + 16 * u64::from(flags.sunset_clouds)
                     + 1040 * u64::from(flags.transmission_shadows),

@@ -386,6 +386,7 @@ impl LightingPipeline {
             ];
             render
         };
+        self.renderer.origin = scene.origin;
         let light = Light::from_scene(scene);
         #[cfg(feature = "transmission")]
         let settings = self.prepare_optics(scene, settings, light);

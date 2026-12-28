@@ -42,9 +42,16 @@ pub struct OpticalShadows {
     pub casters: [[[f32; 4]; 4]; 16],
 }
 
+/// Patterns that lie in the world start anew after this many metres of shifts on an axis.
+/// Further out `f32` would show in the finest grain.
+pub const PATTERN_SPAN: f64 = 8192.;
+
 /// Multi-stage GPU renderer implementing Stages 1-6 via additive Cargo features.
 pub struct LitRenderer {
     pub device: w::Device,
+    /// Origin of the scene in the world. Patterns that lie in the world, such as soil and
+    /// stone, stay in place when it shifts. [`PATTERN_SPAN`] says how far.
+    pub origin: [f64; 3],
     pub surface_format: w::TextureFormat,
     pub shadow_targets: ShadowTargets,
     pub screen: ScreenTargets,
@@ -712,6 +719,7 @@ impl LitRenderer {
 
         Self {
             device: device.clone(),
+            origin: [0.; 3],
             surface_format,
             shadow_targets,
             screen,

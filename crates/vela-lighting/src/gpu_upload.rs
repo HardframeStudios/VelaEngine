@@ -19,6 +19,7 @@ use crate::gpu_layouts::{PrepassUniform, ResolveUniform};
 use crate::{
     LightingSettings, STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS, STAGE_GTAO, STAGE_HDR,
     gpu::LitRenderer,
+    gpu::PATTERN_SPAN,
     gpu_layouts::{FrameInputs, LitFrameUniform},
 };
 use glam::{Mat4, Vec3};
@@ -215,6 +216,11 @@ impl LitRenderer {
                 s.fog.sky_fade_start,
                 s.fog.sun_angular_radius,
             ],
+            origin: {
+                let near = |o: f64| (o - (o / PATTERN_SPAN).round() * PATTERN_SPAN) as f32;
+                let [x, y, z] = self.origin.map(near);
+                [x, y, z, 0.]
+            },
             clip: clip.to_cols_array_2d(),
             inv_clip_rel: inv_clip_rel.to_cols_array_2d(),
             cascade_vp: [Mat4::IDENTITY.to_cols_array_2d(); 4],

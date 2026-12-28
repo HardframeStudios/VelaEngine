@@ -49,6 +49,7 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
     uvec4 lens_count;
     mat4 casters[16];
 #endif
+    vec4 origin; // xyz = what to add to a position for patterns that lie in the world
 } frame;
 
 struct GpuLocalLight {

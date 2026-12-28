@@ -119,6 +119,8 @@ same bytes as before, except with `--profile astc`.
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
+- `crawlers::Colony::step` read past the end of `is_head`, `worm_of` or `worms` when a program
+  had changed one of these lists alone. It now panics and says which ones do not match.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.

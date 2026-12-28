@@ -2,6 +2,7 @@
 //! Jendersie & d'Eon (SIGGRAPH 2023) Mie (`HG + Draine`) phase parameterization,
 //! spatial weather modifiers, and Local Fog Volume definitions.
 
+use crate::fog_bounds::{MAX_FOG_LIGHT, up_to};
 use glam::{Affine3A, Vec3, Vec4};
 use std::f32::consts::{FRAC_1_PI, PI};
 
@@ -639,7 +640,7 @@ impl WeatherZone {
                 (1.0 - outside / m).clamp(0.0, 1.0)
             }
         };
-        att * self.weight.max(0.0)
+        att * up_to(self.weight, MAX_FOG_LIGHT)
     }
 
     /// Blend all active weather zones at `eye` into effective [`FogSettings`] and god-ray intensity.
@@ -714,7 +715,8 @@ pub struct GodRayConfig {
     pub max_distance: f32,
     /// Raymarch steps for directional CSM shafts (`4..=64`).
     pub steps: u32,
-    /// Homogeneous extinction along god-ray beams.
+    /// Homogeneous extinction along god-ray beams. Without height fog it also dims the sun over
+    /// `max_distance`: the picture goes black where their product is large.
     pub extinction: f32,
     /// Raymarch steps inside analytically bounded local spot/point cones (`0..=16`).
     pub local_light_steps: u32,
@@ -745,6 +747,7 @@ pub struct FroxelFogConfig {
     /// Exponential depth-doubling scale (`S` in `slice = log2(z * B + O) * S`).
     pub log_z_scale: f32,
     /// Far range covered by 3D froxels; analytic height fog seamlessly takes over beyond this!
+    /// The slices spread over all of it: past some 10 km they are too thick for what is near.
     pub max_distance: f32,
     /// Temporal EMA history blend weight (`0.0` disables temporal accumulation, typical `0.90`).
     pub history_weight: f32,

@@ -65,6 +65,9 @@ same bytes as before, except with `--profile astc`.
   `LazyPipeline` handles that dereference to the `wgpu` pipeline, and
   `filtered_pipeline` is no `Option` any more. `VisResolveState::with_pipeline` is
   gone, and `draw_shadow_stream` takes the handles.
+- Froxel fog takes its history along when `Scene::rebase_origin` shifts the scene, instead of
+  reading it at the old place or, after a long shift, starting anew. With a renderer of your own
+  call `VolumetricGpuState::follow_origin` before `upload_volumetrics`.
 - The same goes for the post chain, glass, water, liquid, decals, crawlers, clouds,
   particles, HUD, debug lines, skinning and sparse instance updates. In a browser their
   constructors build no pipeline; `LightingPipeline::frame_pipelines` includes the post

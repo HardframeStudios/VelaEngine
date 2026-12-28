@@ -531,8 +531,9 @@ fn shadow_cache_hits_skips_static_and_invalidates_on_changes() -> Result<()> {
     let sun_light = SunLight::default();
 
     extractor.extract(&scene, &view, sun_light, &settings, 640, 360);
-    assert!(extractor.telemetry.static_shadow_instances > 0);
-    assert!(extractor.telemetry.movable_shadow_instances > 0);
+    // The pillar and the resting orb are both in each of the four pages, and only there.
+    assert_eq!(extractor.telemetry.static_shadow_instances, 8);
+    assert_eq!(extractor.telemetry.movable_shadow_instances, 0);
     assert_eq!(extractor.telemetry.visible_local_lights, 1);
     extractor.confirm_shadows_rendered(1);
 

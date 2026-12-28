@@ -1,12 +1,10 @@
 //! Shadow caster and local-light extraction for [`crate::lighting::LightingPipeline`].
-//! Uses per-row [`crate::store::Column::changed_since`] digests so material-only edits
-//! never invalidate static shadow layers or scan all meshes.
+//! [`caster_rows`] follows every mesh row, so material-only edits never invalidate static
+//! shadow layers, and a birth or a death neither scans all meshes nor draws them again.
 
 use crate::{
-    geometry::Mesh,
     lighting::{CameraSliceInput, LightingSettings, LightingTelemetry, SunLight},
     scene::Scene,
-    store::VACANT,
     view::{InstanceTable, RenderList},
 };
 use std::num::NonZeroU32;
@@ -18,7 +16,10 @@ use vela_lighting::{STAGE_CSM, csm};
 use vela_lighting::{STAGE_SHADOW_CACHE, cache};
 
 #[cfg(feature = "csm")]
-use crate::{geometry::Geometry, simd};
+use crate::{
+    geometry::{Geometry, Mesh},
+    simd,
+};
 
 /// Convert Vela's core [`crate::view::Light`] into a [`SunLight`] with angular source radius in radians.
 pub fn sun_from_light(light: crate::view::Light, source_radius: f32) -> SunLight {
@@ -43,43 +44,9 @@ pub fn camera_slice_from_view(view: &RenderList) -> CameraSliceInput {
     )
 }
 
-/// Per-row shadow caster metadata used to filter out material-only `Mesh` edits in O(|edited|).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RowCasterMeta {
-    #[cfg(feature = "advanced-lighting")]
-    pub material_id: Option<u32>,
-    pub geometry_key: usize,
-    pub layers: u32,
-    pub lod_bias_bits: u32,
-    pub static_caster: bool,
-    pub cast_shadows: bool,
-}
-
-impl RowCasterMeta {
-    /// LOD edits can move a caster into or out of a transition without
-    /// replacing its finest geometry. Ignore shading-only material edits.
-    pub fn from_mesh(mesh: &Mesh) -> Self {
-        let geometry_key = mesh
-            .lods()
-            .fold(mesh.geometry.key(), |key, (error, level)| {
-                key.rotate_left(11) ^ level.key().rotate_left(5) ^ error.to_bits() as usize
-            });
-        Self {
-            #[cfg(feature = "advanced-lighting")]
-            material_id: mesh.material_id,
-            geometry_key,
-            layers: mesh.layers,
-            lod_bias_bits: mesh.lod_bias.to_bits(),
-            static_caster: Self::is_static(mesh),
-            cast_shadows: mesh.cast_shadows,
-        }
-    }
-
-    /// Whether the mesh belongs to static pages whatever moves around it.
-    pub fn is_static(mesh: &Mesh) -> bool {
-        mesh.cast_shadows && mesh.static_caster && !mesh.deformable()
-    }
-}
+#[path = "lighting_caster_rows.rs"]
+pub mod caster_rows;
+pub use caster_rows::{CasterRows, MAX_BACKOFF, PageRows, RowCasterMeta};
 
 #[cfg(feature = "csm")]
 #[path = "lighting_casters.rs"]
@@ -146,17 +113,12 @@ pub struct SceneLightingExtractor {
     pub last_scene_id: Option<NonZeroU32>,
     pub last_graph_epoch: u64,
     pub last_mesh_epoch: u64,
-    pub last_removals: u64,
     pub last_origin_generation: u64,
-    pub last_static_count: usize,
-    pub last_static_digest: u64,
-    /// Incremental caster mutations advance the revision without a full hash.
-    pub static_digest_stale: bool,
     pub initialized: bool,
-    pub movable_rows: Vec<u32>,
+    /// The casters by mesh row, and which of them a static page does not account for.
+    pub casters: CasterRows,
     /// Per-cascade bitsets of non-static casters drawn into that static page.
     /// A set bit is omitted from the cascade's movable redraw until its pose changes.
-    /// Empty when the page holds none.
     pub settled_pages: [Vec<u64>; 4],
     /// Per-cascade bitsets of static casters drawn into that static page for per-cascade invalidation.
     pub static_pages: [Vec<u64>; 4],
@@ -168,12 +130,6 @@ pub struct SceneLightingExtractor {
     pub settle_backoff: [u32; 4],
     /// Configurable thrash cooldown copied from `CascadeCacheConfig::settle_thrash_cooldown`.
     pub settle_thrash_cooldown: u32,
-    /// Bitset of mesh rows that moved since the last extraction (see [`Self::mark_moved`]).
-    pub moved_bits: Vec<u64>,
-    /// Words of `moved_bits` that may be non-zero.
-    pub moved_words: std::ops::Range<usize>,
-    /// Per-row shadow caster digest for O(|edited|) static-only invalidation via `Column::changed_since`.
-    pub row_caster_meta: Vec<RowCasterMeta>,
     /// Used only when the view passed to `extract` does not mirror the scene.
     pub table: InstanceTable,
     /// One bitset of mesh rows per cascade: scratch of the batched caster cull.
@@ -238,8 +194,6 @@ pub struct SceneLightingExtractor {
     pub telemetry: LightingTelemetry,
 }
 
-include!("lighting_shadow_settle.rs");
-
 impl SceneLightingExtractor {
     /// With every per-frame buffer reserved. `default()` is empty and does not allocate.
     pub fn new() -> Self {
@@ -258,8 +212,6 @@ impl SceneLightingExtractor {
         #[cfg(feature = "shadow-cache")]
         self.shadow_cache.invalidate();
     }
-
-    lighting_shadow_settle_methods!();
 
     /// Confirm that the shadow passes planned by the last [`Self::extract`] were encoded:
     /// static cascade pages into `target_generation`, and local shadow slots.
@@ -281,218 +233,6 @@ impl SceneLightingExtractor {
         }
         #[cfg(not(feature = "shadow-cache"))]
         let _ = target_generation;
-    }
-
-    /// O(1) idle / O(|moved| + |edited|) fast-path check detecting whether any `static_caster`
-    /// mesh transform, geometry, or shadow flag changed in `scene`. Material-only edits neither
-    /// scan all meshes nor bump `static_revision`.
-    pub fn refresh_static_revision(&mut self, scene: &Scene) -> u64 {
-        self.refresh_static_revision_with_table(scene, None)
-    }
-
-    /// Like [`Self::refresh_static_revision`], reusing [`InstanceTable::moved_static_caster`]
-    /// when `table` already incrementally walked `scene.graph.last_synced` on this frame.
-    pub fn refresh_static_revision_with_table(
-        &mut self,
-        scene: &Scene,
-        table: Option<&InstanceTable>,
-    ) -> u64 {
-        let meshes = scene.components.get::<Mesh>();
-        let mesh_epoch = meshes.map_or(0, |m| m.epoch);
-        let scene_changed = self.last_scene_id != Some(scene.id);
-        let removals_changed = scene.graph.removals != self.last_removals;
-        let origin_changed = scene.origin_generation != self.last_origin_generation;
-        let mesh_changed = mesh_epoch != self.last_mesh_epoch;
-        let graph_changed = scene.graph.epoch != self.last_graph_epoch;
-
-        if self.initialized
-            && !scene_changed
-            && !removals_changed
-            && !origin_changed
-            && !mesh_changed
-            && !graph_changed
-        {
-            return self.static_revision;
-        }
-
-        // Incremental O(|moved| + |edited|) path when row count matches and change logs are intact.
-        if self.initialized
-            && !scene_changed
-            && !removals_changed
-            && !origin_changed
-            && let Some(meshes) = meshes
-            && meshes.ids.len() == self.row_caster_meta.len()
-        {
-            let moved: Option<[&[u32]; 4]> = if !graph_changed {
-                Some([&[]; 4])
-            } else {
-                scene.graph.moved_since(self.last_graph_epoch)
-            };
-            let edited = if !mesh_changed {
-                Some((&[][..], &[][..]))
-            } else {
-                meshes.changed_since(self.last_mesh_epoch)
-            };
-
-            if let (Some(moved_slices), Some((r0, r1))) = (moved, edited) {
-                // The table's delta is ours only when its last sync spans exactly the gap since
-                // our last look. A skipped frame or another list leaves the scene journal.
-                let synced = table.filter(|t| {
-                    t.incremental_move_sync
-                        && t.is_current(scene)
-                        && t.prev_graph_epoch == self.last_graph_epoch
-                        && t.graph_epoch == scene.graph.epoch
-                });
-                let edited = r0.iter().chain(r1).copied();
-                let track = self.tracks_moves();
-                let mut static_mutated = if let Some(t) = synced {
-                    if track {
-                        let dirty = if t.refreshed > 0 { &t.dirty[..] } else { &[] };
-                        self.mark_moved(dirty.iter().copied().chain(edited));
-                    }
-                    t.moved_static_caster
-                } else {
-                    let moved = moved_slices
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|&slot| meshes.sparse.get(slot as usize).copied())
-                        .filter(|&row| row != VACANT);
-                    if track {
-                        self.mark_moved(moved.clone().chain(edited));
-                    }
-                    moved
-                        .filter_map(|row| meshes.values.get(row as usize))
-                        .any(RowCasterMeta::is_static)
-                };
-                let mut rebuild_movables = false;
-                for &row_u32 in r0.iter().chain(r1.iter()) {
-                    let row = row_u32 as usize;
-                    let (Some(mesh), Some(prev)) =
-                        (meshes.values.get(row), self.row_caster_meta.get_mut(row))
-                    else {
-                        continue;
-                    };
-                    let next = RowCasterMeta::from_mesh(mesh);
-                    if next != *prev {
-                        if prev.static_caster || next.static_caster {
-                            static_mutated = true;
-                        }
-                        if prev.static_caster != next.static_caster
-                            || prev.cast_shadows != next.cast_shadows
-                        {
-                            rebuild_movables = true;
-                        }
-                        *prev = next;
-                    }
-                }
-                if rebuild_movables {
-                    self.drop_settled_shadows();
-                    self.movable_rows.clear();
-                    self.last_static_count = 0;
-                    for (row, meta) in self.row_caster_meta.iter().enumerate() {
-                        if meta.static_caster {
-                            self.last_static_count += 1;
-                        } else if meta.cast_shadows {
-                            self.movable_rows.push(row as u32);
-                        }
-                    }
-                }
-                if static_mutated {
-                    if let Some(t) = synced {
-                        let dirty = if t.refreshed > 0 { &t.dirty[..] } else { &[] };
-                        let rows = dirty.iter().chain(r0.iter()).chain(r1.iter()).copied();
-                        self.bump_static_revision_for_rows(scene, table, rebuild_movables, rows);
-                    } else {
-                        let moved = moved_slices
-                            .into_iter()
-                            .flatten()
-                            .filter_map(|&slot| meshes.sparse.get(slot as usize).copied())
-                            .filter(|&row| row != VACANT);
-                        let rows = moved.chain(r0.iter().chain(r1.iter()).copied());
-                        self.bump_static_revision_for_rows(scene, table, rebuild_movables, rows);
-                    }
-                }
-                self.last_graph_epoch = scene.graph.epoch;
-                self.last_mesh_epoch = mesh_epoch;
-                return self.static_revision;
-            }
-        }
-
-        // Full scan fallback: first frame, scene swap, removals, row count change, or overflowed logs.
-        // Digest all static casters so multi-camera `update_world()` calls or material edits
-        // never spuriously invalidate cached static CSM/local shadows.
-        let mut static_count = 0usize;
-        // A sum of one hash per caster: rows may trade places when something else despawns.
-        let mut static_digest = 0u64;
-        self.movable_rows.clear();
-        self.row_caster_meta.clear();
-        if let Some(meshes) = meshes {
-            self.row_caster_meta.reserve(meshes.values.len());
-            for (row, (&id, mesh)) in meshes.ids.iter().zip(&meshes.values).enumerate() {
-                let meta = RowCasterMeta::from_mesh(mesh);
-                self.row_caster_meta.push(meta);
-                if meta.static_caster {
-                    static_count += 1;
-                    let mut caster = 0xCBF2_9CE4_8422_2325u64;
-                    let mut mix = |v: u64| {
-                        caster = (caster ^ v).wrapping_mul(0x0000_0100_0000_01B3);
-                    };
-                    mix((u64::from(id.generation) << 32) | u64::from(id.slot));
-                    mix(meta.geometry_key as u64);
-                    #[cfg(feature = "advanced-lighting")]
-                    mix(meta.material_id.map_or(u64::MAX, u64::from));
-                    mix((u64::from(meta.layers) << 32) | u64::from(meta.lod_bias_bits));
-                    let vis = scene.graph.inherited.get(id.index()).copied().unwrap_or(0);
-                    mix(u64::from(vis));
-                    if let Some(world) = scene.slot_world(id) {
-                        for col in [
-                            world.matrix3.x_axis.to_array(),
-                            world.matrix3.y_axis.to_array(),
-                            world.matrix3.z_axis.to_array(),
-                            world.translation.to_array(),
-                        ] {
-                            for f in col {
-                                mix(u64::from(f.to_bits()));
-                            }
-                        }
-                    }
-                    // FNV leaves the high input bits weak: finish before adding.
-                    caster = (caster ^ caster >> 32).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-                    static_digest = static_digest.wrapping_add(caster ^ caster >> 29);
-                } else if meta.cast_shadows {
-                    self.movable_rows.push(row as u32);
-                }
-            }
-        }
-        let digest_changed = self.initialized
-            && (self.static_digest_stale
-                || static_count != self.last_static_count
-                || static_digest != self.last_static_digest);
-        let mutated = self.initialized && (scene_changed || origin_changed || digest_changed);
-        // Without a complete change log we cannot certify baked movable poses.
-        self.clear_moved();
-        self.drop_settled_shadows();
-        let changed = meshes
-            .filter(|_| !scene_changed)
-            .and_then(|m| m.rows_since(self.last_mesh_epoch));
-        self.widen_static_pages(changed, self.row_caster_meta.len());
-        if mutated {
-            self.static_revision = self.static_revision.wrapping_add(1);
-        }
-        if origin_changed {
-            #[cfg(feature = "shadow-cache")]
-            self.shadow_cache.invalidate();
-        }
-        self.last_scene_id = Some(scene.id);
-        self.last_graph_epoch = scene.graph.epoch;
-        self.last_mesh_epoch = mesh_epoch;
-        self.last_removals = scene.graph.removals;
-        self.last_origin_generation = scene.origin_generation;
-        self.last_static_count = static_count;
-        self.last_static_digest = static_digest;
-        self.static_digest_stale = false;
-        self.initialized = true;
-        self.static_revision
     }
 
     /// Extract cascades, single-pass SIMD shadow casters, and visible local lights.
@@ -593,7 +333,7 @@ impl SceneLightingExtractor {
             vela_lighting::DebugView::Cascades | vela_lighting::DebugView::CacheStatus
         );
         if !settings.stage_enabled(STAGE_CSM) || (!sun_active && !sun_debug) {
-            self.clear_moved();
+            self.casters.clear_moved();
             self.drop_settled_shadows();
             // Nothing of the previous plan is drawn, so nothing of it may be confirmed.
             #[cfg(feature = "shadow-cache")]
@@ -646,13 +386,6 @@ impl SceneLightingExtractor {
             self.telemetry.cache_misses_frame = plan.frame_misses;
             self.telemetry.cache_hits_total = self.shadow_cache.total_hits;
             self.telemetry.cache_misses_total = self.shadow_cache.total_misses;
-            for c in 0..count {
-                if (plan.rebuild_static_mask & (1u8 << c)) != 0
-                    && (!settings.cache.settle_resting || self.settle_cooldown[c] > 0)
-                {
-                    self.settled_pages[c].clear();
-                }
-            }
             (plan.caching_active, plan.rebuild_static_mask)
         };
         #[cfg(not(feature = "shadow-cache"))]
@@ -721,133 +454,27 @@ impl SceneLightingExtractor {
             && self.last_scene_id == Some(scene.id)
             && instanced.is_none()
             && table.instanced_meta.is_empty()
-            && meshes.is_some_and(|m| self.last_mesh_epoch == m.epoch);
+            && meshes.is_some_and(|m| {
+                self.last_mesh_epoch == m.epoch && m.ids.len() == self.casters.len()
+            });
 
-        if use_movable_fast_path && let Some(meshes) = meshes {
-            if self.movable_rows.len() >= 16 {
-                let capacity = self.movable_rows.len();
-                for axis in [
-                    &mut self.mov_cx,
-                    &mut self.mov_cy,
-                    &mut self.mov_cz,
-                    &mut self.mov_hx,
-                    &mut self.mov_hy,
-                    &mut self.mov_hz,
-                ] {
-                    axis.clear();
-                    axis.reserve(capacity);
-                }
-                self.mov_valid_rows.clear();
-                self.mov_valid_rows.reserve(capacity);
-                let tlen = table.len();
-                for &row_u32 in &self.movable_rows {
-                    let row = row_u32 as usize;
-                    if row >= tlen || row >= meshes.values.len() {
-                        continue;
-                    }
-                    self.mov_cx.push(table.cx[row]);
-                    self.mov_cy.push(table.cy[row]);
-                    self.mov_cz.push(table.cz[row]);
-                    self.mov_hx.push(table.hx[row]);
-                    self.mov_hy.push(table.hy[row]);
-                    self.mov_hz.push(table.hz[row]);
-                    self.mov_valid_rows.push(row_u32);
-                }
-                let mov_boxes = simd::Boxes {
-                    cx: &self.mov_cx,
-                    cy: &self.mov_cy,
-                    cz: &self.mov_cz,
-                    hx: &self.mov_hx,
-                    hy: &self.mov_hy,
-                    hz: &self.mov_hz,
-                };
-                let slabs = cascade_slabs(&cascade_bounds);
-                simd::cull_boxes_slabs(&slabs, mov_boxes, &mut self.cascade_rows);
-                let pages = &self.settled_pages;
-                let classify = |c: usize, movables: &mut CasterList| {
-                    if slabs.active & (1 << c) == 0 {
-                        return;
-                    }
-                    let min_half = if c >= 2 && min_far_texels > 0.0 {
-                        0.5 * min_far_texels * texels[c]
-                    } else {
-                        0.0
-                    };
-                    let valid = &self.mov_valid_rows;
-                    let (mhx, mhy, mhz) = (&self.mov_hx, &self.mov_hy, &self.mov_hz);
-                    simd::for_each_bit(&self.cascade_rows[c], |idx| {
-                        if min_half > 0.0 && mhx[idx].max(mhy[idx]).max(mhz[idx]) < min_half {
-                            return;
-                        }
-                        let row = valid[idx] as usize;
-                        if pages
-                            .get(c)
-                            .and_then(|page| page.get(row >> 6))
-                            .is_some_and(|word| (word & (1u64 << (row & 63))) != 0)
-                        {
-                            return;
-                        }
-                        let kind = table.kind_of(row);
-                        if (kind.layers & shadow_layers) != 0 {
-                            movables.push_caster(kind, table, row, caster_lods[c]);
-                        }
-                    });
-                };
-                if capacity >= 2048
-                    && slabs.active.count_ones() > 1
-                    && crate::workers::cpu_count() > 1
-                    && crate::workers::admit()
-                {
-                    // Independent output lists keep row order deterministic.
-                    // Give the caller the far slice first (usually the most
-                    // candidates). Lock once per slice, never per caster.
-                    let lists = self.movable_lists.each_mut().map(std::sync::Mutex::new);
-                    crate::workers::parallel_for(count, count, |job| {
-                        let c = count - 1 - job;
-                        let mut list = lists[c]
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        classify(c, &mut list);
-                    });
-                } else {
-                    for (c, list) in self.movable_lists.iter_mut().take(count).enumerate() {
-                        classify(c, list);
-                    }
-                }
-            } else {
-                for &row_u32 in &self.movable_rows {
-                    let row = row_u32 as usize;
-                    if row >= table.len() || row >= meshes.values.len() {
-                        continue;
-                    }
-                    let bounds = table.bounds(row);
-                    let mut mask = cascade_bounds.cull_aabb_mask(bounds.center, bounds.half_size);
-                    if mask == 0 {
-                        continue;
-                    }
-                    let max_h = bounds.half_size.max_element();
-                    while mask != 0 {
-                        let c = mask.trailing_zeros() as usize;
-                        mask &= mask - 1;
-                        if (c >= 2
-                            && min_far_texels > 0.0
-                            && max_h < 0.5 * min_far_texels * texels[c])
-                            || self.page_settled(c, row)
-                        {
-                            continue;
-                        }
-                        let kind = table.kind_of(row);
-                        if (kind.layers & shadow_layers) != 0 {
-                            self.movable_lists[c].push_caster(kind, table, row, caster_lods[c]);
-                        }
-                    }
-                }
-            }
-        }
         // A rebuild uses a different, padded grid. Only miss lanes are
         // current-basis static pages; hits need neither culling nor drawing.
-        let moved_bits = self.moved_bits.as_slice();
-        for static_pass in [false, true] {
+        // Pages come first: what they bake must not be drawn into the movable layer too,
+        // which would keep that copy until something else makes it redraw.
+        for static_pass in [true, false] {
+            let CasterRows {
+                movers,
+                deformable,
+                loose,
+                moved,
+                born,
+                fresh,
+                wary,
+                ripe,
+                frame,
+                ..
+            } = &mut self.casters;
             let slabs = if static_pass {
                 if !caching_active || rebuild_static_mask == 0 {
                     continue;
@@ -893,38 +520,40 @@ impl SceneLightingExtractor {
                 let can_settle = settings.cache.settle_resting && self.settle_cooldown[c] == 0;
                 #[cfg(not(feature = "shadow-cache"))]
                 let can_settle = false;
+                let wary = *wary & !*ripe & (1u8 << c) != 0;
+                let youth = self.settle_thrash_cooldown.saturating_mul(MAX_BACKOFF);
+                let (held, loose) = (&self.settled_pages[c], &mut loose[c]);
+                if static_pass {
+                    // The box of a posed mesh may grow into the page without a move.
+                    loose.copy_from_slice(deformable);
+                }
                 let (statics, movables, combined) = (
                     &mut self.static_lists[c],
                     &mut self.movable_lists[c],
                     &mut self.combined_lists[c],
                 );
                 simd::for_each_bit(&self.cascade_rows[c], |row| {
+                    if static_pass && caster_rows::bit(movers, row) {
+                        // Until it is found in the page.
+                        caster_rows::set_bit(loose, row, true);
+                    }
                     if min_half > 0.0
                         && table.hx[row].max(table.hy[row]).max(table.hz[row]) < min_half
                     {
                         return;
                     }
                     let kind = table.kind_of(row);
-                    let moving = moved_bits
-                        .get(row >> 6)
-                        .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
+                    let resting = can_settle
+                        && static_pass
+                        && row < base_rows
+                        // Who is born is put in its place, which is no move.
+                        && (!caster_rows::bit(moved, row) || born[row] == *frame)
+                        && (!wary
+                            || !caster_rows::bit(fresh, row)
+                            || frame.wrapping_sub(born[row]) >= youth);
                     let baked = (row < base_rows && kind.static_caster && !kind.deformable)
-                        || (can_settle
-                            && static_pass
-                            && !kind.deformable
-                            && table.instanced_meta.is_empty()
-                            && row < base_rows
-                            && !moving);
-                    // A page rebuilt beside instanced meshes bakes no resting caster.
-                    let already = caching_active
-                        && !static_pass
-                        && (table.instanced_meta.is_empty()
-                            || rebuild_static_mask & (1u8 << c) == 0)
-                        && self
-                            .settled_pages
-                            .get(c)
-                            .and_then(|page| page.get(row >> 6))
-                            .is_some_and(|word| (word & (1u64 << (row & 63))) != 0);
+                        || (resting && !kind.deformable && table.instanced_meta.is_empty());
+                    let already = caching_active && !static_pass && caster_rows::bit(held, row);
                     if already
                         || !kind.cast_shadows
                         || (kind.layers & shadow_layers) == 0
@@ -941,6 +570,100 @@ impl SceneLightingExtractor {
                     }
                 });
             }
+            if static_pass {
+                for i in (0..count).filter(|i| rebuild_static_mask & (1u8 << i) != 0) {
+                    let list = &mut self.static_lists[i];
+                    list.finalize();
+                    let mut pages = PageRows {
+                        statics: &mut self.static_pages,
+                        settled: &mut self.settled_pages,
+                    };
+                    self.casters.remember(i, &list.rows, &mut pages);
+                }
+            }
+        }
+        if use_movable_fast_path {
+            // Only what some page does not account for: a scene at rest costs nothing.
+            let loose = &self.casters.loose;
+            self.mov_valid_rows.clear();
+            for word in 0..self.casters.movers.len() {
+                let mut rows = (loose.iter().take(count)).fold(0, |rows, page| rows | page[word]);
+                while rows != 0 {
+                    self.mov_valid_rows
+                        .push(word as u32 * 64 + rows.trailing_zeros());
+                    rows &= rows - 1;
+                }
+            }
+            let capacity = self.mov_valid_rows.len();
+            if capacity != 0 {
+                for (axis, from) in [
+                    (&mut self.mov_cx, &table.cx),
+                    (&mut self.mov_cy, &table.cy),
+                    (&mut self.mov_cz, &table.cz),
+                    (&mut self.mov_hx, &table.hx),
+                    (&mut self.mov_hy, &table.hy),
+                    (&mut self.mov_hz, &table.hz),
+                ] {
+                    axis.clear();
+                    axis.extend(self.mov_valid_rows.iter().map(|&row| from[row as usize]));
+                }
+                let mov_boxes = simd::Boxes {
+                    cx: &self.mov_cx,
+                    cy: &self.mov_cy,
+                    cz: &self.mov_cz,
+                    hx: &self.mov_hx,
+                    hy: &self.mov_hy,
+                    hz: &self.mov_hz,
+                };
+                let slabs = cascade_slabs(&cascade_bounds);
+                simd::cull_boxes_slabs(&slabs, mov_boxes, &mut self.cascade_rows);
+                let classify = |c: usize, movables: &mut CasterList| {
+                    if slabs.active & (1 << c) == 0 {
+                        return;
+                    }
+                    let min_half = if c >= 2 && min_far_texels > 0.0 {
+                        0.5 * min_far_texels * texels[c]
+                    } else {
+                        0.0
+                    };
+                    let valid = &self.mov_valid_rows;
+                    let (mhx, mhy, mhz) = (&self.mov_hx, &self.mov_hy, &self.mov_hz);
+                    simd::for_each_bit(&self.cascade_rows[c], |idx| {
+                        if min_half > 0.0 && mhx[idx].max(mhy[idx]).max(mhz[idx]) < min_half {
+                            return;
+                        }
+                        let row = valid[idx] as usize;
+                        if !caster_rows::bit(&loose[c], row) {
+                            return;
+                        }
+                        let kind = table.kind_of(row);
+                        if (kind.layers & shadow_layers) != 0 {
+                            movables.push_caster(kind, table, row, caster_lods[c]);
+                        }
+                    });
+                };
+                if capacity >= 2048
+                    && slabs.active.count_ones() > 1
+                    && crate::workers::cpu_count() > 1
+                    && crate::workers::admit()
+                {
+                    // Independent output lists keep row order deterministic.
+                    // Give the caller the far slice first (usually the most
+                    // candidates). Lock once per slice, never per caster.
+                    let lists = self.movable_lists.each_mut().map(std::sync::Mutex::new);
+                    crate::workers::parallel_for(count, count, |job| {
+                        let c = count - 1 - job;
+                        let mut list = lists[c]
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        classify(c, &mut list);
+                    });
+                } else {
+                    for (c, list) in self.movable_lists.iter_mut().take(count).enumerate() {
+                        classify(c, list);
+                    }
+                }
+            }
         }
         let mut static_total = 0u32;
         let mut movable_total = 0u32;
@@ -948,14 +671,6 @@ impl SceneLightingExtractor {
         for i in 0..count {
             if caching_active {
                 if (rebuild_static_mask & (1u8 << i)) != 0 {
-                    self.static_lists[i].finalize();
-                    #[cfg(feature = "shadow-cache")]
-                    self.remember_baked_page_with_settle(
-                        i,
-                        settings.cache.settle_resting && self.settle_cooldown[i] == 0,
-                    );
-                    #[cfg(not(feature = "shadow-cache"))]
-                    self.remember_baked_page(i);
                     static_total += self.static_lists[i].caster_count();
                 }
                 self.movable_lists[i].finalize();
@@ -964,12 +679,21 @@ impl SceneLightingExtractor {
                 if mov_len > 0 {
                     movable_mask |= 1u8 << i;
                 }
+                #[cfg(feature = "shadow-cache")]
+                if use_movable_fast_path
+                    && settings.cache.settle_resting
+                    && self.settle_cooldown[i] == 0
+                    && rebuild_static_mask & (1u8 << i) == 0
+                    && self.casters.owe(i, &self.movable_lists[i].rows)
+                {
+                    self.invalidate_static_page(i);
+                }
             } else {
                 self.combined_lists[i].finalize();
                 movable_total += self.combined_lists[i].caster_count();
             }
         }
-        self.clear_moved();
+        self.casters.clear_moved();
         self.movable_cascade_mask = if caching_active { movable_mask } else { 0 };
         self.telemetry.static_shadow_instances = static_total;
         self.telemetry.movable_shadow_instances = movable_total;

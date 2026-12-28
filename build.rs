@@ -12,11 +12,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut needs = vela_shader::ShaderNeeds::default();
         for contract in shader_contracts::all_root_contracts() {
             let name = contract.name.clone();
-            let compiled = compile(&name, contract)?;
-            needs.add(&compiled, |_| match name.as_ref() {
-                "cloud_compute" | "cloud_render" => &["clouds"],
-                _ => &[],
-            })?;
+            compile(&mut needs, &name, contract)?;
         }
         needs.write_to_out_dir()?;
     }
@@ -25,9 +21,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(feature = "gpu")]
 pub fn compile(
+    needs: &mut vela_shader::ShaderNeeds,
     name: &str,
     contract: vela_shader::ShaderContract,
-) -> Result<vela_shader::CompiledShader, Box<dyn std::error::Error>> {
+) -> Result<(), Box<dyn std::error::Error>> {
     let path = format!("src/shaders/{name}.glsl");
     let mut source = vela_shader::preprocess_file(&path)?;
     source.define_enabled(&[
@@ -57,11 +54,15 @@ pub fn compile(
             "VELA_UV_PHASE",
         ),
     ]);
-    let compiled = vela_shader::glsl::compile_preprocessed(source, contract)
+    let compiled = needs
+        .compile(source, contract, |_| match name {
+            "cloud_compute" | "cloud_render" => &["clouds"],
+            _ => &[],
+        })
         .map_err(|error| format!("GLSL ({name}): {error}"))?;
     compiled.emit_rerun_if_changed();
     compiled
         .write_to_out_dir(name)
         .map_err(|error| format!("WGSL artifact ({name}): {error}"))?;
-    Ok(compiled)
+    Ok(())
 }

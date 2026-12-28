@@ -1,7 +1,7 @@
 //! What the shaders of a crate need beyond plain WebGPU, known before there is a device.
 //!
-//! A build script collects it from the compiled shaders in [`ShaderNeeds`]. The crate includes
-//! the table that it writes:
+//! A build script compiles its shaders with [`ShaderNeeds`], which collects it. The crate
+//! includes the table that it writes:
 //!
 //! ```text
 //! pub const SHADER_NEEDS: &[ShaderNeed] = include!(concat!(env!("OUT_DIR"), "/shader_needs.rs"));
@@ -9,7 +9,11 @@
 
 use crate::features::ShaderFeatures;
 #[cfg(feature = "glsl")]
-use crate::{contract::CompiledShader, error::ShaderError};
+use crate::{
+    contract::{CompiledShader, ShaderContract},
+    error::ShaderError,
+    glsl::{PreprocessedGlsl, compile_with_needs},
+};
 #[cfg(feature = "glsl")]
 use std::{fmt::Write as _, path::Path};
 
@@ -32,15 +36,17 @@ pub struct ShaderNeeds {
 
 #[cfg(feature = "glsl")]
 impl ShaderNeeds {
-    /// Add what `compiled` needs of [`ShaderFeatures::DEFAULT`]. `cargo_features` names the
-    /// Cargo features behind one such need. Without any it is an error: whoever reads that a
-    /// device lacks something has to learn what to turn off.
-    pub fn add<'a>(
+    /// Compile `source` and add what the shader needs of [`ShaderFeatures::DEFAULT`].
+    /// `cargo_features` names the Cargo features behind one such need. Without any it is an
+    /// error: whoever reads that a device lacks something has to learn what to turn off.
+    pub fn compile<'a>(
         &mut self,
-        compiled: &CompiledShader,
+        source: PreprocessedGlsl,
+        contract: ShaderContract,
         cargo_features: impl Fn(ShaderFeatures) -> &'a [&'a str],
-    ) -> Result<(), ShaderError> {
-        for need in ShaderFeatures::DEFAULT.used_by(&compiled.wgsl).iter() {
+    ) -> Result<CompiledShader, ShaderError> {
+        let (compiled, needs) = compile_with_needs(source, contract, ShaderFeatures::DEFAULT)?;
+        for need in needs.iter() {
             let features = cargo_features(need);
             if features.is_empty() {
                 return Err(ShaderError::ContractMismatch(format!(
@@ -56,7 +62,7 @@ impl ShaderNeeds {
                 compiled.contract.name,
             );
         }
-        Ok(())
+        Ok(compiled)
     }
 
     /// Write `shader_needs.rs` into `OUT_DIR`.

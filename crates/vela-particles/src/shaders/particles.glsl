@@ -68,7 +68,9 @@ void main(){
     float age = clamp(pos_age.w/frame.spread_life.w,0.0,1.0);
     float fade = (1.0-age)*smoothstep(0.0,0.06,age);
     gl_Position = frame.clip*vec4(pos_age.xyz,1.0);
-    gl_Position.xy += corner*vec2(1.0/frame.settings.y,1.0)*frame.color_radius.w*(0.5+fade);
+    // Nothing to see at the birth and after the death: no area, no fragments.
+    float size = fade > 0.0 ? 0.5+fade : 0.0;
+    gl_Position.xy += corner*vec2(1.0/frame.settings.y,1.0)*frame.color_radius.w*size;
 #ifdef LIT
     tint = vec4(frame.color_radius.rgb, fade);
 #else

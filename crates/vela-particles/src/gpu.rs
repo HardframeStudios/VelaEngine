@@ -1,5 +1,6 @@
 //! Fixed-capacity GPU emitters. Compute updates the instance stream in place;
 //! one uniform upload per emitter and no readback, sorting or CPU simulation.
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use vela_shader::{LazyCompute, LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/particles.wgsl"));
@@ -148,6 +149,9 @@ impl Pipeline {
         }
     }
 }
+/// Seconds. The shortest [`Emitter::lifetime`] in use; a smaller one counts as this.
+pub const MIN_LIFETIME: f32 = 1e-4;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Emitter {
     pub origin: [f32; 3],
@@ -167,6 +171,10 @@ pub struct Particles {
     pub update_group: w::BindGroup,
     pub draw_group: w::BindGroup,
     pub emitter: Emitter,
+    /// Seconds simulated since the emitter last ran with `emitting`, as the bits of an `f32`.
+    /// Infinite while no particle lives: at first, after a reset, and once a pass has put the last
+    /// one to rest. After writing `states` yourself store 0.
+    pub idle: AtomicU32,
 }
 impl Particles {
     pub fn new(
@@ -224,13 +232,22 @@ impl Particles {
             update_group,
             draw_group,
             emitter,
+            idle: AtomicU32::new(f32::INFINITY.to_bits()),
         })
+    }
+    /// Whether no particle is left, or none was born since the start or a reset:
+    /// [`Self::simulate`], until it is on again, and [`Self::draw`] then record nothing.
+    pub fn all_dead(&self) -> bool {
+        f32::from_bits(self.idle.load(Relaxed)) == f32::INFINITY
     }
     /// Discard old world-space particles on a cut or floating-origin reset.
     pub fn reset(&self, encoder: &mut w::CommandEncoder) {
         encoder.clear_buffer(&self.states, 0, None);
+        self.idle.store(f32::INFINITY.to_bits(), Relaxed);
     }
     /// Submit before updating the same emitter again. `clip` is column-major.
+    /// The call itself counts the time an emitter is off, not the frame that reaches the GPU:
+    /// after dropping `pass` with its encoder store 0 in [`Self::idle`].
     pub fn simulate(
         &self,
         pipeline: &Pipeline,
@@ -241,14 +258,29 @@ impl Particles {
         dt: f32,
     ) {
         let e = self.emitter;
+        if self.all_dead() && !e.emitting {
+            return;
+        }
+        let (mut dt, lifetime) = (dt.max(0.), e.lifetime.max(MIN_LIFETIME));
+        let mut idle = if e.emitting {
+            0.
+        } else {
+            f32::from_bits(self.idle.load(Relaxed)) + dt
+        };
+        if idle >= lifetime {
+            // The last pass. A whole lifetime ends every particle, however the GPU rounds its age.
+            dt = dt.max(lifetime);
+            idle = f32::INFINITY;
+        }
+        self.idle.store(idle.to_bits(), Relaxed);
         let v = |[x, y, z]: [f32; 3], w| [x, y, z, w];
         let frame = [
             clip[0],
             clip[1],
             clip[2],
             clip[3],
-            v(e.origin, dt.max(0.)),
-            v(e.half_extent, e.lifetime.max(1e-4)),
+            v(e.origin, dt),
+            v(e.half_extent, lifetime),
             v(e.velocity, e.spread),
             v(e.color, e.radius),
             [
@@ -264,6 +296,9 @@ impl Particles {
         pass.dispatch_workgroups(self.count.div_ceil(64), 1, 1);
     }
     pub fn draw(&self, pipeline: &Pipeline, pass: &mut w::RenderPass<'_>) {
+        if self.all_dead() {
+            return;
+        }
         pass.set_pipeline(&pipeline.draw);
         pass.set_bind_group(0, &self.draw_group, &[]);
         pass.set_vertex_buffer(0, self.states.slice(..));

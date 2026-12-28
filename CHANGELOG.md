@@ -143,6 +143,8 @@ same bytes as before, except with `--profile astc`.
   size and format, and `Mesh::with_environment` picks the one that lights an object and shows
   in it. They share one texture binding. `Environment::write` replaces one in a running scene,
   `AssetData::environment` reads it from a `.vela` file.
+- `RenderList::pick` and `Raycaster` no longer miss a mesh where a ray meets the edge or the
+  corner of its triangles. A click at the centre of a sphere could pick its far side.
 - `AlphaMode::Glass`: transparent like `Blend`, but in `LightingPipeline` opacity no longer
   dims what a dielectric reflects. A window of opacity 0.12 with `Blend` shows an eighth of
   the light it mirrors, with `Glass` all of it. `Blend` fades the whole surface, as glTF

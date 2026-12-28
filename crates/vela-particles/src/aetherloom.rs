@@ -1,5 +1,5 @@
 //! Aetherloom: bounded event graph of independent, ordered simulation stacks.
-use crate::{Particle, Pool, Source, Style};
+use crate::{Particle, Pool, Source, Style, flight};
 use glam::{Vec2, Vec3};
 
 /// 3D swept-segment contact returned by [`Fields::sweep`].
@@ -107,6 +107,7 @@ impl Module {
 pub enum Collision {
     Ignore,
     Kill,
+    /// Restitution. Contacts slower than [`Emitter::rest_speed`] do not bounce.
     Bounce(f32),
 }
 
@@ -140,6 +141,135 @@ pub struct Route {
 /// Runs once on each newly spawned slice, before the first integration step.
 pub type Initializer = fn(&mut [Particle], &dyn Fields);
 
+/// A tick of an emitter with [`Collision::Bounce`], for the particles that touch something in it.
+#[derive(Clone, Copy, Debug)]
+pub struct Rebound {
+    pub dt: f32,
+    /// `2 / dt`.
+    pub twice_rate: f32,
+    pub acceleration: Vec3,
+    pub drag: f32,
+    /// [`flight`] over the whole tick.
+    pub flight: [f32; 3],
+    /// Velocity at the start of the tick per unit of that at its end, and what to take off then.
+    /// The first is 0 where drag has erased the velocity.
+    pub back: (f32, Vec3),
+    pub restitution: f32,
+    pub rest_speed: f32,
+    /// [`Fields::ceiling`] of this tick.
+    pub ceiling: f32,
+}
+
+impl Rebound {
+    pub fn new(e: &Emitter, dt: f32, ceiling: f32) -> Self {
+        let flight = flight(dt, e.drag);
+        let [decay, travel, _] = flight;
+        let back = if decay > 1e-3 { 1. / decay } else { 0. };
+        Self {
+            dt,
+            twice_rate: 2. / dt,
+            acceleration: e.acceleration,
+            drag: e.drag,
+            flight,
+            back: (back, e.acceleration * (travel * back)),
+            restitution: match e.collision {
+                Collision::Bounce(b) => b.clamp(0., 1.),
+                _ => 0.,
+            },
+            rest_speed: e.rest_speed.max(0.),
+            ceiling,
+        }
+    }
+
+    /// Velocity at the start of the tick of a particle that flew from `from`.
+    pub fn before(&self, p: &Particle, from: Vec3) -> Vec3 {
+        if self.back.0 > 0. {
+            p.velocity * self.back.0 - self.back.1
+        } else {
+            // Drag has erased the velocity, but the way tells it.
+            let [_, travel, lift] = self.flight;
+            (p.position - from - self.acceleration * lift) / travel
+        }
+    }
+
+    /// `p` flew from `from` through the surface of `contact` and would leave the tick at `last`
+    /// along its normal, seen from the surface. Too slow to bounce, it lies or slides; else it
+    /// bounces, and this returns it at the moment of the impact.
+    #[inline]
+    pub fn resolve(
+        &self,
+        p: &mut Particle,
+        from: Vec3,
+        contact: &SweepContact,
+        last: f32,
+        fields: &dyn Fields,
+    ) -> Option<Particle> {
+        let normal = contact.normal;
+        let rise = contact.velocity.dot(normal);
+        let first = if self.back.0 > 0. {
+            (last + rise) * self.back.0 - self.back.1.dot(normal) - rise
+        } else {
+            (self.before(p, from) - contact.velocity).dot(normal)
+        };
+        // Along the normal the velocity is taken to change evenly, which is exact without drag.
+        let height = ((from - contact.position).dot(normal) + rise * self.dt).max(0.);
+        let square = first * first + (first - last) * height * self.twice_rate;
+        if square <= self.rest_speed * self.rest_speed {
+            p.position = contact.position;
+            p.velocity -= normal * last;
+            return None;
+        }
+        Some(self.bounce(
+            p,
+            from,
+            contact,
+            [first, last, height, square.sqrt()],
+            fields,
+        ))
+    }
+
+    /// Bounce `p` at the moment when it met the surface and fly on for the rest of the tick.
+    /// `motion` along the normal: velocity at the start and at the end, height, speed of the impact.
+    #[inline(never)]
+    pub fn bounce(
+        &self,
+        p: &mut Particle,
+        from: Vec3,
+        contact: &SweepContact,
+        [first, last, height, impact]: [f32; 4],
+        fields: &dyn Fields,
+    ) -> Particle {
+        let normal = contact.normal;
+        let before = self.before(p, from);
+        let at = if first <= 0. {
+            2. * height / (impact - first)
+        } else {
+            (first + impact) * self.dt / (first - last)
+        }
+        .min(self.dt);
+        let since = self.dt - at;
+        let change = (p.velocity - before) * (at / self.dt);
+        let mut hit = *p;
+        hit.velocity = before + change;
+        hit.position = from + (before + change * 0.5) * at;
+        let off = (hit.position - contact.position + contact.velocity * since).dot(normal);
+        hit.position -= normal * off;
+        let closing = (hit.velocity - contact.velocity).dot(normal).min(0.);
+        p.velocity = hit.velocity - normal * ((1. + self.restitution) * closing);
+        let [decay, travel, lift] = flight(since, self.drag);
+        let to = hit.position + p.velocity * travel + self.acceleration * lift;
+        // One bounce per tick: what would touch again waits at the surface for the next.
+        let start = contact.position;
+        if to.y.min(start.y) > self.ceiling || fields.sweep(start, to).is_none() {
+            p.position = to;
+            p.velocity = p.velocity * decay + self.acceleration * travel;
+        } else {
+            p.position = start;
+        }
+        hit
+    }
+}
+
 #[derive(Debug)]
 pub struct Emitter {
     pub pool: Pool,
@@ -150,6 +280,9 @@ pub struct Emitter {
     pub acceleration: Vec3,
     pub drag: f32,
     pub collision: Collision,
+    /// With [`Collision::Bounce`], contacts slower than this along the normal, in metres per second,
+    /// neither bounce nor send [`Trigger::Impact`]: the particle lies on the surface or slides.
+    pub rest_speed: f32,
     /// When `true`, continuous emissions & routed bursts overwrite the oldest live particles at capacity.
     pub ring_overwrite: bool,
     pub spawn: Vec<Initializer>,
@@ -167,6 +300,7 @@ impl Emitter {
             acceleration: Vec3::ZERO,
             drag: 0.,
             collision: Collision::Ignore,
+            rest_speed: 0.1,
             ring_overwrite: false,
             spawn: Vec::with_capacity(2),
             update: Vec::with_capacity(4),
@@ -306,6 +440,7 @@ impl Aetherloom {
                 });
                 continue;
             }
+            let rebound = Rebound::new(e, dt, ceiling);
             let prev_slice = self.prev_positions.as_slice();
             let mut idx = 0usize;
             e.pool.live.retain_mut(|p| {
@@ -314,16 +449,17 @@ impl Aetherloom {
                 if p.position.y.min(from.y) <= ceiling
                     && let Some(contact) = fields.sweep(from, p.position)
                 {
-                    p.position = contact.position;
                     let speed = (p.velocity - contact.velocity).dot(contact.normal);
-                    if speed < 0. {
-                        send(Trigger::Impact, *p, contact.normal, contact.collider_id);
-                        match e.collision {
-                            Collision::Kill => p.age = p.lifetime,
-                            Collision::Bounce(b) => {
-                                p.velocity -= contact.normal * ((1. + b.clamp(0., 1.)) * speed)
-                            }
-                            Collision::Ignore => (),
+                    let hit = if speed < 0. && matches!(e.collision, Collision::Bounce(_)) {
+                        rebound.resolve(p, from, &contact, speed, fields)
+                    } else {
+                        p.position = contact.position;
+                        (speed < 0.).then_some(*p)
+                    };
+                    if let Some(hit) = hit {
+                        send(Trigger::Impact, hit, contact.normal, contact.collider_id);
+                        if matches!(e.collision, Collision::Kill) {
+                            p.age = p.lifetime;
                         }
                     }
                 }

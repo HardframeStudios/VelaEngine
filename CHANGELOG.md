@@ -129,6 +129,8 @@ same bytes as before, except with `--profile astc`.
 - Node matrices with a zero axis are imported.
 - On Mesa's software Vulkan driver (llvmpipe) occlusion culling no longer drops objects that show
   through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
+- A view with more than 524,280 groups of virtual geometry draws them. One more, and all of it
+  vanished without an error.
 
 ### Added
 

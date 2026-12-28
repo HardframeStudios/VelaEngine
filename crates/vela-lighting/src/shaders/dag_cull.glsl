@@ -5,6 +5,7 @@
 // single-sided normal-cone backface culling, and two-phase 1-RCP Mara-McGuire Hi-Z.
 
 #include "common.glsl"
+#include "dispatch.glsl"
 
 layout(std140, set = 0, binding = 0) uniform DagCullParams {
     mat4 clip;
@@ -598,12 +599,13 @@ void main() {
     uint gcount = min(ctrl[27], params.stream_info.y);
     ctrl[27] = gcount;
     // 8 threads per group => 8 groups per 64-thread workgroup.
-    ctrl[28] = (gcount + 7u) / 8u;
-    ctrl[29] = 1u;
-    ctrl[30] = 1u;
-    dispatch_args[28] = ctrl[28];
-    dispatch_args[29] = 1u;
-    dispatch_args[30] = 1u;
+    uvec3 rows = dispatch_rows((gcount + 7u) / 8u);
+    ctrl[28] = rows.x;
+    ctrl[29] = rows.y;
+    ctrl[30] = rows.z;
+    dispatch_args[28] = rows.x;
+    dispatch_args[29] = rows.y;
+    dispatch_args[30] = rows.z;
 }
 #endif
 
@@ -611,7 +613,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    cut_group(gl_GlobalInvocationID.x, false);
+    cut_group(row_thread(gl_GlobalInvocationID), false);
 }
 #endif
 
@@ -704,12 +706,13 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 void main() {
     uint gcount = min(ctrl[43], params.stream_info.y);
     ctrl[43] = gcount;
-    ctrl[44] = (gcount + 7u) / 8u;
-    ctrl[45] = 1u;
-    ctrl[46] = 1u;
-    dispatch_args[44] = ctrl[44];
-    dispatch_args[45] = 1u;
-    dispatch_args[46] = 1u;
+    uvec3 rows = dispatch_rows((gcount + 7u) / 8u);
+    ctrl[44] = rows.x;
+    ctrl[45] = rows.y;
+    ctrl[46] = rows.z;
+    dispatch_args[44] = rows.x;
+    dispatch_args[45] = rows.y;
+    dispatch_args[46] = rows.z;
 }
 #endif
 
@@ -717,7 +720,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    cut_group(gl_GlobalInvocationID.x, true);
+    cut_group(row_thread(gl_GlobalInvocationID), true);
 }
 #endif
 

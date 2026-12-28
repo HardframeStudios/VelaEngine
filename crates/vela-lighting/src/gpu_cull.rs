@@ -469,7 +469,7 @@ impl GpuClusterCuller {
         let tris = flat.jobs.total_tris.saturating_add(jobs.max_cut_tris);
         Self::prepare_cluster_slot(slot, device, queue, flat);
         prepare_dag_slot(slot, device, queue, dag);
-        slot.note_bound(clusters, tris, jobs.over_budget);
+        slot.note_bound(clusters, tris, jobs.total_groups, jobs.over_budget);
     }
 
     pub fn prepare_cluster_slot(

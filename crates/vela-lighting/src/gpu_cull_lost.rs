@@ -83,8 +83,11 @@ impl LostReadback {
 
 impl ClusterSlotBuffers {
     /// Remember whether the view may draw more than the buffers of this slot hold.
-    pub fn note_bound(&mut self, clusters: u32, tris: u32, over_budget: bool) {
-        self.may_overflow = over_budget || clusters > self.vis_cap || tris > self.indices_cap / 3;
+    pub fn note_bound(&mut self, clusters: u32, tris: u32, groups: u32, over_budget: bool) {
+        self.may_overflow = over_budget
+            || clusters > self.vis_cap
+            || tris > self.indices_cap / 3
+            || groups > self.dag_cand_cap;
     }
 }
 

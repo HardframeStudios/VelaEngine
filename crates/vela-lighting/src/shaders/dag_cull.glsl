@@ -367,6 +367,58 @@ void request_group_stream(uint res_idx, Instance inst, float stretch, vec4 spher
     }
 }
 
+// Triangles that the cut takes from a group, in view or not and without the overlap of a fade.
+// Only for a group that no pass will see.
+uint cut_triangles(uvec4 job1, Instance inst, float stretch, uint gid) {
+    uint g_base = job1.x + gid * 2u;
+    uvec4 gw1 = dag_hierarchy[g_base + 1u];
+    uint res = group_residency[job1.y + gid];
+    if ((res & 0x80000000u) == 0u) {
+        return 0u;
+    }
+    vec4 sphere = uintBitsToFloat(dag_hierarchy[g_base]);
+    if (gid != 0u && !group_refines(inst, stretch, sphere, uintBitsToFloat(gw1.x))) {
+        return 0u;
+    }
+    uint first = (res >> 1u) & 0x3FFFFFFFu;
+    uint sum = 0u;
+    for (uint c = first; c < first + gw1.y; c = c + 1u) {
+        uint child = cluster_meta[c].group_id;
+        if (child != 0xFFFFFFFFu && (group_residency[job1.y + child] & 0x80000000u) != 0u) {
+            uint c_base = job1.x + child * 2u;
+            float error = uintBitsToFloat(dag_hierarchy[c_base + 1u].x);
+            if (group_refines(inst, stretch, uintBitsToFloat(dag_hierarchy[c_base]), error)) {
+                continue;
+            }
+        }
+        sum = sum + ((cluster_meta[c].half_z_tris_flags >> 16u) & 127u) + 1u;
+    }
+    return sum;
+}
+
+// Count the groups (first, number) of a tile that found a queue full.
+void lose_groups(uint j, Instance inst, float stretch, uvec2 groups) {
+    uvec4 job1 = jobs[j * 2u + 1u];
+    uint lost = 0u;
+    for (uint k = 0u; k < groups.y; k = k + 1u) {
+        lost = lost + cut_triangles(job1, inst, stretch, groups.x + k);
+    }
+    atomicAdd(ctrl[39], lost);
+}
+
+// Hand the groups (first, number) of a tile to the cut.
+void queue_groups(uint counter, uint j, Instance inst, float stretch, uvec2 groups) {
+    uint dst = atomicAdd(ctrl[counter], groups.y);
+    uint cap = params.stream_info.y;
+    uint fit = min(groups.y, cap - min(dst, cap));
+    for (uint k = 0u; k < fit; k = k + 1u) {
+        work_queues[dst + k] = uvec2(j, groups.x + k);
+    }
+    if (fit < groups.y) {
+        lose_groups(j, inst, stretch, uvec2(groups.x + fit, groups.y - fit));
+    }
+}
+
 void cut_group(uint invocation, bool late) {
     uint g_slot = invocation >> 3u;
     uint lane = invocation & 7u;
@@ -543,10 +595,7 @@ void main() {
             vec3 t0_c = uintBitsToFloat(dag_hierarchy[base0 + 1u].xyz);
             vec3 t0_h = uintBitsToFloat(dag_hierarchy[base0 + 2u].xyz);
             if (box_in_frustum_local(inst, t0_c, t0_h)) {
-                uint slot = atomicAdd(ctrl[27], 1u);
-                if (slot < params.stream_info.y) {
-                    work_queues[slot] = uvec2(j, 0u);
-                }
+                queue_groups(27u, j, inst, stretch, uvec2(0u, 1u));
             }
         }
         return;
@@ -576,19 +625,14 @@ void main() {
             uint rslot = atomicAdd(ctrl[35], 1u);
             if (rslot < params.tile_reject_info.y) {
                 work_queues[params.tile_reject_info.x + rslot] = uvec2(j, local_tile);
+            } else {
+                // The late phase will not see it, shown or not.
+                lose_groups(j, inst, stretch, tw3.xy);
             }
             return;
         }
     }
-    uint g_start = tw3.x;
-    uint g_count = tw3.y;
-    uint dst = atomicAdd(ctrl[27], g_count);
-    uint max_cands = params.stream_info.y;
-    for (uint k = 0u; k < g_count; k = k + 1u) {
-        if (dst + k < max_cands) {
-            work_queues[dst + k] = uvec2(j, g_start + k);
-        }
-    }
+    queue_groups(27u, j, inst, stretch, tw3.xy);
 }
 #endif
 
@@ -691,15 +735,7 @@ void main() {
         }
         return;
     }
-    uint g_start = tw3.x;
-    uint g_count = tw3.y;
-    uint dst = atomicAdd(ctrl[43], g_count);
-    uint max_cands = params.stream_info.y;
-    for (uint k = 0u; k < g_count; k = k + 1u) {
-        if (dst + k < max_cands) {
-            work_queues[dst + k] = uvec2(j, g_start + k);
-        }
-    }
+    queue_groups(43u, j, inst, stretch, tw3.xy);
 }
 #endif
 

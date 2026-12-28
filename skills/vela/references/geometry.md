@@ -52,5 +52,5 @@ let dag = terrain.virtualized_fast(128)?; // fast QEM-only, or .virtualized(128)
 ```
 
 - **Hi-Z occlusion culling:** enabled by default on GPU-cull adapters; manually opt in with `pipe.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device))` (needs HDR prepass; shares the Hi-Z depth pyramid with volumetrics).
-- **Full draw buffers:** `pipe.extractor.telemetry.lost_triangles` `{ camera, shadows }` counts triangles that had no room: past the device's binding limit, or with `pipe.reserve_dag_leaves = false`. Publish it with `vela::devtools::lost_triangle_metrics(frame, lost)`, which adds nothing at zero.
+- **Full draw buffers:** `pipe.extractor.telemetry.lost_triangles` `{ camera, shadows }` counts triangles that had no room in the draw buffers or the queues of the culling, hidden ones too: past the device's binding limit (128 MiB hold 5.6 million DAG groups in view), or with `pipe.reserve_dag_leaves = false`. Publish it with `vela::devtools::lost_triangle_metrics(frame, lost)`, which adds nothing at zero.
 - **Packed streams (`packed-vertices`):** `vela::geometry::packed::{pack_positions /*Uint16x4 8B*/, pack_normals /*Snorm8x4 4B*/, pack_uvs /*Float16x2 4B*/}`. `SphereCloud`/`CloudSphere` (`prelude::Sphere`) = analytic sphere clouds.

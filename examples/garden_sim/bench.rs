@@ -92,6 +92,7 @@ pub struct RowResult {
     pub movable_updates: [u32; 4],
     pub shadow_stats: Option<Stats>,
     pub geometry_stats: Option<Stats>,
+    pub batch_build_us: Option<f64>,
     pub streamed_bytes: u64,
     pub evicted_groups: u64,
     pub peak_resident_bytes: u64,
@@ -198,6 +199,34 @@ pub fn reset_pose(demo: &mut GardenDemo) {
     demo.world.time = 0.0;
     demo.paused = true;
     demo.last = None;
+}
+
+/// Replay the last frame's whole-mesh batch preparation outside the frame timer.
+pub fn batch_build_us(demo: &GardenDemo) -> Option<f64> {
+    let pipe = &demo.pipeline;
+    if pipe.renderer.culler.whole_insts.active_instances == 0 {
+        return None;
+    }
+    let gpu = vela::gpu::lock_scene(&pipe.scene_gpu);
+    let rows = pipe.row_coverages(&demo.view, pipe.splits_cutouts);
+    let mut whole = vela::lighting::material_runs::WholeBatches::with_capacity(
+        pipe.whole_batches.batches.len(),
+    );
+    whole.all_solid = pipe.whole_batches.all_solid;
+    let mut build = || {
+        whole.build(black_box(&pipe.color), &gpu.pool, &demo.view, rows);
+        black_box(&whole);
+    };
+    build();
+    let mut samples = [0.; 61];
+    for sample in &mut samples {
+        let start = Instant::now();
+        for _ in 0..8 {
+            build();
+        }
+        *sample = start.elapsed().as_secs_f64() * 1e6 / 8.;
+    }
+    Some(Stats::compute(&mut samples).p50)
 }
 
 pub fn measure_row(
@@ -356,6 +385,11 @@ pub fn measure_row(
         movable_updates,
         shadow_stats,
         geometry_stats: (!geometry.is_empty()).then(|| Stats::compute(&mut geometry)),
+        batch_build_us: if spec.occlusion && spec.stages & STAGE_HDR != 0 {
+            batch_build_us(demo)
+        } else {
+            None
+        },
         streamed_bytes,
         evicted_groups,
         peak_resident_bytes,
@@ -552,6 +586,9 @@ pub fn print_table(title: &str, rows: &[RowResult]) {
             fmt_opt(r.gpu.total_ms),
             r.wall_fps,
         );
+        if let Some(us) = r.batch_build_us {
+            println!("  Whole-mesh batch preparation: {us:.3} us CPU p50");
+        }
         if r.camera_move
             && let Some(s) = r.geometry_stats
         {
@@ -633,6 +670,7 @@ pub fn row_to_json(r: &RowResult) -> Value {
         "movable_updates": r.movable_updates,
         "geometry": {
             "gpu_ms_p50": opt_round3(r.geometry_stats.map(|s| s.p50)),
+            "batch_build_us_p50": opt_round3(r.batch_build_us),
             "gpu_ms_p95": opt_round3(r.geometry_stats.map(|s| s.p95)),
             "stream_budget_kb": r.stream_budget_kb,
             "stream_cap_mb": r.stream_cap_mb,

@@ -122,19 +122,34 @@ pub fn encode_bc4_block(vals: [u8; 16]) -> [u8; 8] {
     [hi, lo, b[0], b[1], b[2], b[3], b[4], b[5]]
 }
 
+/// The texels of the 4x4 block at `bx`, `by`. Blocks past the edge repeat the last column and row.
 #[inline]
-fn gather_rgba_block(src: &[u8], w: usize, h: usize, bx: usize, by: usize) -> [[u8; 4]; 16] {
-    let mut block = [[0u8; 4]; 16];
-    for py in 0..4 {
-        let y = (by + py).min(h - 1);
-        let row = y * w * 4;
-        for px in 0..4 {
-            let x = (bx + px).min(w - 1);
-            let o = row + x * 4;
-            block[py * 4 + px] = [src[o], src[o + 1], src[o + 2], src[o + 3]];
+pub fn gather_block(texels: &[[u8; 4]], [w, h]: [usize; 2], [bx, by]: [usize; 2]) -> [[u8; 4]; 16] {
+    let mut block = [[0; 4]; 16];
+    for (y, out) in block.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let row = &texels[(by + y).min(h - 1) * w..][..w];
+        if let Some(inside) = row[bx..].first_chunk() {
+            *out = *inside;
+        } else {
+            *out = std::array::from_fn(|x| row[(bx + x).min(w - 1)]);
         }
     }
     block
+}
+
+/// Encode an image block by block, from the corner of each one.
+#[inline]
+pub fn encode_blocks<const BYTES: usize>(
+    w: usize,
+    h: usize,
+    encode: impl Fn([usize; 2]) -> [u8; BYTES],
+) -> Vec<u8> {
+    let columns = w.div_ceil(4);
+    let mut out = vec![0; columns * h.div_ceil(4) * BYTES];
+    for (i, block) in out.as_chunks_mut::<BYTES>().0.iter_mut().enumerate() {
+        *block = encode([i % columns * 4, i / columns * 4]);
+    }
+    out
 }
 
 /// Validate the full source extent before any row offset arithmetic.
@@ -335,17 +350,10 @@ pub fn encode_bc1(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Textu
     if rgba.len() < source_size(w, h, 4)? {
         return Err(TextureError::InvalidSize);
     }
-    let bw = w.div_ceil(4);
-    let bh = h.div_ceil(4);
-    let mut out = vec![0u8; bw * bh * 8];
-    for by in 0..bh {
-        for bx in 0..bw {
-            let block = gather_rgba_block(rgba, w, h, bx * 4, by * 4);
-            let o = (by * bw + bx) * 8;
-            out[o..o + 8].copy_from_slice(&encode_bc1_block(block));
-        }
-    }
-    Ok(out)
+    let texels = rgba.as_chunks::<4>().0;
+    Ok(encode_blocks(w, h, |at| {
+        encode_bc1_block(gather_block(texels, [w, h], at))
+    }))
 }
 
 #[inline]
@@ -558,17 +566,10 @@ pub fn encode_bc7_fast(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
     if rgba.len() < source_size(w, h, 4)? {
         return Err(TextureError::InvalidSize);
     }
-    let bw = w.div_ceil(4);
-    let bh = h.div_ceil(4);
-    let mut out = vec![0u8; bw * bh * 16];
-    for by in 0..bh {
-        for bx in 0..bw {
-            let block = gather_rgba_block(rgba, w, h, bx * 4, by * 4);
-            let o = (by * bw + bx) * 16;
-            out[o..o + 16].copy_from_slice(&encode_bc7_mode6_block(block));
-        }
-    }
-    Ok(out)
+    let texels = rgba.as_chunks::<4>().0;
+    Ok(encode_blocks(w, h, |at| {
+        encode_bc7_mode6_block(gather_block(texels, [w, h], at))
+    }))
 }
 
 /// Encode an RGBA8 image into the target runtime `TextureFormat`.

@@ -448,6 +448,7 @@ impl Character {
         if launched {
             self.vertical_speed = self.jump_speed;
         }
+        let takeoff = self.vertical_speed;
         // Only a supported displacement gets its height from horizontal travel.
         // A launch (and every subsequent airborne tick) owns its Y independently.
         let mut slope = previous.filter(|_| !launched);
@@ -456,8 +457,9 @@ impl Character {
             delta.y = rise(n, delta);
             self.vertical_speed = 0.;
         } else {
+            // The mean speed over the tick: exact for constant gravity at any tick length.
             self.vertical_speed -= self.gravity * dt;
-            delta.y = self.vertical_speed * dt;
+            delta.y = (takeoff + self.vertical_speed) * 0.5 * dt;
         }
         if !(start + delta).is_finite() {
             self.vertical_speed = 0.;
@@ -471,6 +473,7 @@ impl Character {
             };
             let n = hit.contact.normal;
             let travel = delta * hit.fraction;
+            let touch_y = self.body.center.y + travel.y;
             self.body.center += travel + n * hit.contact.depth;
             delta *= 1. - hit.fraction;
             if n.y > 0. && n.y >= threshold {
@@ -486,7 +489,13 @@ impl Character {
                 } else {
                     // A landing can precede a wall hit in the same sweep loop.
                     if previous.is_none() && self.vertical_speed < 0. {
-                        self.last_landing_speed = self.last_landing_speed.max(-self.vertical_speed);
+                        // The speed at the touch, not at the end of the tick.
+                        let drop = start.y - touch_y;
+                        let speed = (takeoff * takeoff + 2. * self.gravity * drop)
+                            .max(0.)
+                            .sqrt()
+                            .min(-self.vertical_speed);
+                        self.last_landing_speed = self.last_landing_speed.max(speed);
                     }
                     slope = Some(n);
                     self.vertical_speed = 0.;

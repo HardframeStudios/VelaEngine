@@ -1,4 +1,4 @@
-//! Non-blocking multi-stage GPU timestamp profiler with a 3-slot ring buffer.
+//! Non-blocking multi-stage GPU timestamp profiler with a ring of [`TIMER_RING`] slots.
 //! Never polls the device or stalls submission, isolates inter-pass scheduler gaps,
 //! and keeps 100% per-frame telemetry cadence even when Metal defers composite
 //! query resolution to the next command submission.
@@ -123,6 +123,10 @@ pub struct StageTimers {
     /// One-shot GPU interval, first valid scene pass through display composite.
     #[cfg(feature = "frame-timing")]
     pub frame_ms: Option<f32>,
+    /// Intervals that a later one replaced in [`Self::frame_ms`] before anyone took them, oldest
+    /// first: several frames can finish between two polls. Holds the last [`TIMER_RING`].
+    #[cfg(feature = "frame-timing")]
+    pub earlier_ms: Vec<f32>,
     pub ring: [TimerSlot; TIMER_RING],
     pub write_cursor: usize,
     pub read_cursor: usize,
@@ -148,6 +152,8 @@ impl StageTimers {
             defer_finish: false,
             #[cfg(feature = "frame-timing")]
             frame_ms: None,
+            #[cfg(feature = "frame-timing")]
+            earlier_ms: Vec::with_capacity(TIMER_RING),
             ring,
             write_cursor: 0,
             read_cursor: 0,
@@ -309,12 +315,17 @@ impl StageTimers {
                                 frame_ms_opt = end
                                     .checked_sub(first)
                                     .map(|dt| dt as f64 * self.ms_per_tick);
-                                #[cfg(feature = "frame-timing")]
-                                {
-                                    self.frame_ms = frame_ms_opt.map(|ms| ms as f32);
-                                }
                             }
                         }
+                    }
+                    #[cfg(feature = "frame-timing")]
+                    if let Some(ms) = frame_ms_opt
+                        && let Some(earlier) = self.frame_ms.replace(ms as f32)
+                    {
+                        if self.earlier_ms.len() == TIMER_RING {
+                            self.earlier_ms.remove(0);
+                        }
+                        self.earlier_ms.push(earlier);
                     }
                     let slot_ms =
                         |slot: usize| -> Option<f64> { valid[slot].then_some(sums[slot]) };

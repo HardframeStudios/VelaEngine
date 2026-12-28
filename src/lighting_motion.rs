@@ -392,6 +392,9 @@ impl super::LightingPipeline {
             // timestamp queries hold the last scale (initially the upper bound).
             let sample = self.renderer.timers.as_mut().and_then(|timers| {
                 timers.poll();
+                for ms in timers.earlier_ms.drain(..) {
+                    post.resolution.update(display, config, Some(ms));
+                }
                 timers.frame_ms.take()
             });
             post.resolution.update(display, config, sample);

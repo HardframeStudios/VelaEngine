@@ -24,7 +24,7 @@ pub fn bloom_format(device: &w::Device) -> w::TextureFormat {
 }
 
 /// Room for every pass and both hooks.
-pub const MAX_PIPELINES: usize = 11;
+pub const MAX_PIPELINES: usize = 12;
 
 pub struct Pipelines {
     pub device: w::Device,
@@ -46,6 +46,7 @@ pub struct Pipelines {
     #[cfg(all(feature = "taa", feature = "motion-vectors"))]
     pub temporal_velocity: LazyRender,
     pub shutter: LazyRender,
+    pub shutter_edges: LazyRender,
     pub meter: LazyCompute,
     pub prefilter: LazyRender,
     pub reduce: LazyRender,
@@ -124,6 +125,7 @@ impl Pipelines {
             #[cfg(all(feature = "taa", feature = "motion-vectors"))]
             temporal_velocity: pass("taa_velocity_fs", HDR),
             shutter: pass("shutter_fs", HDR),
+            shutter_edges: pass("shutter_edges_fs", HDR),
             prefilter: pass("prefilter_fs", bloom),
             reduce: pass("reduce_fs", bloom),
             expand: pass("expand_fs", bloom),
@@ -142,6 +144,7 @@ impl Pipelines {
         #[cfg(all(feature = "taa", feature = "motion-vectors"))]
         set.add(&self.temporal_velocity);
         set.add(&self.shutter)
+            .add(&self.shutter_edges)
             .add(&self.meter)
             .add(&self.prefilter)
             .add(&self.reduce)
@@ -177,7 +180,7 @@ impl Pipelines {
             set.add(&self.meter);
         }
         if topology.blur {
-            set.add(&self.shutter);
+            set.add(self.blur(topology));
         }
         if topology.levels > 0 {
             set.add(&self.prefilter);
@@ -187,6 +190,15 @@ impl Pipelines {
         }
         set.add(self.display_transform.as_ref().unwrap_or(&self.composite));
         set
+    }
+
+    /// The pass that blurs by the shutter.
+    pub fn blur(&self, topology: Topology) -> &LazyRender {
+        if topology.blur_edges {
+            &self.shutter_edges
+        } else {
+            &self.shutter
+        }
     }
 
     pub fn pipeline_layout_with_user(
@@ -463,6 +475,7 @@ pub struct Topology {
     pub taa: bool,
     pub export_motion: bool,
     pub blur: bool,
+    pub blur_edges: bool,
     pub levels: u32,
     pub meter: bool,
     pub custom: bool,
@@ -499,6 +512,7 @@ impl Topology {
             taa: s.temporal.taa_enabled(),
             export_motion: s.temporal.export_motion(),
             blur: s.temporal.blur_enabled(),
+            blur_edges: s.temporal.blur_enabled() && s.temporal.shutter_edges,
             levels: if s.bloom.strength > 0. {
                 s.bloom.levels.min(8).min(max_levels.max(1))
             } else {
@@ -674,7 +688,7 @@ impl Targets {
         }
         if moving && let Some(view) = &self.blurred {
             steps.push(Step::draw(
-                &p.shutter,
+                p.blur(self.topology),
                 p.bind(inputs, source, source, meter),
                 view,
                 false,

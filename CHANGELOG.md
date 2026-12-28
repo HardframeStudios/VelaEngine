@@ -122,8 +122,9 @@ same bytes as before, except with `--profile astc`.
   keeps its history, which is the blend of both sides; before, moving edges came out rougher
   than without TAA. Where a velocity texture is given, edges take the velocity of that surface.
 - TAA no longer draws a dark rim beside the sun, lamps and highlights while the view moves.
-- Shutter blur fades the edge of a moving object over its way instead of cutting it off at one
-  texel, so the edge no longer flickers with TAA.
+- Shutter blur fades a moving object at its edge instead of leaving out what is behind it, so
+  the edge flickers less with TAA. `Temporal::shutter_edges`, off by default, lets the blur
+  reach past the outline too: 2.2 ms more on an Apple M1 at 2560x1440.
 - Shutter blur is as long as the way that a surface goes while the shutter is open. It was up to
   a pixel longer: 8.9 pixels for a way of 8, now 8.1.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.

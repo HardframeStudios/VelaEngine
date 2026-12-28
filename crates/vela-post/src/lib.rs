@@ -49,6 +49,12 @@ pub struct Temporal {
     pub shutter_degrees: f32,
     pub max_radius_px: f32,
     pub max_taps: u32,
+    /// Lets the shutter blur reach past the outline of a moving surface, over what is behind
+    /// it. Off, the blur ends at the outline, which shows from some 4 pixels a frame on. Every
+    /// pixel looks for a nearer surface up to 10 pixels away, which makes the post chain of an
+    /// Apple M1 take 8.0 ms in place of 5.9 at 2560x1440, and 2.1 in place of 1.6 at
+    /// 1280x720.
+    pub shutter_edges: bool,
 }
 
 impl Temporal {
@@ -223,6 +229,7 @@ impl Default for Temporal {
             shutter_degrees: 0.,
             max_radius_px: 24.,
             max_taps: 13,
+            shutter_edges: false,
         }
     }
 }

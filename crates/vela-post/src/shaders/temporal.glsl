@@ -81,7 +81,7 @@ vec4 project_surface(vec2 uv, float z, Raster r) {
 }
 
 vec4 reproject(vec2 uv, float z, Raster r) {
-#ifdef ENTRY_shutter_fs
+#ifdef SHUTTER
     // Only a pass after the one that exports the motion can read it: while it is written,
     // `velocity_tex` is some other image.
     if (f.shutter.w > 1.5) {
@@ -312,7 +312,7 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 own, Raster r) {
 }
 
 #endif
-#ifdef ENTRY_shutter_fs
+#ifdef ENTRY_shutter_edges_fs
 // The nearest surface around a texel.
 struct Outline {
     Raster front; // its texel
@@ -328,7 +328,8 @@ void widen(inout Outline o, ivec2 pixel, ivec2 arm) {
         if (d > o.closest) { o.closest = d; o.front.pixel = q; }
     }
 }
-
+#endif
+#ifdef SHUTTER
 // How far, in pixels, the surface at raster texel `q` goes to each side of `uv` while the
 // shutter is open.
 vec2 sweep(vec2 uv, ivec2 q, float z, Raster r) {
@@ -355,6 +356,7 @@ vec4 shutter_blur(vec2 uv) {
     Raster r = raster_at(uv);
     float z = texelFetch(depth_tex,r.pixel,0).r;
     vec2 way = sweep(uv,r.pixel,z,r);
+#ifdef ENTRY_shutter_edges_fs
     float own = length(way);
     // A nearer surface may pass here from some way off.
     Outline o = Outline(r,z);
@@ -366,6 +368,7 @@ vec4 shutter_blur(vec2 uv) {
         vec2 front = sweep(at,o.front.pixel,o.closest,r);
         if (dot(front,front) > own*own) { way = front; }
     }
+#endif
     float pixels = length(way);
     if (pixels < 0.4) { return vec4(center,1.0); }
     int pairs = min(int(ceil(pixels)),(int(f.shutter.z)-1)/2);
@@ -387,11 +390,17 @@ vec4 shutter_blur(vec2 uv) {
             if (all(greaterThanEqual(p,vec2(0.0))) && all(lessThan(p,vec2(1.0)))) {
                 ivec2 q = clamp(ivec2((p+f.temporal.xy)*r.size),ivec2(0),ivec2(r.size)-1);
                 float d = texelFetch(depth_tex,q,0).r;
+#ifdef ENTRY_shutter_edges_fs
                 float reach = own;
                 if (d > z) {
                     if (!depth_match(d,z,f.optics.yz)) { reach = length(sweep(p,q,d,r)); }
                 }
                 sum += mix(center,source(p),clamp(1.0+reach-part*pixels,0.0,1.0));
+#else
+                // Whether a surface in front gets here is not known: it may move with the view,
+                // and would leave its color on all that goes by behind it.
+                sum += d <= z || depth_match(d,z,f.optics.yz) ? source(p) : center;
+#endif
                 count += 1.0;
             }
         }

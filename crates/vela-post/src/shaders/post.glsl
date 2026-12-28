@@ -4,12 +4,15 @@
 #ifdef ENTRY_meter_cs
 #include "meter.glsl"
 #endif
-#if defined(ENTRY_taa_fs) || defined(ENTRY_taa_velocity_fs) || defined(ENTRY_shutter_fs) || defined(ENTRY_velocity_fs)
+#if defined(ENTRY_shutter_fs) || defined(ENTRY_shutter_edges_fs)
+#define SHUTTER
+#endif
+#if defined(ENTRY_taa_fs) || defined(ENTRY_taa_velocity_fs) || defined(SHUTTER) || defined(ENTRY_velocity_fs)
 #include "temporal.glsl"
 #ifdef ENTRY_taa_velocity_fs
 layout(location=1) out vec4 o_velocity;
 #endif
-#ifdef ENTRY_shutter_fs
+#ifdef SHUTTER
 void main() { o_color = shutter_blur(v_uv); }
 #else
 void main() {

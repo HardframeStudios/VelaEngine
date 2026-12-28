@@ -9,14 +9,14 @@ Features: `post` (`gpu,hdr`), `taa`, `temporal-upscaling`, `dynamic-resolution`,
 - **Linear grade:** `c' = max(0, (sat * diag(wb) * mixer * contrast) * c + lift + 0.18 * (1 - contrast))`. `bodycam()` sets `lift = (0.012, 0.014, 0.018)` + `contrast = 1.06` → cool black floor `(+0.0012, +0.0032, +0.0072)`. Use `PostSettings::bodycam_dark_interior()` for pitch-black indoor rooms (`[0, 0, 0]` floor + zero `glass.{fog_tint, ambient_glint}`).
 - **Pass order:** `[pre_tonemap]` → `[TAA]` → `[meter]` → `[shutter]` → `[bloom]` → `composite` (distortion → water/glass UV → CA → sharpen → exposure → bloom → water/flare/glass → 3×4 grade → vignette → `display_transform` | `agx` | `filmic` → grain → gamma).
 - **TAA edges:** next to a depth edge a pixel follows the nearest surface among its neighbors (its velocity texel too, if you pass `PostInputs::velocity`), so write velocity and depth for the same surface. The history is dropped where that surface was not seen and the sides move apart. Smaller than a pixel (wires, leaves) converges less than a silhouette does.
-- **Shutter edges:** the blur of a surface reaches past its outline by half its way (`shutter_degrees / 720` of the motion of a frame, at most `max_radius_px`). The outline is searched up to 10 pixels away, so a longer blur outside it may end there.
+- **Shutter edges:** by default the blur of a moving surface ends at its outline. `temporal.shutter_edges = true` lets it reach past it by half its way (`shutter_degrees / 720` of the motion of a frame, at most `max_radius_px`), over what is behind. Worth it for fast objects close to the view: a card at 12 px a frame has an edge of 26.8 dB in place of 17.6; at 4 px it is 25.4 in place of 23.8. It costs 2.2 ms at 2560x1440 and 0.6 ms at 1280x720 on an Apple M1. The outline is searched up to 10 pixels away, so a longer blur outside it may end there.
 - **Standalone depth:** must be float-color `R32Float` reverse-Z (clear `0`; ray dist `d` → `n*(f-d)/((f-n)*d)`, sky `0`), **not** `Depth32Float`. `PostFrame` takes **unjittered** matrices; call `post.reset_history()` on cuts.
 
 ## `PostSettings` Defaults & Presets
 
 ```rust
 // default():
-//   temporal:   { feedback: 0.9(taa)|0., clip_sigma: 1.35, shutter_degrees: 0., max_radius_px: 24., max_taps: 13, motion_vectors: false }
+//   temporal:   { feedback: 0.9(taa)|0., clip_sigma: 1.35, shutter_degrees: 0., max_radius_px: 24., max_taps: 13, shutter_edges: false, motion_vectors: false }
 //   exposure:   { middle_grey: 0.18, percentiles: [0.05, 0.95], min_gain: 0.125, max_gain: 8., compensation_ev: 0., brighten: 1.6, darken: 4. }
 //   bloom:      { threshold: 0.95, knee: 0.5, strength: 0.12, scatter: 0.8, anamorphic: 0., levels: 6 }
 //   lens:       { distortion: 0., aberration_px: 0., sharpening: 0.15, vignette: 0., grain: 0.,

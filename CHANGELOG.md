@@ -111,6 +111,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Light maps on clustered meshes show when nothing else in the scene has baked light. Until then
+  such a scene was drawn without it.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

@@ -220,7 +220,11 @@ impl Link {
 #[cfg_attr(feature = "serde-strict", serde(deny_unknown_fields))]
 pub struct ArticulatedConfig {
     pub gravity: [f32; 3],
+    /// Rate at which a link loses velocity, 1/s.
     pub linear_damping: f32,
+    /// Rate at which a link loses spin, 1/s, the same for a link of any size. The default suits a
+    /// doll of human size: it also hides that a doll with loose joints gains energy at 30 Hz. Set
+    /// less for a single body that rolls or spins through the air.
     pub angular_damping: f32,
     pub solver_iterations: usize,
     pub baumgarte: f32,
@@ -236,7 +240,7 @@ impl Default for ArticulatedConfig {
         Self {
             gravity: [0.0, -9.81, 0.0],
             linear_damping: 0.04,
-            angular_damping: 0.08,
+            angular_damping: 8.0,
             solver_iterations: 8,
             baumgarte: 0.25,
             slop: 0.002,
@@ -573,21 +577,28 @@ impl ArticulatedBody {
             return;
         }
         let grav = Vec3A::from(Vec3::from_array(self.config.gravity));
-        let lin_damp = self.config.linear_damping.max(0.0);
-        let ang_damp = self.config.angular_damping.max(0.0);
+        // Rates per second, the same for a link of any size. Divided like this they keep the share
+        // `1 / (1 + rate * dt)` of a velocity and never turn it around.
+        let damp = |rate: f32| rate.max(0.0) / (1.0 + rate.max(0.0) * dt.max(0.0));
+        let lin_damp = damp(self.config.linear_damping);
+        let ang_damp = damp(self.config.angular_damping);
 
         // Pass 1: initialize rigid-body inertias and bias forces (including gravity & damping)
         for l in &mut self.links {
             let im = l.inertia.spatial_mat();
             let v = l.v_local;
             // Bias force pA = v ×* (I v) - f_ext
-            let mut pa = v.cross_force(im.mul_vec(v));
+            let momentum = im.mul_vec(v);
+            let mut pa = v.cross_force(momentum);
             // Gravity force in link local frame
             let g_local = Mat3A::from_quat(l.world_rot.conjugate()) * grav;
             let f_g = g_local * l.inertia.mass;
+            // Damping takes its share of the momentum at the centre of mass and of the spin about
+            // it, which is `momentum.ang - com × momentum.lin`.
+            let arm = f_g + momentum.lin * (ang_damp - lin_damp);
             let f_ext = SpatialVec::new(
-                l.inertia.com.cross(f_g) - v.ang * (ang_damp * l.inertia.mass),
-                f_g - v.lin * (lin_damp * l.inertia.mass),
+                l.inertia.com.cross(arm) - momentum.ang * ang_damp,
+                f_g - momentum.lin * lin_damp,
             );
             pa = pa.minus(f_ext);
             l.ia = im;

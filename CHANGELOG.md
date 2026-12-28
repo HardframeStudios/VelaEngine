@@ -111,6 +111,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- One animation channel of a glTF whose keys cannot be played, such as key times that go back or
+  below 0, no longer fails the bake to `.vanim`. It is left out with a warning that names the
+  animation, the node and the reason. A channel with accessors of the wrong type is still an
+  error, which now names them too.
 - A glTF with an animation channel without a target node, or with a property or interpolation that
   is not supported, no longer fails to bake or panics. The channel is left out with a warning, as
   for `KHR_animation_pointer`. For `.vanim`, a channel of a node that is not in the file is an

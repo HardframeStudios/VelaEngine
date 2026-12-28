@@ -185,7 +185,24 @@ pub fn import_with_warnings(
             let binding = *bindings.get(node.value()).with_context(|| {
                 format!("animation {} moves a node that is not there", anim.index())
             })?;
-            append_channel(channel, binding, &buffers, &mut tracks)?;
+            let place = || {
+                let path = match channel.target().property() {
+                    Property::MorphTargetWeights => "weights",
+                    Property::Translation => "translation",
+                    Property::Rotation => "rotation",
+                    Property::Scale => "scale",
+                };
+                format!("animation {} {path} of node {}", anim.index(), node.value())
+            };
+            let kept = tracks.len();
+            match append_channel(channel.clone(), binding, &buffers, &mut tracks) {
+                Err(error) if error.is::<UnplayableKeys>() => {
+                    tracks.truncate(kept);
+                    let detail = format!("left out, {error}");
+                    warnings.push(Warning::new(WarningKind::Animation, place(), detail));
+                }
+                result => result.with_context(place)?,
+            }
         }
         clips.push(Arc::new(AnimationClip::new(
             anim.name().unwrap_or_default(),
@@ -202,6 +219,42 @@ pub fn import_with_warnings(
     Ok(asset)
 }
 
+/// Why the keys of a channel cannot be played. Such a channel is left out of its clip, while
+/// accessors of the wrong type mean a broken file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnplayableKeys(pub &'static str);
+impl std::fmt::Display for UnplayableKeys {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for UnplayableKeys {}
+
+/// [`AnimationTrack::compress`] that tells what is wrong with the keys.
+pub fn track(
+    channel: Channel,
+    index: u32,
+    kind: Interpolation,
+    times: &[f32],
+    values: &[Vec4],
+) -> Result<AnimationTrack, UnplayableKeys> {
+    AnimationTrack::compress(channel, index, kind, times, values).map_err(|_| {
+        let per_key = if kind == Interpolation::Cubic { 3 } else { 1 };
+        UnplayableKeys(if values.len() != times.len() * per_key {
+            "its values are more or fewer than its keys need"
+        } else if !times.iter().all(|t| t.is_finite()) || !values.iter().all(|v| v.is_finite()) {
+            "it has keys that are no finite numbers"
+        } else if times.iter().any(|t| *t < 0.) {
+            "it has key times below 0"
+        } else if times.windows(2).any(|w| w[0] >= w[1]) {
+            "its key times do not grow"
+        } else {
+            "it has a rotation of length 0 or values out of range"
+        })
+    })
+}
+
+/// Fails with [`UnplayableKeys`] if only this channel is of no use.
 pub fn append_channel(
     channel: gltf::animation::Channel<'_>,
     binding: Binding,
@@ -227,9 +280,7 @@ pub fn append_channel(
     let valid = match channel.target().property() {
         Property::Translation | Property::Scale => float && output.dimensions() == Dim::Vec3,
         Property::Rotation => numeric && output.dimensions() == Dim::Vec4,
-        Property::MorphTargetWeights => {
-            numeric && output.dimensions() == Dim::Scalar && binding.count > 0
-        }
+        Property::MorphTargetWeights => numeric && output.dimensions() == Dim::Scalar,
     };
     ensure!(valid, "invalid animation output");
     let reader = channel.reader(|b| Some(&buffers[b.index()]));
@@ -248,10 +299,14 @@ pub fn append_channel(
         ),
         ReadOutputs::Rotations(it) => (Channel::Rotation, it.into_f32().map(Vec4::from).collect()),
         ReadOutputs::MorphTargetWeights(it) => {
+            ensure!(
+                binding.count != 0,
+                UnplayableKeys("the mesh of its node has no morph targets")
+            );
             let weights: Vec<_> = it.into_f32().collect();
             ensure!(
                 weights.len().is_multiple_of(binding.count),
-                "invalid morph channel"
+                UnplayableKeys("its values do not fit the number of morph targets")
             );
             tracks.reserve(binding.count);
             let mut values = Vec::with_capacity(weights.len() / binding.count);
@@ -262,7 +317,7 @@ pub fn append_channel(
                         .chunks_exact(binding.count)
                         .map(|row| Vec4::X * row[i]),
                 );
-                tracks.push(AnimationTrack::compress(
+                tracks.push(track(
                     Channel::Weight,
                     binding.offset + u32::try_from(i)?,
                     kind,
@@ -273,13 +328,7 @@ pub fn append_channel(
             return Ok(());
         }
     };
-    tracks.push(AnimationTrack::compress(
-        channel,
-        binding.node,
-        kind,
-        &times,
-        &values,
-    )?);
+    tracks.push(track(channel, binding.node, kind, &times, &values)?);
     Ok(())
 }
 

@@ -140,10 +140,19 @@ pub fn document_with_warnings<'a>(
         );
     }
     for ext in &model.extensions_required {
-        ensure!(supported(ext), "unsupported required extension: {ext}");
+        ensure!(
+            supported(ext) || is_material_look(ext),
+            "unsupported required extension: {ext}"
+        );
+        // The warning about it comes from the used ones, where a file may have forgotten it.
+        if !supported(ext) && !model.extensions_used.contains(ext) {
+            model.extensions_used.push(ext.clone());
+        }
     }
     // The gltf crate rejects the ones it does not read itself.
-    model.extensions_required.retain(|ext| !is_unpacked(ext));
+    model
+        .extensions_required
+        .retain(|ext| !is_unpacked(ext) && !is_material_look(ext));
     #[cfg(feature = "meshopt")]
     let packed = meshopt::Streams::detach(&mut model, opts.max_decompressed_size)?;
     let doc = Document::from_json(model)?;
@@ -200,6 +209,16 @@ pub fn is_unpacked(extension: &str) -> bool {
             ))
 }
 
+/// Extensions that change only the look of a material, such as `KHR_materials_unlit`, by their
+/// names. The geometry and the basic material can be read without them, so an unsupported one is
+/// a warning even where the file requires it.
+pub fn is_material_look(extension: &str) -> bool {
+    !supported(extension)
+        && extension
+            .split_once('_')
+            .is_some_and(|(_, name)| name.starts_with("materials_"))
+}
+
 pub fn supported(extension: &str) -> bool {
     is_unpacked(extension)
         || matches!(
@@ -209,7 +228,7 @@ pub fn supported(extension: &str) -> bool {
         || (cfg!(feature = "scene") && extension == "KHR_lights_punctual")
 }
 
-/// Optional extensions the import ignores.
+/// Extensions the import ignores: optional ones and [`is_material_look`].
 pub fn unsupported_extensions(doc: &Document) -> impl Iterator<Item = Warning> {
     doc.extensions_used().filter(|e| !supported(e)).map(|e| {
         Warning::new(

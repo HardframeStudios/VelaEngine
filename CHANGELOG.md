@@ -111,6 +111,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- A glTF that requires an extension about the look of materials, such as `KHR_materials_unlit`,
+  bakes with a warning instead of an error, and `--strict` still refuses it. Extensions about
+  geometry and textures, such as `KHR_draco_mesh_compression`, are still errors with their name.
 - `vela-bake` wrote a `.vanim` that does not load for a glTF skin with an inverse bind matrix
   without an inverse, such as one of zeros. Such a matrix is now left out with a warning if no
   vertex follows its joint. Else the bake fails and names the skin, the joint and the node.

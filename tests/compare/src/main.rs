@@ -159,8 +159,12 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
             slower |= verdict.slower() && (name == "gpu" || verdict.difference > 0.1);
         }
     }
-    if let Some(load) = busy.filter(|load| *load > 10) {
-        println!("unreliable: something else kept the GPU {load} % busy before the runs");
+    if let Some(load) = busy {
+        if load > 10 {
+            println!("unreliable: something else kept the GPU {load} % busy before the runs");
+        } else {
+            println!("GPU load before the runs: {load} %");
+        }
     }
     Ok(slower)
 }
@@ -228,7 +232,31 @@ fn foreign_load() -> Option<u32> {
         .min()
 }
 
+/// AMDGPU exposes the SMU's utilization counter on the DRM device. Only
+/// attribute it to the benchmark when there is a single render node.
+#[cfg(target_os = "linux")]
+fn amdgpu_load() -> Option<u32> {
+    let mut nodes = fs::read_dir("/sys/class/drm")
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"renderD"));
+    let device = nodes.next()?.path().join("device");
+    if nodes.next().is_some() || fs::read_to_string(device.join("vendor")).ok()?.trim() != "0x1002"
+    {
+        return None;
+    }
+    fs::read_to_string(device.join("gpu_busy_percent"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
 fn gpu_load() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    if let Some(load) = amdgpu_load() {
+        return Some(load);
+    }
     let (program, args, key): (_, &[&str], _) = if cfg!(target_os = "macos") {
         (
             "ioreg",

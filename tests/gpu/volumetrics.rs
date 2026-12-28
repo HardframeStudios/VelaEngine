@@ -224,6 +224,39 @@ fn closed_form_local_fog_volumes_match_riemann_raymarch() {
 }
 
 #[test]
+fn froxel_packets_preserve_each_column_across_depth_planes() {
+    let cfg = FroxelFogConfig::default();
+    for cols in [1, 4, 7, 8, 9, 15, 16, 23] {
+        let mut grid = SoftwareFroxelGrid::new();
+        grid.resize(cols, 1, 7, cfg.z_params());
+        for (i, scale) in grid.col_inv_cos.iter_mut().enumerate() {
+            *scale = 1. + i as f32 * 0.02;
+        }
+        for (i, extinction) in grid.extinction.iter_mut().enumerate() {
+            *extinction = [0., 1e-5, 0.1, 1., 5.][i % 5];
+            grid.scatter_r[i] = 0.31;
+            grid.scatter_g[i] = (i % 7) as f32 * 0.025;
+            grid.scatter_b[i] = 0.002 * i as f32;
+        }
+        grid.integrate_scalar();
+        let reference =
+            [&grid.integ_r, &grid.integ_g, &grid.integ_b, &grid.integ_t].map(Clone::clone);
+        grid.integrate_simd();
+        for (plane, expected) in [&grid.integ_r, &grid.integ_g, &grid.integ_b, &grid.integ_t]
+            .into_iter()
+            .zip(reference)
+        {
+            for (&got, want) in plane.iter().zip(expected) {
+                assert!(
+                    (got - want).abs() < 1e-5 * want.max(1.),
+                    "{cols} columns: {got} vs {want}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn simd_transcendentals_height_fog_culler_and_froxel_parity() -> Result<()> {
     // 1. Transcendentals accuracy.
     let xs = [-10.5f32, -0.73, 0.0, 4.25];

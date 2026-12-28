@@ -586,6 +586,54 @@ pub fn find_convex_x_span_simd(x_dists: &[f32], r: f32) -> (usize, usize) {
     (bx, ex)
 }
 
+/// Integrate complete eight-column packets in a contiguous depth plane.
+/// The first plane has no previous sums. The caller finishes the tail.
+///
+/// # Safety
+/// Caller must ensure AVX2 and FMA are available.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,fma")]
+pub fn integrate_plane_avx2(
+    dz: f32,
+    inv_cos: &[f32],
+    prev: [&[f32]; 4],
+    src: [&[f32]; 4],
+    dst: [&mut [f32]; 4],
+) -> usize {
+    use crate::simd_fog::x86::phi1_and_exp_neg_avx2;
+    use core::arch::x86_64::{
+        _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_mul_ps, _mm256_set1_ps, _mm256_setzero_ps,
+        _mm256_storeu_ps,
+    };
+
+    let prev = prev.map(|v| v.as_chunks::<8>().0);
+    let src = src.map(|v| v.as_chunks::<8>().0);
+    let [r, g, b, t] = dst.map(|v| v.as_chunks_mut::<8>().0);
+    let (scales, _) = inv_cos.as_chunks::<8>();
+    // SAFETY: all loads and stores operate on checked eight-float chunks,
+    // without alignment assumptions. The whole loop enables AVX2 and FMA.
+    unsafe {
+        let load = |chunk: &[f32; 8]| _mm256_loadu_ps(chunk.as_ptr());
+        let zero = _mm256_setzero_ps();
+        for (i, scale) in scales.iter().enumerate() {
+            let [ar, ag, ab, at] = if prev[3].is_empty() {
+                [zero, zero, zero, _mm256_set1_ps(1.)]
+            } else {
+                prev.map(|v| load(&v[i]))
+            };
+            let [sr, sg, sb, st] = src.map(|v| load(&v[i]));
+            let ds = _mm256_mul_ps(load(scale), _mm256_set1_ps(dz));
+            let (p1, fade) = phi1_and_exp_neg_avx2(_mm256_mul_ps(st, ds));
+            let w = _mm256_mul_ps(_mm256_mul_ps(at, ds), p1);
+            _mm256_storeu_ps(r[i].as_mut_ptr(), _mm256_fmadd_ps(sr, w, ar));
+            _mm256_storeu_ps(g[i].as_mut_ptr(), _mm256_fmadd_ps(sg, w, ag));
+            _mm256_storeu_ps(b[i].as_mut_ptr(), _mm256_fmadd_ps(sb, w, ab));
+            _mm256_storeu_ps(t[i].as_mut_ptr(), _mm256_mul_ps(at, fade));
+        }
+    }
+    scales.len() * 8
+}
+
 /// CPU SoA 3D Froxel Scattering & Integration Grid (SIMD parity for Implementation 5).
 pub struct SoftwareFroxelGrid {
     pub nx: usize,
@@ -667,9 +715,13 @@ impl SoftwareFroxelGrid {
         self.scatter_lit(camera, &lighting, cfg, width, height);
     }
 
-    /// SIMD 4-column front-to-back Hillaire `phi1(-u)` energy-conserving slice integration.
+    /// Front-to-back Hillaire `phi1(-u)` integration, eight or four columns at a time.
     pub fn integrate_simd(&mut self) {
         let cols = self.nx * self.ny;
+        #[cfg(target_arch = "x86_64")]
+        let wide = cols >= 8
+            && std::is_x86_feature_detected!("avx2")
+            && std::is_x86_feature_detected!("fma");
         // Traverse contiguous Z planes instead of striding through eight
         // buffers per ray. The previous plane already holds the running sums.
         let mut depth = froxel_depth_from_slice(self.z_params, 0.);
@@ -691,6 +743,13 @@ impl SoftwareFroxelGrid {
                 &self.extinction[base..end],
             ];
             let mut c = 0;
+            #[cfg(target_arch = "x86_64")]
+            if wide {
+                // SAFETY: both features were detected before the depth loop.
+                c = unsafe {
+                    integrate_plane_avx2(dz, &self.col_inv_cos[..cols], prev, src, [r, g, b, t])
+                };
+            }
             while c + 4 <= cols {
                 let [ar, ag, ab, at] = if iz == 0 {
                     [Vec4::ZERO, Vec4::ZERO, Vec4::ZERO, Vec4::ONE]

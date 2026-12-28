@@ -11,6 +11,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
+  release with all features. Omit `--save` to run without recording. The supplemental
+  report separates launch-to-exit times from frame timings. On Linux with one Radeon,
+  `vela-compare` reports GPU load before each comparison.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.

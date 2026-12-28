@@ -343,7 +343,7 @@ pub fn resolve_volumetric_hdr(
                     }
                 }
 
-                // 1. Dual-layer analytic height fog in 4-wide SIMD.
+                // 1. Dual-layer analytic height fog.
                 if shared_fog {
                     let pkt = SimdRayPacket {
                         dir_x: &dir_x[..count],
@@ -632,15 +632,14 @@ pub fn run_volumetric_simd_benchmarks() -> VolumetricSimdBench {
     };
     let mut out_l = vec![[0.0f32; 3]; n_rays];
     let mut out_t = vec![1.0f32; n_rays];
-    let t2 = Instant::now();
-    eval_height_fog_batch_scalar(&ctx, &pkt, &mut out_l, &mut out_t);
-    black_box((&out_l, &out_t));
-    let hf_scalar_ms = t2.elapsed().as_secs_f64() * 1000.0;
-
-    let t3 = Instant::now();
-    eval_height_fog_batch_simd(&ctx, &pkt, &mut out_l, &mut out_t);
-    black_box((&out_l, &out_t));
-    let hf_simd_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    let hf_scalar_ms = best_of(&mut || {
+        eval_height_fog_batch_scalar(&ctx, &pkt, &mut out_l, &mut out_t);
+        black_box((&out_l, &out_t));
+    });
+    let hf_simd_ms = best_of(&mut || {
+        eval_height_fog_batch_simd(&ctx, &pkt, &mut out_l, &mut out_t);
+        black_box((&out_l, &out_t));
+    });
 
     // 3. Cull 256 local fog volumes across 1280x720 (40x23 tiles) in 20 iterations.
     let proj = Camera::perspective(55.0, 0.1, 400.0)

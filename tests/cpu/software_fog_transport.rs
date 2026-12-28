@@ -319,3 +319,126 @@ fn voxelized_box_crossing_handoff_is_counted_once() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn height_fog_simd_matches_scalar_across_tails_masks_and_visibility() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (curve, cutoff, sun_dir, falloff) in [
+        (
+            FogFalloffCurve::Exponential,
+            60.0,
+            Vec3::new(0.4, 0.7, -0.5),
+            0.11,
+        ),
+        (
+            FogFalloffCurve::Gaussian,
+            60.0,
+            Vec3::new(0.4, 0.7, -0.5),
+            0.11,
+        ),
+        (
+            FogFalloffCurve::Linear,
+            80.0,
+            Vec3::new(0.4, 0.7, -0.5),
+            0.11,
+        ),
+        (
+            FogFalloffCurve::Exponential,
+            60.0,
+            Vec3::new(0.0, -0.5, 0.0),
+            0.11,
+        ),
+        (
+            FogFalloffCurve::Exponential,
+            60.0,
+            Vec3::new(0.4, 0.7, -0.5),
+            0.0,
+        ),
+    ] {
+        let mut fog = FogSettings::dual_layer_valley(0.015, 2.0, 0.11, 12.0);
+        fog.curve = curve;
+        fog.cutoff_distance = cutoff;
+        fog.layers[0].falloff = falloff;
+        let mut ctx = SimdHeightFogCtx::new(
+            fog,
+            6.0,
+            sun_dir,
+            Vec3::new(4.0, 3.0, 2.0),
+            Vec3::new(0.3, 0.5, 0.8),
+            0.0,
+        );
+        ctx.shaft_end = 5.0;
+        for n in 1..=17usize {
+            let mut dx = Vec::with_capacity(n);
+            let mut dy = Vec::with_capacity(n);
+            let mut dz = Vec::with_capacity(n);
+            let mut dist = Vec::with_capacity(n);
+            for i in 0..n {
+                let f = i as f32 / 17.0;
+                let d =
+                    Vec3::new(f - 0.45, (f * 5.7).sin() * 0.7, -1.0 + f * 0.2).normalize_or_zero();
+                dx.push(d.x);
+                dy.push(d.y);
+                dz.push(d.z);
+                dist.push(if i % 5 == 0 {
+                    15.0
+                } else if i % 5 == 1 {
+                    80.0
+                } else {
+                    5.0 + f * 70.0
+                });
+            }
+            let rays = SimdRayPacket {
+                dir_x: &dx,
+                dir_y: &dy,
+                dir_z: &dz,
+                dist: &dist,
+            };
+            let origins: Vec<Vec3> = (0..n / 2 + 1)
+                .map(|i| Vec3::new(i as f32 * 0.3, 4.0 + i as f32 * 0.25, -(i as f32) * 0.2))
+                .collect();
+            let exclude: Vec<f32> = (0..(n / 3).max(1))
+                .map(|i| if i % 4 == 0 { 14.0 } else { 2.0 + i as f32 })
+                .collect();
+            let shafts: Vec<Vec3> = (0..(n / 4).max(1))
+                .map(|i| Vec3::new(i as f32 * 0.1, 0.2, -(i as f32) * 0.05))
+                .collect();
+            let calls = AtomicUsize::new(0);
+            let visibility = |p: Vec3| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                (0.5 + 0.4 * (p.x * 0.7 + p.y * 0.4 + p.z * 0.2).sin()).clamp(0.0, 1.0)
+            };
+            let paths = HeightFogPaths {
+                origins: &origins,
+                exclude: &exclude,
+                visibility: Some(&visibility),
+                shafts: &shafts,
+            };
+            let mut simd_l = vec![[0.0f32; 3]; n];
+            let mut simd_t = vec![1.0f32; n];
+            let mut scalar_l = vec![[0.0f32; 3]; n];
+            let mut scalar_t = vec![1.0f32; n];
+            eval_height_fog_paths::<true>(&ctx, &rays, &paths, &mut simd_l, &mut simd_t);
+            let simd_calls = calls.swap(0, Ordering::Relaxed);
+            eval_height_fog_paths::<false>(&ctx, &rays, &paths, &mut scalar_l, &mut scalar_t);
+            let scalar_calls = calls.swap(0, Ordering::Relaxed);
+            assert_eq!(simd_calls, scalar_calls, "n={n} curve={curve:?}");
+            for i in 0..n {
+                assert!(
+                    (simd_t[i] - scalar_t[i]).abs() <= 2e-5,
+                    "n={n} i={i} curve={curve:?} transmittance {} vs {}",
+                    simd_t[i],
+                    scalar_t[i]
+                );
+                for c in 0..3 {
+                    let want = scalar_l[i][c];
+                    assert!(
+                        (simd_l[i][c] - want).abs() <= 2e-5 * (1.0 + want.abs()),
+                        "n={n} i={i} c={c} curve={curve:?} inscatter {} vs {want}",
+                        simd_l[i][c]
+                    );
+                }
+            }
+        }
+    }
+}

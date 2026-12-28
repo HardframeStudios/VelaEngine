@@ -239,8 +239,17 @@ pub fn note_near(
         let noted = floors.len();
         let mut place = noted - touched;
         if place == NEAR {
+            if all {
+                // One that is no floor, or that a link touches, needs no place.
+                let Some(now) = floor_corners(col.shape) else {
+                    return;
+                };
+                if (floors.iter()).any(|floor| floor.id == col.id && floor.now == now) {
+                    return;
+                }
+                all = false;
+            }
             // Full: the farthest one gives way.
-            all = false;
             let far = farthest.unwrap_or_else(|| {
                 (gaps.iter().enumerate())
                     .fold(0, |far, (i, &gap)| if gap > gaps[far] { i } else { far })

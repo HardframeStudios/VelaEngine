@@ -282,6 +282,8 @@ impl NodeMaterial {
                     front.dot(v).lt(float(0.0)),
                 );
                 let oriented_n = select(flip, -front, front);
+                // The whole twos are the mesh's environment, see `Instance::roughness`.
+                let stored = glow_in.w().abs();
 
                 let ctx = MaterialContext {
                     position_local: local_p,
@@ -291,7 +293,7 @@ impl NodeMaterial {
                     sun_dir: sun.xyz(),
                     base_color: base_in.rgb(),
                     metalness: base_in.w().max(float(0.0)),
-                    roughness: glow_in.w().abs(),
+                    roughness: stored - (stored * 0.5).floor() * 2.0,
                     emissive: glow_in.rgb(),
                     time: eye.w(),
                     frag_coord: frag_pos,

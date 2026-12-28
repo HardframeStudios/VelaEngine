@@ -125,6 +125,11 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- An `OcclusionCacheConfig::ray_budget` of 1 to 4 never checked a source with a radius, and
+  under any limited budget a source could wait forever when cheaper ones overtook it or the
+  command queue was full on every call. The next call now resumes at the first that waited.
+  A budget is never exceeded: a source that needs 5 rays takes what is left and goes on in the
+  next call (`Binding::occlusion_probe`).
 
 ### Added
 

@@ -92,6 +92,11 @@ same bytes as before, except with `--profile astc`.
 - Roughness picks up normal map detail when the ORM map is smaller than the normal
   map, and detail that `--max-texture-size` removed. Such surfaces get rougher and
   sparkle less.
+- `crawlers::Colony::shift_origin` moves the whole arena. It moved the worms but not the blocks,
+  floor and walls, so the next step pressed all of them against a wall of the old place.
+  - `Colony` has a field `arena`, the place it was moved to: set it to zero where you write out a
+    whole `Colony`. `field` and `grid` stay around zero. After a shift, pass positions and blocks
+    less `arena` to `Field::support`, `project` and `mask`.
 - Mips built while loading (`OwnedExtraLayer::from_rgba8`,
   `generate_mips_rgba8`) change without a rebake: normals stay unit length, so
   bumps no longer flatten with distance, and `generate_mips_rgba8(.., srgb: true)`

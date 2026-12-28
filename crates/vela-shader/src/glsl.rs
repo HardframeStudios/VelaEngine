@@ -6,6 +6,7 @@ use crate::{
     error::ShaderError,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_calls::lower_partial_pointer_arguments,
+    ir_interface::reject_repeated_names,
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
 };
 use std::{
@@ -439,21 +440,19 @@ pub fn compile_preprocessed(
             opts.defines.insert(k, v);
         }
 
-        let mut module =
-            frontend
-                .parse(&opts, &source)
-                .map_err(|errors| ShaderError::GlslParse {
-                    entry: ep_spec.name.to_string(),
-                    errors: if pp.included_files.is_empty() {
-                        errors.emit_to_string(&source)
-                    } else {
-                        format!(
-                            "expanded from {:?}:\n{}",
-                            pp.included_files,
-                            errors.emit_to_string(&source)
-                        )
-                    },
-                })?;
+        let refused = |errors: naga::front::glsl::ParseErrors| ShaderError::GlslParse {
+            entry: ep_spec.name.to_string(),
+            errors: if pp.included_files.is_empty() {
+                errors.emit_to_string(&source)
+            } else {
+                format!(
+                    "expanded from {:?}:\n{}",
+                    pp.included_files,
+                    errors.emit_to_string(&source)
+                )
+            },
+        };
+        let mut module = frontend.parse(&opts, &source).map_err(refused)?;
 
         if module.entry_points.is_empty() {
             return Err(ShaderError::ContractMismatch(format!(
@@ -463,6 +462,7 @@ pub fn compile_preprocessed(
         }
 
         module.entry_points[0].name = ep_spec.name.to_string();
+        module = reject_repeated_names(module).map_err(refused)?;
         if let Stage::Compute(wg) = ep_spec.stage {
             let parsed_wg = module.entry_points[0].workgroup_size;
             if parsed_wg != wg {

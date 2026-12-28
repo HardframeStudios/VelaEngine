@@ -474,6 +474,12 @@ impl LocalShadowExtractState {
                         movable_digest = fnv_mix(movable_digest, kind.key.geometry as u64);
                         movable_digest = fnv_mix(movable_digest, kind.key.levels as u64);
                         movable_digest = fnv_mix(movable_digest, u64::from(kind.key.lod_bias));
+                        // A cutout casts another shadow than the solid mesh.
+                        #[cfg(feature = "advanced-lighting")]
+                        {
+                            let material = kind.key.material_id.map_or(u64::MAX, u64::from);
+                            movable_digest = fnv_mix(movable_digest, material);
+                        }
                         for v in &table.instances[row].rows {
                             for &f in v {
                                 movable_digest = fnv_mix(movable_digest, u64::from(f.to_bits()));

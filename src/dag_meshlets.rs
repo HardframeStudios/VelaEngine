@@ -10,7 +10,7 @@ use crate::{
     geometry::{Bounds, Vertex},
     simd::{BoundingSphere, compute_packed_normal_cone, compute_sphere_epos14},
 };
-use glam::Vec3;
+use glam::{Vec3, Vec3A};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// One raw meshlet produced during LOD-0 or coarse re-partitioning.
@@ -411,29 +411,51 @@ pub struct SpatialFace {
 /// budget. Only the final leaf can be short. Unlike taking consecutive
 /// Morton runs this does not bridge discontinuities in the space-filling curve.
 pub fn partition_faces(faces: &mut [SpatialFace], budget: usize) {
+    partition_by_center(faces, budget, |face| &face.center);
+}
+
+/// Split flat clusters and DAG leaves with the same tie order and leaf boundaries.
+pub fn partition_by_center<T>(faces: &mut [T], budget: usize, center: impl Fn(&T) -> &Vec3 + Copy) {
     let budget = budget.max(1);
     if faces.len() <= budget {
         return;
     }
-    let mut lo = Vec3::INFINITY;
-    let mut hi = Vec3::NEG_INFINITY;
-    for face in faces.iter() {
-        lo = lo.min(face.center);
-        hi = hi.max(face.center);
+    // Independent SIMD accumulators break the min/max dependency chain
+    // without padding the 16-byte centroid + source records.
+    let (blocks, tail) = faces.as_chunks::<4>();
+    let mut lo = [Vec3A::INFINITY; 4];
+    let mut hi = [Vec3A::NEG_INFINITY; 4];
+    for block in blocks {
+        for lane in 0..4 {
+            let p = Vec3A::from(*center(&block[lane]));
+            lo[lane] = lo[lane].min(p);
+            hi[lane] = hi[lane].max(p);
+        }
     }
-    let span = hi - lo;
-    let axis = if span.x >= span.y && span.x >= span.z {
-        0
-    } else if span.y >= span.z {
-        1
-    } else {
-        2
-    };
+    let mut min = lo[0].min(lo[1]).min(lo[2].min(lo[3]));
+    let mut max = hi[0].max(hi[1]).max(hi[2].max(hi[3]));
+    for face in tail {
+        let p = Vec3A::from(*center(face));
+        min = min.min(p);
+        max = max.max(p);
+    }
+    let span = max - min;
     let mid = faces.len().div_ceil(budget) / 2 * budget;
-    faces.select_nth_unstable_by(mid, |a, b| a.center[axis].total_cmp(&b.center[axis]));
+    // Choose the coordinate once per split, not on every comparison.
+    if span.x >= span.y && span.x >= span.z {
+        faces.select_nth_unstable_by(mid, |a, b| center(a).x.total_cmp(&center(b).x));
+    } else if span.y >= span.z {
+        faces.select_nth_unstable_by(mid, |a, b| center(a).y.total_cmp(&center(b).y));
+    } else {
+        faces.select_nth_unstable_by(mid, |a, b| center(a).z.total_cmp(&center(b).z));
+    }
     let (left, right) = faces.split_at_mut(mid);
-    partition_faces(left, budget);
-    partition_faces(right, budget);
+    if left.len() > budget {
+        partition_by_center(left, budget, center);
+    }
+    if right.len() > budget {
+        partition_by_center(right, budget, center);
+    }
 }
 
 /// Pack spatial leaves directly. A leaf of disconnected or split-normal
@@ -452,27 +474,37 @@ pub fn spatial_meshlets(
     let mut faces = std::mem::take(&mut scratch.spatial_faces);
     faces.clear();
     faces.reserve(ids.len());
-    for &(_, source) in ids {
+    let face = |source: u32| {
         let [a, b, c] =
             triangles[source as usize].map(|i| Vec3::from(vertices[i as usize].position));
-        faces.push(SpatialFace {
+        SpatialFace {
             center: (a + b + c) * (1.0 / 3.0),
             source,
-        });
-    }
-    partition_faces(&mut faces, max_tris);
-    // Partitioning scrambles triangles inside a leaf. Their order is also the
-    // base index buffer, so restore vertex reuse for every draw.
-    scratch.leaf_faces.clear();
-    scratch.leaf_faces.reserve(max_tris);
-    for leaf in faces.chunks_mut(max_tris) {
-        scratch.leaf_faces.clear();
-        scratch.leaf_faces.extend_from_slice(leaf);
+        }
+    };
+    if ids.len() <= max_tris {
+        // A single leaf needs no split. Emit it in vertex-reuse order directly,
+        // without allocating and copying a second leaf to apply the permutation.
         let order = scratch
             .tri_order
-            .grow(leaf.iter().map(|f| triangles[f.source as usize]));
-        for (dst, &src) in leaf.iter_mut().zip(order) {
-            *dst = scratch.leaf_faces[usize::from(src)];
+            .grow(ids.iter().map(|&(_, source)| triangles[source as usize]));
+        faces.extend(order.iter().map(|&i| face(ids[usize::from(i)].1)));
+    } else {
+        faces.extend(ids.iter().map(|&(_, source)| face(source)));
+        partition_faces(&mut faces, max_tris);
+        // Partitioning scrambles triangles inside a leaf. Their order is also the
+        // base index buffer, so restore vertex reuse for every draw.
+        scratch.leaf_faces.clear();
+        scratch.leaf_faces.reserve(max_tris);
+        for leaf in faces.chunks_mut(max_tris) {
+            scratch.leaf_faces.clear();
+            scratch.leaf_faces.extend_from_slice(leaf);
+            let order = scratch
+                .tri_order
+                .grow(leaf.iter().map(|f| triangles[f.source as usize]));
+            for (dst, &src) in leaf.iter_mut().zip(order) {
+                *dst = scratch.leaf_faces[usize::from(src)];
+            }
         }
     }
     let mut out = Vec::with_capacity(ids.len().div_ceil(max_tris));

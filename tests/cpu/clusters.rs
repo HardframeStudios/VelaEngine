@@ -45,6 +45,55 @@ fn epos_preserves_first_extrema_and_ignores_unordered_projections() {
 }
 
 #[test]
+fn conservative_radius_includes_every_lane_tail_and_lower_bound() {
+    let center = Vec3::new(0.125, -0.5, 2.);
+    let mut points = [center.to_array(); 71];
+    points[3] = [f32::NAN; 3];
+    for end in 47..=points.len() {
+        for i in 32..end {
+            points[i] = [4., -1., 5.];
+            let expected = Vec3::from(points[i]).distance(center) * (1. + 4. * f32::EPSILON);
+            assert_eq!(simd::enclosing_radius(&points[..end], center, 0.), expected);
+            points[i] = center.to_array();
+        }
+        assert_eq!(
+            simd::enclosing_radius(&points[..end], center, 25.),
+            5. * (1. + 4. * f32::EPSILON)
+        );
+    }
+}
+
+#[test]
+fn repeated_sphere_extrema_keep_the_same_seed_across_the_bitset_limit() {
+    let mut points = [[0.; 3]; 65];
+    points[0] = [-2., 0., 0.];
+    points[7] = [0., 2., 0.];
+    points[15] = [0., 0., -2.];
+    points[63] = [1., -1., 1.];
+    let compact = simd::compute_sphere_epos14(&points[..64]);
+    let full = simd::compute_sphere_epos14(&points);
+    assert_eq!(compact, full);
+    for p in points {
+        assert!(Vec3::from(p).distance(compact.center_vec()) <= compact.radius);
+    }
+}
+
+#[test]
+fn cone_scan_preserves_xyz_for_each_packed_lane() {
+    let axis = Vec3::new(1., 2., 3.).normalize();
+    let worst = Vec3::new(-4., -3., -1.).normalize();
+    for lane in 0..8 {
+        let mut normals = [Vec3::Z.to_array(); 64];
+        normals[32 + lane] = worst.to_array();
+        assert_eq!(
+            simd::cone::least_aligned(&normals, axis),
+            (worst.dot(axis), worst),
+            "lane {lane}"
+        );
+    }
+}
+
+#[test]
 fn cone_scan_keeps_the_first_worst_normal_across_lanes_and_tails() {
     let mut normals = [Vec3::Z.to_array(); 139];
     normals[3] = [f32::NAN; 3];
@@ -105,6 +154,43 @@ fn packed_cones_match_perspective_bounds_with_mixed_winding_and_degenerate_faces
             }
         }
     }
+}
+
+#[test]
+fn cluster_boxes_are_tight_across_gpu_descriptor_boundaries() -> Result<()> {
+    let source = hills(19)?;
+    for budget in [1, 127, 128, 129, 256, 1024] {
+        let geometry = source.clustered(budget)?;
+        let clusters = geometry.clusters().context("clusters")?;
+        let boxes = clusters.boxes();
+        let mut gpu = clusters.gpu_clusters.iter();
+        for (i, &[first, count]) in clusters.ranges.iter().enumerate() {
+            let run = &geometry.indices()[first as usize..(first + count) as usize];
+            let mut lo = Vec3::INFINITY;
+            let mut hi = Vec3::NEG_INFINITY;
+            for &id in run {
+                let p = Vec3::from(geometry.vertices()[id as usize].position);
+                lo = lo.min(p);
+                hi = hi.max(p);
+            }
+            assert_eq!(Vec3::from(boxes.center(i)), lo * 0.5 + hi * 0.5);
+            assert_eq!(Vec3::from(boxes.half(i)), hi * 0.5 - lo * 0.5);
+            for sub in run.chunks(3 * vela::clusters::MAX_GPU_CLUSTER_TRIANGLES) {
+                let desc = gpu.next().context("missing GPU descriptor")?;
+                assert_eq!(desc.tri_count as usize * 3, sub.len());
+                if sub.len() == run.len() {
+                    assert_eq!(clusters.cones[i], desc.cone);
+                } else {
+                    assert_eq!(
+                        clusters.cones[i],
+                        simd::NormalCone::UNCULLABLE.pack_snorm8x4()
+                    );
+                }
+            }
+        }
+        assert!(gpu.next().is_none());
+    }
+    Ok(())
 }
 
 #[test]

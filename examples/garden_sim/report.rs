@@ -537,6 +537,14 @@ pub fn render_terrain_md(out: &mut String, title: &str, section: &Field<'_>) {
             opt_f(b.get("cone_ns"), 1),
             opt_f(b.get("packed_cone_ns"), 1),
         );
+        if let Some(us) = b.get("partition_us").and_then(|v| v.read(Value::as_f64)) {
+            let _ = writeln!(
+                out,
+                "\nSpatial partition ({} triangles, {} per leaf): {us:.1} µs CPU p50.",
+                b.count("partition_triangles"),
+                b.count("triangles")
+            );
+        }
     }
     if let Some(micro) = section.get("cluster_micro").and_then(Field::as_array)
         && !micro.is_empty()

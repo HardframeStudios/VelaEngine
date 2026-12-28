@@ -3,7 +3,7 @@
 //! for GPU-driven culling and virtual-cluster indexed compaction.
 use crate::{
     geometry::{Bounds, Data, Geometry, GeometryError},
-    simd::{self, BoundingSphere, Boxes, compute_packed_normal_cone, compute_sphere_epos14},
+    simd::{self, BoundingSphere, Boxes, compute_packed_normal_cone},
 };
 use glam::{Affine3A, Vec3, Vec4};
 use std::sync::Arc;
@@ -111,31 +111,7 @@ impl Clusters {
 /// consecutive entries is compact in space: split at the median of the longest
 /// axis, at a multiple of `run`, and recurse into both halves.
 pub fn partition(triangles: &mut [(Vec3, u32)], run: usize) {
-    let mut pending = Vec::with_capacity(64);
-    pending.push(triangles);
-    while let Some(part) = pending.pop() {
-        if part.len() <= run.max(1) {
-            continue;
-        }
-        let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
-        for (center, _) in part.iter() {
-            min = min.min(*center);
-            max = max.max(*center);
-        }
-        let extent = max - min;
-        let axis = if extent.x >= extent.y && extent.x >= extent.z {
-            0
-        } else if extent.y >= extent.z {
-            1
-        } else {
-            2
-        };
-        let middle = (part.len().div_ceil(run) / 2).max(1) * run;
-        part.select_nth_unstable_by(middle, |a, b| a.0[axis].total_cmp(&b.0[axis]));
-        let (low, high) = part.split_at_mut(middle);
-        pending.push(low);
-        pending.push(high);
-    }
+    crate::dag::partition_by_center(triangles, run, |face| &face.0);
 }
 
 /// Build one GPU virtual-cluster descriptor (`<= 128` triangles) using an O(1) stamp remap table.
@@ -177,56 +153,64 @@ impl<'a> ClusterPackState<'a> {
         let stamp = self.stamp;
         let vert_offset = clusters.local_verts.len() as u32;
         let tri_offset = clusters.local_tris.len() as u32;
-        let mut local_count = 0u32;
-        let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
         self.scratch_pts.clear();
-        self.scratch_tris.clear();
-        self.scratch_vns.clear();
+        self.scratch_tris.resize(run.len(), [[0.; 3]; 3]);
+        self.scratch_vns.resize(run.len(), [[0.; 3]; 3]);
 
-        for &(_, tri_id) in run {
-            let tri = self.triangles[tri_id as usize];
+        for ((&(_, id), tp), tn) in run
+            .iter()
+            .zip(&mut self.scratch_tris)
+            .zip(&mut self.scratch_vns)
+        {
+            let tri = self.triangles[id as usize];
             let mut lv = [0u32; 3];
-            let mut tp = [[0.0_f32; 3]; 3];
-            let mut tn = [[0.0_f32; 3]; 3];
             for k in 0..3 {
                 let gi = tri[k] as usize;
                 let v = self.vertices[gi];
                 tp[k] = v.position;
                 tn[k] = v.normal;
-                let p = Vec3::from(v.position);
-                min = min.min(p);
-                max = max.max(p);
-                if self.vert_stamp[gi] != stamp {
+                lv[k] = if self.vert_stamp[gi] == stamp {
+                    u32::from(self.vert_local[gi])
+                } else {
+                    let next = self.scratch_pts.len();
                     self.vert_stamp[gi] = stamp;
-                    self.vert_local[gi] = local_count as u16;
+                    self.vert_local[gi] = next as u16;
                     clusters.local_verts.push(tri[k]);
                     self.scratch_pts.push(v.position);
-                    local_count += 1;
-                }
-                lv[k] = u32::from(self.vert_local[gi]);
+                    next as u32
+                };
             }
             clusters
                 .local_tris
                 .push(lv[0] | (lv[1] << 9) | (lv[2] << 18));
-            self.scratch_tris.push(tp);
-            self.scratch_vns.push(tn);
         }
 
-        let sphere = compute_sphere_epos14(&self.scratch_pts);
+        let pts = self.scratch_pts.as_slice();
+        let (sphere, min, max) = match pts {
+            [] => (
+                BoundingSphere::default(),
+                Vec3::INFINITY,
+                Vec3::NEG_INFINITY,
+            ),
+            &[p] => (BoundingSphere::new(p.into(), 0.), p.into(), p.into()),
+            _ => {
+                // The first three EPOS pairs are the Cartesian extrema.
+                let ext = simd::epos14_extremals(pts);
+                let min = Vec3::new(pts[ext[0]][0], pts[ext[2]][1], pts[ext[4]][2]);
+                let max = Vec3::new(pts[ext[1]][0], pts[ext[3]][1], pts[ext[5]][2]);
+                (simd::sphere_from_extremals(pts, ext), min, max)
+            }
+        };
         let cone = compute_packed_normal_cone(&self.scratch_tris, Some(&self.scratch_vns));
         let (center, half) = (min * 0.5 + max * 0.5, max * 0.5 - min * 0.5);
-        let mut box_r2 = 0.0_f32;
-        for &p in &self.scratch_pts {
-            box_r2 = box_r2.max((Vec3::from(p) - center).length_squared());
-        }
-        let box_radius = box_r2.sqrt() * (1.0 + 4.0 * f32::EPSILON);
+        let box_radius = simd::enclosing_radius(pts, center, 0.);
         clusters.gpu_clusters.push(GpuClusterDesc {
             center: center.to_array(),
             radius: box_radius,
             half: half.to_array(),
             cone,
             vert_offset,
-            vert_count: local_count,
+            vert_count: pts.len() as u32,
             tri_offset,
             tri_count: run.len() as u32,
         });
@@ -262,46 +246,45 @@ impl Geometry {
 
         for run in order.chunks(max_triangles as usize) {
             let first = indices.len() as u32;
-            let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
             for &(_, triangle) in run {
                 source_tris.push(triangle);
-                for &i in &triangles[triangle as usize] {
-                    let p = corner(i);
-                    min = min.min(p);
-                    max = max.max(p);
-                    indices.push(i);
-                }
+                indices.extend_from_slice(&triangles[triangle as usize]);
             }
-            let (center, half) = (min * 0.5 + max * 0.5, max * 0.5 - min * 0.5);
             clusters.ranges.push([first, indices.len() as u32 - first]);
+            let (head, rest) = run.split_at(run.len().min(MAX_GPU_CLUSTER_TRIANGLES));
+            let gpu_index = clusters.gpu_clusters.len();
+            let (mut sphere, mut cone) = pack.pack_gpu_cluster(head, &mut clusters);
+            let (center, half) = if rest.is_empty() {
+                let desc = &clusters.gpu_clusters[gpu_index];
+                (Vec3::from(desc.center), Vec3::from(desc.half))
+            } else {
+                // A CPU range can span multiple GPU descriptors. Use original
+                // coordinates, not rounded center ± half, for its enclosing box.
+                let (mut min, mut max) = (Vec3::INFINITY, Vec3::NEG_INFINITY);
+                let mut include = |points: &[[f32; 3]]| {
+                    for &point in points {
+                        let p = Vec3::from(point);
+                        min = min.min(p);
+                        max = max.max(p);
+                    }
+                };
+                include(&pack.scratch_pts);
+                for sub in rest.chunks(MAX_GPU_CLUSTER_TRIANGLES) {
+                    let (s, _) = pack.pack_gpu_cluster(sub, &mut clusters);
+                    sphere = simd::merge_spheres(sphere, s);
+                    include(&pack.scratch_pts);
+                }
+                cone = simd::NormalCone::UNCULLABLE.pack_snorm8x4();
+                (min * 0.5 + max * 0.5, max * 0.5 - min * 0.5)
+            };
             clusters.cx.push(center.x);
             clusters.cy.push(center.y);
             clusters.cz.push(center.z);
             clusters.hx.push(half.x);
             clusters.hy.push(half.y);
             clusters.hz.push(half.z);
-
-            if run.len() <= MAX_GPU_CLUSTER_TRIANGLES {
-                let (sphere, cone) = pack.pack_gpu_cluster(run, &mut clusters);
-                clusters.spheres.push(sphere);
-                clusters.cones.push(cone);
-            } else {
-                let mut merged = BoundingSphere::new(center, 0.0);
-                let mut first_sub = true;
-                for sub in run.chunks(MAX_GPU_CLUSTER_TRIANGLES) {
-                    let (s, _) = pack.pack_gpu_cluster(sub, &mut clusters);
-                    merged = if first_sub {
-                        first_sub = false;
-                        s
-                    } else {
-                        simd::merge_spheres(merged, s)
-                    };
-                }
-                clusters.spheres.push(merged);
-                clusters
-                    .cones
-                    .push(simd::NormalCone::UNCULLABLE.pack_snorm8x4());
-            }
+            clusters.spheres.push(sphere);
+            clusters.cones.push(cone);
         }
         clusters.source_triangles = Some(Arc::from(source_tris));
         Ok(Self(Arc::new(Data {

@@ -270,6 +270,8 @@ pub struct BoundsTimings {
     pub sphere_ns: f64,
     pub cone_ns: f64,
     pub packed_cone_ns: f64,
+    pub partition_triangles: usize,
+    pub partition_us: f64,
 }
 
 /// Time the construction kernels on consecutive groups of terrain triangles.
@@ -283,6 +285,23 @@ pub fn bench_bounds(geometry: &Geometry) -> BoundsTimings {
         .take(64 * triangles)
         .map(|face| face.map(|i| vertices[i as usize].position))
         .collect();
+    // Restore the same centroid sequence before every in-place partition.
+    let centers: Vec<_> = faces
+        .iter()
+        .enumerate()
+        .map(|(i, face)| {
+            let [a, b, c] = face.map(Vec3::from);
+            ((a + b + c) / 3., i as u32)
+        })
+        .collect();
+    let mut work = Vec::with_capacity(centers.len());
+    let mut partition_samples = [0.; 31];
+    for us in &mut partition_samples {
+        work.clone_from(&centers);
+        let start = Instant::now();
+        vela::clusters::partition(black_box(&mut work), triangles);
+        *us = start.elapsed().as_secs_f64() * 1e6;
+    }
     let groups = faces.chunks_exact(triangles);
     let measure = |kernel: fn(&[[[f32; 3]; 3]])| {
         let mut samples = [0.; 31];
@@ -297,6 +316,8 @@ pub fn bench_bounds(geometry: &Geometry) -> BoundsTimings {
     };
     BoundsTimings {
         triangles,
+        partition_triangles: centers.len(),
+        partition_us: Stats::compute(&mut partition_samples).p50,
         extremals_ns: measure(|group| {
             black_box(simd::epos14_extremals(group.as_flattened()));
         }),
@@ -567,6 +588,8 @@ pub fn terrain_payload(
             "sphere_ns": round3(b.sphere_ns),
             "cone_ns": round3(b.cone_ns),
             "packed_cone_ns": round3(b.packed_cone_ns),
+            "partition_triangles": b.partition_triangles,
+            "partition_us": round3(b.partition_us),
         })),
     })
 }
@@ -701,6 +724,10 @@ pub fn run(demo: &mut TerrainDemo, info: &w::AdapterInfo, view: &w::TextureView)
         println!(
             "  Bounds ({} triangles): EPOS scan {:.1} ns | sphere {:.1} ns | cone {:.1} ns | packed {:.1} ns",
             b.triangles, b.extremals_ns, b.sphere_ns, b.cone_ns, b.packed_cone_ns
+        );
+        println!(
+            "  Spatial partition ({} triangles, {} per leaf): {:.1} us",
+            b.partition_triangles, b.triangles, b.partition_us
         );
         b
     });

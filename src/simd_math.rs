@@ -420,20 +420,37 @@ pub fn compute_sphere_epos14(points: &[[f32; 3]]) -> BoundingSphere {
 /// # Panics
 /// Any seed index outside `points` is invalid, including for empty inputs.
 pub fn sphere_from_extremals(points: &[[f32; 3]], indices: [usize; 14]) -> BoundingSphere {
-    let ext = indices.map(|i| Vec3::from(points[i]));
-    let mut best_a = ext[0];
-    let mut best_b = ext[1];
-    let mut best_d2 = best_a.distance_squared(best_b);
-    for (i, &pa) in ext.iter().enumerate() {
-        for &pb in &ext[i + 1..] {
-            let d2 = pa.distance_squared(pb);
-            if d2 > best_d2 {
-                best_d2 = d2;
-                best_a = pa;
-                best_b = pb;
+    let mut ext = indices.map(|i| Vec3::from(points[i]));
+    let widest = |points: &[Vec3], mut a: Vec3, mut b: Vec3| {
+        let mut best = a.distance_squared(b);
+        for (i, &pa) in points.iter().enumerate() {
+            for &pb in &points[i + 1..] {
+                let d2 = pa.distance_squared(pb);
+                if d2 > best {
+                    best = d2;
+                    a = pa;
+                    b = pb;
+                }
             }
         }
-    }
+        (a, b, best)
+    };
+    let (best_a, best_b, best_d2) = if points.len() <= u64::BITS as usize {
+        // Several directions often select the same point on small meshes.
+        // Keep first occurrences and the original seed to preserve tie order.
+        let (a, b) = (ext[0], ext[1]);
+        let mut count = 0;
+        let mut seen = 0u64;
+        for (slot, i) in indices.into_iter().enumerate() {
+            let bit = 1u64 << i;
+            ext[count] = ext[slot];
+            count += usize::from(seen & bit == 0);
+            seen |= bit;
+        }
+        widest(&ext[..count], a, b)
+    } else {
+        widest(&ext, ext[0], ext[1])
+    };
 
     let mut center = best_a * 0.5 + best_b * 0.5;
     let mut radius = best_d2.sqrt() * 0.5;
@@ -637,8 +654,87 @@ pub fn sphere_from_extremals(points: &[[f32; 3]], indices: [usize; 14]) -> Bound
         i += 1;
     }
 
-    // Final exact conservative sweep so IEEE-754 rounding never leaves a vertex outside.
-    // Four independent maxima let the compiler vectorize without reassociating distances.
+    BoundingSphere::new(center, enclosing_radius(points, center, radius_sq))
+}
+
+/// Deinterleave eight consecutive XYZ triples without scalar gathers.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub fn load_xyz_avx2(block: &[[f32; 3]; 8]) -> [core::arch::x86_64::__m256; 3] {
+    use core::arch::x86_64::*;
+    // SAFETY: the block contains exactly 24 contiguous f32 values;
+    // the three unaligned loads cover disjoint groups of eight.
+    let (a, b, c) = unsafe {
+        let ptr = block.as_ptr().cast::<f32>();
+        (
+            _mm256_loadu_ps(ptr),
+            _mm256_loadu_ps(ptr.add(8)),
+            _mm256_loadu_ps(ptr.add(16)),
+        )
+    };
+    // Each 128-bit half now contains the same XYZ pattern, four points apart.
+    let p = _mm256_permute2f128_ps::<0x30>(a, b);
+    let q = _mm256_permute2f128_ps::<0x21>(a, c);
+    let r = _mm256_permute2f128_ps::<0x30>(b, c);
+    let xy = _mm256_shuffle_ps::<0b10_01_11_10>(q, r);
+    let yz = _mm256_shuffle_ps::<0b01_00_10_01>(p, q);
+    let x = _mm256_shuffle_ps::<0b10_00_11_00>(p, xy);
+    let y = _mm256_shuffle_ps::<0b11_01_10_00>(yz, xy);
+    let z = _mm256_shuffle_ps::<0b11_00_11_01>(yz, r);
+    [x, y, z]
+}
+
+/// Maximum squared distance with a squared lower bound. Preserve the scalar
+/// multiply/add order and ignore unordered distances, including in the tail.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub fn max_distance_sq_avx2(points: &[[f32; 3]], center: Vec3, lower: f32) -> f32 {
+    use core::arch::x86_64::*;
+    let (blocks, tail) = points.as_chunks::<8>();
+    let mut high = _mm256_set1_ps(lower);
+    let cx = _mm256_set1_ps(center.x);
+    let cy = _mm256_set1_ps(center.y);
+    let cz = _mm256_set1_ps(center.z);
+    for block in blocks {
+        let [x, y, z] = load_xyz_avx2(block);
+        let dx = _mm256_sub_ps(x, cx);
+        let dy = _mm256_sub_ps(y, cy);
+        let dz = _mm256_sub_ps(z, cz);
+        let xy = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
+        high = _mm256_max_ps(_mm256_add_ps(xy, _mm256_mul_ps(dz, dz)), high);
+    }
+    let h = _mm_max_ps(
+        _mm256_castps256_ps128(high),
+        _mm256_extractf128_ps::<1>(high),
+    );
+    let h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+    let mut max = _mm_cvtss_f32(_mm_max_ss(h, _mm_shuffle_ps::<0x55>(h, h)));
+    for &p in tail {
+        let d = Vec3::from(p).distance_squared(center);
+        if d > max {
+            max = d;
+        }
+    }
+    max
+}
+
+/// Conservative radius about a fixed center, preserving a squared lower bound.
+/// Four independent maxima let the compiler vectorize without reassociating distances.
+#[inline]
+pub fn enclosing_radius(points: &[[f32; 3]], center: Vec3, radius_sq: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if points.len() >= 48 && crate::simd::avx2() {
+        // SAFETY: runtime detection guarantees AVX2.
+        let max = unsafe { max_distance_sq_avx2(points, center, radius_sq) };
+        return max.sqrt() * (1.0 + 4.0 * f32::EPSILON);
+    }
     let (blocks, tail) = points.as_chunks::<4>();
     let mut maxima = [radius_sq; 4];
     for block in blocks {
@@ -656,8 +752,7 @@ pub fn sphere_from_extremals(points: &[[f32; 3]], indices: [usize; 14]) -> Bound
             max_d2 = d2;
         }
     }
-    let conservative_r = max_d2.sqrt() * (1.0 + 4.0 * f32::EPSILON);
-    BoundingSphere::new(center, conservative_r)
+    max_d2.sqrt() * (1.0 + 4.0 * f32::EPSILON)
 }
 
 /// Exact conservative union `S1 U S2` with `sqrt`-free containment fast path and

@@ -49,7 +49,7 @@ pub fn with_normals<T>(
 #[inline]
 pub fn least_aligned(normals: &[[f32; 3]], axis: Vec3) -> (f32, Vec3) {
     #[cfg(target_arch = "x86_64")]
-    if normals.len() >= 64 && crate::simd::avx2() {
+    if normals.len() >= 48 && crate::simd::avx2() {
         // SAFETY: runtime detection guarantees AVX2.
         return unsafe { least_aligned_avx2(normals, axis) };
     }
@@ -86,18 +86,7 @@ pub fn least_aligned_avx2(normals: &[[f32; 3]], axis: Vec3) -> (f32, Vec3) {
     let ay = _mm256_set1_ps(axis.y);
     let az = _mm256_set1_ps(axis.z);
     for (index, block) in blocks.iter().enumerate() {
-        let [x, y, z] = [0, 1, 2].map(|k| {
-            _mm256_setr_ps(
-                block[0][k],
-                block[1][k],
-                block[2][k],
-                block[3][k],
-                block[4][k],
-                block[5][k],
-                block[6][k],
-                block[7][k],
-            )
-        });
+        let [x, y, z] = super::load_xyz_avx2(block);
         let xy = _mm256_add_ps(_mm256_mul_ps(x, ax), _mm256_mul_ps(y, ay));
         let dot = _mm256_add_ps(xy, _mm256_mul_ps(z, az));
         let newer = _mm256_cmp_ps::<_CMP_LT_OQ>(dot, low);

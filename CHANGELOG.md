@@ -125,6 +125,8 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- `Liquid::step` wrote to its working rows through a pointer no longer valid by the rules of
+  Rust. No wrong result is known, but a compiler was free to make one.
 
 ### Added
 

@@ -485,7 +485,6 @@ impl Liquid {
         }
         self.neighbors();
         let rows = &mut self.scratch[..n];
-        let rows_ptr = rows.as_mut_ptr();
         // Poly6 density and spiky gradient, with rest volume / h³ = 1/8.
         const POLY: f32 = 315. / (64. * PI * 8.);
         const SPIKY: f32 = 45. / (PI * 8.);
@@ -495,10 +494,13 @@ impl Liquid {
                 row.density = POLY;
                 row.norm = 0.;
             }
+            // Taken anew for each pass over the pairs: a loop over `rows` ends the life of a pointer
+            // from before it.
+            let rows_ptr = rows.as_mut_ptr();
             for pair in &mut self.pairs {
                 // SAFETY: `self.neighbors()` just populated `self.pairs` with
-                // `pair.b < pair.a < n == rows.len()`, so both indices are in
-                // bounds and never alias.
+                // `pair.a != pair.b`, both below `n == rows.len()`, so both
+                // indices are in bounds and never alias.
                 let (ra, rb) = unsafe { (&mut *rows_ptr.add(pair.a), &mut *rows_ptr.add(pair.b)) };
                 let delta = (ra.predicted - rb.predicted) * inv_h;
                 let r2 = delta.length_squared();
@@ -521,8 +523,9 @@ impl Liquid {
                 s.lambda = -(s.density - 1.).max(0.) / (s.sum.length_squared() + s.norm + 0.1);
                 s.sum = Vec3::ZERO;
             }
+            let rows_ptr = rows.as_mut_ptr();
             for pair in &self.pairs {
-                // SAFETY: `pair.b < pair.a < n == rows.len()`, disjoint slots.
+                // SAFETY: `pair.a != pair.b`, both below `n == rows.len()`, disjoint slots.
                 let (ra, rb) = unsafe { (&mut *rows_ptr.add(pair.a), &mut *rows_ptr.add(pair.b)) };
                 let dp = pair.gradient * ((ra.lambda + rb.lambda) * h);
                 ra.sum += dp;
@@ -544,9 +547,10 @@ impl Liquid {
         for s in &mut *rows {
             s.sum = Vec3::ZERO;
         }
+        let rows_ptr = rows.as_mut_ptr();
         let parcels_ptr = self.parcels.as_ptr();
         for pair in &self.pairs {
-            // SAFETY: `pair.b < pair.a < n == rows.len() == self.parcels.len()`;
+            // SAFETY: `pair.a != pair.b`, both below `n == rows.len() == self.parcels.len()`;
             // `ra` and `rb` are disjoint, and `parcels_ptr` is read-only here.
             let (ra, rb, va, vb) = unsafe {
                 (

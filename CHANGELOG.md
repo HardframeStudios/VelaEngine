@@ -129,6 +129,9 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- `Scene::rebase_origin` left `DirectionalLight::target` and `SpotLight::target` in place, so a
+  light anchored with `WorldPos`, or below such a node, turned away. The targets move along now.
+  An application that moved them itself after a shift must stop, or they move twice.
 
 ### Added
 

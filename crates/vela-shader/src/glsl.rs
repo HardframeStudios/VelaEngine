@@ -6,6 +6,7 @@ use crate::{
     error::ShaderError,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_calls::lower_partial_pointer_arguments,
+    ir_interface::reject_in_out_names,
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
 };
 use std::{
@@ -439,21 +440,21 @@ pub fn compile_preprocessed(
             opts.defines.insert(k, v);
         }
 
-        let mut module =
-            frontend
-                .parse(&opts, &source)
-                .map_err(|errors| ShaderError::GlslParse {
-                    entry: ep_spec.name.to_string(),
-                    errors: if pp.included_files.is_empty() {
+        let mut module = frontend
+            .parse(&opts, &source)
+            .and_then(reject_in_out_names)
+            .map_err(|errors| ShaderError::GlslParse {
+                entry: ep_spec.name.to_string(),
+                errors: if pp.included_files.is_empty() {
+                    errors.emit_to_string(&source)
+                } else {
+                    format!(
+                        "expanded from {:?}:\n{}",
+                        pp.included_files,
                         errors.emit_to_string(&source)
-                    } else {
-                        format!(
-                            "expanded from {:?}:\n{}",
-                            pp.included_files,
-                            errors.emit_to_string(&source)
-                        )
-                    },
-                })?;
+                    )
+                },
+            })?;
 
         if module.entry_points.is_empty() {
             return Err(ShaderError::ContractMismatch(format!(

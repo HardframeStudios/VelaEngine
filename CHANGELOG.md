@@ -117,6 +117,9 @@ same bytes as before, except with `--profile astc`.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
+- An input and an output of one GLSL entry point with the same name are an error that names the
+  line. The later declaration hid the earlier one, so the shader read an output that nothing had
+  written. Entry points and stages may still use one name for different things.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.

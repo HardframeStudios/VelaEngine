@@ -75,6 +75,9 @@ same bytes as before, except with `--profile astc`.
   `gpu::Renderer` still builds its own in `new`.
 - `optics::gpu::Renderer` keeps its pipelines in `pipelines`, and so does `CloudRenderer`.
   Custom tone mapping and display transforms of the post chain are `LazyRender`.
+- `textureLod` of a shadow sampler with a level other than the constant 0 is an error, and so is
+  `textureGrad` with gradients other than constant zeros: WGSL compares depth at level 0 only, and
+  the level was dropped.
 - `--max-texture-size` averages colour in linear light. Capped textures are no
   longer darker than the original: a black and white checker becomes 188, not 128.
 - Base maps of `BLEND` materials weight colour by alpha, and so do those of `MASK`

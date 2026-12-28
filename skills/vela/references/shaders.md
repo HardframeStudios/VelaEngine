@@ -17,6 +17,7 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 - **Unit-test runtime shaders:** `compile_glsl_str` is unchecked by `cargo check`; add a `#[test]` calling `compile_glsl_str` for every runtime shader.
 - **Shadow hazard & dynamic offsets:** do not bind a depth target as sampled in the pass writing it; pass one offset per dynamic binding in ascending binding order (including `0`).
 - **Runtime compile cost (`glsl` enabled):** `NodeMaterial::compile()` and `CompiledShader::from_wgsl()` reuse the single WGSL parse from `ShaderContract::validate_wgsl_module` to populate `CompiledShader::layouts` — still prefer `build.rs` or caching compiled shaders outside hot loops.
+- **Shadow map levels:** `textureLod` of a `sampler2DShadow` takes the constant level `0.0` only and `textureGrad` only `vec2(0.0)` twice, anything else is a compile error: WGSL compares depth at level 0 alone.
 
 ## `ShaderContract` Surface & Runtime Example
 

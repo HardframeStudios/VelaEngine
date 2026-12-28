@@ -115,6 +115,8 @@ same bytes as before, except with `--profile astc`.
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
+- Local fog volumes behind the camera no longer take the place of visible ones in a scene of more
+  than 256. `LightingTelemetry::lost_fog_volumes` tells how many in view were left out.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools

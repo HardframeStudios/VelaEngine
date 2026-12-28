@@ -65,6 +65,12 @@ impl SendGain {
     pub const fn new(dry: f32, reverb: f32) -> Self {
         Self { dry, reverb }
     }
+
+    /// `[dry, reverb]`, silent where a gain is not finite.
+    #[inline]
+    pub fn finite(self) -> [f32; 2] {
+        [self.dry, self.reverb].map(|gain| if gain.is_finite() { gain } else { 0. })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -215,6 +221,13 @@ pub struct Voice {
     /// Monotonic onset sequence assigned when the voice starts playing.
     #[cfg(feature = "voices")]
     pub onset: u64,
+    /// The last block had this voice in it. A budget fades such a voice out before it goes on
+    /// without sound.
+    #[cfg(feature = "voices")]
+    pub heard: bool,
+    /// Frames of the fade of its [`VoiceBudget`] that the voice is away from its full gain.
+    #[cfg(feature = "voices")]
+    pub missing: u32,
     #[cfg(all(feature = "voices", feature = "spatial"))]
     pub transmission: f32,
     #[cfg(feature = "occlusion")]
@@ -253,6 +266,10 @@ impl Voice {
             priority: 0,
             #[cfg(feature = "voices")]
             onset: 0,
+            #[cfg(feature = "voices")]
+            heard: false,
+            #[cfg(feature = "voices")]
+            missing: 0,
             #[cfg(all(feature = "voices", feature = "spatial"))]
             transmission: 1.,
             #[cfg(feature = "occlusion")]
@@ -291,6 +308,11 @@ impl Voice {
     pub fn restart(&mut self) {
         self.seek(0.);
         self.clear_fade();
+        #[cfg(feature = "voices")]
+        {
+            self.heard = false;
+            self.missing = 0;
+        }
         self.playing = true;
     }
 
@@ -890,16 +912,7 @@ impl Mixer {
         let (dry, rev) = (&mut dry[..len], &mut rev[..len]);
         let mut scratch = [[0.0f32; 2]; 256];
         for voice in &mut self.voices {
-            let dry_g = if voice.send.dry.is_finite() {
-                voice.send.dry
-            } else {
-                0.
-            };
-            let rev_g = if voice.send.reverb.is_finite() {
-                voice.send.reverb
-            } else {
-                0.
-            };
+            let [dry_g, rev_g] = voice.send.finite();
             if rev_g == 0. && dry_g == 1. {
                 voice.mix(dry, &self.bus);
                 continue;

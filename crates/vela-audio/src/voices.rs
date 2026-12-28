@@ -19,6 +19,9 @@ pub enum AudioBus {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VoiceStats {
+    /// Voices in the block. Those that fade out after they lost their place count as well, so for
+    /// [`VoiceBudget::fade_seconds`] after a change this may exceed the limit: by as much again in
+    /// blocks no shorter than the fade.
     pub audible: usize,
     pub virtualized: usize,
 }
@@ -33,6 +36,15 @@ pub enum TieBreaker {
     NewestOnset,
 }
 
+/// How a voice changes its place in a [`VoiceBudget`] at the moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlaceFade {
+    Enters,
+    Leaves,
+    /// Leaves too, but its stop ends no later: one fade is enough.
+    Stops,
+}
+
 pub struct Candidate {
     pub slot: usize,
     pub rank: (u8, u32, u64),
@@ -44,8 +56,12 @@ pub struct Candidate {
 /// reserved here. Priorities run high to low, then louder, then [`TieBreaker`].
 pub struct VoiceBudget {
     pub limit: usize,
+    /// Voices no louder than this are left out at once, without a fade.
     pub threshold: f32,
     pub tie_breaker: TieBreaker,
+    /// Time in which a voice fades out when it loses its place and in when it comes back. `0`
+    /// cuts. A voice that starts with a place keeps its attack.
+    pub fade_seconds: f32,
     pub stats: VoiceStats,
     pub candidates: Vec<Candidate>,
 }
@@ -55,20 +71,62 @@ impl VoiceBudget {
             limit,
             threshold: 0.0001,
             tie_breaker: TieBreaker::default(),
+            fade_seconds: 0.004,
             stats: VoiceStats::default(),
             candidates: Vec::with_capacity(limit * 2),
         }
     }
 
+    pub fn fade_frames(&self, rate: u32) -> u32 {
+        if self.fade_seconds.is_finite() {
+            (rate as f32 * self.fade_seconds).round() as u32
+        } else {
+            0
+        }
+    }
+
+    /// Keep the best `limit` candidates. Behind them stay those that lost their place but still
+    /// sound: [`VoiceBudget::settle`] fades them out.
     pub fn prune(&mut self, voices: &mut [Voice], frames: usize, rate: u32, limit: usize) {
         if self.candidates.len() <= limit {
             return;
         }
         self.candidates
             .select_nth_unstable_by_key(limit, |c| Reverse(c.rank));
-        self.stats.virtualized += self.candidates.len() - limit;
-        for c in self.candidates.drain(limit..) {
-            voices[c.slot].advance_virtual(frames, rate, c.params);
+        let fade = self.fade_frames(rate);
+        let mut kept = limit;
+        let losers = &mut self.candidates[limit..];
+        for i in 0..losers.len() {
+            let voice = &mut voices[losers[i].slot];
+            if voice.heard {
+                losers.swap(kept - limit, i);
+                kept += 1;
+            } else {
+                voice.missing = fade;
+                voice.advance_virtual(frames, rate, losers[i].params);
+            }
+        }
+        self.stats.virtualized += self.candidates.len() - kept;
+        self.candidates.truncate(kept);
+    }
+
+    /// Leave only the winners among the candidates. The dry output comes first in `buses`, then
+    /// the reverb send, empty where there is none.
+    pub fn settle(
+        &mut self,
+        voices: &mut [Voice],
+        buses: &mut [&mut [Frame]; 2],
+        bus: &Bus,
+        limit: usize,
+    ) {
+        self.prune(voices, buses[0].len(), bus.rate, limit);
+        let fade = self.fade_frames(bus.rate);
+        for c in self.candidates.drain(limit.min(self.candidates.len())..) {
+            if voices[c.slot].leave(buses, bus, c.params, fade) {
+                self.stats.audible += 1;
+            } else {
+                self.stats.virtualized += 1;
+            }
         }
     }
 
@@ -82,6 +140,8 @@ impl VoiceBudget {
         // VoiceBudget on the control thread, never a reserve in the callback.
         let limit = self.limit.min(self.candidates.capacity() / 2);
         let frames = output.len();
+        let fade = self.fade_frames(bus.rate);
+        let mut buses = [output, &mut []];
         for slot in 0..voices.len() {
             let voice = &mut voices[slot];
             let Some(params) = voice.prepare(bus) else {
@@ -95,9 +155,16 @@ impl VoiceBudget {
                 let [a, b] = voice.ramps.gain(params.target);
                 peak = peak.max(a.abs()).max(b.abs());
             }
-            if limit == 0 || peak <= self.threshold.max(0.) {
+            if peak <= self.threshold.max(0.) {
+                voice.heard = false;
                 voice.advance_virtual(frames, bus.rate, params);
                 self.stats.virtualized += 1;
+            } else if limit == 0 {
+                if voice.leave(&mut buses, bus, params, fade) {
+                    self.stats.audible += 1;
+                } else {
+                    self.stats.virtualized += 1;
+                }
             } else {
                 let tie = match self.tie_breaker {
                     TieBreaker::SlotIndex => u64::MAX - slot as u64,
@@ -110,14 +177,18 @@ impl VoiceBudget {
                     params,
                 });
                 if self.candidates.len() == self.candidates.capacity() {
-                    self.prune(voices, frames, bus.rate, limit);
+                    self.settle(voices, &mut buses, bus, limit);
                 }
             }
         }
-        self.prune(voices, frames, bus.rate, limit);
-        self.stats.audible = self.candidates.len();
+        self.settle(voices, &mut buses, bus, limit);
+        self.stats.audible += self.candidates.len();
         for c in &self.candidates {
-            voices[c.slot].mix_prepared(output, bus, c.params);
+            let voice = &mut voices[c.slot];
+            let from = voice.enter(&mut buses, bus, c.params, fade);
+            if from < frames && voice.playing {
+                voice.mix_prepared(&mut buses[0][from..], bus, c.params);
+            }
         }
     }
 
@@ -137,32 +208,31 @@ impl VoiceBudget {
             return;
         }
         let limit = self.limit.min(self.candidates.capacity() / 2);
+        let fade = self.fade_frames(bus.rate);
+        let mut buses = [&mut dry[..len], &mut reverb_send[..len]];
         for slot in 0..voices.len() {
             let voice = &mut voices[slot];
             let Some(params) = voice.prepare(bus) else {
                 continue;
             };
-            let send = voice.send;
-            let dry_g = if send.dry.is_finite() {
-                send.dry.abs()
-            } else {
-                0.
-            };
-            let rev_g = if send.reverb.is_finite() {
-                send.reverb.abs()
-            } else {
-                0.
-            };
-            let send_scale = dry_g.max(rev_g);
+            let [dry_g, rev_g] = voice.send.finite();
+            let send_scale = dry_g.abs().max(rev_g.abs());
             let [l, r] = params.target;
             let mut peak = l.abs().max(r.abs()) * send_scale;
             if voice.ramps.gain_left > 0 {
                 let [a, b] = voice.ramps.gain(params.target);
                 peak = peak.max(a.abs().max(b.abs()) * send_scale);
             }
-            if limit == 0 || peak <= self.threshold.max(0.) {
+            if peak <= self.threshold.max(0.) {
+                voice.heard = false;
                 voice.advance_virtual(len, bus.rate, params);
                 self.stats.virtualized += 1;
+            } else if limit == 0 {
+                if voice.leave(&mut buses, bus, params, fade) {
+                    self.stats.audible += 1;
+                } else {
+                    self.stats.virtualized += 1;
+                }
             } else {
                 let tie = match self.tie_breaker {
                     TieBreaker::SlotIndex => u64::MAX - slot as u64,
@@ -174,37 +244,33 @@ impl VoiceBudget {
                     params,
                 });
                 if self.candidates.len() == self.candidates.capacity() {
-                    self.prune(voices, len, bus.rate, limit);
+                    self.settle(voices, &mut buses, bus, limit);
                 }
             }
         }
-        self.prune(voices, len, bus.rate, limit);
-        self.stats.audible = self.candidates.len();
+        self.settle(voices, &mut buses, bus, limit);
+        self.stats.audible += self.candidates.len();
         let mut scratch = [[0.0f32; 2]; 256];
         for c in &self.candidates {
             let voice = &mut voices[c.slot];
-            let send = voice.send;
-            let dry_g = if send.dry.is_finite() { send.dry } else { 0. };
-            let rev_g = if send.reverb.is_finite() {
-                send.reverb
-            } else {
-                0.
-            };
+            let [dry_g, rev_g] = voice.send.finite();
+            let mut off = voice.enter(&mut buses, bus, c.params, fade);
             if rev_g == 0. && dry_g == 1. {
-                voice.mix_prepared(&mut dry[..len], bus, c.params);
+                if off < len && voice.playing {
+                    voice.mix_prepared(&mut buses[0][off..], bus, c.params);
+                }
                 continue;
             }
-            let mut off = 0usize;
             while off < len && voice.playing {
                 let n = (len - off).min(scratch.len());
                 let sub = &mut scratch[..n];
                 sub.fill([0.; 2]);
                 voice.mix_prepared(sub, bus, c.params);
                 if dry_g != 0. {
-                    crate::simd::add(&mut dry[off..off + n], sub, [dry_g; 2]);
+                    crate::simd::add(&mut buses[0][off..off + n], sub, [dry_g; 2]);
                 }
                 if rev_g != 0. {
-                    crate::simd::add(&mut reverb_send[off..off + n], sub, [rev_g; 2]);
+                    crate::simd::add(&mut buses[1][off..off + n], sub, [rev_g; 2]);
                 }
                 off += n;
             }
@@ -213,6 +279,101 @@ impl VoiceBudget {
 }
 
 impl Voice {
+    /// Add the part of a block in which a voice with a place still fades in, and return its frames.
+    #[inline]
+    pub fn enter(
+        &mut self,
+        buses: &mut [&mut [Frame]; 2],
+        bus: &Bus,
+        params: MixParams,
+        fade: u32,
+    ) -> usize {
+        self.heard = true;
+        if self.missing == 0 {
+            return 0;
+        }
+        self.mix_place(buses, bus, params, fade, PlaceFade::Enters)
+    }
+
+    /// Fade out a voice that lost its place, then go on without sound. False if there was none.
+    #[inline(never)]
+    pub fn leave(
+        &mut self,
+        buses: &mut [&mut [Frame]; 2],
+        bus: &Bus,
+        params: MixParams,
+        fade: u32,
+    ) -> bool {
+        let done = if self.heard {
+            let left = fade.saturating_sub(self.missing);
+            // Two fades at once would be as steep as both together.
+            let place = if self.fade_out_left > 0 && self.fade_out_left < left.saturating_mul(2) {
+                self.begin_fade_out(left);
+                PlaceFade::Stops
+            } else {
+                PlaceFade::Leaves
+            };
+            self.mix_place(buses, bus, params, fade, place)
+        } else {
+            0
+        };
+        let rest = buses[0].len() - done;
+        if self.playing && rest > 0 {
+            self.heard = false;
+            self.missing = fade;
+            self.advance_virtual(rest, bus.rate, params);
+        }
+        done > 0
+    }
+
+    /// The fade itself, of `fade` frames in all. Returns how many of them this block took.
+    #[inline(never)]
+    pub fn mix_place(
+        &mut self,
+        buses: &mut [&mut [Frame]; 2],
+        bus: &Bus,
+        params: MixParams,
+        fade: u32,
+        place: PlaceFade,
+    ) -> usize {
+        self.missing = self.missing.min(fade);
+        let left = match place {
+            PlaceFade::Enters => self.missing,
+            PlaceFade::Leaves => fade - self.missing,
+            PlaceFade::Stops => self.fade_out_left,
+        };
+        let frames = buses[0].len().min(left as usize);
+        let gains = if buses[1].is_empty() {
+            [1., 0.]
+        } else {
+            self.send.finite()
+        };
+        let mut scratch = [[0.; 2]; 256];
+        let mut done = 0;
+        while done < frames && self.playing {
+            let n = (frames - done).min(scratch.len());
+            let sub = &mut scratch[..n];
+            sub.fill([0.; 2]);
+            self.mix_prepared(sub, bus, params);
+            for frame in sub.iter_mut() {
+                match place {
+                    PlaceFade::Enters => self.missing -= 1,
+                    PlaceFade::Leaves => self.missing += 1,
+                    PlaceFade::Stops => {}
+                }
+                let gain = (fade - self.missing) as f32 / fade as f32;
+                *frame = frame.map(|v| v * gain);
+            }
+            for (out, gain) in buses.iter_mut().zip(gains) {
+                if gain != 0. {
+                    crate::simd::add(&mut out[done..done + n], sub, [gain; 2]);
+                }
+            }
+            done += n;
+        }
+        done
+    }
+
     /// No sample reads, convolution or resampling. Only the short pitch ramp
     /// needs individual increments; the steady span is one phase advance.
     pub fn advance_virtual(&mut self, frames: usize, rate: u32, params: MixParams) {

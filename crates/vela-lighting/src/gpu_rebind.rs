@@ -258,6 +258,19 @@ impl LitRenderer {
         {
             let settings = &inputs.settings;
             let hdr_on = settings.hdr.enabled && settings.stage_enabled(crate::STAGE_HDR);
+            #[cfg(feature = "gtao")]
+            {
+                let on =
+                    hdr_on && settings.gtao.enabled && settings.stage_enabled(crate::STAGE_GTAO);
+                dirty |= self.screen.set_gtao(&self.device, on, ds);
+            }
+            #[cfg(feature = "contact-shadows")]
+            {
+                let on = hdr_on
+                    && settings.contact.enabled
+                    && settings.stage_enabled(crate::STAGE_CONTACT_SHADOWS);
+                dirty |= self.screen.set_contact(&self.device, on);
+            }
             let hdr_scratch = hdr_on
                 && (settings.hdr.linear_output
                     || (settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit));

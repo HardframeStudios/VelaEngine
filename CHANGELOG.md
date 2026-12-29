@@ -31,6 +31,8 @@ same bytes as before, except with `--profile astc`.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.
+- The shadow of a lamp follows a movable mesh that becomes a cutout, or solid again. It kept
+  the old one until something moved.
 - `LightingSettings::split_cutouts`, off by default, does the same for the prepass. On an Apple
   GPU a few pixels then differ from the exact picture and may flicker.
 - Point lights let no light through a closed box along the edges of their shadow cube. Each

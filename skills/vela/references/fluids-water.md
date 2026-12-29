@@ -6,6 +6,7 @@ Features: `fluid` (2D MAC `Fluid`), `liquid` (3D PBD/SPH `Liquid`), `gpu-liquid`
 
 - **Kernel & hash geometry:** cell width & cutoff `h = 2 * spacing`; pairs are unordered (`a != b`, no `b < a` guarantee) with `|p_a - p_b|^2 < h^2`. CFL stability: `max_speed * dt < spacing`.
 - **No world bounds:** enforce domain/collider projection on `liquid.parcels` after each step.
+- **Acceleration callback:** `step`/`step_with_parcel` call it once per parcel with `position` half a step ahead, so throws do not depend on `dt`. `Parcel::velocity` of still water reads about `g * dt / 2` downwards; allow for it in foam or sleep thresholds.
 - **Pair buffer never auto-grows:** initial cap = `32 * capacity`; overflow increments `liquid.dropped_pairs`. Reserve `liquid.pairs.try_reserve(dropped)` and re-hash when exact pairs matter.
 - **`neighbors()` hashes `scratch[i].predicted`:** call `refresh_neighbors()` outside `step()` (copies `parcels[i].position -> scratch[i].predicted` first).
 - **`LiquidPass::upload_layers`** returns `false` on ortho views (`view.parallel.is_some()`), empty slices, or capacity overflow.

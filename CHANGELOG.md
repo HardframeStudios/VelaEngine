@@ -296,6 +296,11 @@ same bytes as before, except with `--profile astc`.
   index buffers now allocate lazily and release idle GPU memory (including GTAO) after
   `LitRenderer::idle_keep_frames` (default 60) idle frames so frequent stage toggles do not
   reallocate.
+- `Pathfinder` replaces its binary heap with cyclic Dial buckets backed by a reused arena and
+  a compact visit table for grids up to 1,000,000 cells (with a wide `u64` fallback above that).
+  Pathfinding keeps exact path costs but may pick a different route among equal-cost paths;
+  `Pathfinder`'s public workspace fields changed from `frontier` to `heads`, `used_mask`,
+  `used_summary`, `nodes`, `cells`, `parents`, `cached_width` and `cached_inv_width`.
 
 ### Fixed
 

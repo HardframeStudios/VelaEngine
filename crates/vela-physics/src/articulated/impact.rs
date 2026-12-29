@@ -1,6 +1,6 @@
 //! A simultaneous normal impact followed by sliding and support.
 use super::{ArticulatedBody, SpatialVec};
-use glam::Vec3;
+use glam::{Vec3, Vec3A};
 
 impl ArticulatedBody {
     /// Fixed roots have no response to factor.
@@ -140,8 +140,8 @@ impl ArticulatedBody {
             let mut changed = false;
             for c in 0..self.contacts.len() {
                 let ct = self.contacts[c];
-                let mut velocity = self.relative_velocity(&ct);
-                let vn = velocity.dot(ct.normal);
+                let mut velocity = self.relative_velocity_a(&ct);
+                let vn = velocity.dot(ct.normal.into());
                 let dn = (ct.restitution_bias.min(0.0) - vn) * ct.inv_mass_n;
                 let old_n = ct.normal_impulse;
                 let new_n = (old_n + dn).max(if IMPACT { old_n } else { 0.0 });
@@ -149,18 +149,18 @@ impl ArticulatedBody {
                 self.contacts[c].normal_impulse = new_n;
                 if applied_n.abs() > 1e-8 {
                     changed = true;
-                    let imp = ct.normal * applied_n;
-                    self.apply_impulse::<false>(ct.link_a, imp, ct.point, root.as_ref());
-                    if let Some(lb) = ct.link_b {
-                        self.apply_impulse::<false>(lb, -imp, ct.point, root.as_ref());
-                    }
+                    self.apply_contact::<false>(
+                        &ct,
+                        Vec3A::from(ct.normal) * applied_n,
+                        root.as_ref(),
+                    );
                 }
 
                 // Coulomb cone friction (2 tangent axes clamped to mu * normal_impulse)
                 let max_f = ct.friction.max(0.0) * new_n;
                 if max_f > 1e-8 || ct.tangent_impulse != [0.0; 2] {
                     if applied_n.abs() > 1e-8 {
-                        velocity = self.relative_velocity(&ct);
+                        velocity = self.relative_velocity_a(&ct);
                     }
                     let [old_t1, old_t2] = ct.tangent_impulse;
                     // Project with a common step s. The largest eigenvalue of
@@ -172,8 +172,8 @@ impl ArticulatedBody {
                     } else {
                         (ct.inv_mass_t1, ct.inv_mass_t2)
                     };
-                    let mut new_t1 = old_t1 - velocity.dot(ct.t1) * a;
-                    let mut new_t2 = old_t2 - velocity.dot(ct.t2) * b;
+                    let mut new_t1 = old_t1 - velocity.dot(ct.t1.into()) * a;
+                    let mut new_t2 = old_t2 - velocity.dot(ct.t2.into()) * b;
                     // Inside the inscribed diamond the impulse already fits the disk.
                     if new_t1.abs() + new_t2.abs() > max_f {
                         let mag = new_t1.hypot(new_t2);
@@ -188,11 +188,11 @@ impl ArticulatedBody {
                     self.contacts[c].tangent_impulse = [new_t1, new_t2];
                     if dt1.abs() + dt2.abs() > 1e-8 {
                         changed = true;
-                        let f_imp = ct.t1 * dt1 + ct.t2 * dt2;
-                        self.apply_impulse::<false>(ct.link_a, f_imp, ct.point, root.as_ref());
-                        if let Some(lb) = ct.link_b {
-                            self.apply_impulse::<false>(lb, -f_imp, ct.point, root.as_ref());
-                        }
+                        self.apply_contact::<false>(
+                            &ct,
+                            Vec3A::from(ct.t1) * dt1 + Vec3A::from(ct.t2) * dt2,
+                            root.as_ref(),
+                        );
                     }
                 }
             }
@@ -201,18 +201,45 @@ impl ArticulatedBody {
             }
         }
         self.flush_velocities();
+        for l in &mut self.links {
+            l.world_vel = SpatialVec::new(l.axes * l.v_local.ang, l.axes * l.v_local.lin);
+        }
+    }
+
+    /// The caller just read the contact velocity, so the first link is fresh.
+    /// For a self contact, the first impulse can invalidate the other link.
+    #[inline(always)]
+    pub fn apply_contact<const PUSH: bool>(
+        &mut self,
+        ct: &super::ArticulatedContact,
+        impulse: Vec3A,
+        root: Option<&super::RootSolve>,
+    ) {
+        self.apply_local_impulse::<PUSH, false>(ct.link_a, impulse, ct.point, root);
+        if let Some(other) = ct.link_b {
+            self.apply_impulse::<PUSH>(other, (-impulse).into(), ct.point, root);
+        }
     }
 
     /// Relative point velocity including any deferred change of an ancestor.
     #[inline]
     pub fn relative_velocity(&mut self, ct: &super::ArticulatedContact) -> Vec3 {
+        self.relative_velocity_a(ct).into()
+    }
+
+    #[inline]
+    pub fn relative_velocity_a(&mut self, ct: &super::ArticulatedContact) -> Vec3A {
         self.ensure_velocity_fresh(ct.link_a);
-        let mut v_rel = self.point_velocity(ct.link_a, ct.point);
+        let velocity = |l: &super::Link| {
+            let r = glam::Vec3A::from(ct.point - l.world_pos);
+            l.axes * l.v_local.lin + (l.axes * l.v_local.ang).cross(r)
+        };
+        let mut v_rel = velocity(&self.links[ct.link_a]);
         if let Some(lb) = ct.link_b {
             self.ensure_velocity_fresh(lb);
-            v_rel -= self.point_velocity(lb, ct.point);
+            v_rel -= velocity(&self.links[lb]);
         } else {
-            v_rel -= ct.floor_velocity;
+            v_rel -= Vec3A::from(ct.floor_velocity);
         }
         v_rel
     }
@@ -263,11 +290,11 @@ impl ArticulatedBody {
                 self.contacts[c].push_impulse = new_p;
                 if applied.abs() > 1e-8 {
                     changed = true;
-                    let imp = ct.normal * applied;
-                    self.apply_impulse::<true>(ct.link_a, imp, ct.point, root.as_ref());
-                    if let Some(lb) = ct.link_b {
-                        self.apply_impulse::<true>(lb, -imp, ct.point, root.as_ref());
-                    }
+                    self.apply_contact::<true>(
+                        &ct,
+                        Vec3A::from(ct.normal) * applied,
+                        root.as_ref(),
+                    );
                 }
             }
             if !changed {

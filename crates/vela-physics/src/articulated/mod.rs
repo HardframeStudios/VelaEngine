@@ -165,6 +165,20 @@ pub struct Link {
 }
 
 impl Link {
+    /// Bound both angles before decomposing the joint. For a positive scalar part,
+    /// tan(twist/2) = |y|/w and tan(swing/2) = hypot(x,z)/hypot(w,y).
+    /// atan(t) <= t. Leave a margin for normalization and angle rounding.
+    #[inline]
+    pub fn within_limits(&self, sx: f32, sz: f32, low: f32, high: f32) -> bool {
+        let q = self.q_quat;
+        let half = q.w * (0.5 - 1e-4);
+        let swing = sx.min(sz) * half;
+        q.w > 0.0
+            && swing > 0.0
+            && q.y.abs() < (-low).min(high) * half
+            && q.x * q.x + q.z * q.z < swing * swing
+    }
+
     /// Construct a link attached to `parent` with the given joint, inertia, and collision shape.
     pub fn new(
         parent: Option<usize>,
@@ -568,6 +582,7 @@ impl ArticulatedBody {
                     twist_min,
                     twist_max,
                 }) = l.limits
+                    && !l.within_limits(swing_x, swing_z, twist_min, twist_max)
                 {
                     let (swing, twist_angle) = decompose_swing_twist_y(l.q_quat);
                     let mut corr = Vec3::ZERO;
@@ -618,7 +633,7 @@ impl ArticulatedBody {
                     twist_min,
                     twist_max,
                 }),
-            ) => {
+            ) if !l.within_limits(swing_x, swing_z, twist_min, twist_max) => {
                 let (swing, twist_angle) = decompose_swing_twist_y(l.q_quat);
                 let (s_axis, s_angle) = swing.to_axis_angle();
                 let sv = s_axis * s_angle;
@@ -636,16 +651,26 @@ impl ArticulatedBody {
 
     /// Project a point impulse up the tree for a valid link. Both a trial response and
     /// a real impulse need this path and the projected force at each joint.
-    #[inline]
+    #[inline(always)]
     pub fn project_impulse(
         &mut self,
         link: usize,
         impulse: Vec3,
         world_point: Vec3,
     ) -> (usize, SpatialVec) {
+        self.project_force(link, impulse.into(), world_point)
+    }
+
+    #[inline(always)]
+    pub fn project_force(
+        &mut self,
+        link: usize,
+        impulse: Vec3A,
+        world_point: Vec3,
+    ) -> (usize, SpatialVec) {
         let l0 = &self.links[link];
         let rot_inv = l0.axes.transpose();
-        let f_lin = rot_inv * Vec3A::from(impulse);
+        let f_lin = rot_inv * impulse;
         let r_local = rot_inv * Vec3A::from(world_point - l0.world_pos);
         // External impulse J enters ABA as delta_pA = -J_spatial
         let mut dp = SpatialVec::new(r_local.cross(f_lin), f_lin).scale(-1.0);
@@ -808,15 +833,30 @@ impl ArticulatedBody {
         world_point: Vec3,
         root: Option<&RootSolve>,
     ) {
+        self.apply_local_impulse::<PUSH, true>(link, impulse.into(), world_point, root);
+    }
+
+    /// Set WORLD to false only for a fresh link during a contact sweep.
+    /// Publish all world velocities together after the final iteration.
+    #[inline(always)]
+    pub fn apply_local_impulse<const PUSH: bool, const WORLD: bool>(
+        &mut self,
+        link: usize,
+        impulse: Vec3A,
+        world_point: Vec3,
+        root: Option<&RootSolve>,
+    ) {
         if link >= self.links.len() || !impulse.is_finite() {
             return;
         }
-        if PUSH {
-            self.ensure_push_fresh(link);
-        } else {
-            self.ensure_velocity_fresh(link);
+        if WORLD {
+            if PUSH {
+                self.ensure_push_fresh(link);
+            } else {
+                self.ensure_velocity_fresh(link);
+            }
         }
-        let (root_idx, dp) = self.project_impulse(link, impulse, world_point);
+        let (root_idx, dp) = self.project_force(link, impulse, world_point);
         let mut dv_parent = if self.fixed_base {
             SpatialVec::ZERO
         } else {
@@ -831,11 +871,13 @@ impl ArticulatedBody {
             } else {
                 self.root_vel = self.root_vel.plus(dv0);
                 self.links[root_idx].v_local = self.links[root_idx].v_local.plus(dv0);
-                let w_mat = self.links[root_idx].axes;
-                self.links[root_idx].world_vel = SpatialVec::new(
-                    w_mat * self.links[root_idx].v_local.ang,
-                    w_mat * self.links[root_idx].v_local.lin,
-                );
+                if WORLD {
+                    let w_mat = self.links[root_idx].axes;
+                    self.links[root_idx].world_vel = SpatialVec::new(
+                        w_mat * self.links[root_idx].v_local.ang,
+                        w_mat * self.links[root_idx].v_local.lin,
+                    );
+                }
             }
             dv0
         };
@@ -878,8 +920,10 @@ impl ArticulatedBody {
                 self.push_synced_parent_v[idx] = p_vel;
             } else {
                 l.v_local = l.v_local.plus(dv);
-                let w_mat = l.axes;
-                l.world_vel = SpatialVec::new(w_mat * l.v_local.ang, w_mat * l.v_local.lin);
+                if WORLD {
+                    let w_mat = l.axes;
+                    l.world_vel = SpatialVec::new(w_mat * l.v_local.ang, w_mat * l.v_local.lin);
+                }
                 self.synced_parent_v[idx] = p_vel;
             }
             dv_parent = dv;
@@ -896,7 +940,7 @@ impl ArticulatedBody {
     }
 
     /// Refresh velocity & `qd` of `link` lazily if an ancestor received impulses (`O(depth)`).
-    #[inline]
+    #[inline(always)]
     pub fn ensure_velocity_fresh(&mut self, link: usize) {
         if !self.dirty[link] {
             return;

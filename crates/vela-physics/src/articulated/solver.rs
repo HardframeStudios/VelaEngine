@@ -353,6 +353,8 @@ impl ArticulatedBody {
         let mut needs_push = false;
         let gravity_v = Vec3::from_array(self.config.gravity);
         let up = -gravity_v.normalize_or_zero();
+        let mut support_plane = Vec3::ZERO;
+        let mut level = false;
         let mut support_up = 0.0_f32;
         for i in 0..self.contacts.len() {
             let leaving = self.contact_speed(i).max(0.0);
@@ -378,6 +380,13 @@ impl ArticulatedBody {
                 let impulse = ct.normal * load
                     + (ct.t1 * ct.tangent_impulse[0] + ct.t2 * ct.tangent_impulse[1]) * share;
                 support_up += impulse.dot(up);
+                // A static slope inside the friction cone can hold a resting foot.
+                // Keep its normal separate from the tangential friction impulse.
+                let cosine = ct.normal.dot(up);
+                level |= cosine >= 1.0 - f32::EPSILON;
+                if cosine > 0.0 && cosine * cosine * (1.0 + ct.friction * ct.friction) >= 1.0 {
+                    support_plane += ct.normal * load;
+                }
             }
         }
         if needs_push {
@@ -411,6 +420,14 @@ impl ArticulatedBody {
             1.0
         };
         let half_step = gravity_v * (0.5 * dt * free_fall);
+        // Partial unloading on a slope must not move the supports off the
+        // plane. Otherwise friction disappears on the following tick.
+        let half_step = if !level && free_fall < 1.0 && support_plane != Vec3::ZERO {
+            let normal = support_plane.normalize_or_zero();
+            half_step - normal * half_step.dot(normal)
+        } else {
+            half_step
+        };
         let mut drift = -half_step;
         if !self.fixed_base {
             if let Some(coast) = &body
@@ -502,6 +519,7 @@ impl ArticulatedBody {
                         twist_min,
                         twist_max,
                     }) = l.limits
+                        && !l.within_limits(swing_x, swing_z, twist_min, twist_max)
                     {
                         let (mut swing, mut twist_angle) = decompose_swing_twist_y(l.q_quat);
                         let mut clamped = false;

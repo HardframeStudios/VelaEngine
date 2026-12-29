@@ -290,6 +290,11 @@ impl ArticulatedBody {
                 continue;
             };
             let contact = self.contacts[edge_slot];
+            // add_resting can reuse this slot for a farther face contact.
+            // Reconstructing its centre with the old edge normal makes it roll.
+            if contact.normal != edge.normal && self.support_only() {
+                continue;
+            }
             let core = self.shape_scratch[edge.link].and_then(core_ball);
             // An axis that went through the obstacle has no nearest point.
             let Some((middle, radius)) = core.filter(|&(_, radius)| radius > contact.depth) else {
@@ -359,17 +364,35 @@ impl ArticulatedBody {
         }
     }
 
+    /// Check the incoming speeds before changing the resting manifold.
+    pub fn support_only(&self) -> bool {
+        self.contacts.iter().all(|c| {
+            let velocity = self.links[c.link_a].velocity_at(c.point) - c.floor_velocity;
+            velocity.dot(c.normal) >= -Self::IMPACT_SPEED
+        })
+    }
+
     /// Drop speculative (`depth <= 0`) resting ends from adjacent tiles when no contact on that
     /// link touches the same plane (`depth > 0`), matching a single continuous face.
     pub fn prune_unsupported_resting(&mut self) {
+        self.prune_resting(None);
+    }
+
+    /// On a loaded level floor, a different link can confirm the plane.
+    /// Keep the signed gap as the travel allowed before the end is stopped.
+    /// Impacts still require an actual touch on the same link.
+    pub fn prune_resting(&mut self, support: Option<Vec3>) {
+        let support = support.filter(|_| self.support_only());
         let mut drop_any = false;
         for i in 0..self.contacts.len() {
             let ct = self.contacts[i];
             if ct.depth > 0.0 || ct.link_b.is_some() {
                 continue;
             }
+            let shared = ct.friction > 0.0
+                && support.is_some_and(|up| ct.normal.dot(up) >= 1.0 - f32::EPSILON);
             let supported = self.contacts.iter().any(|other| {
-                other.link_a == ct.link_a
+                (other.link_a == ct.link_a || shared)
                     && other.link_b.is_none()
                     && other.surface == ct.surface
                     && other.depth > 0.0

@@ -451,6 +451,10 @@ impl ArticulatedBody {
         if n == 0 {
             return;
         }
+        if self.synced_parent_v.len() != n {
+            self.synced_parent_v.resize(n, SpatialVec::ZERO);
+        }
+        self.synced_parent_v[0] = SpatialVec::ZERO;
         let root_rot = self.root_rot.normalize();
         self.root_rot = root_rot;
         for i in 0..n {
@@ -459,6 +463,7 @@ impl ArticulatedBody {
                 let p_pos = self.links[p].world_pos;
                 let p_rot = self.links[p].world_rot;
                 let p_vel = self.links[p].v_local;
+                self.synced_parent_v[i] = p_vel;
                 let link = &mut self.links[i];
                 let q_joint = match link.joint {
                     JointKind::Fixed => Quat::IDENTITY,
@@ -514,15 +519,6 @@ impl ArticulatedBody {
                 link.world_rot = root_rot;
                 link.axes = w_mat;
                 link.world_vel = world_vel;
-            }
-        }
-        if self.synced_parent_v.len() != n {
-            self.synced_parent_v.resize(n, SpatialVec::ZERO);
-        }
-        self.synced_parent_v[0] = SpatialVec::ZERO;
-        for i in 1..n {
-            if let Some(p) = self.links[i].parent {
-                self.synced_parent_v[i] = self.links[p].v_local;
             }
         }
         self.dirty.resize(n, false);
@@ -882,8 +878,18 @@ impl ArticulatedBody {
             dv0
         };
 
+        // Only this path gets the new velocity immediately. Mark it
+        // during the downward pass instead of walking it a second time.
+        let dirty = if PUSH {
+            &mut self.push_dirty
+        } else {
+            &mut self.dirty
+        };
+        dirty.fill(true);
+        dirty[root_idx] = false;
         for k in (0..self.chain_scratch.len().saturating_sub(1)).rev() {
             let idx = self.chain_scratch[k];
+            dirty[idx] = false;
             let p_vel = self.links[idx].parent.map_or(SpatialVec::ZERO, |p| {
                 if PUSH {
                     self.links[p].push_vel
@@ -927,15 +933,6 @@ impl ArticulatedBody {
                 self.synced_parent_v[idx] = p_vel;
             }
             dv_parent = dv;
-        }
-        let dirty = if PUSH {
-            &mut self.push_dirty
-        } else {
-            &mut self.dirty
-        };
-        dirty.fill(true);
-        for &idx in &self.chain_scratch {
-            dirty[idx] = false;
         }
     }
 

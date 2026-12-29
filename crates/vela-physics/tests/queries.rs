@@ -2778,3 +2778,7 @@ pub mod slope;
 #[cfg(feature = "dynamics")]
 #[path = "suite/rebound.rs"]
 pub mod rebound;
+
+#[cfg(feature = "articulated")]
+#[path = "suite/rest.rs"]
+pub mod rest;

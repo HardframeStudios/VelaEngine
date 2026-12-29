@@ -16,7 +16,22 @@ impl ArticulatedBody {
         filter: Filter,
         dt: f32,
     ) {
+        self.collect_contacts::<MOVING>(world, filter, dt, None);
+    }
+
+    /// Collect contacts, optionally continuing support on a stationary floor.
+    pub fn collect_contacts<const MOVING: bool>(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        dt: f32,
+        support: Option<Vec3>,
+    ) {
         self.clear_touched();
+        // An empty world has no candidates to pack into query packets.
+        if world.colliders.is_empty() && world.dynamic.is_empty() {
+            return;
+        }
         let contacts = &mut self.contacts;
         let touched = &mut self.touched;
         let last_touched = &mut self.last_touched;
@@ -168,7 +183,7 @@ impl ArticulatedBody {
             self.flatten_seams();
         }
         if has_speculative {
-            self.prune_unsupported_resting();
+            self.prune_resting(support);
         }
     }
 
@@ -256,6 +271,30 @@ impl ArticulatedBody {
         let ways = self.from_bounds.iter().zip(&self.aabb_scratch);
         self.sweep_scratch
             .extend(ways.map(|(&from, &to)| joined_bounds(from, to)));
+        // A passive body can unload one link for a tick while the others
+        // still carry it. Include the same gravity travel used by arrives.
+        let mut support = None;
+        if !loose
+            && went_on
+            && n > 1
+            && !self.fixed_base
+            && self.links.iter().all(|l| l.motor.is_none())
+        {
+            let fall = Vec3::from_array(self.config.gravity) * (0.5 * dt * dt);
+            let up = -fall.normalize_or_zero();
+            if self.contacts.iter().any(|c| {
+                c.link_b.is_none()
+                    && c.friction > 0.0
+                    && c.normal_impulse > 0.0
+                    && c.normal.dot(up) >= 1.0 - f32::EPSILON
+            }) {
+                support = Some(up);
+                for bounds in &mut self.sweep_scratch {
+                    bounds.center += fall * 0.5;
+                    bounds.half += fall.abs() * 0.5;
+                }
+            }
+        }
         if moving {
             // The way as a floor sees it that took the link along for two ticks.
             for way in &mut self.sweep_scratch {
@@ -269,7 +308,7 @@ impl ArticulatedBody {
         if moving {
             self.gather_contacts::<true>(world, filter, dt);
         } else {
-            self.gather_contacts::<false>(world, filter, dt);
+            self.collect_contacts::<false>(world, filter, dt, support);
         }
 
         // Near floors tell how they move before a link touches them, in a world where they may.
@@ -340,7 +379,6 @@ impl ArticulatedBody {
             } else {
                 self.solve_contacts::<false>(iters);
             }
-            self.flush_velocities();
         }
 
         // Split impulses move overlapping shapes apart without changing real velocities.
@@ -460,7 +498,7 @@ impl ArticulatedBody {
             }
             let mut total_root = self.root_vel.plus(pr);
             total_root.ang = self.root_vel.ang.clamp_length_max(max_ang) + pr.ang;
-            let w_mat = Mat3A::from_quat(self.root_rot);
+            let w_mat = self.links[0].axes;
             let v_world_lin = Vec3::from(w_mat * total_root.lin);
             let v_world_ang = Vec3::from(w_mat * total_root.ang);
             self.root_pos += (v_world_lin - half_step) * dt;
@@ -470,6 +508,7 @@ impl ArticulatedBody {
             self.root_vel = SpatialVec::new(turn * self.root_vel.ang, turn * self.root_vel.lin);
         }
         let predict = swing && body.is_some();
+        let mut limited = false;
         if predict {
             self.swing_midpoint(dt);
         }
@@ -480,7 +519,9 @@ impl ArticulatedBody {
             match l.joint {
                 JointKind::Fixed => {}
                 JointKind::Revolute { .. } => {
-                    l.q_angle += (rate.x.clamp(-max_ang, max_ang) + push_qd.x) * dt;
+                    let arc = rate.x.clamp(-max_ang, max_ang);
+                    limited |= arc != rate.x;
+                    l.q_angle += (arc + push_qd.x) * dt;
                     if let Some(JointLimits::Revolute { min, max }) = l.limits {
                         if l.q_angle < min {
                             l.q_angle = min;
@@ -498,18 +539,11 @@ impl ArticulatedBody {
                     } else {
                         push_qd
                     };
-                    // Clamp axial spin and transverse swing independently for capsules so high
-                    // spin about the symmetry axis does not stall the link's swing out of a floor.
                     let clamped_rate = if rate.length_squared() <= max_ang * max_ang {
                         rate
-                    } else if let super::LinkShape::Capsule { a, b, .. } = l.shape
-                        && let Some(axis) = (b - a).try_normalize()
-                    {
-                        let axial = axis * rate.dot(axis);
-                        let swing = rate - axial;
-                        swing.clamp_length_max(max_ang) + axial.clamp_length_max(max_ang)
                     } else {
-                        rate.clamp_length_max(max_ang)
+                        limited = true;
+                        l.limited_turn(rate, max_ang)
                     };
                     l.q_quat = (l.q_quat * Quat::from_scaled_axis((clamped_rate + push_c) * dt))
                         .normalize();
@@ -550,6 +584,10 @@ impl ArticulatedBody {
                 }
             }
         }
+        let clipped = predict && limited;
+        if clipped {
+            self.limit_swing_work(gravity * dt, max_ang);
+        }
         self.update_kinematics();
         if let Some(body) = body {
             if !self.fixed_base {
@@ -558,7 +596,7 @@ impl ArticulatedBody {
             self.transport_motion(&body, predict);
         }
         if swing {
-            self.finish_swing(gravity * (0.5 * dt));
+            self.finish_arc(gravity * (0.5 * dt), clipped);
         }
         self.stop_joints();
         for &(i, from) in &self.crossed {

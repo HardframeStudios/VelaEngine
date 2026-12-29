@@ -128,6 +128,9 @@ same bytes as before, except with `--profile astc`.
 - `SphereGrid::project` and `separate` read and wrote outside of the grid, or never returned, when
   `size`, `heads` or `occupied` had been changed, and `crawlers::Field::mask` read outside of a
   shortened `cells`. They panic now, also inside `Colony::step`.
+- `spatial_hash::hash_positions_a` wrote past the end of output slices that are shorter than the
+  positions, and `SpatialHash3D::scan_pure_range` and `scan_mixed_range` read past the particles.
+  They now panic, and so does a hash whose public tables were changed to sizes that do not fit.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.

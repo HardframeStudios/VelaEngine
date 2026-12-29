@@ -989,3 +989,82 @@ fn glsl_compiles_to_the_same_wgsl_every_time() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// GLSL that the front end takes and computes in another way is an error with the file, the line
+/// and what to write instead. What looks like it and is right still compiles.
+#[cfg(feature = "glsl")]
+#[test]
+fn glsl_that_would_be_misread_is_an_error() -> anyhow::Result<()> {
+    use vela::shader::{ShaderContract, StageMask, compile_glsl_file};
+    const HEADER: &str = "// shared\nuint g = 0u;\nbool hit() { g++; return true; }\nbool pure_f() { return g == 0u; }\nbool ray(uint p, out uint t) { t = p; return p > 1u; }\n";
+    const HEAD: &str = "#version 450\n#include \"misread.h.glsl\"\n#define NEXT d[k++]\nlayout(local_size_x = 1) in;\n";
+    const DATA: &str = "layout(std430, set = 0, binding = 0) buffer D { uint d[]; };\n";
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    std::fs::write(dir.join("misread.h.glsl"), HEADER)?;
+    let compile = |data: &str, body: &str| {
+        let path = dir.join("misread.glsl");
+        std::fs::write(
+            &path,
+            format!(
+                "{HEAD}{data}void main() {{\nuint k = 0u; uint t; bool a = d[1] > 5u;\n{body}\nd[2] = k + uint(a);\n}}\n"
+            ),
+        )?;
+        let contract = ShaderContract::new("misread")
+            .storage_rw(0, 0, "D", StageMask::COMPUTE, None)
+            .compute_entry("main", [1, 1, 1]);
+        anyhow::Ok(compile_glsl_file(&path, contract).map_err(|error| error.to_string()))
+    };
+    let turned = "layout(std430, set = 0, binding = 0) buffer D { uint d[8]; uint m[2][3]; };\n";
+    for (data, body, line, advice) in [
+        (DATA, "d[k++] += 3u;", 8, "uint i = k++;"),
+        (DATA, "NEXT *= 3u;", 3, "uint i = k++;"),
+        (DATA, "a = a && hit();", 8, "a ? f() : false"),
+        (DATA, "a = a || k++ > 1u;", 8, "a ? true : f()"),
+        (DATA, "if (a && ray(k, t)) k = 1u; k += t;", 8, "a ? f()"),
+        (DATA, "a = a && atomicAdd(d[0], 1u) > 0u;", 8, "a ? f()"),
+        (
+            DATA,
+            "do { if (a) continue; k++; } while (k < 3u);",
+            8,
+            "do { if (!skip)",
+        ),
+        (turned, "k = m[1][2];", 5, "`uint[3] m[2]`"),
+    ] {
+        let Err(error) = compile(data, body)? else {
+            anyhow::bail!("`{body}` compiles");
+        };
+        let place = format!("misread.glsl:{line}:");
+        assert!(
+            error.contains(&place) && error.contains(advice),
+            "`{body}`: {error}"
+        );
+    }
+    let rows = "layout(std430, set = 0, binding = 0) buffer D { uint d[8]; uint[3] m[2]; uint s[2][2]; };\n";
+    for (data, body) in [
+        (
+            DATA,
+            "d[k] += 3u; d[k++] = 1u; d[k++]++; d[k] += uint(hit());",
+        ),
+        (DATA, "a = a && k > 1u; a = a && pure_f(); a = hit() && a;"),
+        (DATA, "a = a ? hit() : pure_f(); if (a) { a = hit(); }"),
+        (
+            DATA,
+            "for (uint i = 0u; i < 3u; i++) { if (a && ray(i, t)) k += t; }",
+        ),
+        (
+            DATA,
+            "for (uint i = 0u; i < 3u; i++) { if (a) continue; k++; }",
+        ),
+        (DATA, "while (k < 3u) { k++; if (a) continue; k++; }"),
+        (
+            DATA,
+            "do { while (k < 3u) { k++; continue; } k++; } while (k < 9u);",
+        ),
+        (rows, "k = m[1][2] + s[1][0];"),
+    ] {
+        if let Err(error) = compile(data, body)? {
+            anyhow::bail!("`{body}`: {error}");
+        }
+    }
+    Ok(())
+}

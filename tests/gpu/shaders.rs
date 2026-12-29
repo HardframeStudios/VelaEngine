@@ -223,7 +223,7 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
         + usize::from(cfg!(feature = "gpu-liquid"))
         + usize::from(cfg!(feature = "textures"))
         + usize::from(cfg!(feature = "pbr"))
-        + usize::from(cfg!(feature = "gpu-skinning"))
+        + usize::from(cfg!(feature = "gpu-skinning")) * 2
         + usize::from(cfg!(all(feature = "gpu-skinning", feature = "post")))
         + usize::from(cfg!(feature = "crawler-view"))
         + usize::from(cfg!(feature = "hud-images"))
@@ -249,6 +249,8 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             "scene_pbr" => Cow::Borrowed(gpu::pbr::SHADER),
             #[cfg(feature = "gpu-skinning")]
             "skinning" => Cow::Borrowed(gpu::skinning::SHADER),
+            #[cfg(feature = "gpu-skinning")]
+            "skinning_batch" => Cow::Borrowed(gpu::skinning::BATCH_SHADER),
             #[cfg(all(feature = "gpu-skinning", feature = "post"))]
             "deformation" => Cow::Borrowed(vela::lighting::motion::deformation::SHADER),
             #[cfg(feature = "crawler-view")]

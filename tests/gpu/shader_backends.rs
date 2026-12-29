@@ -143,7 +143,7 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 19] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 20] = [
     ("cloud_compute", cfg!(feature = "clouds")),
     ("cloud_render", cfg!(feature = "clouds")),
     ("hud", cfg!(feature = "hud")),
@@ -157,6 +157,7 @@ pub const OPTIONAL_SHADERS: [(&str, bool); 19] = [
     ("scene_textured", cfg!(feature = "textures")),
     ("scene_pbr", cfg!(feature = "pbr")),
     ("skinning", cfg!(feature = "gpu-skinning")),
+    ("skinning_batch", cfg!(feature = "gpu-skinning")),
     (
         "deformation",
         cfg!(all(feature = "gpu-skinning", feature = "post")),

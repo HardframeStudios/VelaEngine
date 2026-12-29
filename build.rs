@@ -27,7 +27,7 @@ pub fn compile(
     source.define_enabled(&[
         (cfg!(feature = "ui-kit") && name == "hud", "VELA_PANELS"),
         (
-            cfg!(feature = "morph-targets") && name == "skinning",
+            cfg!(feature = "morph-targets") && matches!(name, "skinning" | "skinning_batch"),
             "VELA_MORPHS",
         ),
         (

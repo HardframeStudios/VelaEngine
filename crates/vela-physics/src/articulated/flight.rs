@@ -1,7 +1,7 @@
 //! How the links go on when only their joints hold them: the body keeps its momentum, its spin and
 //! its energy while the joints turn.
 use super::{ArticulatedBody, JointKind, SpatialVec, safe_inv_mat3a};
-use glam::{Mat3A, Vec3, Vec3A};
+use glam::{Mat3A, Quat, Vec3, Vec3A};
 
 /// What a link takes along from the pose a tick began at, in world axes.
 #[derive(Clone, Copy, Debug, Default)]
@@ -148,6 +148,12 @@ impl ArticulatedBody {
     /// energy. It has a little less energy and spin than before the tick. Both are given back: the
     /// spin to the body as a whole, the rest of the energy to the motion of its links in it.
     pub fn coast(&mut self, body: &Coast) {
+        self.transport_motion(body, false);
+    }
+
+    /// Project the recorded motion. A swing predictor supplies the free angular
+    /// momentum already in the end frame. Otherwise it is in world axes.
+    pub fn transport_motion(&mut self, body: &Coast, local_spin: bool) {
         /// Share of the energy that is lost in the rounding of the rest.
         const TOLD: f32 = 1e-6;
         if self.links.is_empty() {
@@ -158,7 +164,11 @@ impl ArticulatedBody {
             let back = link.axes.transpose();
             // From here on in the axes of the link, and `spin` is the rate: turned by the pose, it
             // has to have the energy it had.
-            let spin = back * own.spin;
+            let spin = if local_spin {
+                own.spin
+            } else {
+                back * own.spin
+            };
             let rate = safe_inv_mat3a(link.inertia.inertia) * spin;
             let turning = rate.dot(spin);
             let keep = if turning > 0.0 {
@@ -255,5 +265,81 @@ impl ArticulatedBody {
                 + turn.dot(link.inertia.inertia * turn)
         };
         self.links.iter().zip(&self.coasting).map(of).sum()
+    }
+}
+
+impl ArticulatedBody {
+    /// A single hinge or ball has constant inertia about its pivot. With several
+    /// free joints gravity sees changing lever arms even during a free swing.
+    pub fn coupled_swing(&self) -> bool {
+        self.fixed_base
+            && self.contacts.is_empty()
+            && self.config.gravity != [0.0; 3]
+            && !self
+                .links
+                .iter()
+                .any(|link| link.motor.is_some() || link.limits.is_some())
+            && self
+                .links
+                .iter()
+                .skip(1)
+                .filter(|link| !matches!(link.joint, JointKind::Fixed))
+                .nth(1)
+                .is_some()
+    }
+
+    /// Predict the joint speeds halfway through the drift. Reorient only the
+    /// frames used by ABA. The stored joint coordinates and rates stay at the
+    /// beginning of the drift until integration rebuilds the actual pose.
+    pub fn swing_midpoint(&mut self, dt: f32) {
+        let limit = self.config.max_angular_speed.max(1.0);
+        for i in 1..self.links.len() {
+            let Some(parent) = self.links[i].parent else {
+                continue;
+            };
+            let axes = self.links[parent].axes;
+            let link = &mut self.links[i];
+            let rate = match link.joint {
+                JointKind::Fixed => Vec3::ZERO,
+                JointKind::Revolute { axis } => axis.normalize_or(Vec3::X) * link.qd.x,
+                JointKind::Spherical => link.qd,
+            };
+            let half = Quat::from_scaled_axis(rate.clamp_length_max(limit) * (0.5 * dt));
+            link.x_parent.rot *= Mat3A::from_quat(half);
+            link.axes = axes * link.x_parent.rot;
+        }
+        // Project the starting world momenta onto the intermediate pose.
+        // With zero joint torque the ABA solution qdd is the midpoint rate.
+        self.join_inertias(0.0);
+        self.tau_scratch.fill(Vec3::ZERO);
+        for (link, own) in self.links.iter_mut().zip(&mut self.coasting) {
+            // In link axes free spin obeys dL/dt = L × w. A turn about L
+            // contributes nothing. Using the change of joint frame here would
+            // convert bending into spin about a thin link's long axis.
+            let w = link.v_local.ang;
+            let spin = link.inertia.inertia * w;
+            let axis = spin.normalize_or_zero();
+            let turn = w - axis * w.dot(axis);
+            let half = Quat::from_scaled_axis(Vec3::from(turn) * (-0.5 * dt));
+            let mid = half * spin;
+            own.spin = half * mid;
+            let linear = link.axes.transpose() * own.velocity * link.inertia.mass;
+            link.pa = SpatialVec::new(-(mid + link.inertia.com.cross(linear)), -linear);
+        }
+        self.respond();
+    }
+
+    /// Complete the gravity kick with moment arms at the end of the swing.
+    pub fn finish_swing(&mut self, impulse: Vec3A) {
+        for link in &mut self.links {
+            let force = link.axes.transpose() * impulse * link.inertia.mass;
+            link.pa = SpatialVec::new(-link.inertia.com.cross(force), -force);
+        }
+        self.tau_scratch.fill(Vec3::ZERO);
+        self.respond();
+        for link in self.links.iter_mut().skip(1) {
+            link.qd += link.qdd;
+        }
+        self.update_velocities();
     }
 }

@@ -247,7 +247,9 @@ impl ArticulatedBody {
         let impact = self.prepare_contacts(dt);
         // Evaluate the forces once, at the incoming velocity. The impulse
         // response already includes implicit damping of the change in joint rates.
-        self.load_forces(dt);
+        let swing = self.coupled_swing();
+        let gravity = Vec3A::from_array(self.config.gravity);
+        self.load_with_gravity(dt, if swing { gravity * 0.5 } else { gravity });
         self.respond();
         if impact {
             self.rebound(iters);
@@ -355,13 +357,18 @@ impl ArticulatedBody {
             let turn = Mat3A::from_quat(self.root_rot).transpose() * w_mat;
             self.root_vel = SpatialVec::new(turn * self.root_vel.ang, turn * self.root_vel.lin);
         }
+        let predict = swing && body.is_some();
+        if predict {
+            self.swing_midpoint(dt);
+        }
         for i in 1..n {
             let push_qd = self.push_qd[i];
             let l = &mut self.links[i];
+            let rate = if predict { l.qdd } else { l.qd };
             match l.joint {
                 JointKind::Fixed => {}
                 JointKind::Revolute { .. } => {
-                    l.q_angle += (l.qd.x.clamp(-max_ang, max_ang) + push_qd.x) * dt;
+                    l.q_angle += (rate.x.clamp(-max_ang, max_ang) + push_qd.x) * dt;
                     if let Some(JointLimits::Revolute { min, max }) = l.limits {
                         if l.q_angle < min {
                             l.q_angle = min;
@@ -380,7 +387,7 @@ impl ArticulatedBody {
                         push_qd
                     };
                     l.q_quat = (l.q_quat
-                        * Quat::from_scaled_axis((l.qd.clamp_length_max(max_ang) + push_c) * dt))
+                        * Quat::from_scaled_axis((rate.clamp_length_max(max_ang) + push_c) * dt))
                     .normalize();
                     if let Some(JointLimits::Spherical {
                         swing_x,
@@ -423,7 +430,10 @@ impl ArticulatedBody {
             if !self.fixed_base {
                 self.move_centre(from, &body, drift, dt);
             }
-            self.coast(&body);
+            self.transport_motion(&body, predict);
+        }
+        if swing {
+            self.finish_swing(gravity * (0.5 * dt));
         }
         self.stop_joints();
         for &(i, from) in &self.crossed {

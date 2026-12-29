@@ -101,7 +101,11 @@ impl ArticulatedBody {
 
     /// Gravity, damping and the torques of joints as the forces [`Self::respond`] answers.
     pub fn load_forces(&mut self, dt: f32) {
-        let grav = Vec3A::from(Vec3::from_array(self.config.gravity));
+        self.load_with_gravity(dt, Vec3A::from_array(self.config.gravity));
+    }
+
+    /// Apply a share of gravity with the full motor and damping forces.
+    pub fn load_with_gravity(&mut self, dt: f32, grav: Vec3A) {
         // Rates per second, the same for a link of any size. Divided like this they keep the share
         // `1 / (1 + rate * dt)` of a velocity and never turn it around.
         let damp = |rate: f32| rate.max(0.0) / (1.0 + rate.max(0.0) * dt.max(0.0));

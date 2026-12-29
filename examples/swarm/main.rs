@@ -553,7 +553,7 @@ fn main() -> Result<()> {
         return window::run(opts);
     }
     let instance = w::Instance::new(gpu::instance_descriptor());
-    let adapter = pollster::block_on(instance.request_adapter(&Default::default()))?;
+    let adapter = pollster::block_on(gpu::request_adapter(&instance, &Default::default()))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let mut demo = Chamber::new(&adapter, format, SIZE, opts)?;
     let target = demo.renderer.device.create_texture(&w::TextureDescriptor {

@@ -73,14 +73,16 @@ pub fn lacks_with(offered: ShaderFeatures) -> Vec<AdapterLack> {
         .collect()
 }
 
-/// Every warning of [`warn_adapter`] so far, for DevTools.
+/// Every warning of [`warn_adapter`] and [`request_adapter`](super::request_adapter) so far, for
+/// DevTools.
 pub static ADAPTER_WARNINGS: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
-/// Say once what [`check_adapter`] finds: to the standard error output, and to DevTools through
+/// Say once what [`check_fit`](super::check_fit) and [`check_adapter`] find: to the standard error output, and to DevTools through
 /// [`ADAPTER_WARNINGS`]. Returns all of it, also what was said before.
 pub fn warn_adapter(adapter: &w::Adapter) -> Vec<String> {
     let lacks = check_adapter(adapter);
-    if lacks.is_empty() {
+    let unfit = super::check_fit(adapter).err();
+    if lacks.is_empty() && unfit.is_none() {
         return Vec::new();
     }
     let name = match adapter.get_info().name {
@@ -88,17 +90,23 @@ pub fn warn_adapter(adapter: &w::Adapter) -> Vec<String> {
         name if name.is_empty() => name,
         name => format!(" `{name}`"),
     };
-    let warnings: Vec<_> = lacks
+    let warnings: Vec<_> = unfit
         .iter()
-        .map(|lack| format!("The graphics card{name} lacks {lack}"))
+        .map(|unfit| format!("Pipelines will fail on this graphics card: {unfit}"))
+        .chain((lacks.iter()).map(|lack| format!("The graphics card{name} lacks {lack}")))
         .collect();
+    say_once(&warnings);
+    warnings
+}
+
+/// Print those of `warnings` that are new, and keep them in [`ADAPTER_WARNINGS`].
+pub fn say_once(warnings: &[String]) {
     let mut said = ADAPTER_WARNINGS.lock().unwrap_or_else(|e| e.into_inner());
-    for warning in &warnings {
+    for warning in warnings {
         if !said.contains(warning) {
             // A browser has no standard error output: `vela-web` tells the page.
             eprintln!("Vela: {warning}");
             said.push(warning.clone());
         }
     }
-    warnings
 }

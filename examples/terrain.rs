@@ -604,14 +604,13 @@ pub fn fmt_ms(v: Option<f64>) -> String {
 }
 
 pub fn run_headless(opts: Options) -> Result<()> {
-    let adapter = pollster::block_on(
-        w::Instance::new(vela::gpu::instance_descriptor()).request_adapter(
-            &w::RequestAdapterOptions {
-                power_preference: w::PowerPreference::HighPerformance,
-                ..Default::default()
-            },
-        ),
-    )?;
+    let adapter = pollster::block_on(vela::gpu::request_adapter(
+        &w::Instance::new(vela::gpu::instance_descriptor()),
+        &w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            ..Default::default()
+        },
+    ))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let mut demo = TerrainDemo::new(opts.clone(), &adapter, format, (WIDTH, HEIGHT))?;
     let texture = demo.device.create_texture(&w::TextureDescriptor {

@@ -1,4 +1,5 @@
 #version 450
+#include "dispatch.glsl"
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 layout(std430,set=0,binding=0) readonly buffer Source {vec4 source[];};
 layout(std430,set=0,binding=1) readonly buffer Pose {vec4 pose[];};
@@ -11,7 +12,7 @@ vec4 row(uvec4 joints, vec4 weights, uint offset) {
          + pose[joints.z+offset]*weights.z + pose[joints.w+offset]*weights.w;
 }
 void main(){
-    uint i=gl_GlobalInvocationID.x;
+    uint i=row_thread(gl_GlobalInvocationID);
     uvec4 info=uvec4(pose[0]);
     if(i>=info.x) return;
     vec4 p=source[i*4u];

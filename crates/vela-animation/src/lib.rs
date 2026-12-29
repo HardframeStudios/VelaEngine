@@ -41,10 +41,20 @@ pub enum AnimationError {
     Skin,
     Mesh,
     Archive,
+    Limit {
+        kind: &'static str,
+        value: u64,
+        limit: u64,
+    },
 }
 impl std::fmt::Display for AnimationError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "invalid animation {:?}", self)
+        match self {
+            Self::Limit { kind, value, limit } => {
+                write!(f, "animation {kind} {value} exceeds limit {limit}")
+            }
+            _ => write!(f, "invalid animation {self:?}"),
+        }
     }
 }
 impl std::error::Error for AnimationError {}

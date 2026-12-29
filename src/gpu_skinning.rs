@@ -11,6 +11,8 @@ use std::sync::Arc;
 use w::util::DeviceExt;
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/skinning.wgsl"));
+/// Exact integer ceiling of `f32` used for vertex counts and `base_vertex` in `pose[0]`.
+pub const MAX_SKIN_VERTICES: usize = 1 << 24;
 
 pub struct SkinningPipeline {
     pub pipeline: LazyCompute,
@@ -99,11 +101,23 @@ impl SkinMesh {
             || !input.bounds.half_size.is_finite()
             || input.bounds.half_size.min_element() < 0.
             || n == 0
-            || n.div_ceil(64) > device.limits().max_compute_workgroups_per_dimension as usize
-            || bones > 65536
             || input.influences.len() != if bones > 0 { n } else { 0 }
         {
             return Err(AnimationError::Mesh);
+        }
+        if n > MAX_SKIN_VERTICES {
+            return Err(AnimationError::Limit {
+                kind: "vertices",
+                value: n as u64,
+                limit: MAX_SKIN_VERTICES as u64,
+            });
+        }
+        if bones > 65536 {
+            return Err(AnimationError::Limit {
+                kind: "bones",
+                value: bones as u64,
+                limit: 65536,
+            });
         }
         #[cfg(feature = "morph-targets")]
         let deltas = match input.morphs {
@@ -115,11 +129,39 @@ impl SkinMesh {
         let targets = deltas.len() / n;
         #[cfg(not(feature = "morph-targets"))]
         let targets = 0;
-        let limit = device.limits().max_storage_buffer_binding_size as usize / 16;
-        let size = n * (4 + 2 * targets);
-        if size > limit || 1 + bones * 6 + targets > limit {
-            return Err(AnimationError::Mesh);
+        if targets > MAX_SKIN_VERTICES {
+            return Err(AnimationError::Limit {
+                kind: "morph targets",
+                value: targets as u64,
+                limit: MAX_SKIN_VERTICES as u64,
+            });
         }
+        let limits = device.limits();
+        let max_bytes = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        let source_bytes = (n as u64)
+            .saturating_mul((4u64).saturating_add((targets as u64).saturating_mul(2)))
+            .saturating_mul(16);
+        if source_bytes > max_bytes {
+            return Err(AnimationError::Limit {
+                kind: "source buffer bytes",
+                value: source_bytes,
+                limit: max_bytes,
+            });
+        }
+        let pose_bytes = (1u64)
+            .saturating_add((bones as u64).saturating_mul(6))
+            .saturating_add(targets as u64)
+            .saturating_mul(16);
+        if pose_bytes > max_bytes {
+            return Err(AnimationError::Limit {
+                kind: "pose buffer bytes",
+                value: pose_bytes,
+                limit: max_bytes,
+            });
+        }
+        let size = (source_bytes / 16) as usize;
         let mut data = Vec::with_capacity(size);
         for (i, v) in g.vertices().iter().enumerate() {
             let [x, y, z] = v.position;
@@ -327,8 +369,15 @@ impl GpuSkin {
             return Ok(());
         };
         let n = self.geometry.vertices().len();
-        if slot.vertex_count as usize != n || slot.base_vertex > 1 << 24 {
+        if slot.vertex_count as usize != n {
             return Err(AnimationError::Skin);
+        }
+        if slot.base_vertex as usize > MAX_SKIN_VERTICES {
+            return Err(AnimationError::Limit {
+                kind: "base_vertex",
+                value: u64::from(slot.base_vertex),
+                limit: MAX_SKIN_VERTICES as u64,
+            });
         }
         self.staging[0] = [
             n as f32,
@@ -361,7 +410,7 @@ impl GpuSkin {
         });
         pass.set_pipeline(&self.pipeline.pipeline);
         pass.set_bind_group(0, &*group, &[]);
-        pass.dispatch_workgroups((n as u32).div_ceil(64), 1, 1);
+        vela_shader::dispatch::dispatch_threads(pass, n as u32);
         #[cfg(feature = "post")]
         {
             use std::sync::atomic::{AtomicU64, Ordering};

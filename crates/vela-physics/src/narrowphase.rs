@@ -745,6 +745,74 @@ impl OrientedCapsule {
         }
     }
 
+    /// The ends of a capsule that lies on a flat face, cut to that face. `contact` is the one with
+    /// `shape`: its deepest point alone would let the other end fall. That end may be over the
+    /// face still, its depth is negative then. Both are `None` if the capsule does not lie flat
+    /// over the face.
+    pub fn resting_ends(
+        self,
+        shape: Shape,
+        (contact, _point): (Contact, Vec3),
+    ) -> [Option<(Contact, Vec3)>; 2] {
+        /// Smallest cosine between the normals of the contact and of the face.
+        const FLAT: f32 = 0.999;
+        let way = self.b - self.a;
+        let (mut first, mut last) = (0.0f32, 1.0f32);
+        let mut cut = |inside: f32, change: f32| {
+            if change > 0.0 {
+                first = first.max(-inside / change);
+            } else if change < 0.0 {
+                last = last.min(-inside / change);
+            } else if inside < 0.0 {
+                last = -1.0;
+            }
+        };
+        let (normal, level) = match shape {
+            Shape::Triangle([a, b, c]) => {
+                let Some(front) = (b - a).cross(c - a).try_normalize() else {
+                    return [None; 2];
+                };
+                for (from, to) in [(a, b), (b, c), (c, a)] {
+                    let inward = front.cross(to - from);
+                    cut(inward.dot(self.a - from), inward.dot(way));
+                }
+                let normal = front * front.dot(contact.normal).signum();
+                (normal, normal.dot(a))
+            }
+            Shape::Box(b) => {
+                return self.resting_ends(
+                    Shape::OrientedBox(OrientedBox::from_aabb(b, glam::Quat::IDENTITY)),
+                    (contact, _point),
+                );
+            }
+            Shape::OrientedBox(b) => {
+                let axes = glam::Mat3::from_quat(b.rotation.normalize());
+                let up = axes.transpose() * contact.normal;
+                let top = up.abs().max_position();
+                for side in (0..3).filter(|&side| side != top) {
+                    let (start, step) = (
+                        axes.col(side).dot(self.a - b.center),
+                        axes.col(side).dot(way),
+                    );
+                    cut(b.half[side] - start, -step);
+                    cut(b.half[side] + start, step);
+                }
+                let normal = axes.col(top) * up[top].signum();
+                (normal, normal.dot(b.center) + b.half[top])
+            }
+            _ => return [None; 2],
+        };
+        if normal.dot(contact.normal) < FLAT || first > last {
+            return [None; 2];
+        }
+        [first, last].map(|t| {
+            let end = self.a.lerp(self.b, t);
+            let height = end.dot(normal) - level;
+            let depth = self.radius - height;
+            Some((Contact { normal, depth }, end - normal * height))
+        })
+    }
+
     /// Exact signed separation (`depth >= 0` when overlapping, `< 0` when separated).
     #[inline]
     pub fn separation(self, shape: Shape) -> Option<Contact> {

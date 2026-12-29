@@ -4,6 +4,94 @@ use super::{ArticulatedBody, ArticulatedContact, JointKind, JointLimits, Spatial
 use crate::{Aabb, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
 
+impl super::Link {
+    /// World velocity of a point rigidly attached to this link.
+    #[inline]
+    pub fn velocity_at(&self, world_point: Vec3) -> Vec3 {
+        let r = Vec3A::from(world_point - self.world_pos);
+        Vec3::from(self.world_vel.lin + self.world_vel.ang.cross(r))
+    }
+}
+
+impl ArticulatedContact {
+    /// A contact of the links `pair`, or of one with the world, before it is solved.
+    pub fn new(
+        (link_a, link_b): (usize, Option<usize>),
+        contact: crate::Contact,
+        point: Vec3,
+        (friction, restitution): (f32, f32),
+        surface: u32,
+    ) -> Self {
+        let (t1, t2) = orthonormal_basis(contact.normal);
+        Self {
+            link_a,
+            link_b,
+            point,
+            normal: contact.normal,
+            depth: contact.depth,
+            friction,
+            restitution,
+            surface,
+            normal_impulse: 0.0,
+            tangent_impulse: [0.0; 2],
+            push_impulse: 0.0,
+            restitution_bias: 0.0,
+            push_bias: 0.0,
+            inv_mass_n: 0.0,
+            inv_mass_t1: 0.0,
+            inv_mass_t2: 0.0,
+            t1,
+            t2,
+        }
+    }
+}
+
+/// Add a point where a link lies on a flat face. Of the points on one plane only the outermost two
+/// stay, so a floor of many triangles or tiles holds a link like a single flat face. Returns the
+/// slot index in `contacts` (or `None` if dropped as interior).
+pub fn add_resting(
+    contacts: &mut Vec<ArticulatedContact>,
+    new: ArticulatedContact,
+) -> Option<usize> {
+    /// Farthest a point may be off the plane, and smallest cosine between the normals.
+    const PLANE: (f32, f32) = (1e-4, 0.999_99);
+    let mut first_idx = None;
+    let mut second_idx = None;
+    for (idx, old) in contacts.iter().enumerate() {
+        if (old.link_a, old.link_b, old.surface) == (new.link_a, None, new.surface)
+            && old.normal.dot(new.normal) > PLANE.1
+            && (old.point - new.point).dot(new.normal).abs() < PLANE.0
+        {
+            if first_idx.is_none() {
+                first_idx = Some(idx);
+            } else {
+                second_idx = Some(idx);
+                break;
+            }
+        }
+    }
+    if let (Some(i1), Some(i2)) = (first_idx, second_idx) {
+        let p1 = contacts[i1].point;
+        let p2 = contacts[i2].point;
+        let length = p1.distance_squared(p2);
+        let (near, far) = (
+            new.point.distance_squared(p1),
+            new.point.distance_squared(p2),
+        );
+        if near.max(far) > length {
+            let slot = if near < far { i1 } else { i2 };
+            contacts[slot] = new;
+            Some(slot)
+        } else {
+            None
+        }
+    } else {
+        let slot = contacts.len();
+        contacts.push(new);
+        Some(slot)
+    }
+}
+
 impl ArticulatedBody {
     /// Step this articulated body by `dt` seconds against a [`SpatialWorld`] using:
     /// 1. Single batched SIMD BVH query (`SpatialWorld::query_batch`) across all link AABBs.
@@ -55,39 +143,72 @@ impl ArticulatedBody {
         let last_touched = &mut self.last_touched;
         let shapes = &self.shape_scratch;
         let links = &self.links;
+        let gravity = Vec3::from_array(self.config.gravity);
         let mut has_tilted = false;
+        let mut has_speculative = false;
         world.query_batch(&self.aabb_scratch, filter, |li, col, _leaf_bounds| {
             let Some(link_shape) = shapes[li] else {
                 return;
             };
-            if let Some((ct, pt)) = shape_contact_point(link_shape, col.shape)
-                && ct.depth > 0.0
-            {
-                let (t1, t2) = orthonormal_basis(ct.normal);
-                contacts.push(ArticulatedContact {
-                    link_a: li,
-                    link_b: None,
-                    point: pt,
-                    normal: ct.normal,
-                    depth: ct.depth,
-                    friction: links[li].friction,
-                    restitution: links[li].restitution,
-                    surface: col.surface,
-                    normal_impulse: 0.0,
-                    tangent_impulse: [0.0; 2],
-                    push_impulse: 0.0,
-                    restitution_bias: 0.0,
-                    push_bias: 0.0,
-                    inv_mass_n: 0.0,
-                    inv_mass_t1: 0.0,
-                    inv_mass_t2: 0.0,
-                    t1,
-                    t2,
-                });
+            let Some((ct, pt)) = shape_contact_point(link_shape, col.shape) else {
+                return;
+            };
+            let core = match link_shape {
+                Shape::OrientedCapsule(cap) if cap.a != cap.b => Some(cap),
+                Shape::Capsule(cap) => {
+                    let oc = OrientedCapsule::from(cap);
+                    (oc.a != oc.b).then_some(oc)
+                }
+                _ => None,
+            };
+            // Count an end still above the face if its motion (including this tick's gravity)
+            // brings it onto the face within `dt`, preventing first-tick single-end rocking.
+            let arrives = |&(ct, pt): &(crate::Contact, Vec3)| {
+                if ct.depth > 0.0 {
+                    return true;
+                }
+                let v_n = links[li].velocity_at(pt).dot(ct.normal);
+                let g_n = gravity.dot(ct.normal);
+                ct.depth > (v_n + 0.5 * g_n * dt) * dt
+            };
+            if ct.depth <= 0.0 && (core.is_none() || !arrives(&(ct, pt))) {
+                return;
+            }
+            let rub = (links[li].friction, links[li].restitution);
+            let touch = |(ct, pt)| ArticulatedContact::new((li, None), ct, pt, rub, col.surface);
+            let ends = core
+                .map_or([None; 2], |core| core.resting_ends(col.shape, (ct, pt)))
+                .map(|end| end.filter(arrives));
+            if ends.iter().all(Option::is_none) {
+                if ct.depth <= 0.0 {
+                    return;
+                }
+                contacts.push(touch((ct, pt)));
                 if let Some(surface) = super::TouchedSurface::from_shape(
                     li,
-                    contacts.len() - 1,
+                    Some(contacts.len() - 1),
                     ct.normal,
+                    col.shape,
+                    last_touched[li],
+                ) {
+                    has_tilted |= !surface.is_flat();
+                    last_touched[li] = Some(touched.len());
+                    touched.push(surface);
+                }
+            } else {
+                has_speculative |= ct.depth <= 0.0;
+                let mut slot_recorded = None;
+                let mut face_normal = ct.normal;
+                for end in ends.into_iter().flatten() {
+                    face_normal = end.0.normal;
+                    if let Some(slot) = add_resting(contacts, touch(end)) {
+                        slot_recorded.get_or_insert(slot);
+                    }
+                }
+                if let Some(surface) = super::TouchedSurface::from_shape(
+                    li,
+                    slot_recorded,
+                    face_normal,
                     col.shape,
                     last_touched[li],
                 ) {
@@ -99,6 +220,9 @@ impl ArticulatedBody {
         });
         if has_tilted {
             self.flatten_seams();
+        }
+        if has_speculative {
+            self.prune_unsupported_resting();
         }
 
         for &(a_u16, b_u16) in &self.self_pairs {
@@ -112,27 +236,12 @@ impl ArticulatedBody {
                 && let Some((ct, pt)) = shape_contact_point(sa, sb)
                 && ct.depth > 0.0
             {
-                let (t1, t2) = orthonormal_basis(ct.normal);
-                self.contacts.push(ArticulatedContact {
-                    link_a: a,
-                    link_b: Some(b),
-                    point: pt,
-                    normal: ct.normal,
-                    depth: ct.depth,
-                    friction: self.links[a].friction.min(self.links[b].friction),
-                    restitution: self.links[a].restitution.max(self.links[b].restitution),
-                    surface: 0,
-                    normal_impulse: 0.0,
-                    tangent_impulse: [0.0; 2],
-                    push_impulse: 0.0,
-                    restitution_bias: 0.0,
-                    push_bias: 0.0,
-                    inv_mass_n: 0.0,
-                    inv_mass_t1: 0.0,
-                    inv_mass_t2: 0.0,
-                    t1,
-                    t2,
-                });
+                let rub = (
+                    self.links[a].friction.min(self.links[b].friction),
+                    self.links[a].restitution.max(self.links[b].restitution),
+                );
+                self.contacts
+                    .push(ArticulatedContact::new((a, Some(b)), ct, pt, rub, 0));
             }
         }
 
@@ -179,8 +288,10 @@ impl ArticulatedBody {
             self.contacts[c].restitution_bias = if approach < -0.5 {
                 let pull = (self.contact_speed(c) - approach).min(0.0);
                 (pull - ct.restitution * approach).max(0.0)
-            } else {
+            } else if ct.depth > 0.0 {
                 0.0
+            } else {
+                ct.depth / dt
             };
         }
 

@@ -996,7 +996,7 @@ fn glsl_compiles_to_the_same_wgsl_every_time() -> anyhow::Result<()> {
 #[test]
 fn glsl_that_would_be_misread_is_an_error() -> anyhow::Result<()> {
     use vela::shader::{ShaderContract, StageMask, compile_glsl_file};
-    const HEADER: &str = "// shared\nuint g = 0u;\nbool hit() { g++; return true; }\nbool pure_f() { return g == 0u; }\nbool ray(uint p, out uint t) { t = p; return p > 1u; }\n";
+    const HEADER: &str = "// shared\nuint g = 0u;\nbool hit() { g++; return true; }\nbool pure_f() { return g == 0u; }\nbool ray(uint p, out uint t) { t = p; return p > 1u; }\nuint next() { return g++; }\nvoid put(out uint a) { a = 9u; }\nvoid inc(inout uint a, uint b) { a += b; }\n";
     const HEAD: &str = "#version 450\n#include \"misread.h.glsl\"\n#define NEXT d[k++]\nlayout(local_size_x = 1) in;\n";
     const DATA: &str = "layout(std430, set = 0, binding = 0) buffer D { uint d[]; };\n";
     let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
@@ -1018,6 +1018,13 @@ fn glsl_that_would_be_misread_is_an_error() -> anyhow::Result<()> {
     for (data, body, line, advice) in [
         (DATA, "d[k++] += 3u;", 8, "uint i = k++;"),
         (DATA, "NEXT *= 3u;", 3, "uint i = k++;"),
+        (DATA, "atomicAdd(d[k++], 1u);", 8, "uint i = k++;"),
+        (DATA, "atomicAdd(d[next()], 1u);", 8, "uint i = k++;"),
+        (DATA, "put(NEXT);", 3, "uint i = k++;"),
+        (DATA, "put(d[d[k++]]);", 8, "uint i = k++;"),
+        (DATA, "uvec2 p[2]; put(p[k++].x);", 8, "uint i = k++;"),
+        (DATA, "uint m[2]; inc(m[k++], 1u);", 8, "uint i = k++;"),
+        (DATA, "inc(d[k], k++);", 8, "uint i = k; f(d[i], k++);"),
         (DATA, "a = a && hit();", 8, "a ? f() : false"),
         (DATA, "a = a || k++ > 1u;", 8, "a ? true : f()"),
         (DATA, "if (a && ray(k, t)) k = 1u; k += t;", 8, "a ? f()"),
@@ -1045,6 +1052,9 @@ fn glsl_that_would_be_misread_is_an_error() -> anyhow::Result<()> {
             DATA,
             "d[k] += 3u; d[k++] = 1u; d[k++]++; d[k] += uint(hit());",
         ),
+        (DATA, "d[k = 0u] += 3u; put(d[k = 0u]); uint x = d[k++];"),
+        (DATA, "atomicAdd(d[k], next()); put(d[k + 1u]);"),
+        (DATA, "uint j = 0u; inc(d[k], j++); inc(d[k], d[j++]);"),
         (DATA, "a = a && k > 1u; a = a && pure_f(); a = hit() && a;"),
         (DATA, "a = a ? hit() : pure_f(); if (a) { a = hit(); }"),
         (

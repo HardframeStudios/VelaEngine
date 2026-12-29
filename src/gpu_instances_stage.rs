@@ -9,7 +9,7 @@ use super::{GeometryPool, InstanceBuffer, ScatterPipeline, w};
 use crate::view::{Instance, InstanceTable};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 
 /// Maximum number of staging buffers kept warm per [`super::InstanceBuffer`].
@@ -22,20 +22,31 @@ pub const STAGE_IDLE_UPLOADS: u32 = 16;
 #[derive(Default)]
 pub struct BufferFlight {
     pub in_flight: AtomicUsize,
+    pub next_seq: AtomicU64,
+    pub last_done_seq: AtomicU64,
     pub lost: AtomicBool,
 }
 
-/// Guard held by `on_submitted_work_done` to release a staging slot and flag dropped encoders.
+/// Guard held by `on_submitted_work_done` to release a staging slot and flag dropped or
+/// out-of-order encoders.
 pub struct StagedUploadGuard {
     pub lease: Arc<()>,
     pub flight: Arc<BufferFlight>,
+    pub seq: u64,
     pub done: bool,
 }
 
 impl Drop for StagedUploadGuard {
     fn drop(&mut self) {
         self.flight.in_flight.fetch_sub(1, Ordering::AcqRel);
-        if !self.done {
+        let prev = if self.done {
+            self.flight
+                .last_done_seq
+                .fetch_max(self.seq, Ordering::AcqRel)
+        } else {
+            u64::MAX
+        };
+        if prev > self.seq {
             self.flight.lost.store(true, Ordering::Release);
         }
     }
@@ -66,6 +77,9 @@ pub enum StagedOp {
 /// One prepared update targeting `dst_gen`, applied at the start of `encode`.
 pub struct PendingInstanceUpload {
     pub dst_gen: u64,
+    /// Weak handle to the pinned generation lease; once its strong count hits 0 on a detached
+    /// generation, no renderer can flush this entry and [`InstanceStager::prune_orphans`] drops it.
+    pub pin_lease: crate::gpu::GpuWeak<()>,
     pub lease: Arc<()>,
     pub flight: Arc<BufferFlight>,
     pub op: StagedOp,
@@ -89,6 +103,15 @@ impl InstanceStager {
         let before = self.pending.len();
         self.pending.retain(|p| p.dst_gen != dst_gen);
         self.pending.len() != before
+    }
+
+    /// Drop pending uploads for detached generations whose last prepared camera released its pin.
+    #[inline]
+    pub fn prune_orphans(&mut self, current_gen: u64) {
+        if !self.pending.is_empty() {
+            self.pending
+                .retain(|p| p.dst_gen == current_gen || p.pin_lease.strong_count() > 0);
+        }
     }
 
     #[inline]
@@ -197,7 +220,12 @@ impl InstanceStager {
         queue: &w::Queue,
         table: &InstanceTable,
         runs: &[(usize, usize)],
-        (dst, dst_gen, flight): (&w::Buffer, u64, &Arc<BufferFlight>),
+        (dst, dst_gen, pin_lease, flight): (
+            &w::Buffer,
+            u64,
+            crate::gpu::GpuWeak<()>,
+            &Arc<BufferFlight>,
+        ),
     ) -> u64 {
         let len = table.instances.len();
         let total_bytes: u64 = runs
@@ -237,6 +265,7 @@ impl InstanceStager {
         }
         self.pending.push(PendingInstanceUpload {
             dst_gen,
+            pin_lease,
             lease,
             flight: Arc::clone(flight),
             op: StagedOp::Copy {
@@ -253,7 +282,12 @@ impl InstanceStager {
         device: &w::Device,
         queue: &w::Queue,
         pipeline: &ScatterPipeline,
-        (dst_buf, dst_gen, flight): (&w::Buffer, u64, &Arc<BufferFlight>),
+        (dst_buf, dst_gen, pin_lease, flight): (
+            &w::Buffer,
+            u64,
+            crate::gpu::GpuWeak<()>,
+            &Arc<BufferFlight>,
+        ),
         (rows, scatter_ranges, instances): (&[u32], &[(usize, usize)], &[Instance]),
         (scatter_rows, needed_bytes): (u32, u64),
     ) -> u64 {
@@ -286,6 +320,7 @@ impl InstanceStager {
         }
         self.pending.push(PendingInstanceUpload {
             dst_gen,
+            pin_lease,
             lease,
             flight: Arc::clone(flight),
             op: StagedOp::Scatter {
@@ -329,10 +364,12 @@ impl InstanceStager {
                     pass.dispatch_workgroups(count.div_ceil(64), 1, 1);
                 }
             }
+            let seq = item.flight.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
             item.flight.in_flight.fetch_add(1, Ordering::AcqRel);
             let mut guard = StagedUploadGuard {
                 lease: item.lease,
                 flight: item.flight,
+                seq,
                 done: false,
             };
             encoder.on_submitted_work_done(move || {

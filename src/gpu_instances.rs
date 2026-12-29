@@ -167,7 +167,7 @@ pub const SPARE_IDLE_UPLOADS: u32 = 16;
 pub struct SpareInstanceBuffer {
     pub buffer: w::Buffer,
     pub capacity: u64,
-    pub lease: crate::gpu::GpuRef<()>,
+    pub lease: crate::gpu::GpuWeak<()>,
     pub flight: Arc<BufferFlight>,
     pub idle_frames: u32,
 }
@@ -175,8 +175,7 @@ pub struct SpareInstanceBuffer {
 impl SpareInstanceBuffer {
     #[inline]
     pub fn is_free(&self) -> bool {
-        crate::gpu::GpuRef::strong_count(&self.lease) == 1
-            && self.flight.in_flight.load(Ordering::Acquire) == 0
+        self.lease.strong_count() == 0 && self.flight.in_flight.load(Ordering::Acquire) == 0
     }
 }
 
@@ -274,9 +273,10 @@ impl InstanceBuffer {
         self.upload_impl(device, queue, table, false)
     }
 
-    /// Bring the buffer up to date with `table`, using hybrid contiguous `queue.write_buffer`
-    /// plus a single GPU compute scatter pass when > [`MAX_UPLOAD_RUNS`] sparse runs are dirty.
-    /// The caller MUST invoke [`Self::flush_scatter`] on its command encoder before reading `buffer`.
+    /// Bring the buffer up to date with `table`, staging in-place copies and GPU compute scatter
+    /// passes to run inside each camera's command encoder.
+    /// The caller MUST invoke [`Self::flush_scatter`] or [`Self::flush_scatter_for`] on its command
+    /// encoder before reading `buffer`, and submit encoders of a shared `GpuScene` in `encode` order.
     pub fn upload_scattered(
         &mut self,
         device: &w::Device,
@@ -327,15 +327,15 @@ impl InstanceBuffer {
             .iter()
             .position(|slot| {
                 slot.capacity >= rows
-                    && crate::gpu::GpuRef::strong_count(&slot.lease) == 1
+                    && slot.lease.strong_count() == 0
                     && (!require_idle_gpu || slot.flight.in_flight.load(Ordering::Acquire) == 0)
             })
             .map(|idx| self.spare.swap_remove(idx));
         let brand_new = reused.is_none();
-        let (next_buf, next_cap, next_lease, next_flight) = match reused {
+        let (next_buf, next_cap, next_flight) = match reused {
             Some(slot) => {
                 slot.flight.lost.store(false, Ordering::Release);
-                (slot.buffer, slot.capacity, slot.lease, slot.flight)
+                (slot.buffer, slot.capacity, slot.flight)
             }
             None => {
                 let limit = GeometryPool::storage_limit(device)
@@ -356,14 +356,15 @@ impl InstanceBuffer {
                 (
                     Self::storage(device, cap),
                     cap,
-                    crate::gpu::GpuRef::new(()),
                     Arc::new(BufferFlight::default()),
                 )
             }
         };
         let old_buf = std::mem::replace(&mut self.buffer, next_buf);
         let old_cap = std::mem::replace(&mut self.capacity, next_cap);
-        let old_lease = std::mem::replace(&mut self.lease, next_lease);
+        let old_lease = std::mem::replace(&mut self.lease, crate::gpu::GpuRef::new(()));
+        let old_weak = crate::gpu::GpuRef::downgrade(&old_lease);
+        drop(old_lease);
         let old_flight = std::mem::replace(&mut self.flight, next_flight);
         if self.spare.len() >= MAX_SPARE_BUFFERS
             && let Some(idx) = self.spare.iter().position(SpareInstanceBuffer::is_free)
@@ -374,23 +375,26 @@ impl InstanceBuffer {
             self.spare.push(SpareInstanceBuffer {
                 buffer: old_buf,
                 capacity: old_cap,
-                lease: old_lease,
+                lease: old_weak,
                 flight: old_flight,
                 idle_frames: 0,
             });
         }
         self.generation += 1;
+        self.staged.prune_orphans(self.generation);
         Ok(brand_new)
     }
 
     /// Encode any pending staged copies and GPU scatter compute passes queued by
     /// [`Self::upload_scattered`] for the current buffer generation.
+    /// Command encoders targeting a shared `GpuScene` must be submitted in `encode` order.
     pub fn flush_scatter(&mut self, encoder: &mut w::CommandEncoder) {
         self.staged
             .flush_for(encoder, self.generation, &self.scatter_pipeline);
     }
 
     /// Like [`Self::flush_scatter`], but only flushes pending staged updates targeting `generation`.
+    /// Command encoders targeting a shared `GpuScene` must be submitted in `encode` order.
     pub fn flush_scatter_for(&mut self, encoder: &mut w::CommandEncoder, generation: u64) {
         self.staged
             .flush_for(encoder, generation, &self.scatter_pipeline);
@@ -403,6 +407,7 @@ impl InstanceBuffer {
         table: &InstanceTable,
         allow_scatter: bool,
     ) -> Result<(), BufferTooLarge> {
+        self.staged.prune_orphans(self.generation);
         let rows = table.instances.len() as u64;
         let epochs = [table.mesh_epoch, table.graph_epoch, table.instanced_epoch];
         let lost = self.flight.lost.load(Ordering::Acquire);
@@ -452,6 +457,7 @@ impl InstanceBuffer {
             self.flight = Arc::new(BufferFlight::default());
             self.spare.retain(|slot| !slot.is_free());
             self.generation += 1;
+            self.staged.prune_orphans(self.generation);
             full = true;
             switched = true;
             brand_new = true;
@@ -644,7 +650,12 @@ impl InstanceBuffer {
             queue,
             table,
             runs,
-            (&self.buffer, self.generation, &self.flight),
+            (
+                &self.buffer,
+                self.generation,
+                crate::gpu::GpuRef::downgrade(&self.lease),
+                &self.flight,
+            ),
         );
     }
 
@@ -711,7 +722,12 @@ impl InstanceBuffer {
                     queue,
                     table,
                     &self.copy_runs,
-                    (&self.buffer, self.generation, &self.flight),
+                    (
+                        &self.buffer,
+                        self.generation,
+                        crate::gpu::GpuRef::downgrade(&self.lease),
+                        &self.flight,
+                    ),
                 );
             } else {
                 for idx in 0..self.copy_runs.len() {
@@ -726,7 +742,12 @@ impl InstanceBuffer {
                 device,
                 queue,
                 &self.scatter_pipeline,
-                (&self.buffer, self.generation, &self.flight),
+                (
+                    &self.buffer,
+                    self.generation,
+                    crate::gpu::GpuRef::downgrade(&self.lease),
+                    &self.flight,
+                ),
                 (&self.rows, &self.scatter_ranges, &table.instances),
                 (scatter_rows, needed_bytes),
             );

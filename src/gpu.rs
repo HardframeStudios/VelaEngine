@@ -29,9 +29,9 @@ use wgpu as w;
 
 /// Browser GPU handles are thread-affine, unlike native wgpu resources.
 #[cfg(target_arch = "wasm32")]
-pub use std::rc::Rc as GpuRef;
+pub use std::rc::{Rc as GpuRef, Weak as GpuWeak};
 #[cfg(not(target_arch = "wasm32"))]
-pub use std::sync::Arc as GpuRef;
+pub use std::sync::{Arc as GpuRef, Weak as GpuWeak};
 
 /// Synchronously drive a future to completion on the current thread using `std::task::Wake`
 /// and `std::thread::park`, avoiding external async-executor dependencies such as `pollster`.

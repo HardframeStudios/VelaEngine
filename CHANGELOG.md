@@ -112,6 +112,11 @@ same bytes as before, except with `--profile astc`.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
+- `Pathfinder` replaces its binary heap with cyclic Dial buckets backed by a reused arena and
+  a compact visit table for grids up to 1,000,000 cells (with a wide `u64` fallback above that).
+  Pathfinding keeps exact path costs but may pick a different route among equal-cost paths;
+  `Pathfinder`'s public workspace fields changed from `frontier` to `heads`, `used_mask`,
+  `used_summary`, `nodes`, `cells`, `parents`, `cached_width` and `cached_inv_width`.
 
 ### Fixed
 

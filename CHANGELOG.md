@@ -115,6 +115,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Renderers sharing a `gpu::GpuScene` no longer draw a frame of other geometry with HDR and
+  occlusion culling when one of them pools a mesh between `LightingPipeline::prepare` and
+  `encode` of another. Clusters, baked light and `gpu::Renderer` follow moved geometry too.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

@@ -240,7 +240,7 @@ pub struct ArticulatedConfig {
     pub linear_damping: f32,
     /// Rate at which a link loses spin, 1/s, the same for a link of any size. The default suits a
     /// doll of human size. Set less for a body that rolls or spins through the air.
-    pub angular_damping: f32,
+    pub angular_damping_rate: f32,
     pub solver_iterations: usize,
     pub baumgarte: f32,
     pub slop: f32,
@@ -257,7 +257,7 @@ impl Default for ArticulatedConfig {
         Self {
             gravity: [0.0, -9.81, 0.0],
             linear_damping: 0.04,
-            angular_damping: 8.0,
+            angular_damping_rate: 8.0,
             solver_iterations: 8,
             baumgarte: 0.25,
             slop: 0.002,

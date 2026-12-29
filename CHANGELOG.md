@@ -58,11 +58,17 @@ same bytes as before, except with `--profile astc`.
   - A chain swinging freely on a `fixed_base` samples gravity at both ends of a step
     and turns at the joint rates predicted halfway through it. A single pendulum keeps
     its previous step. Hitting the turn limit can still cause energy drift.
-  - `ArticulatedConfig::angular_damping` is now a rate in 1/s with a default of 8.
-    To match an old setting `c`, use `c * mass / inertia` about the spin axis, or
-    `2.5 * c / radius²` for a ball. Linear damping acts at each link's centre of mass.
-    Small joint inertias are now judged relative to their scale, so light links can
-    swing at the right period.
+  - `ArticulatedConfig::angular_damping` is renamed to `angular_damping_rate` (rate in 1/s)
+    so old code referencing the previous unit fails to compile instead of silently changing
+    damping strength:
+
+    | Field | Default | Meaning / migration |
+    | --- | ---: | --- |
+    | Old `angular_damping` | `0.08` | Removed (old code does not compile); scaled by link mass |
+    | New `angular_damping_rate` | `8.0` | Decay rate in 1/s; to match old `c`, use `c * mass / inertia` (`2.5 * c / radius²` for a sphere) |
+
+    Linear damping acts at each link's centre of mass. Small joint inertias are now judged
+    relative to their scale, so light links can swing at the right period.
   - `ArticulatedContact` gains `push_bias`. Its `restitution_bias` gives the separation
     speed before support or the approach allowed across a gap. Use
     `ArticulatedBody::contact_speed` for the current normal speed. `TouchedSurface::contact`

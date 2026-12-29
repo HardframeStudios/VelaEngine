@@ -110,7 +110,7 @@ impl ArticulatedBody {
         // `1 / (1 + rate * dt)` of a velocity and never turn it around.
         let damp = |rate: f32| rate.max(0.0) / (1.0 + rate.max(0.0) * dt.max(0.0));
         let lin_damp = damp(self.config.linear_damping);
-        let ang_damp = damp(self.config.angular_damping);
+        let ang_damp = damp(self.config.angular_damping_rate);
         for l in &mut self.links {
             let momentum = l.inertia.momentum(l.v_local);
             let f_g = l.axes.transpose() * grav * l.inertia.mass;

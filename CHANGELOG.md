@@ -100,6 +100,10 @@ same bytes as before, except with `--profile astc`.
   Bumpy surfaces look rougher in the distance, and their highlights are no longer
   about twice too bright. This is an approximation for small bumps, which leaves
   highlights about 20 % too bright. `--toksvig 0.5` gives the old strength.
+- `Mesh::add_levels` appends many detail levels in `O(k log k + m)` time instead of
+  repeated `O(n²)` insertions, keeping equal-error order and bounding volumes identical to
+  repeated `Mesh::add_level` calls. `AssetData::instantiate_with_lod_options` and
+  `Lod::into_mesh` use it for multi-level meshes.
 
 - glTF cameras without `zfar` see 2000 km, not 1000 times their near
   distance. Set `BakeOptions::open_far` to choose another one.

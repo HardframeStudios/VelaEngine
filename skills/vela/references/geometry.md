@@ -43,7 +43,7 @@ inst.set_matrix_at(0, Affine3A::from_translation(Vec3::X)); // returns bool (fal
 inst.set_color_at(0, Vec3::ONE);                            // returns bool; renders in Canvas, gpu::Renderer, LightingPipeline, Raycaster
 // Feature `instance-uv-phase`: per-instance UV offset (CPU + forward `PbrBindings`, zero SSBO when unused):
 inst.set_uv_phase_at(0, Vec2::new(0.25, 0.5));              // wraps to [0, 1); read via uv_phase_at / effective_uv_phase_at / packed_uv_phase_at
-let mesh = Mesh::new(fine, mat).with_lod(coarse, 0.05)?.with_max_distance(120.).with_min_screen_pixels(4.).with_lod_bias(1.0);
+let mesh = Mesh::new(fine, mat).with_lod(coarse, 0.05)?.with_max_distance(120.).with_min_screen_pixels(4.).with_lod_bias(1.0); // or `mesh.add_levels([(coarse1, e1), (coarse2, e2)])?` for batch insertion
 let dag = terrain.virtualized_fast(128)?; // fast QEM-only, or .virtualized(128)? (FEM+Hausdorff), or .clustered(128)?
 // Node-switching LODs with distinct materials/lights/cull-out:
 // LodGroup::new(r).add_level(0., vec![hi]).add_level(25., vec![lo]).with_max_distance(100.);

@@ -540,6 +540,7 @@ pub fn merge_module_declarations(
         let dummy_expr = dst
             .global_expressions
             .append(Expression::Literal(naga::Literal::U32(0)), Span::UNDEFINED);
+        let known = dst.overrides.len();
         for (h, ov) in src.overrides.iter() {
             // Entries compiled from one source declare the same pipeline constant.
             let shared = dst
@@ -581,7 +582,20 @@ pub fn merge_module_declarations(
         }
         for (idx, (_, ov)) in src.overrides.iter().enumerate() {
             let target_h = remap.overrides[idx];
-            dst.overrides[target_h].init = ov.init.map(|e| remap.global_expr(e)).transpose()?;
+            let init = ov.init.map(|e| remap.global_expr(e)).transpose()?;
+            if target_h.index() >= known {
+                dst.overrides[target_h].init = init;
+                continue;
+            }
+            // WGSL has one declaration for all entries. Literals of other types differ as well.
+            let value = |init: Option<Handle<Expression>>| init.map(|e| &dst.global_expressions[e]);
+            if value(dst.overrides[target_h].init) != value(init) {
+                return Err(ShaderError::IrLink(format!(
+                    "entry `{ep_name}` declares constant_id {} `{}` with another type or default value than an earlier entry",
+                    ov.id.unwrap_or_default(),
+                    ov.name.as_deref().unwrap_or("?")
+                )));
+            }
         }
     }
 

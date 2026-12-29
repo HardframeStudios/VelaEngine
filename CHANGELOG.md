@@ -276,6 +276,11 @@ same bytes as before, except with `--profile astc`.
   outputs, constants, variables, buffers and members of a block without an instance name. The later
   declaration hid the earlier one, so a shader could read an output that nothing had written. Entry
   points and stages may still use one name for different things.
+- `crawlers::Colony::step` read past the end of `is_head`, `worm_of` or `worms` when a program
+  had changed one of these lists alone. It now panics and says which ones do not match.
+- `SphereGrid::project` and `separate` read and wrote outside of the grid, or never returned, when
+  `size`, `heads` or `occupied` had been changed, and `crawlers::Field::mask` read outside of a
+  shortened `cells`. They panic now, also inside `Colony::step`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - A GLSL global takes an initial value that is not constant: `vec4 y = i;` for an input, a buffer,
   another variable or a function. It stayed zero without a word, and so did a few constant values

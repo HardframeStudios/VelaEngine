@@ -32,7 +32,7 @@ pub const DEFAULT_MAX_TILES: u32 = 65_536;
 pub const DEFAULT_MAX_MACRO: u32 = 262_144;
 pub const DEFAULT_MAX_ORBITAL: u32 = 32_768;
 
-/// Uniform block shared by `cloud_compute.glsl` and `cloud_render.glsl` (304 bytes).
+/// Uniform block shared by `cloud_compute.glsl` and `cloud_render.glsl` (320 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CloudFrame {
@@ -49,6 +49,7 @@ pub struct CloudFrame {
     pub batch_bounds: [f32; 4],
     pub tuning: [f32; 4],
     pub extra_u: [u32; 4],
+    pub tile_u: [u32; 4],
 }
 
 /// Per-frame parameters for encoding QAVR v3 compute passes.
@@ -82,10 +83,11 @@ pub struct CloudBuffers {
     pub owner: Weak<CloudData>,
 }
 
-/// Part of an instance batch that fits the work buffer even at full detail.
+/// Part of an instance batch (and tile range for huge templates) that fits the work buffer.
 pub struct CloudDispatch {
     pub batch: usize,
     pub instances: Range<u32>,
+    pub tiles: Range<u32>,
 }
 
 /// Instanced QAVR v3 analytical sphere-cloud renderer.
@@ -491,23 +493,44 @@ impl CloudRenderer {
             .max_tiles
             .max(1)
             .min(self.device.limits().max_compute_workgroups_per_dimension);
+        let limits = self.device.limits();
+        let buf_limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
         for (batch, b) in batches.iter().enumerate() {
-            let tiles = b.cloud.spheres().len().div_ceil(128).max(1);
-            if tiles > limit as usize {
+            let spheres = b.cloud.spheres().len();
+            let tiles_usize = spheres.div_ceil(128).max(1);
+            let Ok(tiles) = u32::try_from(tiles_usize) else {
                 return Err(BufferTooLarge {
-                    required: tiles as u64 * 16,
-                    limit: u64::from(limit) * 16,
+                    required: (spheres as u64).saturating_mul(size_of::<Sphere>() as u64),
+                    limit: buf_limit,
                 });
-            }
-            let chunk = limit / tiles as u32;
-            let mut start = b.instances.start;
-            while start < b.instances.end {
-                let end = start.saturating_add(chunk).min(b.instances.end);
-                self.dispatches.push(CloudDispatch {
-                    batch,
-                    instances: start..end,
-                });
-                start = end;
+            };
+            if tiles <= limit {
+                let chunk = limit / tiles;
+                let mut start = b.instances.start;
+                while start < b.instances.end {
+                    let end = start.saturating_add(chunk).min(b.instances.end);
+                    self.dispatches.push(CloudDispatch {
+                        batch,
+                        instances: start..end,
+                        tiles: 0..tiles,
+                    });
+                    start = end;
+                }
+            } else {
+                for inst in b.instances.start..b.instances.end {
+                    let mut tile = 0u32;
+                    while tile < tiles {
+                        let end = tile.saturating_add(limit).min(tiles);
+                        self.dispatches.push(CloudDispatch {
+                            batch,
+                            instances: inst..inst + 1,
+                            tiles: tile..end,
+                        });
+                        tile = end;
+                    }
+                }
             }
         }
         Ok(limit)
@@ -652,6 +675,7 @@ impl CloudRenderer {
                     ndc_shift[0].to_bits(),
                     ndc_shift[1].to_bits(),
                 ],
+                tile_u: [dispatch.tiles.start, dispatch.tiles.end, 0, 0],
             };
             let byte_off = u64::from(bi as u32) * u64::from(self.uniform_stride);
             queue.write_buffer(&self.uniform, byte_off, bytemuck::bytes_of(&ubo));

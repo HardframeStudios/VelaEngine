@@ -144,6 +144,11 @@ same bytes as before, except with `--profile astc`.
 - Water, HDR crawlers, decals, and HDR liquid now dim direct sunlight by height-fog sun
   transmittance (`sun_transmission` in `lit_group0.glsl`), matching opaque surfaces under
   the same fog. With fog off the output is unchanged.
+- `CloudRenderer` slices templates larger than `max_tiles` / `max_compute_workgroups_per_dimension`
+  128-sphere tiles (8,388,480 spheres at 65,535 workgroups) across multiple tile dispatches instead
+  of failing the frame with a work-tile byte error; oversized clouds now render whenever the
+  device's storage buffer fits them, or report the actual sphere buffer size in `BufferTooLarge`.
+  `CloudFrame` gains `tile_u` (320 bytes) and `CloudDispatch` gains `tiles`.
 
 ### Added
 

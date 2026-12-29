@@ -18,6 +18,7 @@ layout(std140, set = 0, binding = 0) uniform CloudFrame {
     vec4 batch_bounds;  // local bounds center xyz, bounding sphere radius
     vec4 tuning;        // split_px, lod_density, time_seconds, ortho_flag
     uvec4 extra_u;      // max_orbital, linear_output, ndc_shift.x bits, ndc_shift.y bits
+    uvec4 tile_u;       // tile_start, tile_end, 0, 0
 } frame;
 
 struct Sphere {

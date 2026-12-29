@@ -16,7 +16,9 @@ same bytes as before.
 
 - The optional `vanim` feature of `vela-bake` writes V5 clips directly from
   dense poses and morph weights. It checks maximum and RMS vertex errors and
-  preserves unweighted joints and their ancestors by default.
+  preserves unweighted joints and their ancestors by default. Attachment errors
+  use the same millimetre budgets after the full transform chain. Inspect
+  `Baked.constant_channels` for motion stored as a single value.
 
 - With `vela-animation`'s `archive` feature, `archive::v5::Archive::read` opens V1–V5.
   V5 can load one pose page at a time and rejects dropped channels by default.

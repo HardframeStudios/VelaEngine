@@ -11,6 +11,11 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- `asset::residency::ResidencyManager` stores entries in `store::KeyMap<Entry>` with
+  `Entry::pending` boxed (`Option<Box<Upload>>`) and skips full sorting/replanning when all
+  entries are already resident at their target tails within budget. `GeometryPool::trim_resident_bytes`
+  now returns the evicted group count (`u32`), batches free-list coalescing via
+  `RangeFreeList::free_batch`, and coalesces `group_residency` GPU writes.
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,

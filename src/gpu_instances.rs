@@ -772,6 +772,32 @@ impl RangeFreeList {
         }
     }
 
+    /// Return a batch of `[start, len)` intervals, sorting and coalescing in one linear pass.
+    pub fn free_batch(&mut self, spans: &[[u64; 2]]) {
+        if spans.is_empty() {
+            return;
+        }
+        self.ranges.reserve(spans.len());
+        self.ranges
+            .extend(spans.iter().copied().filter(|r| r[1] != 0));
+        if self.ranges.len() <= 1 {
+            return;
+        }
+        self.ranges.sort_unstable_by_key(|r| r[0]);
+        let mut write = 0usize;
+        for read in 1..self.ranges.len() {
+            let [cur_s, cur_l] = self.ranges[read];
+            let [prev_s, prev_l] = self.ranges[write];
+            if prev_s + prev_l == cur_s {
+                self.ranges[write][1] = prev_l + cur_l;
+            } else {
+                write += 1;
+                self.ranges[write] = [cur_s, cur_l];
+            }
+        }
+        self.ranges.truncate(write + 1);
+    }
+
     /// Reclaim trailing free interval directly into the bump cursor `cursor`.
     pub fn trim_tail(&mut self, cursor: &mut u64) {
         while let Some(&[start, len]) = self.ranges.last() {

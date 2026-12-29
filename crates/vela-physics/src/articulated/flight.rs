@@ -56,9 +56,15 @@ impl ArticulatedBody {
 
     /// Put the body where its centre of mass falls to from where it was with the root at `from`.
     pub fn follow_arc(&mut self, from: Vec3, body: &Coast, dt: f32) {
-        let fall = Vec3::from_array(self.config.gravity) * (0.5 * dt * dt);
+        let drift = Vec3::from_array(self.config.gravity) * (-0.5 * dt);
+        self.move_centre(from, body, drift, dt);
+    }
+
+    /// The arc of a joint can shift the centre of mass even when a contact only
+    /// turns the body. Advance it by the mean linear velocity of this tick.
+    pub fn move_centre(&mut self, from: Vec3, body: &Coast, drift: Vec3, dt: f32) {
         let centre = body.centre + body.velocity * dt - self.centre_of_mass();
-        let to = from + (Vec3::from(centre) - fall);
+        let to = from + (Vec3::from(centre) + drift * dt);
         let shift = to - self.root_pos;
         self.root_pos = to;
         for link in &mut self.links {

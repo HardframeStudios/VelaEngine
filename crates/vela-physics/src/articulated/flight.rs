@@ -26,6 +26,22 @@ pub struct Coast {
     pub spin: Vec3A,
 }
 
+impl super::Link {
+    /// Limit spin and swing separately so spin around the long axis cannot
+    /// stall a capsule swinging out of the floor.
+    #[inline]
+    pub fn limited_turn(&self, rate: Vec3, limit: f32) -> Vec3 {
+        if let super::LinkShape::Capsule { a, b, .. } = self.shape
+            && let Some(axis) = (b - a).try_normalize()
+        {
+            let axial = axis * rate.dot(axis);
+            (rate - axial).clamp_length_max(limit) + axial.clamp_length_max(limit)
+        } else {
+            rate.clamp_length_max(limit)
+        }
+    }
+}
+
 impl ArticulatedBody {
     /// Whether turning joints change the velocities of this tick. For a body that rests on something
     /// they do not once their arcs are lines to `f32`; in the air even slow turns add up.
@@ -329,10 +345,72 @@ impl ArticulatedBody {
         self.respond();
     }
 
+    /// Compute the change in gravity work from shortening the predicted
+    /// turn. The midpoint ABA response still holds the unconstrained twist.
+    pub fn limit_swing_work(&mut self, impulse: Vec3A, limit: f32) {
+        // Independent arms of a fixed base must not share a correction.
+        // Use the first movable joint as each arm's index.
+        self.chain_scratch.clear();
+        self.chain_scratch.push(0);
+        self.tau_scratch.fill(Vec3::ZERO);
+        self.delta_pa_scratch[0] = SpatialVec::ZERO;
+        for (i, link) in self.links.iter().enumerate().skip(1) {
+            let above = link.parent.map_or(0, |p| self.chain_scratch[p]);
+            let arm = if above == 0 && !matches!(link.joint, JointKind::Fixed) {
+                i
+            } else {
+                above
+            };
+            self.chain_scratch.push(arm);
+            let rate = link.qdd;
+            let lost = match link.joint {
+                JointKind::Spherical if rate.length_squared() > limit * limit => {
+                    link.limited_turn(rate, limit) - rate
+                }
+                JointKind::Revolute { axis } => {
+                    axis.normalize_or(Vec3::X) * (rate.x.clamp(-limit, limit) - rate.x)
+                }
+                _ => Vec3::ZERO,
+            };
+            let mut change = link.parent.map_or(SpatialVec::ZERO, |parent| {
+                link.x_parent
+                    .parent_to_child_motion(self.delta_pa_scratch[parent])
+            });
+            change.ang += Vec3A::from(lost);
+            self.delta_pa_scratch[i] = change;
+            let com = link.inertia.com;
+            let delta = link.axes * (change.lin + change.ang.cross(com));
+            let twist = link.a_local;
+            let v = twist.lin + twist.ang.cross(com);
+            self.tau_scratch[arm].x += link.inertia.mass * impulse.dot(delta);
+            self.tau_scratch[arm].y += link.inertia.mass * v.length_squared();
+        }
+        // The smallest mass-weighted impulse with this work is parallel
+        // to the midpoint linear momenta. A torque at one joint alone
+        // can instead accelerate a light neighbour through the hinge.
+        for (i, link) in self.links.iter().enumerate() {
+            let arm = self.tau_scratch[self.chain_scratch[i]];
+            let share = if arm.y > 0.0 { arm.x / arm.y } else { 0.0 };
+            let change = &mut self.delta_pa_scratch[i];
+            let twist = link.a_local;
+            change.lin = link.axes * (twist.lin + twist.ang.cross(link.inertia.com)) * share;
+        }
+    }
+
     /// Complete the gravity kick with moment arms at the end of the swing.
     pub fn finish_swing(&mut self, impulse: Vec3A) {
-        for link in &mut self.links {
-            let force = link.axes.transpose() * impulse * link.inertia.mass;
+        self.finish_arc(impulse, false);
+    }
+
+    /// Apply the second half kick, including any midpoint work correction.
+    pub fn finish_arc(&mut self, impulse: Vec3A, clipped: bool) {
+        for (i, link) in self.links.iter_mut().enumerate() {
+            let kick = if clipped {
+                impulse + self.delta_pa_scratch[i].lin
+            } else {
+                impulse
+            };
+            let force = link.axes.transpose() * kick * link.inertia.mass;
             link.pa = SpatialVec::new(-link.inertia.com.cross(force), -force);
         }
         self.tau_scratch.fill(Vec3::ZERO);

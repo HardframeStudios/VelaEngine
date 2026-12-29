@@ -509,6 +509,7 @@ impl ArticulatedBody {
             self.root_vel = SpatialVec::new(turn * self.root_vel.ang, turn * self.root_vel.lin);
         }
         let predict = swing && body.is_some();
+        let mut limited = false;
         if predict {
             self.swing_midpoint(dt);
         }
@@ -519,7 +520,9 @@ impl ArticulatedBody {
             match l.joint {
                 JointKind::Fixed => {}
                 JointKind::Revolute { .. } => {
-                    l.q_angle += (rate.x.clamp(-max_ang, max_ang) + push_qd.x) * dt;
+                    let arc = rate.x.clamp(-max_ang, max_ang);
+                    limited |= arc != rate.x;
+                    l.q_angle += (arc + push_qd.x) * dt;
                     if let Some(JointLimits::Revolute { min, max }) = l.limits {
                         if l.q_angle < min {
                             l.q_angle = min;
@@ -537,18 +540,11 @@ impl ArticulatedBody {
                     } else {
                         push_qd
                     };
-                    // Clamp axial spin and transverse swing independently for capsules so high
-                    // spin about the symmetry axis does not stall the link's swing out of a floor.
                     let clamped_rate = if rate.length_squared() <= max_ang * max_ang {
                         rate
-                    } else if let super::LinkShape::Capsule { a, b, .. } = l.shape
-                        && let Some(axis) = (b - a).try_normalize()
-                    {
-                        let axial = axis * rate.dot(axis);
-                        let swing = rate - axial;
-                        swing.clamp_length_max(max_ang) + axial.clamp_length_max(max_ang)
                     } else {
-                        rate.clamp_length_max(max_ang)
+                        limited = true;
+                        l.limited_turn(rate, max_ang)
                     };
                     l.q_quat = (l.q_quat * Quat::from_scaled_axis((clamped_rate + push_c) * dt))
                         .normalize();
@@ -589,6 +585,10 @@ impl ArticulatedBody {
                 }
             }
         }
+        let clipped = predict && limited;
+        if clipped {
+            self.limit_swing_work(gravity * dt, max_ang);
+        }
         self.update_kinematics();
         if let Some(body) = body {
             if !self.fixed_base {
@@ -597,7 +597,7 @@ impl ArticulatedBody {
             self.transport_motion(&body, predict);
         }
         if swing {
-            self.finish_swing(gravity * (0.5 * dt));
+            self.finish_arc(gravity * (0.5 * dt), clipped);
         }
         self.stop_joints();
         for &(i, from) in &self.crossed {

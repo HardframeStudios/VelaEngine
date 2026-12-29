@@ -151,3 +151,12 @@ pub fn rig_digest(bytes: &[u8]) -> Id {
 
 pub mod rig;
 pub use rig::*;
+
+pub mod clip;
+pub use clip::*;
+
+pub mod block;
+pub use block::*;
+
+pub mod pack;
+pub use pack::*;

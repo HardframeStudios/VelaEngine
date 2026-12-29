@@ -43,6 +43,12 @@ same bytes as before, except with `--profile astc`.
   device with the 16 sampled textures WebGPU guarantees this refuses
   `texture-buckets-4`. `texture-buckets` with `ibl` now fits, and so does everything
   else together without `texture-buckets`.
+- `gpu::check_adapter` reports which downlevel capabilities (`ShaderFeatures`) an adapter
+  lacks for the enabled Cargo features, together with the affected shaders and Cargo
+  features. `gpu::request_device` still opens the device and logs each warning once to
+  stderr and DevTools; a refused engine shader names the missing capability and
+  `check_adapter` in its error label, and `vela-web` forwards adapter warnings and
+  first-frame device errors to `WebApp::error`.
 - `spot-cookies` work in a browser: Chrome refused the lighting shader and the frame stayed
   black. The mip level of a cookie follows from the plane of the surface, so it is right at
   the edges of objects and at a reduced resolution, where it was too coarse.

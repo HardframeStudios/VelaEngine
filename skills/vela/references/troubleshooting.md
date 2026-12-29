@@ -16,6 +16,7 @@
 | `GpuSkin` frozen in 2nd view | Call idempotent `gpu_skin.dispatch(...)` in every view's compute hook (`animation.md`). |
 | `Blend`/`Glass` turns into hard cutout | Enable feature `hdr-transparency` (OFF in `default`); without it `set_materials` downgrades `Blend`/`Glass` to `AlphaMode::Mask(0.5)` (`materials.md`). |
 | `Limit 'max_sampled_textures_per_shader_stage' value N > 16` | Enabled features bind `N` textures (`gpu::required_resources()`). Base Group 0 (7) + Group 1 (4) = 11: `ibl` (+1) + `texture-buckets` (+4) fits at 16 **only without `local-shadows` (17) or `spot-cookies` (17–18)**; all features without `texture-buckets*` fit in 16; `texture-buckets-4` (≥23) exceeds WebGPU's 16 (`embedding.md`, `web.md`). |
+| Panic `… (needs CUBE_ARRAY_TEXTURES, which this graphics card lacks …)` | The adapter lacks a downlevel capability required by an enabled Cargo feature. Call `gpu::check_adapter(&adapter)` to see which Cargo features to disable or avoid, or pick another adapter (`shaders.md`). |
 | `UnsupportedFormat` adding RGBA8 to BC7 `.vela` | Enable `texture-buckets` + `Asset::upload_materials_with_extra` (`material-arrays.md`). |
 | Normal map inverted vertically | Vela uses `+dP/dv` (DirectX G); `vela-bake` auto-flips glTF, runtime uploads must match (`materials.md`). |
 | Clear color only | Camera faces `−Z`, call `update_world()`, check `cam.layers & mesh.layers != 0`, reverse-Z clear `0` + `GreaterEqual` (`scene.md`). |

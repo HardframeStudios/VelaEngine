@@ -17,6 +17,7 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 - **Unit-test runtime shaders:** `compile_glsl_str` is unchecked by `cargo check`; add a `#[test]` calling `compile_glsl_str` for every runtime shader.
 - **Shadow hazard & dynamic offsets:** do not bind a depth target as sampled in the pass writing it; pass one offset per dynamic binding in ascending binding order (including `0`).
 - **Runtime compile cost (`glsl` enabled):** `NodeMaterial::compile()` and `CompiledShader::from_wgsl()` reuse the single WGSL parse from `ShaderContract::validate_wgsl_module` to populate `CompiledShader::layouts` — still prefer `build.rs` or caching compiled shaders outside hot loops.
+- **Weak devices:** drivers may lack cube arrays (`CUBE_ARRAY_TEXTURES`), `packHalf2x16` (`SHADER_F16_IN_F32`), or `MULTISAMPLED_SHADING`. Call `gpu::check_adapter(&adapter)` to see which engine shaders fail and which Cargo features bring them (`ibl` needs cube arrays; `csm`, `hdr`, `baked-light`, `post`, `clouds` need `packHalf2x16`). `gpu::request_device` logs each warning once and still opens the device; refused engine shaders name the missing capability in their error label.
 
 ## `ShaderContract` Surface & Runtime Example
 

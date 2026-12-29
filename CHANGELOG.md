@@ -135,6 +135,9 @@ same bytes as before, except with `--profile astc`.
   that moved the height itself stops doing so.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
+- NaN, infinite and huge numbers in the fog, the shafts, `LocalFogVolume` and `WeatherZone` no
+  longer turn the picture black: `lighting::fog_bounds` holds the limits. Negative colours
+  count as zero there.
 - Node matrices with a zero axis are imported.
 - Water, HDR crawlers, decals, and HDR liquid now dim direct sunlight by height-fog sun
   transmittance (`sun_transmission` in `lit_group0.glsl`), matching opaque surfaces under

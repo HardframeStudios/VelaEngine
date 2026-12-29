@@ -250,7 +250,8 @@ bool is_backface_cone(
     vec3 cy = cross(inst.c.xyz, inst.a.xyz);
     vec3 cz = cross(inst.a.xyz, inst.b.xyz);
     float det = dot(cx, inst.a.xyz);
-    if (det <= 1e-12) {
+    float abs_det = abs(det);
+    if (abs_det <= 1e-12) {
         return false;
     }
     if (params.hiz_near_ortho.w > 0.5) {
@@ -260,12 +261,18 @@ bool is_backface_cone(
             return false;
         }
         float proj = dot(adj_d, axis_l);
+        if (det < 0.0) {
+            proj = -proj;
+        }
         return proj > 0.0 && (proj * proj) >= (cutoff * cutoff) * d2;
     }
     vec3 v_w = world_center - params.eye_lod.xyz;
     vec3 adj_v = cx * v_w.x + cy * v_w.y + cz * v_w.z;
-    float r_scaled = local_radius * det;
-    float proj = dot(adj_v, axis_l) - r_scaled;
+    float p = dot(adj_v, axis_l);
+    if (det < 0.0) {
+        p = -p;
+    }
+    float proj = p - local_radius * abs_det;
     if (proj <= 0.0) {
         return false;
     }
@@ -406,7 +413,7 @@ void cut_group(uint invocation, bool late) {
     }
 
     uint c_pool_base = (res >> 1u) & 0x3FFFFFFFu;
-    bool single_sided = (job1.w & 0x80000000u) != 0u;
+    bool single_sided = (job1.w & 0x90000000u) != 0u;
     uint flags = params.state.z;
     bool test_hiz = (flags & 2u) != 0u;
     bool record_stats = (flags & 4u) != 0u;

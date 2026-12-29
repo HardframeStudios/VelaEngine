@@ -5,6 +5,7 @@
 //! of the application. So a loss costs a moment without frames, not a reload of the page.
 use crate::{
     Context, Gpu, Result, WebApp, WebError, dom,
+    flight::Flight,
     host::{Shared, State, compile_behind},
 };
 use std::rc::Weak;
@@ -89,6 +90,7 @@ impl<A: WebApp> State<A> {
         context.lighting = lighting;
         context.gpu = gpu;
         self.told.clear();
+        self.flight = Flight::new();
         let rest = self.prepare().await?;
         if let Some(why) = self.context.gpu.lost() {
             return Err(WebError::Lost(why));

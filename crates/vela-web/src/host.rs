@@ -2,6 +2,7 @@
 use crate::{
     Gpu, Result, WebError,
     dom::{self, Listener},
+    flight::Flight,
     gpu::AdjustDevice,
     input::{Event, Input, InputOptions},
     restore::{Restores, restore},
@@ -34,6 +35,9 @@ pub struct Options {
     pub shadow_size: u32,
     /// The longest step of time one frame may take, whatever the page was doing.
     pub max_delta: Duration,
+    /// At most this many frames on their way to the graphics card while it falls behind.
+    /// `None` (default) draws every animation frame.
+    pub frames_on_the_way: Option<u32>,
     /// How often to ask for a graphics card, and the pause in between.
     pub adapter_tries: u32,
     pub adapter_retry: Duration,
@@ -63,6 +67,7 @@ impl Default for Options {
             max_pixel_ratio: 2.,
             shadow_size: 1024,
             max_delta: Duration::from_millis(100),
+            frames_on_the_way: None,
             adapter_tries: 20,
             adapter_retry: Duration::from_millis(100),
             device: None,
@@ -277,6 +282,7 @@ pub struct State<A> {
     /// GPU errors already told, so that one that repeats every frame is told once.
     pub told: Vec<String>,
     pub restores: Restores,
+    pub flight: Flight,
 }
 
 /// How many different GPU errors are told apart before the rest is left to the console.
@@ -288,6 +294,13 @@ pub const INTERVAL_WEIGHT: f64 = 0.1;
 impl<A: WebApp> State<A> {
     pub fn frame(&mut self, time_ms: f64) -> Result<()> {
         let started = dom::now();
+        if self
+            .flight
+            .should_wait(self.context.options.frames_on_the_way, started)
+        {
+            self.tell_gpu_errors();
+            return Ok(());
+        }
         let context = &mut self.context;
         let since = if context.input.queue.away.take() {
             0.
@@ -321,6 +334,8 @@ impl<A: WebApp> State<A> {
         let (texture, view) = context.gpu.frame()?;
         self.page.draw(context, &view)?;
         context.gpu.queue.present(texture);
+        self.flight
+            .record(&context.gpu.queue, context.options.frames_on_the_way);
 
         let stats = &mut context.stats;
         stats.frames += 1;
@@ -488,6 +503,7 @@ impl<A: WebApp> Host<A> {
             panel,
             told: Vec::with_capacity(TOLD_ERRORS),
             restores: Restores::default(),
+            flight: Flight::new(),
         };
         let rest = state.prepare().await?;
         state.context.stats.compiled_ms = dom::now() - started_ms;

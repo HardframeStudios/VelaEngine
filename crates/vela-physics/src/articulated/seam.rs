@@ -290,6 +290,11 @@ impl ArticulatedBody {
                 continue;
             };
             let contact = self.contacts[edge_slot];
+            // add_resting can reuse this slot for a farther face contact.
+            // Reconstructing its centre with the old edge normal makes it roll.
+            if contact.normal != edge.normal && self.support_only() {
+                continue;
+            }
             let core = self.shape_scratch[edge.link].and_then(core_ball);
             // An axis that went through the obstacle has no nearest point.
             let Some((middle, radius)) = core.filter(|&(_, radius)| radius > contact.depth) else {

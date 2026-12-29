@@ -109,6 +109,10 @@ pub struct AnimationTrack {
 }
 impl AnimationTrack {
     /// Cubic input follows glTF order: incoming, value, outgoing per key.
+    ///
+    /// A key keeps 16 bits per axis over the whole range of that axis in the track, so it is
+    /// off by up to 1/131000 of the range: 0.8 mm on a path of 100 m, 8 mm on one of 1 km.
+    /// Cut a longer path into clips, or move a node of the scene along it.
     pub fn compress(
         channel: Channel,
         index: u32,

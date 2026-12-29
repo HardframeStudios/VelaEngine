@@ -302,7 +302,7 @@ pub fn parse_include_directive(trimmed: &str) -> Option<&str> {
 }
 
 /// Directory of the shared GLSL headers bundled with `vela-shader` (`lighting.glsl`,
-/// `lod.glsl`, `material_maps.glsl`).
+/// `lod.glsl`, `material_maps.glsl`, `dispatch.glsl`).
 ///
 /// [`preprocess_file`] falls back to this directory for a bare `#include "name.glsl"` that is
 /// not found next to the including file.

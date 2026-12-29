@@ -259,7 +259,7 @@ impl InstanceBuffer {
             });
             pass.set_pipeline(&scatter.pipeline.pipeline);
             pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(scatter.pending_count.div_ceil(64), 1, 1);
+            vela_shader::dispatch::dispatch_threads(&mut pass, scatter.pending_count);
         }
         scatter.pending_count = 0;
     }

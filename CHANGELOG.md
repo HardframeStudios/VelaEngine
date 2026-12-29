@@ -69,6 +69,8 @@ same bytes as before, except with `--profile astc`.
   missing for that frame.
 - A view draws more than 4,194,240 flat clusters, tiles of virtual geometry or whole
   instances, hidden or not. One more, and the frame failed in validation.
+- The same limit is gone for batches of whole instances and for instances that change here and
+  there in one frame.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - A header in `FogVolumeTileCuller::packed_tiles` is `(offset << 9) | count`, before
   `(offset << 16) | count`: a shader of the application that reads the tiles has to follow.

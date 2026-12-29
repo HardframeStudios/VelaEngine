@@ -28,6 +28,8 @@ pub mod ir_shadow;
 
 pub mod background;
 pub mod contract;
+#[cfg(feature = "wgpu")]
+pub mod dispatch;
 pub mod error;
 pub mod ggx;
 #[cfg(feature = "glsl")]

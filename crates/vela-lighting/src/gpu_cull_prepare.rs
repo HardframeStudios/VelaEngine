@@ -7,6 +7,7 @@
 //! it through a layout of their own, which keeps every other pipeline within
 //! `max_storage_buffers_per_shader_stage` and lets all stages share one pass.
 
+pub use vela_shader::dispatch::{ROW_WORKGROUPS, dispatch_threads};
 use wgpu as w;
 
 use super::buffers::{buf_entry, compute_uniform, rw_storage};
@@ -36,17 +37,6 @@ pub const INST_PREPARE: PrepareBindings = PrepareBindings {
     ctrl: 7,
     dispatch: 9,
 };
-
-/// The most workgroups that one dimension of a dispatch takes. Longer ones go in rows of this
-/// many: keep in sync with `dispatch.glsl`, which numbers their threads.
-pub const ROW_WORKGROUPS: u32 = 65_535;
-
-/// Dispatch a shader of 64x1x1 threads per workgroup that finds its item with `row_thread`.
-pub fn dispatch_threads(pass: &mut w::ComputePass<'_>, threads: u32) {
-    let groups = threads.div_ceil(64);
-    let rows = groups.div_ceil(ROW_WORKGROUPS).max(1);
-    pass.dispatch_workgroups(groups.min(ROW_WORKGROUPS), rows, 1);
-}
 
 /// Bind group layouts of the three `prepare_*` families.
 pub struct PrepareLayouts {

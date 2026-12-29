@@ -475,9 +475,7 @@ impl ArticulatedBody {
     /// World velocity of a point `world_point` rigidly attached to `link`.
     #[inline]
     pub fn point_velocity(&self, link: usize, world_point: Vec3) -> Vec3 {
-        let l = &self.links[link];
-        let r = Vec3A::from(world_point - l.world_pos);
-        Vec3::from(l.world_vel.lin + l.world_vel.ang.cross(r))
+        self.links[link].velocity_at(world_point)
     }
 
     /// Compute joint actuator + limit torque in the joint's subspace.

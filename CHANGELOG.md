@@ -281,6 +281,9 @@ same bytes as before, except with `--profile astc`.
 - `SphereGrid::project` and `separate` read and wrote outside of the grid, or never returned, when
   `size`, `heads` or `occupied` had been changed, and `crawlers::Field::mask` read outside of a
   shortened `cells`. They panic now, also inside `Colony::step`.
+- `spatial_hash::hash_positions_a` wrote past the end of output slices that are shorter than the
+  positions, and `SpatialHash3D::scan_pure_range` and `scan_mixed_range` read past the particles.
+  They now panic, and so does a hash whose public tables were changed to sizes that do not fit.
 - `KHR_texture_transform` rotates textures in the right direction.
 - A GLSL global takes an initial value that is not constant: `vec4 y = i;` for an input, a buffer,
   another variable or a function. It stayed zero without a word, and so did a few constant values

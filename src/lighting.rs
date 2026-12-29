@@ -109,6 +109,12 @@ pub struct LightingPipeline {
     pub static_idle_frames: [u8; csm::MAX_CASCADES],
     /// Draws of the main, static, movable and combined streams, resolved against the pool.
     pub draws: [Vec<gpu::IndexedDraw>; 13],
+    /// Reusable scratch buffer for masked whole-mesh shadow draws while splitting by coverage.
+    #[cfg(feature = "csm")]
+    pub shadow_cutout_draws: Vec<gpu::IndexedDraw>,
+    /// [`shadows::slot_layout`] of the pool the shadow draws were resolved against.
+    #[cfg(feature = "csm")]
+    pub shadow_slot_layout: [u64; 3],
     /// Reusable scratch batches for whole-instance batched GPU Hi-Z occlusion.
     pub whole_batches: material_runs::WholeBatches,
     /// State of [`LightingPipeline::render`]: its retained view and extractor,
@@ -234,6 +240,10 @@ impl LightingPipeline {
             #[cfg(feature = "csm")]
             static_idle_frames: [0; csm::MAX_CASCADES],
             draws: Default::default(),
+            #[cfg(feature = "csm")]
+            shadow_cutout_draws: Vec::with_capacity(16),
+            #[cfg(feature = "csm")]
+            shadow_slot_layout: [0; 3],
             whole_batches: material_runs::WholeBatches::with_capacity(64),
             list: RenderList {
                 lod_fade: crate::view::lod::DEFAULT_FADE,
@@ -503,18 +513,27 @@ impl LightingPipeline {
             .resolve_clusters_with_camera(&device, queue, &gpu.pool, ds, Some(main_hint));
         let coverage = self.split_coverage(view, &settings, lod_fade);
         #[cfg(feature = "csm")]
-        if let Some(cascades) = &extracted.cascades {
-            self.resolve_csm_clusters(
-                ShadowResolveCtx {
-                    split_cutouts: settings.split_shadow_cutouts,
-                    device: &device,
-                    queue,
-                    pool: &gpu.pool,
-                    view,
-                    cascades,
-                    sun,
-                },
-                &csm_state,
+        {
+            if let Some(cascades) = &extracted.cascades {
+                self.resolve_csm_clusters(
+                    ShadowResolveCtx {
+                        split_cutouts: settings.split_shadow_cutouts,
+                        device: &device,
+                        queue,
+                        pool: &gpu.pool,
+                        view,
+                        cascades,
+                        sun,
+                    },
+                    &csm_state,
+                );
+            }
+            self.resolve_prepared_shadow_draws(
+                extracted,
+                &gpu.pool,
+                view,
+                settings.split_shadow_cutouts,
+                csm_state.caching,
             );
         }
 
@@ -778,6 +797,8 @@ impl LightingPipeline {
         gpu.instances.flush_scatter(encoder);
         {
             let pool = &gpu.pool;
+            #[cfg(feature = "csm")]
+            self.follow_moved_slots(pool);
             #[cfg(feature = "advanced-lighting")]
             let Some(group) = &self.materials.group else {
                 return;
@@ -816,7 +837,6 @@ impl LightingPipeline {
                 let (caching_active, rebuild_static_mask, composite_clean_mask, hit_mask) =
                     (false, 0x0Fu8, 0u8, 0u8);
 
-                self.resolve_cascade_draws(extracted, pool, masked, shadow_draws);
                 gpu::ShadowPassInputs {
                     cascade_count,
                     caching_active,
@@ -848,31 +868,10 @@ impl LightingPipeline {
             if extracted.local_shadows.dirty_mask != 0 {
                 use vela_lighting::gpu_local_shadows::LocalShadowPassInput as PassIn;
                 const MAX_LOCAL_PASSES: usize = vela_lighting::MAX_LOCAL_SHADOWS * 2;
-                let mut static_draws = std::mem::take(&mut self.local_shadow_draws);
-                let mut movable_draws = std::mem::take(&mut self.local_movable_draws);
                 let mut buf =
                     [const { std::mem::MaybeUninit::<PassIn<'_>>::uninit() }; MAX_LOCAL_PASSES];
                 let mut count = 0usize;
                 let ls = &extracted.local_shadows;
-                let resolve_mask = |mut m: u32, s: &[_], l: &[_], d: &mut [_]| {
-                    while m != 0 {
-                        let slot = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        resolve_shadow_draws(&s[slot], &l[slot], pool, masked, &mut d[slot]);
-                    }
-                };
-                resolve_mask(
-                    ls.static_dirty_mask,
-                    &self.local_shadow_streams,
-                    &ls.static_lists,
-                    &mut static_draws,
-                );
-                resolve_mask(
-                    ls.movable_dirty_mask,
-                    &self.local_movable_streams,
-                    &ls.movable_lists,
-                    &mut movable_draws,
-                );
                 // Static passes run first so subsequent movable overlays can copy fresh static depth.
                 let mut smask = ls.static_dirty_mask;
                 while smask != 0 && count < MAX_LOCAL_PASSES {
@@ -881,7 +880,7 @@ impl LightingPipeline {
                     let stream = stream_ref(
                         buffers,
                         &self.local_shadow_streams[slot],
-                        &static_draws[slot],
+                        &self.local_shadow_draws[slot],
                         !masked && ls.static_lists[slot].fading == 0,
                     );
                     buf[count].write(PassIn {
@@ -901,7 +900,7 @@ impl LightingPipeline {
                     let stream = stream_ref(
                         buffers,
                         &self.local_movable_streams[slot],
-                        &movable_draws[slot],
+                        &self.local_movable_draws[slot],
                         !masked && ls.movable_lists[slot].fading == 0,
                     );
                     buf[count].write(PassIn {
@@ -920,8 +919,6 @@ impl LightingPipeline {
                 let passes =
                     unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<PassIn<'_>>(), count) };
                 self.renderer.encode_local_shadows(encoder, passes);
-                self.local_shadow_draws = static_draws;
-                self.local_movable_draws = movable_draws;
             }
             self.renderer
                 .encode_opaque_into(encoder, target, &main_ref, &shadow_inputs, clear);

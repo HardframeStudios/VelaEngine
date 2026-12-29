@@ -2,8 +2,10 @@
 //! slot preparation extracted from [`crate::lighting::LightingPipeline`].
 
 use super::{
-    LightingPipeline, LightingSettings, SceneLightingExtractor, SunLight, coverage::RowCoverages,
-    csm, gpu, gpu_coverage::Coverage,
+    LightingPipeline, LightingSettings, SceneLightingExtractor, SunLight,
+    coverage::{RowCoverage, RowCoverages},
+    csm, gpu,
+    gpu_coverage::Coverage,
 };
 use crate::{
     gpu::{BufferTooLarge, GeometryPool, Stream, wgpu as w},
@@ -540,6 +542,115 @@ pub fn resolve_shadow_draws(
     }
 }
 
+/// Resolve the draws of a caster list, splitting each batch into contiguous runs by per-row
+/// coverage: solid draws first (no fragment stage), cutout draws after, transparent rows omitted.
+pub fn resolve_shadow_draws_for_coverage(
+    stream: &Stream,
+    list: &super::CasterList,
+    pool: &GeometryPool,
+    rows: RowCoverages<'_>,
+    draws: &mut Vec<gpu::IndexedDraw>,
+    cutouts: &mut Vec<gpu::IndexedDraw>,
+) {
+    if !rows.split {
+        super::resolve_draws(stream, pool, draws);
+        draws.iter_mut().for_each(|draw| draw.lod_masked = true);
+        return;
+    }
+    if !rows.by_material() {
+        resolve_shadow_draws(stream, list, pool, false, draws);
+        return;
+    }
+    draws.clear();
+    cutouts.clear();
+    let draw_rows = list.draw_rows();
+    draws.reserve(stream.draws.len());
+    for d in &stream.draws {
+        let Some(slot) = pool.slot(d.key) else {
+            continue;
+        };
+        let mut start = d.instances.start;
+        let Some(slice) = draw_rows.get(start as usize..d.instances.end as usize) else {
+            continue;
+        };
+        for run in slice.chunk_by(|&a, &b| rows.of(a) == rows.of(b)) {
+            let len = run.len() as u32;
+            match rows.of(run[0]) {
+                RowCoverage::Solid => draws.push(gpu::IndexedDraw {
+                    first_index: slot.first_index,
+                    index_count: slot.index_count,
+                    base_vertex: slot.base_vertex as i32,
+                    instances: start..start + len,
+                    lod_masked: false,
+                }),
+                RowCoverage::Cutout => cutouts.push(gpu::IndexedDraw {
+                    first_index: slot.first_index,
+                    index_count: slot.index_count,
+                    base_vertex: slot.base_vertex as i32,
+                    instances: start..start + len,
+                    lod_masked: true,
+                }),
+                RowCoverage::Nothing => {}
+            }
+            start += len;
+        }
+    }
+    if stream.multi_draw().is_none() {
+        for &[count, _, first, base, instance] in &stream.args {
+            let Some(&packed) = draw_rows.get(instance as usize) else {
+                continue;
+            };
+            match rows.of(packed) {
+                RowCoverage::Solid => draws.push(gpu::IndexedDraw {
+                    first_index: first,
+                    index_count: count,
+                    base_vertex: base as i32,
+                    instances: instance..instance + 1,
+                    lod_masked: false,
+                }),
+                RowCoverage::Cutout => cutouts.push(gpu::IndexedDraw {
+                    first_index: first,
+                    index_count: count,
+                    base_vertex: base as i32,
+                    instances: instance..instance + 1,
+                    lod_masked: true,
+                }),
+                RowCoverage::Nothing => {}
+            }
+        }
+    }
+    draws.append(cutouts);
+}
+
+/// Changes whenever a slot of `pool` may have moved or gone.
+pub fn slot_layout(pool: &GeometryPool) -> [u64; 3] {
+    [pool.generation, pool.vertex_moves, pool.slots.len() as u64]
+}
+
+/// Point the whole meshes of `draws`, resolved earlier from `stream`, at where `pool` holds them
+/// now, and drop those it no longer has.
+pub fn rebase_shadow_draws(
+    stream: &Stream,
+    pool: &GeometryPool,
+    draws: &mut Vec<gpu::IndexedDraw>,
+) {
+    draws.retain_mut(|draw| {
+        let row = draw.instances.start;
+        let batch = stream.draws.partition_point(|d| d.instances.end <= row);
+        let Some(whole) = (stream.draws.get(batch)).filter(|d| d.instances.contains(&row)) else {
+            // A cluster run: its range is part of the arguments of the stream.
+            return true;
+        };
+        let Some(slot) = pool.slot(whole.key) else {
+            return false;
+        };
+        draw.first_index = slot.first_index;
+        draw.index_count = slot.index_count;
+        draw.base_vertex = slot.base_vertex as i32;
+        true
+    });
+}
+
 impl LightingPipeline {
     /// Whether whole meshes cast shadows with the fragment stage that can discard: some
     /// material is not opaque. Clusters tell it for each one, see [`RowCoverages::mark`].
@@ -549,6 +660,129 @@ impl LightingPipeline {
         #[cfg(not(feature = "advanced-lighting"))]
         let by_material = false;
         by_material || !self.splits_shadow_cutouts
+    }
+
+    /// Resolve whole-mesh shadow draws for every drawn CSM cascade and dirty local shadow slot
+    /// during `prepare`, where per-row material coverage is available from `view`.
+    pub fn resolve_prepared_shadow_draws(
+        &mut self,
+        extracted: &mut SceneLightingExtractor,
+        pool: &GeometryPool,
+        view: &RenderList,
+        split_cutouts: bool,
+        caching: bool,
+    ) {
+        let rows = RowCoverages {
+            table: &view.table,
+            split: split_cutouts,
+            #[cfg(feature = "advanced-lighting")]
+            materials: (self.materials.table.as_ref()).filter(|_| self.materials.has_cutouts),
+        };
+        self.shadow_slot_layout = slot_layout(pool);
+        let shadow_draws = &mut self.draws[1..];
+        let cutouts = &mut self.shadow_cutout_draws;
+        #[cfg(feature = "shadow-cache")]
+        let rebuild = extracted.cache_plan.rebuild_static_mask;
+        #[cfg(not(feature = "shadow-cache"))]
+        let rebuild = 0x0Fu8;
+        for i in 0..extracted.cascades.map_or(0, |c| c.count) {
+            let bit = 1u8 << i;
+            if caching && rebuild & bit != 0 {
+                resolve_shadow_draws_for_coverage(
+                    &self.static_streams[i],
+                    &extracted.static_lists[i],
+                    pool,
+                    rows,
+                    &mut shadow_draws[i],
+                    cutouts,
+                );
+            }
+            if caching && self.movable_update_mask & bit != 0 {
+                resolve_shadow_draws_for_coverage(
+                    &self.movable_streams[i],
+                    &extracted.movable_lists[i],
+                    pool,
+                    rows,
+                    &mut shadow_draws[4 + i],
+                    cutouts,
+                );
+                let has_whole = !shadow_draws[4 + i].is_empty()
+                    || self.movable_streams[i].multi_draw().is_some();
+                let has_clusters = !self.movable_streams[i].cluster_jobs.is_empty()
+                    || !self.movable_streams[i].dag_jobs.is_empty();
+                if !has_whole && !has_clusters {
+                    extracted.movable_cascade_mask &= !bit;
+                    self.movable_layer_nonempty[i] = false;
+                }
+            }
+            if !caching {
+                resolve_shadow_draws_for_coverage(
+                    &self.combined_streams[i],
+                    &extracted.combined_lists[i],
+                    pool,
+                    rows,
+                    &mut shadow_draws[8 + i],
+                    cutouts,
+                );
+            }
+        }
+        #[cfg(feature = "local-shadows")]
+        if extracted.local_shadows.dirty_mask != 0 {
+            let ls = &extracted.local_shadows;
+            let mut resolve_mask =
+                |mut m: u32,
+                 s: &[Stream],
+                 l: &[super::CasterList],
+                 d: &mut [Vec<gpu::IndexedDraw>]| {
+                    while m != 0 {
+                        let slot = m.trailing_zeros() as usize;
+                        m &= m - 1;
+                        resolve_shadow_draws_for_coverage(
+                            &s[slot],
+                            &l[slot],
+                            pool,
+                            rows,
+                            &mut d[slot],
+                            cutouts,
+                        );
+                    }
+                };
+            resolve_mask(
+                ls.static_dirty_mask,
+                &self.local_shadow_streams,
+                &ls.static_lists,
+                &mut self.local_shadow_draws,
+            );
+            resolve_mask(
+                ls.movable_dirty_mask,
+                &self.local_movable_streams,
+                &ls.movable_lists,
+                &mut self.local_movable_draws,
+            );
+        }
+    }
+
+    /// Another renderer that shares the pool may upload between `prepare` and `encode` of this
+    /// one. Where that moved slots, the shadow draws follow them.
+    pub fn follow_moved_slots(&mut self, pool: &GeometryPool) {
+        let layout = slot_layout(pool);
+        if layout == self.shadow_slot_layout {
+            return;
+        }
+        self.shadow_slot_layout = layout;
+        let streams = (self.static_streams.iter())
+            .chain(&self.movable_streams)
+            .chain(&self.combined_streams);
+        for (stream, draws) in streams.zip(&mut self.draws[1..]) {
+            rebase_shadow_draws(stream, pool, draws);
+        }
+        #[cfg(feature = "local-shadows")]
+        for (stream, draws) in (self.local_shadow_streams.iter())
+            .zip(&mut self.local_shadow_draws)
+            .chain((self.local_movable_streams.iter()).zip(&mut self.local_movable_draws))
+        {
+            rebase_shadow_draws(stream, pool, draws);
+        }
     }
 
     /// [`resolve_shadow_draws`] of every cascade that is drawn: static, movable and combined

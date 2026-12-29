@@ -368,6 +368,9 @@ same bytes as before, except with `--profile astc`.
   An application that moved them itself after a shift must stop, or they move twice.
 - `AudioScene` with `doppler_dt` took `Scene::rebase_origin` for motion: the pitch of a source
   jumped and came back over half a second. What the shift moves keeps its velocity now.
+- With more sources than places in the command queue, those an `AudioScene` had not sent yet
+  fell silent for some frames after `Scene::rebase_origin`. `AudioCommand::Shift` moves them all
+  at once. Voices without an `AudioSource` are the application's to move, with `Shift` or `Spatial`.
 
 ### Added
 

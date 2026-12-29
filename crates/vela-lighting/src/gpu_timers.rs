@@ -66,6 +66,8 @@ pub struct TimerSlot {
     pub inflight_slots: [u8; MAX_TIMER_SPANS],
     pub inflight_count: usize,
     pub extent: [u32; 2],
+    #[cfg(feature = "frame-timing")]
+    pub view: u32,
     pub reallocated: bool,
 }
 
@@ -102,6 +104,8 @@ impl TimerSlot {
             inflight_slots: [INVALID_SPAN; MAX_TIMER_SPANS],
             inflight_count: 0,
             extent: [0, 0],
+            #[cfg(feature = "frame-timing")]
+            view: 0,
             reallocated: false,
         }
     }
@@ -123,6 +127,13 @@ pub struct StageTimers {
     /// One-shot GPU interval, first valid scene pass through display composite.
     #[cfg(feature = "frame-timing")]
     pub frame_ms: Option<f32>,
+    /// [`Self::frame_view`] of the frame that [`Self::frame_ms`] measured, some frames ago.
+    #[cfg(feature = "frame-timing")]
+    pub frame_ms_view: u32,
+    /// Number of the view being recorded. Raise it when the window or the budget changes, to
+    /// tell the intervals of the new view from those still in flight.
+    #[cfg(feature = "frame-timing")]
+    pub frame_view: u32,
     pub ring: [TimerSlot; TIMER_RING],
     pub write_cursor: usize,
     pub read_cursor: usize,
@@ -148,6 +159,10 @@ impl StageTimers {
             defer_finish: false,
             #[cfg(feature = "frame-timing")]
             frame_ms: None,
+            #[cfg(feature = "frame-timing")]
+            frame_ms_view: 0,
+            #[cfg(feature = "frame-timing")]
+            frame_view: 0,
             ring,
             write_cursor: 0,
             read_cursor: 0,
@@ -312,6 +327,7 @@ impl StageTimers {
                                 #[cfg(feature = "frame-timing")]
                                 {
                                     self.frame_ms = frame_ms_opt.map(|ms| ms as f32);
+                                    self.frame_ms_view = slot_ref.view;
                                 }
                             }
                         }
@@ -481,6 +497,10 @@ impl StageTimers {
         slot.inflight_slots = self.span_slots;
         slot.inflight_count = self.span_count;
         slot.extent = self.frame_extent;
+        #[cfg(feature = "frame-timing")]
+        {
+            slot.view = self.frame_view;
+        }
         slot.reallocated = self.frame_reallocated;
         self.frame_reallocated = false;
         self.write_cursor = (active + 1) % TIMER_RING;

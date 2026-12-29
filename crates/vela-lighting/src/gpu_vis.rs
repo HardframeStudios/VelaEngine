@@ -107,6 +107,15 @@ pub struct VisResolveState {
     pub shader: w::ShaderModule,
     /// Writes the HDR intermediate instead of the target. No thread builds it ahead.
     pub filtered_pipeline: LazyRender,
+    /// Resolve variant including rectangular area light evaluation, used only when rect lights are active.
+    #[cfg(feature = "area-lights")]
+    pub area_pipeline: LazyRender,
+    /// HDR intermediate variant including rectangular area light evaluation.
+    #[cfg(feature = "area-lights")]
+    pub area_filtered_pipeline: LazyRender,
+    /// Tracks whether background prewarm of `area_pipeline` / `area_filtered_pipeline` started.
+    #[cfg(all(feature = "area-lights", not(target_arch = "wasm32")))]
+    pub area_warming: [std::sync::atomic::AtomicBool; 2],
     #[cfg(feature = "mip-blur")]
     pub mips: Option<crate::gpu_mip_blur::MipPass>,
     #[cfg(feature = "mip-blur")]
@@ -149,6 +158,70 @@ impl VisResolveState {
         }
     }
 
+    /// The resolve pipeline matching whether this frame writes the HDR intermediate and whether
+    /// any rectangular area lights are active.
+    pub fn resolve_for(&self, intermediate: bool, area_lights: bool) -> &LazyRender {
+        #[cfg(feature = "area-lights")]
+        if area_lights {
+            return if intermediate {
+                &self.area_filtered_pipeline
+            } else {
+                &self.area_pipeline
+            };
+        }
+        #[cfg(not(feature = "area-lights"))]
+        let _ = area_lights;
+        self.resolve_into(intermediate)
+    }
+
+    /// Select the resolve pipeline for a live frame.
+    ///
+    /// On native targets, frames with rectangular area lights always use the area-light
+    /// pipeline (waiting on any in-flight background compilation rather than drawing without
+    /// the lights); frames without them start compiling the matching area-light variant in a
+    /// background thread so a later `RectAreaLight` does not stall. In a browser (`wasm32`),
+    /// `area.ready()` starts asynchronous compilation on demand and keeps drawing until ready.
+    pub fn resolve_for_draw(&self, intermediate: bool, area_lights: bool) -> &LazyRender {
+        #[cfg(feature = "area-lights")]
+        {
+            let area = if intermediate {
+                &self.area_filtered_pipeline
+            } else {
+                &self.area_pipeline
+            };
+            #[cfg(target_arch = "wasm32")]
+            if area_lights {
+                return if area.ready() {
+                    area
+                } else {
+                    self.resolve_into(intermediate)
+                };
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                if area_lights {
+                    return area;
+                }
+                let slot = &self.area_warming[usize::from(intermediate)];
+                if !area.is_built() && !slot.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    let bg = area.clone();
+                    if std::thread::Builder::new()
+                        .name("vela-area-prewarm".into())
+                        .spawn(move || {
+                            let _ = bg.build();
+                        })
+                        .is_err()
+                    {
+                        slot.store(false, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "area-lights"))]
+        let _ = area_lights;
+        self.resolve_into(intermediate)
+    }
+
     pub fn new(
         device: &w::Device,
         lit_bgl: &w::BindGroupLayout,
@@ -158,15 +231,32 @@ impl VisResolveState {
         screen: &crate::gpu_targets::ScreenTargets,
     ) -> Self {
         let bgl = create_vis_resolve_bgl(device);
-        let resolve = |format| {
+        let resolve = |module: &w::ShaderModule, format| {
             let (lit_bgl, instances_bgl) = (lit_bgl.clone(), instances_bgl.clone());
-            let (bgl, module) = (bgl.clone(), lit_mod.clone());
+            let (bgl, module) = (bgl.clone(), module.clone());
             LazyPipeline::slow(device, move |device| {
                 create_vis_resolve_pipeline(device, &lit_bgl, &instances_bgl, &bgl, &module, format)
             })
         };
-        let pipeline = resolve(surface_format);
-        let filtered_pipeline = resolve(crate::gpu_targets::HDR_FORMAT);
+        #[cfg(feature = "area-lights")]
+        let base_mod = {
+            // SAFETY: Build-time Naga-validated GLSL shader matching vis_resolve_no_area_contract().
+            unsafe {
+                crate::gpu_layouts::create_trusted_shader_module(
+                    device,
+                    Some("vela-lighting vis_resolve_no_area"),
+                    crate::gpu_layouts::VIS_RESOLVE_NO_AREA_SHADER,
+                )
+            }
+        };
+        #[cfg(not(feature = "area-lights"))]
+        let base_mod = lit_mod.clone();
+        let pipeline = resolve(&base_mod, surface_format);
+        let filtered_pipeline = resolve(&base_mod, crate::gpu_targets::HDR_FORMAT);
+        #[cfg(feature = "area-lights")]
+        let area_pipeline = resolve(lit_mod, surface_format);
+        #[cfg(feature = "area-lights")]
+        let area_filtered_pipeline = resolve(lit_mod, crate::gpu_targets::HDR_FORMAT);
         let bg = build_vis_resolve_bg(device, &bgl, screen);
         let dummy_instances = device.create_buffer(&w::BufferDescriptor {
             label: Some("vela-lighting vis dummy instances"),
@@ -188,6 +278,15 @@ impl VisResolveState {
             pipeline,
             shader: lit_mod.clone(),
             filtered_pipeline,
+            #[cfg(feature = "area-lights")]
+            area_pipeline,
+            #[cfg(feature = "area-lights")]
+            area_filtered_pipeline,
+            #[cfg(all(feature = "area-lights", not(target_arch = "wasm32")))]
+            area_warming: [
+                std::sync::atomic::AtomicBool::new(false),
+                std::sync::atomic::AtomicBool::new(false),
+            ],
             #[cfg(feature = "mip-blur")]
             mips: None,
             #[cfg(feature = "mip-blur")]
@@ -210,6 +309,37 @@ impl VisResolveState {
 
     pub fn rebuild_bg(&mut self, device: &w::Device, screen: &crate::gpu_targets::ScreenTargets) {
         self.bg = build_vis_resolve_bg(device, &self.bgl, screen);
+    }
+}
+
+/// Candidate visibility-resolve pipelines for a frame, chosen in priority order
+/// (`surface` → `baked` → default) so only the pipeline that actually draws warms its
+/// area-light variant.
+#[cfg(feature = "hdr")]
+pub struct ResolveChoices<'a> {
+    pub vis_resolve: &'a VisResolveState,
+    #[cfg(feature = "baked-light")]
+    pub baked: Option<&'a crate::gpu_baked::BakedState>,
+    #[cfg(feature = "surface-shader")]
+    pub surface: Option<&'a crate::gpu_surface::SurfaceState>,
+}
+
+#[cfg(feature = "hdr")]
+impl<'a> ResolveChoices<'a> {
+    pub fn pick(&self, intermediate: bool, area: bool) -> &'a LazyRender {
+        #[cfg(feature = "surface-shader")]
+        if let Some(surface) = self.surface {
+            #[cfg(feature = "baked-light")]
+            let is_baked = self.baked.is_some();
+            #[cfg(not(feature = "baked-light"))]
+            let is_baked = false;
+            return surface.pipeline(intermediate, is_baked);
+        }
+        #[cfg(feature = "baked-light")]
+        if let Some(baked) = self.baked {
+            return baked.resolve_into(intermediate);
+        }
+        self.vis_resolve.resolve_for_draw(intermediate, area)
     }
 }
 
@@ -241,36 +371,30 @@ impl LitRenderer {
         let blur = false;
         let distance_blur = blur && !self.vis_resolve.linear_output;
         let filter = (self.vis_resolve.edge_aa || distance_blur) && target.is_some();
-        let (output, pipeline) = match target {
-            Some(target) if !filter && !self.vis_resolve.linear_output => {
-                (target, &self.vis_resolve.pipeline)
-            }
-            _ => (&self.screen.hdr_view, &self.vis_resolve.filtered_pipeline),
+        let (output, intermediate) = match target {
+            Some(target) if !filter && !self.vis_resolve.linear_output => (target, false),
+            _ => (&self.screen.hdr_view, true),
         };
-        #[cfg(feature = "baked-light")]
-        let baked = self.baked.get().and_then(|b| Some((b, b.resolve()?)));
-        #[cfg(feature = "baked-light")]
-        let pipeline = match baked {
-            Some((baked, _)) if std::ptr::eq(pipeline, &self.vis_resolve.pipeline) => {
-                &baked.resolve_pipeline
-            }
-            Some((baked, _)) => &baked.filtered_pipeline,
-            None => pipeline,
-        };
+        #[cfg(feature = "area-lights")]
+        let area = self.has_area_lights;
+        #[cfg(not(feature = "area-lights"))]
+        let area = false;
         #[cfg(feature = "surface-shader")]
         if let Some(surface) = &mut self.surface {
             surface.bind(&self.device, &self.screen);
         }
+        #[cfg(feature = "baked-light")]
+        let baked = self.baked.get().and_then(|b| Some((b, b.resolve()?)));
         #[cfg(feature = "surface-shader")]
         let surface = self.surface.as_ref();
-        #[cfg(feature = "surface-shader")]
-        let pipeline = surface.map_or(pipeline, |surface| {
+        let pipeline = ResolveChoices {
+            vis_resolve: &self.vis_resolve,
             #[cfg(feature = "baked-light")]
-            let baked = baked.is_some();
-            #[cfg(not(feature = "baked-light"))]
-            let baked = false;
-            surface.pipeline(std::ptr::eq(output, &self.screen.hdr_view), baked)
-        });
+            baked: baked.map(|(b, _)| b),
+            #[cfg(feature = "surface-shader")]
+            surface,
+        }
+        .pick(intermediate, area);
         let tc = if self.vis_resolve.linear_output {
             clear.min(Vec3::splat(65504.))
         } else {

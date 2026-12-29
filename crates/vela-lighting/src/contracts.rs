@@ -196,6 +196,19 @@ pub fn forward_lit_contract() -> ShaderContract {
     surface_contract(contract, false)
 }
 
+#[cfg(all(feature = "hdr", feature = "area-lights"))]
+pub fn vis_resolve_no_area_contract() -> ShaderContract {
+    forward_lit_contract().pass(
+        "vis_resolve_no_area",
+        |entry| matches!(entry, "vis_resolve_vs" | "vis_resolve_fs"),
+        |b| match b.group {
+            1 => b.name == "instances",
+            2 => matches!(b.name.as_ref(), "vis_tex" | "vis_depth_tex" | "surface_tex"),
+            _ => true,
+        },
+    )
+}
+
 #[cfg(feature = "crawlers")]
 pub fn crawlers_hdr_contract() -> ShaderContract {
     lit_group0_contract("crawlers_hdr")

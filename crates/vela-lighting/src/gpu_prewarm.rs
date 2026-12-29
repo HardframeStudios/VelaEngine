@@ -12,7 +12,7 @@ use vela_shader::{LazyCompute, LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
 
 /// Room for every pipeline of [`LitRenderer`].
-pub const MAX_PIPELINES: usize = 56;
+pub const MAX_PIPELINES: usize = 58;
 
 /// [`make_compute`] at the first use.
 pub fn lazy_compute(
@@ -61,6 +61,9 @@ pub struct FrameNeeds {
     pub sun: bool,
     /// The scene has point, spot or area lights.
     pub lamps: bool,
+    /// The scene has rectangular area lights.
+    #[cfg(feature = "area-lights")]
+    pub area_lights: bool,
     /// The scene has geometry in clusters of one level.
     pub clusters: bool,
     /// The scene has cluster trees, the levels of virtual geometry.
@@ -84,6 +87,8 @@ impl Default for FrameNeeds {
             baked: false,
             sun: true,
             lamps: true,
+            #[cfg(feature = "area-lights")]
+            area_lights: true,
             clusters: true,
             cluster_trees: true,
             whole: true,
@@ -332,7 +337,11 @@ impl LitRenderer {
                 set.add(baked.resolve_into(intermediate));
                 continue;
             }
-            set.add(self.vis_resolve.resolve_into(intermediate));
+            #[cfg(feature = "area-lights")]
+            let area = needs.area_lights && settings.stage_enabled(crate::STAGE_CLUSTERED_LIGHTS);
+            #[cfg(not(feature = "area-lights"))]
+            let area = false;
+            set.add(self.vis_resolve.resolve_for(intermediate, area));
         }
         #[cfg(feature = "hdr-transparency")]
         if needs.blend {
@@ -352,16 +361,20 @@ impl LitRenderer {
             return true;
         };
         let through = self.vis_resolve.needs_intermediate();
+        #[cfg(feature = "area-lights")]
+        let area = self.has_area_lights;
+        #[cfg(not(feature = "area-lights"))]
+        let area = false;
         #[cfg(feature = "surface-shader")]
         let resolve = |baked_light| match &self.surface {
             Some(surface) => surface.pipeline(through, baked_light),
             None if baked_light => baked.resolve_into(through),
-            None => self.vis_resolve.resolve_into(through),
+            None => self.vis_resolve.resolve_for(through, area),
         };
         #[cfg(not(feature = "surface-shader"))]
         let resolve = |baked_light| match baked_light {
             true => baked.resolve_into(through),
-            false => self.vis_resolve.resolve_into(through),
+            false => self.vis_resolve.resolve_for(through, area),
         };
         #[cfg(feature = "hdr-transparency")]
         let blend = self.blend_pipeline.is_built() || !baked.blend.pipeline.is_built();
@@ -411,6 +424,9 @@ impl LitRenderer {
         let set = {
             let mut set = set;
             set.add(&self.vis_resolve.filtered_pipeline);
+            #[cfg(feature = "area-lights")]
+            set.add(&self.vis_resolve.area_pipeline)
+                .add(&self.vis_resolve.area_filtered_pipeline);
             #[cfg(feature = "baked-light")]
             if let Some(baked) = self.baked.get() {
                 baked.add_pipelines(&mut set);

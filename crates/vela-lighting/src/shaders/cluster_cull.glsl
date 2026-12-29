@@ -4,6 +4,7 @@
 // O(1) findMSB mip selection, and compact Pass-1 reject queues.
 
 #include "common.glsl"
+#include "dispatch.glsl"
 
 layout(std140, set = 0, binding = 0) uniform ClusterCullParams {
     mat4 clip;
@@ -298,7 +299,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
+    uint idx = row_thread(gl_GlobalInvocationID);
     if (idx >= params.state.x) {
         return;
     }
@@ -365,7 +366,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = row_thread(gl_GlobalInvocationID);
     uint rcount = min(ctrl[15], params.state.w);
     if (r >= rcount) {
         return;
@@ -414,15 +415,16 @@ void main() {
 
     uint rcount = min(ctrl[15], params.state.w);
     ctrl[15] = rcount;
-    ctrl[4] = (rcount + 63u) / 64u;
-    ctrl[5] = 1u;
-    ctrl[6] = 1u;
+    uvec3 late_rows = dispatch_rows((rcount + 63u) / 64u);
+    ctrl[4] = late_rows.x;
+    ctrl[5] = late_rows.y;
+    ctrl[6] = late_rows.z;
     dispatch_args[0] = dx;
     dispatch_args[1] = dy;
     dispatch_args[2] = 1u;
-    dispatch_args[4] = ctrl[4];
-    dispatch_args[5] = 1u;
-    dispatch_args[6] = 1u;
+    dispatch_args[4] = late_rows.x;
+    dispatch_args[5] = late_rows.y;
+    dispatch_args[6] = late_rows.z;
 }
 #endif
 

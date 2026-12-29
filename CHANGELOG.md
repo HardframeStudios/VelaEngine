@@ -366,6 +366,8 @@ same bytes as before, except with `--profile astc`.
 - `Scene::rebase_origin` left `DirectionalLight::target` and `SpotLight::target` in place, so a
   light anchored with `WorldPos`, or below such a node, turned away. The targets move along now.
   An application that moved them itself after a shift must stop, or they move twice.
+- `AudioScene` with `doppler_dt` took `Scene::rebase_origin` for motion: the pitch of a source
+  jumped and came back over half a second. What the shift moves keeps its velocity now.
 
 ### Added
 

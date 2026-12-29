@@ -11,6 +11,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- Removed the unused `HeightFogLayer::albedo` field (it was never read by GPU or
+  software fog; use `FogSettings::inscatter_color` for fog color).
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,

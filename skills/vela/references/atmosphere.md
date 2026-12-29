@@ -13,7 +13,7 @@ Features (`hdr` required except `mesh-fade`): `height-fog`, `volumetric-fog`, `a
 ```rust
 // Stage bits: STAGE_{HEIGHT_FOG, LOCAL_FOG, GOD_RAYS, FROXEL_FOG, GTAO, BENT_NORMAL, CONTACT_SHADOWS, SSR}
 FogSettings         { curve: Exponential /* | Gaussian | Linear | Aerial */,
-                      layers: [HeightFogLayer { density: 0., height: 0., falloff: 0.08, albedo: ONE }; 2],
+                      layers: [HeightFogLayer { density: 0., height: 0., falloff: 0.08 }; 2],
                       inscatter_color: (0.42, 0.54, 0.72), start_distance: 0., cutoff_distance: 0., max_opacity: 1.,
                       sky_dissolve: 0., sky_max_distance: 600., sky_fade_start: 0., sun_angular_radius: 0.,
                       sun_inscatter_intensity: 0.85, sun_inscatter_start: 4., phase: JendersieDeonMie { droplet_diameter_um: 12. },

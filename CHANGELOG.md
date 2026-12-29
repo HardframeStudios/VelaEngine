@@ -14,6 +14,10 @@ same bytes as before.
 
 ### Changed
 
+- With `vela-animation`'s `archive` feature, `archive::v5::Archive::read` opens V1–V5.
+  V5 can load one pose page at a time and rejects dropped channels by default.
+  Existing `AnimationAsset` readers and writers keep their V1–V4 behavior.
+
 - `asset::residency::ResidencyManager` stores entries in `store::KeyMap<Entry>` with
   `Entry::pending` boxed (`Option<Box<Upload>>`) and skips full sorting/replanning when all
   entries are already resident at their target tails within budget. `GeometryPool::trim_resident_bytes`

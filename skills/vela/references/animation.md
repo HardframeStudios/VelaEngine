@@ -4,6 +4,8 @@ Features: `animation` (`Skeleton`, `Pose`, `PoseSolver`, `AnimationClip`, `Compi
 
 ## Invariants & Formulas
 
+- **V5** (`vela_animation::archive::v5`, feature `archive`). Use `Archive::read` for V1–V5, or `Header::read` → `Index::from_toc` → `Index::clip` with a matching `Rig` → `BoundClip::request` → `page` or `raw`. Fetch and decode off the frame thread. Call `Page::sample_local` with a pose from the same skeleton. Pass attachment joints in `Access::protected` to protect ancestors too. Inspect `Clip::inspect(...).coverage.omitted` before opting in with `Access::permit` sorted by `Target::word`. Default denies every omission. Tools supply encoded tracks to `write_block` and sections to `Prepared::write_v5`.
+
 - **`.vanim` V3/V4 archives:** preserve quantized `TEXCOORD_0` UVs (auto-attached by `Geometry::try_from(prim)?`) and prune/renormalize `>4` vertex joint influences to top-4 during baking. `asset.meshes` uses glTF pre-order DFS node order. Attach custom `.with_uvs()` **before** `SkinMesh::new`/`GpuSkin::new` (only needed when overriding V3/V4 UVs or loading V2).
 - **Welded vertex order:** vertices of a baked primitive are compacted and welded over position, normal, UV, influences, and morph deltas, so counts need not match glTF accessors — build extra streams (tangents, colors) via `vela_bake::gltf::geometry`'s `corner_map`. Inspect `.vanim` via `AnimationAsset::read(&bytes)?` in Rust rather than hand-parsing bytes.
 - **Skinning math:** `M_j = inv(mesh_world) * pose.world[skin.joints[j]] * skin.inverse_bind[j]`; `p' = Σ_{k=0..3} w_k * M_{j_k} * p`. For multi-part rigs under a moving parent, set child `Transform::IDENTITY` and pass `mesh_world = Mat4::IDENTITY` to avoid double-transforms.

@@ -75,6 +75,7 @@ pub use volumetric::{
 
 #[cfg(feature = "ibl")]
 pub use vela_ibl as ibl;
+pub mod fog_bounds;
 #[cfg(all(feature = "ibl", feature = "gpu"))]
 pub mod gpu_ibl;
 pub mod simd_fog;

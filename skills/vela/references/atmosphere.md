@@ -18,7 +18,7 @@ FogSettings         { curve: Exponential /* | Gaussian | Linear | Aerial */,
                       sky_dissolve: 0., sky_max_distance: 600. /* INFINITY = no limit */, sky_fade_start: 0., sun_angular_radius: 0.,
                       sun_inscatter_intensity: 0.85, sun_inscatter_start: 4., phase: JendersieDeonMie { droplet_diameter_um: 12. },
                       #[cfg(feature="sunset-clouds")] sunset: Option<SunsetClouds> }
-FroxelFogConfig     { tile_pixel_shift: 4 /*3..=5*/, z_slices: 64 /*16..=128*/, log_z_scale: 16., max_distance: 160.,
+FroxelFogConfig     { tile_pixel_shift: 4 /*3..=5*/, z_slices: 64 /*16..=128*/, log_z_scale: 16., max_distance: 160. /* up to 1e6; near fog fades past ~1e4 */,
                       history_weight: 0.90 /*0..0.96*/, multi_scatter_octaves: 2, multi_scatter_attenuation: 0.5,
                       multi_scatter_contribution: 0.5, multi_scatter_eccentricity: 0.65, tricubic_upsample: false }
 GodRayConfig        { intensity: 0.85, max_distance: 150., steps: 24, extinction: 0.012, local_light_steps: 8 /*0..=16*/, depth_sigma: 0.025 }

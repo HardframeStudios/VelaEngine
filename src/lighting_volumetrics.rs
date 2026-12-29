@@ -157,11 +157,14 @@ impl VolumetricExtractState {
         }
     }
 
-    /// Return `settings` overlaid with blended spatial `WeatherZone` overrides.
+    /// Return `settings` overlaid with blended spatial `WeatherZone` overrides, the numbers of
+    /// the fog within [`vela_lighting::fog_bounds`].
     #[inline]
     pub fn effective_settings(&self, mut base: LightingSettings) -> LightingSettings {
-        base.fog = self.effective_fog;
+        base.fog = self.effective_fog.bounded();
         base.god_rays.intensity = self.effective_god_ray_intensity;
+        base.god_rays = base.god_rays.bounded();
+        base.froxel_fog = base.froxel_fog.bounded();
         base
     }
 }

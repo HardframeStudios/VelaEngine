@@ -35,6 +35,7 @@ pub struct ExtractedFogVolume {
 
 impl ExtractedFogVolume {
     pub fn from_transform(volume: LocalFogVolume, world: Affine3A, eye: Vec3, index: u16) -> Self {
+        let volume = volume.bounded();
         let Some(inv_world) = volume_inverse(world) else {
             // Keep the packed data finite and optically empty even when used without culling.
             return Self {

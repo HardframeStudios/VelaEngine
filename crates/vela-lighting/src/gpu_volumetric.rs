@@ -129,6 +129,8 @@ pub struct FroxelHistoryKey {
     pub volume_count: usize,
     /// What the heights of the fog may be off by after a shift of the origin, else zero.
     pub height_slack: f32,
+    /// How far the sun may be off after a shift of the origin, in radians, else zero.
+    pub sun_slack: f32,
 }
 
 impl FroxelHistoryKey {
@@ -137,7 +139,7 @@ impl FroxelHistoryKey {
             && self.grid == next.grid
             && self.same_fog(&next.fog)
             && self.volume_count == next.volume_count
-            && self.sun.direction == next.sun.direction
+            && self.same_sun(next.sun.direction)
             && self.sun.radiance == next.sun.radiance
             && self.sun.sky == next.sun.sky
             && self.sun.ground == next.sun.ground
@@ -840,6 +842,7 @@ impl LitRenderer {
                 sun: inputs.sun,
                 volume_count: inputs.fog_volumes.len(),
                 height_slack: 0.,
+                sun_slack: 0.,
             };
             let hist_flag = u32::from(
                 self.volumetric.history_valid

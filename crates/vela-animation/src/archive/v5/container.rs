@@ -1,5 +1,5 @@
 use super::*;
-use std::io::Write;
+
 pub const HEAD: Key = Key::new(*b"HEAD", 0, 0);
 pub const TOC: Key = Key::new(*b"TOC ", 0, 0);
 #[derive(Debug, Clone)]
@@ -268,24 +268,5 @@ impl Prepared {
         let crc = crc32fast::hash(&b[..92]);
         b[92..96].copy_from_slice(&crc.to_le_bytes());
         Ok(w.data)
-    }
-    pub fn write_sections(&self, mut writer: impl Write, limits: Limits) -> Result<()> {
-        let prefix = self.prefix(limits)?;
-        let len = u64::from_le_bytes(
-            prefix[8..16]
-                .try_into()
-                .map_err(|_| HEAD.at(8).error("length"))?,
-        );
-        let h = Header::read(&prefix, len, limits)?;
-        let index = Index::from_toc(h, &prefix[HEADER..], limits)?;
-        writer
-            .write_all(&prefix)
-            .map_err(|_| HEAD.at(0).error("write"))?;
-        for (s, e) in self.sections.iter().zip(index.entries) {
-            writer
-                .write_all(&s.bytes)
-                .map_err(|_| e.start().error("write"))?;
-        }
-        Ok(())
     }
 }

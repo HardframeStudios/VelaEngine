@@ -292,7 +292,7 @@ impl Prepared {
     /// Validate every prepared section before writing a single byte. No quality search here.
     pub fn write_v5(
         &self,
-        writer: impl std::io::Write,
+        mut writer: impl std::io::Write,
         external: Option<&Rig>,
         limits: Limits,
         access: Access<'_>,
@@ -308,6 +308,14 @@ impl Prepared {
                 .map(|s| s.bytes.as_slice())
                 .ok_or(e.start().error("missing section"))
         })?;
-        self.write_sections(writer, limits)
+        writer
+            .write_all(&prefix)
+            .map_err(|_| HEAD.at(0).error("write"))?;
+        for (s, e) in self.sections.iter().zip(index.entries) {
+            writer
+                .write_all(&s.bytes)
+                .map_err(|_| e.start().error("write"))?;
+        }
+        Ok(())
     }
 }

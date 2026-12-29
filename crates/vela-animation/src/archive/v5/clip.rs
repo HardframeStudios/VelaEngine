@@ -471,6 +471,21 @@ impl Clip {
             targets.extend(g.tracks.iter().map(|t| t.target));
             coverage.validate(&rig.skeleton, &targets, access, loc, b)?;
         }
+        // RAW targets arrive later. Carry the caller's constraints across range requests.
+        if matches!(layout, Layout::Raw { .. }) && !access.protected.is_empty() {
+            let joints = rig.skeleton.joints.len();
+            loc.ensure(access.protected.len() <= joints, "protected count")?;
+            let mut required = b.vector(coverage.protected.len() + access.protected.len(), loc)?;
+            required.extend_from_slice(&coverage.protected);
+            required.extend_from_slice(access.protected);
+            required.sort_unstable();
+            required.dedup();
+            loc.ensure(
+                required.last().is_none_or(|&j| (j as usize) < joints),
+                "protected joint",
+            )?;
+            coverage.protected = required;
+        }
         let name = r.text(name_len, b)?;
         r.finish()?;
         Ok(Self {

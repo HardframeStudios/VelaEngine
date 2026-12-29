@@ -472,6 +472,10 @@ impl Renderer {
         camera: Object,
         target: &w::TextureView,
     ) -> Result<(), RenderError> {
+        #[cfg(feature = "forward-ao")]
+        if self.forward_ao.is_some() {
+            return self.render_with_opaque_hook(queue, scene, camera, target, |_, _, _, _| {});
+        }
         let size = target.texture().size();
         let extent = [size.width, size.height];
         let (light, skip_shadow_draw) = self.prepare_render_frame(queue, scene, camera, extent)?;
@@ -506,71 +510,15 @@ impl Renderer {
         if !skip_shadow_draw {
             self.draw_shadows(&mut encoder);
         }
-        #[cfg(feature = "forward-ao")]
-        let ao_opts = self.forward_ao;
-        #[cfg(feature = "forward-ao")]
-        if ao_opts.is_some() && self.forward_ao_pass.is_none() {
-            self.forward_ao_pass = Some(super::ao::ForwardAoPass::new(
-                &self.device,
-                self.surface_format,
-            ));
-        }
         if let Some((depth, _)) = &self.depth {
-            #[cfg(feature = "forward-ao")]
-            if let (Some(opts), Some(ao_pass)) = (ao_opts, &self.forward_ao_pass) {
-                {
-                    let mut pass = begin_pass(&mut encoder, target, depth, scene.background);
-                    self.draw_opaque(&mut pass);
-                }
-                ao_pass.encode(
-                    &self.device,
-                    queue,
-                    &mut encoder,
-                    super::ao::ForwardAoEncode {
-                        target,
-                        depth,
-                        list: &self.list,
-                        options: opts,
-                    },
-                );
-                #[cfg(not(feature = "clouds"))]
-                let has_clouds = false;
-                let has_blended = self.has_blended_draws();
-                #[cfg(any(feature = "clouds", feature = "pbr"))]
-                if has_clouds || has_blended {
-                    let mut pass = begin_load_pass(&mut encoder, target, depth, !has_clouds);
-                    #[cfg(feature = "clouds")]
-                    if has_clouds && let Some(cloud) = &self.cloud {
-                        cloud.draw(&mut pass);
-                    }
-                    #[cfg(feature = "pbr")]
-                    if has_blended {
-                        self.draw_blended(&mut pass);
-                    }
-                }
-                #[cfg(not(any(feature = "clouds", feature = "pbr")))]
-                let _ = (has_clouds, has_blended);
-            } else {
-                let mut pass = begin_pass(&mut encoder, target, depth, scene.background);
-                self.draw_opaque(&mut pass);
-                #[cfg(feature = "clouds")]
-                if has_clouds && let Some(cloud) = &self.cloud {
-                    cloud.draw(&mut pass);
-                }
-                #[cfg(feature = "pbr")]
-                self.draw_blended(&mut pass);
+            let mut pass = begin_pass(&mut encoder, target, depth, scene.background);
+            self.draw_opaque(&mut pass);
+            #[cfg(feature = "clouds")]
+            if has_clouds && let Some(cloud) = &self.cloud {
+                cloud.draw(&mut pass);
             }
-            #[cfg(not(feature = "forward-ao"))]
-            {
-                let mut pass = begin_pass(&mut encoder, target, depth, scene.background);
-                self.draw_opaque(&mut pass);
-                #[cfg(feature = "clouds")]
-                if has_clouds && let Some(cloud) = &self.cloud {
-                    cloud.draw(&mut pass);
-                }
-                #[cfg(feature = "pbr")]
-                self.draw_blended(&mut pass);
-            }
+            #[cfg(feature = "pbr")]
+            self.draw_blended(&mut pass);
         }
         queue.submit([encoder.finish()]);
         Ok(())
@@ -580,6 +528,7 @@ impl Renderer {
     /// [`Self::draw_opaque`] and clouds / [`Self::draw_blended`] with the populated `target`,
     /// retained reverse-Z `depth` view (finalized and ready for sampling or read-only
     /// `CompareFunction::Equal` passes via [`begin_load_pass`]), and `&Self` for scene buffers.
+    /// Forward AO runs after the hook, before clouds and blended draws.
     pub fn render_with_opaque_hook<F>(
         &mut self,
         queue: &w::Queue,
@@ -627,12 +576,35 @@ impl Renderer {
         if !skip_shadow_draw {
             self.draw_shadows(&mut encoder);
         }
+        #[cfg(feature = "forward-ao")]
+        let ao_opts = self.forward_ao;
+        #[cfg(feature = "forward-ao")]
+        if ao_opts.is_some() && self.forward_ao_pass.is_none() {
+            self.forward_ao_pass = Some(super::ao::ForwardAoPass::new(
+                &self.device,
+                self.surface_format,
+            ));
+        }
         if let Some((depth, _)) = &self.depth {
             {
                 let mut pass = begin_pass(&mut encoder, target, depth, scene.background);
                 self.draw_opaque(&mut pass);
             }
             after_opaque(self, &mut encoder, target, depth);
+            #[cfg(feature = "forward-ao")]
+            if let (Some(opts), Some(ao_pass)) = (ao_opts, &self.forward_ao_pass) {
+                ao_pass.encode(
+                    &self.device,
+                    queue,
+                    &mut encoder,
+                    super::ao::ForwardAoEncode {
+                        target,
+                        depth,
+                        list: &self.list,
+                        options: opts,
+                    },
+                );
+            }
             let has_blended = self.has_blended_draws();
             #[cfg(any(feature = "clouds", feature = "pbr"))]
             if has_clouds || has_blended {

@@ -981,5 +981,7 @@ fn forward_ao_darkens_orthographic_crevice_and_zero_cost_when_none() -> Result<(
         crevice_with_ao[0] + 15 < crevice_no_ao[0],
         "orthographic forward AO must darken recessed crevice: without={crevice_no_ao:?} with={crevice_with_ao:?}"
     );
+
+    regressions::ao_after_opaque(&mut renderer, &queue, &mut scene, cam, &color)?;
     Ok(())
 }

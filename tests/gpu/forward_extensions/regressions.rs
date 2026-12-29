@@ -136,6 +136,56 @@ pub fn phase_after_attach(
     Ok(())
 }
 
+#[cfg(all(feature = "forward-ao", feature = "gpu"))]
+pub fn ao_after_opaque(
+    renderer: &mut Renderer,
+    queue: &w::Queue,
+    scene: &mut Scene,
+    cam: vela::scene::Object,
+    color: &w::Texture,
+) -> Result<()> {
+    let device = &renderer.device.clone();
+    let view = color.create_view(&Default::default());
+    use vela::gpu::ForwardAoOptions;
+    let ao_frame = support::read_pixels(device, queue, color)?;
+    renderer.render_with_opaque_hook(queue, scene, cam, &view, |_, _, _, _| {})?;
+    let hooked = support::read_pixels(device, queue, color)?;
+    let options = renderer
+        .forward_ao
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing AO"))?;
+    renderer.render_with_opaque_hook(queue, scene, cam, &view, |r, encoder, target, depth| {
+        if let Some(pass) = &r.forward_ao_pass {
+            for strength in [1.0, 0.0] {
+                pass.encode(
+                    device,
+                    queue,
+                    encoder,
+                    vela::gpu::ForwardAoEncode {
+                        target,
+                        depth,
+                        list: &r.list,
+                        options: ForwardAoOptions {
+                            strength,
+                            ..options
+                        },
+                    },
+                );
+            }
+        }
+    })?;
+    let twice = support::read_pixels(device, queue, color)?;
+    assert_eq!(
+        [
+            changed_pixels(&ao_frame, &hooked),
+            changed_pixels(&ao_frame, &twice)
+        ],
+        [0, 0]
+    );
+
+    Ok(())
+}
+
 fn changed_pixels(a: &[u8], b: &[u8]) -> usize {
     assert_eq!(a.len(), b.len());
     a.as_chunks::<4>()

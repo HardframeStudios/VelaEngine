@@ -171,7 +171,7 @@ impl ForwardAoPass {
     pub fn encode(
         &self,
         device: &w::Device,
-        queue: &w::Queue,
+        _queue: &w::Queue,
         encoder: &mut w::CommandEncoder,
         input: ForwardAoEncode<'_>,
     ) {
@@ -184,7 +184,20 @@ impl ForwardAoPass {
         let size = target.texture().size();
         let data =
             Self::build_uniform(list.projection_matrix(), [size.width, size.height], options);
-        queue.write_buffer(&self.uniform, 0, bytemuck::bytes_of(&data));
+        // Queue writes all precede submission. Order each snapshot with its own draw.
+        use w::util::DeviceExt;
+        let params = device.create_buffer_init(&w::util::BufferInitDescriptor {
+            label: Some("vela forward AO parameters"),
+            contents: bytemuck::bytes_of(&data),
+            usage: w::BufferUsages::COPY_SRC,
+        });
+        encoder.copy_buffer_to_buffer(
+            &params,
+            0,
+            &self.uniform,
+            0,
+            size_of::<ForwardAoUniform>() as u64,
+        );
         let group = device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("vela forward AO"),
             layout: &self.bind_layout,

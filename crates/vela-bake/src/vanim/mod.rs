@@ -14,6 +14,8 @@ use vela_animation::{
 pub mod cache;
 pub mod encode;
 pub mod fit;
+pub mod frequency;
+pub use frequency::{KeyRate, RateReport};
 pub mod input;
 pub mod surface;
 pub use cache::BakeCache;
@@ -27,6 +29,7 @@ pub enum Fallback {
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    pub key_rate: KeyRate,
     pub max_surface_mm: f32,
     /// None selects one quarter of max_surface_mm.
     pub rms_surface_mm: Option<f32>,
@@ -49,6 +52,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            key_rate: KeyRate::Auto,
             max_surface_mm: 0.1,
             rms_surface_mm: None,
             validation_hz: 240,
@@ -87,6 +91,7 @@ pub struct Dense<'a> {
     pub cuts: &'a [u32],
 }
 pub struct Baked {
+    pub frequency: RateReport,
     pub bytes: Vec<u8>,
     pub coverage: v::Coverage,
     /// Moving source tracks stored as one value throughout the clip. Still present on disk.
@@ -297,128 +302,5 @@ pub fn run(
 
 /// Reuse one validated static asset for a batch of dense clips.
 pub fn bake_on(asset: &v::Asset, input: Dense<'_>, options: &Options, key: v::Id) -> Result<Baked> {
-    let start = Instant::now();
-    let job = Job::new(asset, input, options)?;
-    let mut plan = fit::Plan::new(&job)?;
-    let mut validation = Duration::ZERO;
-    let mut raw = options.max_surface_mm == 0.
-        || options.rms() == 0.
-        || (!plan.coverage.protected.is_empty()
-            && (options.attachment_max() == 0. || options.attachment_rms() == 0.));
-    let mut passes = 0;
-    // Joint and vertex estimates take the larger penalty per channel. Start with
-    // a cheaper proposal for the two populations. Both measured limits stay fixed.
-    let mut precision = if plan.coverage.protected.is_empty() {
-        1.
-    } else {
-        2.
-    };
-    let mut checked: Vec<Vec<u8>> = Vec::with_capacity(options.max_passes as usize);
-    if !raw && !plan.select(precision) {
-        ensure!(
-            options.fallback == Fallback::Raw,
-            "BudgetUnreachable: channel range or attachment precision"
-        );
-        raw = true;
-    }
-    loop {
-        // Different estimates can yield the same allocation. Never rescan its vertices.
-        if !raw {
-            let rates: Vec<_> = plan.tracks.iter().map(|t| t.descriptor.exponent).collect();
-            if checked.contains(&rates) {
-                if precision > 0. && plan.select(0.) {
-                    precision = 0.;
-                    continue;
-                }
-                ensure!(
-                    options.fallback == Fallback::Raw,
-                    "BudgetUnreachable: exhausted distinct allocations"
-                );
-                raw = true;
-            } else {
-                checked.push(rates);
-            }
-        }
-        let mut encoded = encode::prepare(&job, &plan, raw)?;
-        let decoded = encoded.decode(&asset.rig)?;
-        let check = Instant::now();
-        let protection = surface::Protection::check(&job, &decoded)?;
-        if !raw {
-            passes += 1;
-        }
-        if protection.stats.max_mm > options.attachment_max()
-            || protection.stats.rms_mm > f64::from(options.attachment_rms())
-        {
-            validation += check.elapsed();
-            if !raw && passes < options.max_passes {
-                if protection.stats.rms_mm <= f64::from(options.attachment_rms())
-                    && surface::improve(
-                        &job,
-                        &mut plan,
-                        &decoded,
-                        surface::Worst::Probe(protection),
-                    )?
-                {
-                    continue;
-                }
-                precision *= 0.49;
-                if plan.select(precision) {
-                    continue;
-                }
-            }
-            ensure!(
-                !raw && options.fallback == Fallback::Raw,
-                "BudgetUnreachable: protected joint {}, t={}, max {} mm, RMS {} mm",
-                protection.joint,
-                protection.seconds,
-                protection.stats.max_mm,
-                protection.stats.rms_mm
-            );
-            raw = true;
-            continue;
-        }
-        let mut measured = surface::measure(&job, &decoded)?;
-        measured.protection = protection;
-        validation += check.elapsed();
-        if measured.all.max_mm <= options.max_surface_mm
-            && measured.all.rms_mm <= f64::from(options.rms())
-        {
-            let bytes = encoded.finish(&job, &measured)?;
-            return Ok(Baked {
-                bytes,
-                coverage: encoded.clip.coverage,
-                constant_channels: plan.constants(&decoded)?,
-                measured,
-                raw,
-                passes,
-                planning: start.elapsed().saturating_sub(validation),
-                validation,
-                rms_budget_mm: options.rms(),
-                key,
-            });
-        }
-        if raw || (passes >= options.max_passes && options.fallback == Fallback::Reject) {
-            bail!(
-                "BudgetUnreachable: max {} mm, RMS {} mm, mesh {}, vertex {}, t={}",
-                measured.all.max_mm,
-                measured.all.rms_mm,
-                measured.mesh,
-                measured.vertex,
-                measured.seconds
-            );
-        }
-        if passes < options.max_passes {
-            if measured.all.rms_mm <= f64::from(options.rms())
-                && surface::improve(&job, &mut plan, &decoded, surface::Worst::Vertex(measured))?
-            {
-                continue;
-            }
-            precision *= 0.49;
-            if plan.select(precision) {
-                continue;
-            }
-        }
-        ensure!(options.fallback == Fallback::Raw, "BudgetUnreachable");
-        raw = true;
-    }
+    frequency::choose(&Job::new(asset, input, options)?, key)
 }

@@ -143,6 +143,16 @@ impl PreparedClip {
     }
 }
 pub fn prepare(job: &Job<'_>, plan: &Plan, raw: bool) -> Result<PreparedClip> {
+    prepare_grid(job, plan, raw, job.grid.clone())
+}
+pub fn prepare_grid(
+    job: &Job<'_>,
+    plan: &Plan,
+    raw: bool,
+    mut grid: v::Grid,
+) -> Result<PreparedClip> {
+    let frames = grid.frames;
+    let rate = (grid.numerator, grid.denominator);
     let l = v::Limits::default();
     let mut coverage = plan.coverage.clone();
     let mut active = Vec::with_capacity(plan.tracks.len());
@@ -155,7 +165,6 @@ pub fn prepare(job: &Job<'_>, plan: &Plan, raw: bool) -> Result<PreparedClip> {
         }
     }
     coverage.omitted.sort_unstable_by_key(|t| t.word());
-    let mut grid = job.grid.clone();
     grid.tracks = active.iter().map(|t| t.descriptor).collect();
     let n = if raw { 1 } else { grid.count() };
     ensure!(n < l.sections as u32, "too many sections");
@@ -179,15 +188,15 @@ pub fn prepare(job: &Job<'_>, plan: &Plan, raw: bool) -> Result<PreparedClip> {
     sections.push(clip.section(l)?);
     if raw {
         ensure!(
-            active.len() <= v::MAX_KEYS / job.grid.frames as usize,
+            active.len() <= v::MAX_KEYS / frames as usize,
             "RAW key limit"
         );
         let times = if active.is_empty() {
             Vec::default()
         } else {
             vec![
-                (0..job.grid.frames)
-                    .map(|i| job.seconds(i) as f32)
+                (0..frames)
+                    .map(|i| (f64::from(i) * f64::from(rate.1) / f64::from(rate.0)) as f32)
                     .collect(),
             ]
         };

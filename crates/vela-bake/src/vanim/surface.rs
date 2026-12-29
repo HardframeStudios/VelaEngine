@@ -356,8 +356,9 @@ pub fn improve(
     decoded.clips[0].sample_local(t, false, &mut sample.pose, &mut [])?;
     sample.compose(a);
     let before = goal.distance_squared(worst.position(&sample, a));
-    let at = job.grid.position(t, false)?;
-    let f = (at.block * job.grid.intervals) as usize + at.frame;
+    let grid = decoded.clips[0].binding.clip.grid()?;
+    let at = grid.position(t, false)?;
+    let f = (at.block * grid.intervals) as usize + at.frame;
     let mut best = (0., 0, 0);
     for (i, track) in plan.tracks.iter().enumerate() {
         let d = track.descriptor;

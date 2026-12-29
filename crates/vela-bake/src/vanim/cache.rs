@@ -1,7 +1,7 @@
 use super::*;
 
 /// Invalidate cached output on any change to the allocator, sampler or file layout.
-pub const VERSION: &[u8] = b"VANIM5-SLERP-BAKE-2";
+pub const VERSION: &[u8] = b"VANIM5-SLERP-BAKE-3";
 
 pub fn key(surface: &v::Prepared, input: Dense<'_>, o: &Options) -> v::Id {
     motion_key(static_key(surface), input, o)
@@ -33,6 +33,12 @@ pub fn motion_key(mut h: blake3::Hasher, input: Dense<'_>, o: &Options) -> v::Id
     ] {
         h.update(&(n as u64).to_le_bytes());
     }
+    let (mode, rate) = match o.key_rate {
+        KeyRate::Auto => (0, 0),
+        KeyRate::Source => (1, 0),
+        KeyRate::Hz(n) => (2, n),
+    };
+    h.update(&[mode]).update(&rate.to_le_bytes());
     h.update(input.name.as_bytes());
     for x in input.rate {
         h.update(&x.to_le_bytes());

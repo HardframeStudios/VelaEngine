@@ -155,6 +155,7 @@ impl Cost {
     };
 }
 pub struct Track {
+    pub moving: bool,
     pub descriptor: v::Descriptor,
     pub values: Vec<Vec4>,
     pub rest: Vec4,
@@ -183,6 +184,11 @@ impl Track {
             }
         }
         Self {
+            moving: values.first().is_some_and(|&a| {
+                values
+                    .iter()
+                    .any(|&v| v != a && (target.channel != Channel::Rotation || v != -a))
+            }),
             descriptor: v::Descriptor {
                 target,
                 drop,
@@ -273,9 +279,17 @@ pub struct Plan {
 }
 impl Plan {
     pub fn new(job: &Job<'_>) -> Result<Self> {
+        Self::sampled(job, 1, &Influence::gather(job.asset)?)
+    }
+    pub fn sampled(job: &Job<'_>, stride: usize, g: &Influence) -> Result<Self> {
+        ensure!(
+            job.grid.frames >= 2
+                && stride > 0
+                && (job.grid.frames as usize - 1).is_multiple_of(stride),
+            "invalid sample stride"
+        );
         let s = &job.asset.rig.skeleton;
         let opt = job.options;
-        let g = Influence::gather(job.asset)?;
         let mut protect: Vec<_> = g
             .direct
             .iter()
@@ -322,31 +336,30 @@ impl Plan {
                 } else {
                     value(s.joints[j].rest, kind)
                 };
-                let values: Vec<_> = if weight {
-                    job.input
-                        .weights
-                        .chunks_exact(n)
-                        .map(|a| Vec4::X * a[j])
-                        .collect()
-                } else {
-                    job.input
-                        .locals
-                        .chunks_exact(n)
-                        .map(|a| value(a[j], kind))
-                        .collect()
+                let at = |frame: usize| {
+                    if weight {
+                        Vec4::X * job.input.weights[frame * n + j]
+                    } else {
+                        value(job.input.locals[frame * n + j], kind)
+                    }
                 };
+                let frames = job.grid.frames as usize;
+                let same = |v: Vec4, w: Vec4| v == w || kind == Channel::Rotation && v == -w;
                 let required = !weight && protect[j];
-                if values
-                    .iter()
-                    .all(|&x| x == rest || (kind == Channel::Rotation && x == -rest))
-                {
+                if (0..frames).all(|f| same(at(f), rest)) {
                     if required {
                         coverage.rest.push(target);
                     }
                     continue;
                 }
                 ensure!(tracks.len() < v::MAX_CHANNELS, "channel count");
-                let mut t = Track::new(target, values, rest);
+                let keys = (0..frames).step_by(stride).map(at).collect();
+                let mut t = Track::new(target, keys, rest);
+                // Even a pulse entirely between retained keys is a moving input.
+                if stride > 1 && !t.moving {
+                    let first = at(0);
+                    t.moving = (1..frames).any(|f| !same(at(f), first));
+                }
                 let gain = if weight {
                     g.weights[j]
                 } else {
@@ -388,10 +401,9 @@ impl Plan {
         for (i, d) in grid.tracks.iter().enumerate() {
             let t = active.next().context("missing source track")?;
             ensure!(d.target == t.descriptor.target, "channel mismatch");
-            let first = *t.values.first().context("missing source keys")?;
             let same =
                 |x: Vec4, y: Vec4| x == y || (d.target.channel == Channel::Rotation && x == -y);
-            if t.values.iter().all(|&x| same(x, first)) {
+            if !t.moving {
                 continue;
             }
             let key = *pages

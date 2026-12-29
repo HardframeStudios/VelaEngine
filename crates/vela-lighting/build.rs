@@ -79,10 +79,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 let mut flags = LitGroup0Flags::compiled();
                 flags.area_lights = false;
                 compile_with_flags(
+                    &mut needs,
                     "forward_lit",
                     baked_contracts::vis_resolve_baked_no_area_contract(),
                     flags,
                     &baked,
+                    &["baked-light"],
                 )?;
             }
             #[cfg(feature = "hdr-transparency")]

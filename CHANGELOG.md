@@ -157,6 +157,8 @@ same bytes as before, except with `--profile astc`.
   weighted layers that change without a new buffer, texture or scene. Virtual geometry
   loads the light with its pages, and transparent surfaces take it too. Example
   `baked_light`.
+- `vela-compare` builds every base example before switching the worktree to build the new
+  examples, avoiding repeated recompiles when comparing multiple examples across two commits.
 - `vela-bake` reads glTF files with `EXT_meshopt_compression` (new feature `meshopt`, on
   by default, no dependency) and `KHR_mesh_quantization`, also when the buffer for other
   loaders is a placeholder. `BakeOptions::max_decompressed_size` limits the decoded size.

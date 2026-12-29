@@ -242,7 +242,10 @@ impl GeometryPool {
         let group_vec4s = dag.groups.len() as u64 * u64::from(GPU_DAG_GROUP_VEC4S);
         let total_vec4s = tile_vec4s + group_vec4s;
         let hier_off = self.alloc_dag_vec4s(device, queue, total_vec4s)?;
-        let res_off = self.alloc_residency(device, queue, dag.groups.len() as u64)?;
+        let residency = dag.groups.len() as u64;
+        let res_off = self
+            .alloc_residency(device, queue, residency)
+            .inspect_err(|_| self.free_dag_vec4s.free(hier_off, total_vec4s))?;
 
         let mut packed = Vec::with_capacity(total_vec4s as usize);
         for t in &dag.tiles {
@@ -306,14 +309,30 @@ impl GeometryPool {
 
         let mut group_allocs = vec![ResidentGroupAlloc::default(); dag.groups.len()];
         let upload_count = self.policy.initial_group_count(dag);
-        for (gid, dst) in group_allocs.iter_mut().enumerate().take(upload_count) {
+        for gid in 0..upload_count {
             let lit = (geometry.key(), &**dag);
-            let alloc = upload_dag_group(self, device, queue, lit, res_off as u32, gid)?;
-            self.streamer.resident_bytes = self
-                .streamer
-                .resident_bytes
-                .saturating_add(alloc.payload_bytes);
-            *dst = alloc;
+            match upload_dag_group(self, device, queue, lit, res_off as u32, gid) {
+                Ok(alloc) => {
+                    self.streamer.resident_bytes = self
+                        .streamer
+                        .resident_bytes
+                        .saturating_add(alloc.payload_bytes);
+                    group_allocs[gid] = alloc;
+                }
+                // Keep nothing: the caller may try again every frame.
+                Err(error) => {
+                    for (gid, alloc) in group_allocs.iter_mut().enumerate().take(gid) {
+                        self.streamer.resident_bytes = self
+                            .streamer
+                            .resident_bytes
+                            .saturating_sub(alloc.payload_bytes);
+                        evict_dag_group(self, queue, res_off as u32, gid, alloc);
+                    }
+                    self.free_residency.free(res_off, residency);
+                    self.free_dag_vec4s.free(hier_off, total_vec4s);
+                    return Err(error);
+                }
+            }
         }
         // Increment parent active_child_refs for eagerly uploaded groups.
         if upload_count > 1 {

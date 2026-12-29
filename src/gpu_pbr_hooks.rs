@@ -339,6 +339,7 @@ pub struct ForwardHookSource {
     /// Body of `vec3 app_sun_transmittance(vec3 p, vec3 n, vec3 l, float vis)` (default `return vec3(1.0);`).
     pub sun_transmittance_body: String,
     /// Body of `void app_forward_lighting(ForwardSurface s, vec3 albedo, vec3 f0, BrdfEnergy energy, inout vec3 direct, inout vec3 ambient)`.
+    /// Glass passes direct and ambient light weighted by body opacity and specular retention.
     pub lighting_body: String,
 }
 

@@ -305,7 +305,12 @@ void main() {
     vec3 ambient_spec = hemi_spec * energy.specular;
     vec3 ambient = ambient_diff + ambient_spec;
 #if defined(VELA_PBR) && defined(VELA_FORWARD_HOOK)
-    app_forward_lighting(hook_s, albedo, f0, energy, direct, ambient);
+#ifdef VELA_FORWARD_GLASS
+    if (!FORWARD_GLASS || (mat.layers.x >> 30u) != 3u)
+#endif
+    {
+        app_forward_lighting(hook_s, albedo, f0, energy, direct, ambient);
+    }
 #endif
 #if defined(VELA_PBR) && defined(VELA_FORWARD_GLASS)
     if (FORWARD_GLASS) {
@@ -316,8 +321,16 @@ void main() {
             float mirrored = kept * dot(energy.specular, vec3(1.0 / 3.0));
             float glass_alpha = clamp(mix(mirrored, 1.0, body_opacity), 0.0, 1.0);
             float spec_scale = mix(body_opacity, 1.0, kept);
+#ifdef VELA_FORWARD_HOOK
+            // The hook sees the actual light contributions, including retained reflections.
+            direct = direct_diff * body_opacity + direct_spec * spec_scale;
+            ambient = ambient_diff * body_opacity + ambient_spec * spec_scale;
+            app_forward_lighting(hook_s, albedo, f0, energy, direct, ambient);
+            vec3 glass_rad = emission * body_opacity + ambient * ao + direct;
+#else
             vec3 glass_rad = (emission + ambient_diff * ao + direct_diff) * body_opacity
                 + (ambient_spec * ao + direct_spec) * spec_scale;
+#endif
             vec3 trans = mat_glass_transmission(mat);
             if (dot(trans, trans) > 0.0) {
                 float nl_back = max(dot(-n, l), 0.0);

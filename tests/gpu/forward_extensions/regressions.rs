@@ -186,6 +186,48 @@ pub fn ao_after_opaque(
     Ok(())
 }
 
+#[cfg(all(
+    feature = "pbr-glass",
+    feature = "forward-transmittance",
+    feature = "forward-hooks",
+    feature = "texture-rgba8"
+))]
+pub fn glass_lighting(
+    renderer: &mut Renderer,
+    queue: &w::Queue,
+    scene: &mut Scene,
+    cam: vela::scene::Object,
+    color: &w::Texture,
+) -> Result<()> {
+    let device = &renderer.device.clone();
+    let view = color.create_view(&Default::default());
+    use vela::gpu::{ForwardHookSource, ForwardPbrShader};
+    let plain_px = support::read_texel::<4>(device, queue, color, [24, 24])?;
+    let lighting = ForwardPbrShader::compile(&ForwardHookSource {
+        lighting_body: "direct = vec3(0.0, 12.0, 0.0); ambient = vec3(0.0);".into(),
+        ..Default::default()
+    })?;
+    let empty_layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("empty hook g2"),
+        entries: &[],
+    });
+    let empty_group = device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("empty hook g2"),
+        layout: &empty_layout,
+        entries: &[],
+    });
+    assert!(renderer.set_forward_hook(Some((&lighting, &empty_layout, empty_group))));
+    renderer.render(queue, scene, cam, &view)?;
+    let lit = support::read_texel::<4>(device, queue, color, [24, 24])?;
+    assert!(
+        lit[1] > lit[0] && lit[1] > plain_px[1],
+        "{plain_px:?} -> {lit:?}"
+    );
+    assert!(renderer.set_forward_hook(None));
+
+    Ok(())
+}
+
 fn changed_pixels(a: &[u8], b: &[u8]) -> usize {
     assert_eq!(a.len(), b.len());
     a.as_chunks::<4>()

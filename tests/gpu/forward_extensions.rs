@@ -783,6 +783,7 @@ fn forward_glass_diffuse_transmission_sun_transmittance_and_hooks() -> Result<()
     renderer.render(&queue, &mut scene, cam, &view)?;
     let plain_px = support::read_texel::<4>(&device, &queue, &color, [24, 24])?;
 
+    regressions::glass_lighting(&mut renderer, &queue, &mut scene, cam, &color)?;
     if let Some(m) = scene.get_mut::<Mesh>(pane) {
         m.material_id = Some(2);
     }

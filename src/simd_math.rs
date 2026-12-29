@@ -194,11 +194,11 @@ pub fn epos14_extremals_avx2(points: &[[f32; 3]]) -> [usize; 14] {
     out
 }
 
-/// EPOS-14 direction scan (7 zero-multiply axes) returning up to 14 extremal point indices.
 #[cfg(target_arch = "aarch64")]
 #[path = "simd_bounds_neon.rs"]
 pub mod bounds_neon;
 
+/// EPOS-14 direction scan (7 zero-multiply axes) returning up to 14 extremal point indices.
 pub fn epos14_extremals(points: &[[f32; 3]]) -> [usize; 14] {
     #[cfg(target_arch = "x86_64")]
     if u32::try_from(points.len()).is_ok() && crate::simd::avx2() {

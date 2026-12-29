@@ -74,6 +74,8 @@ pub mod wgpu_ext;
 pub mod ir_globals;
 
 pub use background::Background;
+#[cfg(not(target_arch = "wasm32"))]
+pub use background::Warming;
 pub use contract::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, OverrideSpec, SampleKind,
     SamplerKind, ScalarKind, ShaderContract, Stage, StageMask, StageResources, StorageFormat,

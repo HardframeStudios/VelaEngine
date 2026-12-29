@@ -26,6 +26,9 @@ pub const MAX_SKIN_VERTICES: usize = 1 << 24;
 pub struct SkinningPipeline {
     pub pipeline: LazyCompute,
     pub batch_pipeline: OnceLock<LazyCompute>,
+    /// The thread that builds `batch_pipeline` ahead.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub batch_warming: vela_shader::Warming,
     pub layout: w::BindGroupLayout,
 }
 impl SkinningPipeline {
@@ -58,6 +61,8 @@ impl SkinningPipeline {
         Self {
             pipeline,
             batch_pipeline: OnceLock::new(),
+            #[cfg(not(target_arch = "wasm32"))]
+            batch_warming: Default::default(),
             layout,
         }
     }

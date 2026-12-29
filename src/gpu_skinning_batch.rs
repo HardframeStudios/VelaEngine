@@ -186,9 +186,9 @@ impl SkinningPipeline {
             });
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let bg = lazy.clone();
-                let _ = vela_shader::Background::spawn(move || {
-                    let _ = bg.build();
+                let lazy = lazy.clone();
+                self.batch_warming.start("vela-skin-prewarm", move || {
+                    lazy.build();
                 });
             }
             lazy

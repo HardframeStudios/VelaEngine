@@ -82,7 +82,7 @@ pub struct BakedState {
     #[cfg(feature = "area-lights")]
     pub area_filtered_pipeline: LazyRender,
     #[cfg(all(feature = "area-lights", not(target_arch = "wasm32")))]
-    pub area_warming: [std::sync::atomic::AtomicBool; 2],
+    pub area_warming: [vela_shader::Warming; 2],
     pub sampler: w::Sampler,
     /// Bound while there are no maps.
     pub no_maps: w::TextureView,
@@ -211,10 +211,7 @@ impl BakedState {
             #[cfg(feature = "area-lights")]
             area_filtered_pipeline: resolve(&resolve_mod, HDR_FORMAT),
             #[cfg(all(feature = "area-lights", not(target_arch = "wasm32")))]
-            area_warming: [
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::atomic::AtomicBool::new(false),
-            ],
+            area_warming: Default::default(),
             sampler: device.create_sampler(&w::SamplerDescriptor {
                 label: Some("vela-lighting light maps"),
                 mag_filter: w::FilterMode::Linear,

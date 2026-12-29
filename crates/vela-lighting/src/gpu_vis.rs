@@ -110,7 +110,7 @@ pub fn create_resolve_pipeline(
 pub fn select_area_pipeline<'a>(
     no_area: &'a LazyRender,
     area: &'a LazyRender,
-    #[cfg(not(target_arch = "wasm32"))] warming: &std::sync::atomic::AtomicBool,
+    #[cfg(not(target_arch = "wasm32"))] warming: &vela_shader::Warming,
     area_lights: bool,
 ) -> &'a LazyRender {
     #[cfg(target_arch = "wasm32")]
@@ -125,17 +125,11 @@ pub fn select_area_pipeline<'a>(
         if area_lights {
             return area;
         }
-        if !area.is_built() && !warming.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            let bg = area.clone();
-            if std::thread::Builder::new()
-                .name("vela-area-prewarm".into())
-                .spawn(move || {
-                    let _ = bg.build();
-                })
-                .is_err()
-            {
-                warming.store(false, std::sync::atomic::Ordering::Relaxed);
-            }
+        if !area.is_built() {
+            let area = area.clone();
+            warming.start("vela-area-prewarm", move || {
+                area.build();
+            });
         }
         no_area
     }
@@ -155,9 +149,9 @@ pub struct VisResolveState {
     /// HDR intermediate variant including rectangular area light evaluation.
     #[cfg(feature = "area-lights")]
     pub area_filtered_pipeline: LazyRender,
-    /// Tracks whether background prewarm of `area_pipeline` / `area_filtered_pipeline` started.
+    /// The threads that build `area_pipeline` and `area_filtered_pipeline` ahead.
     #[cfg(all(feature = "area-lights", not(target_arch = "wasm32")))]
-    pub area_warming: [std::sync::atomic::AtomicBool; 2],
+    pub area_warming: [vela_shader::Warming; 2],
     #[cfg(feature = "mip-blur")]
     pub mips: Option<crate::gpu_mip_blur::MipPass>,
     #[cfg(feature = "mip-blur")]
@@ -307,10 +301,7 @@ impl VisResolveState {
             #[cfg(feature = "area-lights")]
             area_filtered_pipeline,
             #[cfg(all(feature = "area-lights", not(target_arch = "wasm32")))]
-            area_warming: [
-                std::sync::atomic::AtomicBool::new(false),
-                std::sync::atomic::AtomicBool::new(false),
-            ],
+            area_warming: Default::default(),
             #[cfg(feature = "mip-blur")]
             mips: None,
             #[cfg(feature = "mip-blur")]

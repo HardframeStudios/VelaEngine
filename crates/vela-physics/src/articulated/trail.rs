@@ -421,7 +421,7 @@ pub fn follow_floors(
         });
         if stands {
             floor.reach = 0.0;
-        } else if rebuilt {
+        } else if rebuilt || floor.index.is_some() {
             let bounds = Shape::Triangle(floor.last).bounds();
             let around = Aabb {
                 half: bounds.half + Vec3::splat(floor.reach.sqrt()),
@@ -443,6 +443,17 @@ pub fn follow_floors(
     }
     // The local search comes first, even when a mesh reuses an id across layers.
     for floor in floors.iter_mut().filter(|f| f.reach > 0.0 && !f.moved()) {
+        // A rebuild can reorder the triangles. For an axis-aligned lift only the
+        // column through the old face can contain its translated counterpart.
+        let [a, b, c] = floor.last;
+        let axis = a.cmpeq(b) & a.cmpeq(c);
+        if (rebuilt || floor.index.is_some()) && axis.any() {
+            let middle = (a + b + c) / 3.0;
+            let column =
+                [f32::MIN, f32::MAX].map(|end| Vec3::select(axis, Vec3::splat(end), middle));
+            world.query_limits(column, filter, |col| floor.follow_lift(col));
+            continue;
+        }
         if let Some(col) = floor.index.and_then(|i| world.colliders.get(i))
             && filter.accepts(col)
         {

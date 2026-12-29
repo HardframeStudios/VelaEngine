@@ -4,12 +4,13 @@
 use crate::{
     contract::{CompiledShader, ShaderContract, Stage},
     error::ShaderError,
+    features::ShaderFeatures,
     glsl_effects::EffectsFrontend,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_atomic_parts::split_atomic_accesses,
     ir_calls::lower_partial_pointer_arguments,
     ir_interface::{reject_hidden_names, reject_repeated_names},
-    ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
+    ir_link::{link_entry_modules_with_needs, normalize_glsl_ir},
     ir_std140::reject_misplaced_std140,
 };
 use std::{
@@ -483,6 +484,16 @@ pub fn compile_preprocessed(
     pp: PreprocessedGlsl,
     contract: ShaderContract,
 ) -> Result<CompiledShader, ShaderError> {
+    compile_with_needs(pp, contract, ShaderFeatures::NONE).map(|(compiled, _)| compiled)
+}
+
+/// [`compile_preprocessed`], and those of `asked` that the shader cannot do without. The check
+/// of the written WGSL tells, so to ask costs nothing for a shader that needs none of them.
+pub fn compile_with_needs(
+    pp: PreprocessedGlsl,
+    contract: ShaderContract,
+    asked: ShaderFeatures,
+) -> Result<(CompiledShader, ShaderFeatures), ShaderError> {
     if contract.entry_points.is_empty() {
         return Err(ShaderError::ContractMismatch(format!(
             "contract `{}` declares zero entry points",
@@ -553,7 +564,8 @@ pub fn compile_preprocessed(
     }
 
     let primary = pp.included_files.first().map(|p| p.display().to_string());
-    let mut compiled = link_entry_modules_with_source(parsed, &contract, primary.as_deref())?;
+    let (mut compiled, needs) =
+        link_entry_modules_with_needs(parsed, &contract, primary.as_deref(), asked)?;
     compiled.included_files = pp.included_files;
-    Ok(compiled)
+    Ok((compiled, needs))
 }

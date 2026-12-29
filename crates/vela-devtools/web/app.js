@@ -293,7 +293,7 @@ function render(reveal = false) {
       num(s.warnings),
       s.warnings ? 'red' : 'mint',
       `${num(s.stream_bytes)} stream B`,
-      'Transform, material and schedule warnings',
+      'Device, transform, material and schedule warnings',
     ),
   ].join('');
   $('pin').textContent = pinned ? `Unpin #${pinned.sample.capture}` : `Pin #${s.capture}`;
@@ -550,7 +550,7 @@ function drawDetail() {
     }
   } else {
     html = current.warnings.map((v) => `<p class="issue">⚠ ${esc(v)}</p>`).join('') ||
-      '<p class="good">✓ No transform, material, or schedule warnings in this capture.</p>';
+      '<p class="good">✓ No device, transform, material, or schedule warnings in this capture.</p>';
   }
   if (el.innerHTML !== html) el.innerHTML = html;
 }

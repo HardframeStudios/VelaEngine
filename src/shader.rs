@@ -19,16 +19,17 @@ pub use crate::shader_contracts::{skinning_batch_contract, skinning_contract};
 pub use vela_shader::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, MaterialContext,
     NodeMaterial, OverrideSpec, ReflectedBlock, ReflectedMember, SampleKind, SamplerKind,
-    ScalarKind, ShaderContract, ShaderError, Stage, StageMask, StageResources, StorageFormat,
-    StorageTextureAccess, TextureDim, VertexAttrSpec, VertexContext, VertexStep, VertexStreamSpec,
-    contract, error, ggx, material, reflect, tsl, tsl_ctrl, tsl_ops, tsl_wgsl,
+    ScalarKind, ShaderContract, ShaderError, ShaderFeatures, ShaderNeed, Stage, StageMask,
+    StageResources, StorageFormat, StorageTextureAccess, TextureDim, VertexAttrSpec, VertexContext,
+    VertexStep, VertexStreamSpec, contract, error, features, ggx, material, needs, reflect, tsl,
+    tsl_ctrl, tsl_ops, tsl_wgsl,
 };
 #[cfg(feature = "glsl")]
 pub use vela_shader::{
-    LIGHTING_GLSL, LOD_GLSL, MATERIAL_MAPS_GLSL, PARALLAX_GLSL, compile_glsl_file,
-    compile_glsl_str, compile_preprocessed, glsl, ir_atomic, ir_calls, ir_link, ir_remap,
-    preprocess_file, preprocess_file_with_includes, preprocess_str, preprocess_str_with_includes,
-    shared_include_dir,
+    LIGHTING_GLSL, LOD_GLSL, MATERIAL_MAPS_GLSL, PARALLAX_GLSL, ShaderNeeds, compile_glsl_file,
+    compile_glsl_str, compile_preprocessed, compile_with_needs, glsl, ir_atomic, ir_calls, ir_link,
+    ir_remap, preprocess_file, preprocess_file_with_includes, preprocess_str,
+    preprocess_str_with_includes, shared_include_dir,
 };
 
 /// Direct `wgpu` helpers bridging [`ShaderContract`] and [`CompiledShader`] with fast pipeline defaults.

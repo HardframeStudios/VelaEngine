@@ -22,6 +22,7 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 - **Not in GLSL here:** `gl_ClipDistance`, `gl_CullDistance` and `early_fragment_tests` are a compile error, they cannot be translated. `discard` by a distance of your own, or write WGSL.
 - **Runtime compile cost (`glsl` enabled):** `NodeMaterial::compile()` and `CompiledShader::from_wgsl()` reuse the single WGSL parse from `ShaderContract::validate_wgsl_module` to populate `CompiledShader::layouts` — still prefer `build.rs` or caching compiled shaders outside hot loops.
 - **Shadow map levels:** `textureLod` of a `sampler2DShadow` takes the constant level `0.0` only and `textureGrad` only `vec2(0.0)` twice, anything else is a compile error: WGSL compares depth at level 0 alone.
+- **Weak devices:** drivers may lack cube arrays (`CUBE_ARRAY_TEXTURES`), `packHalf2x16` (`SHADER_F16_IN_F32`), or `MULTISAMPLED_SHADING`. Call `gpu::check_adapter(&adapter)` to see which engine shaders fail and which Cargo features bring them (`ibl` needs cube arrays; `csm`, `hdr`, `baked-light`, `post`, `clouds` need `packHalf2x16`). `gpu::request_device` logs each warning once and still opens the device; refused engine shaders name the missing capability in their error label.
 
 ## `ShaderContract` Surface & Runtime Example
 

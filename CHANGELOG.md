@@ -110,6 +110,12 @@ same bytes as before, except with `--profile astc`.
 - A GLSL global that shares its name with a member of a later block is an error that names the line,
   if the shader uses it: after `in vec4 x; uniform A { vec4 x; } a;` the compiler takes `x` for
   `a.x`. Rename one of them, or declare the block first.
+- `gpu::check_adapter` reports which downlevel capabilities (`ShaderFeatures`) an adapter
+  lacks for the enabled Cargo features, together with the affected shaders and Cargo
+  features. `gpu::request_device` still opens the device and logs each warning once to
+  stderr and DevTools; a refused engine shader names the missing capability and
+  `check_adapter` in its error label, and `vela-web` forwards adapter warnings and
+  first-frame device errors to `WebApp::error`.
 - `spot-cookies` work in a browser: Chrome refused the lighting shader and the frame stayed
   black. The mip level of a cookie follows from the plane of the surface, so it is right at
   the edges of objects and at a reduced resolution, where it was too coarse.

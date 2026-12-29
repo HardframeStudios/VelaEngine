@@ -669,6 +669,10 @@ pub mod pbr;
 pub mod renderer;
 pub use renderer::*;
 
+#[path = "gpu_adapter.rs"]
+pub mod adapter;
+pub use adapter::{AdapterLack, check_adapter, warn_adapter};
+
 #[path = "gpu_pool.rs"]
 pub mod pool;
 pub use pool::{

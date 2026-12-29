@@ -31,6 +31,7 @@ pub mod contract;
 #[cfg(feature = "wgpu")]
 pub mod dispatch;
 pub mod error;
+pub mod features;
 pub mod ggx;
 #[cfg(feature = "glsl")]
 pub mod glsl;
@@ -53,6 +54,7 @@ pub mod ir_remap;
 #[cfg(feature = "glsl")]
 pub mod ir_std140;
 pub mod material;
+pub mod needs;
 #[cfg(feature = "wgpu")]
 pub mod pipeline;
 #[cfg(all(feature = "wgpu", target_arch = "wasm32"))]
@@ -75,13 +77,17 @@ pub use contract::{
     StorageTextureAccess, TextureDim, VertexAttrSpec, VertexStep, VertexStreamSpec,
 };
 pub use error::ShaderError;
+pub use features::ShaderFeatures;
 #[cfg(feature = "glsl")]
 pub use glsl::{
-    compile_glsl_file, compile_glsl_str, compile_preprocessed, preprocess_file,
+    compile_glsl_file, compile_glsl_str, compile_preprocessed, compile_with_needs, preprocess_file,
     preprocess_file_with_includes, preprocess_str, preprocess_str_with_includes,
     shared_include_dir,
 };
 pub use material::{MaterialContext, NodeMaterial, VertexContext, scene_contract};
+pub use needs::ShaderNeed;
+#[cfg(feature = "glsl")]
+pub use needs::ShaderNeeds;
 #[cfg(feature = "wgpu")]
 pub use pipeline::{AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineKind, PipelineSet};
 pub use reflect::{ReflectedBlock, ReflectedMember};

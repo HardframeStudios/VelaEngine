@@ -9,16 +9,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "gpu")]
     {
         println!("cargo::rerun-if-changed=src/shader_contracts.rs");
+        let mut needs = vela_shader::ShaderNeeds::default();
         for contract in shader_contracts::all_root_contracts() {
             let name = contract.name.clone();
-            compile(&name, contract)?;
+            compile(&mut needs, &name, contract)?;
         }
+        needs.write_to_out_dir()?;
     }
     Ok(())
 }
 
 #[cfg(feature = "gpu")]
 pub fn compile(
+    needs: &mut vela_shader::ShaderNeeds,
     name: &str,
     contract: vela_shader::ShaderContract,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -51,7 +54,11 @@ pub fn compile(
             "VELA_UV_PHASE",
         ),
     ]);
-    let compiled = vela_shader::glsl::compile_preprocessed(source, contract)
+    let compiled = needs
+        .compile(source, contract, |_| match name {
+            "cloud_compute" | "cloud_render" => &["clouds"],
+            _ => &[],
+        })
         .map_err(|error| format!("GLSL ({name}): {error}"))?;
     compiled.emit_rerun_if_changed();
     compiled

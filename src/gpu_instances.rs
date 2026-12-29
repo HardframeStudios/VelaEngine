@@ -710,10 +710,12 @@ pub fn device_descriptor(adapter: &w::Adapter) -> w::DeviceDescriptor<'static> {
     }
 }
 
-/// Request a device with [`device_descriptor`].
+/// Request a device with [`device_descriptor`]. What the adapter lacks of the needs of the
+/// engine is a warning here, see [`check_adapter`](crate::gpu::check_adapter), and no error.
 pub async fn request_device(
     adapter: &w::Adapter,
 ) -> Result<(w::Device, w::Queue), w::RequestDeviceError> {
+    crate::gpu::warn_adapter(adapter);
     adapter.request_device(&device_descriptor(adapter)).await
 }
 

@@ -3,12 +3,14 @@
 pub use crate::contracts::*;
 use crate::{PostSettings, gpu::PostInputs};
 use vela_shader::{CompiledShader, ShaderError};
-use vela_shader::{FAST_PIPELINE_OPTIONS, create_checked_shader_module};
+use vela_shader::{FAST_PIPELINE_OPTIONS, ShaderNeed, create_checked_shader_module};
 use vela_shader::{LazyCompute, LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
 
 pub const HDR: w::TextureFormat = w::TextureFormat::Rgba16Float;
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/post.wgsl"));
+/// What [`SHADER`] needs beyond plain WebGPU.
+pub const SHADER_NEEDS: &[ShaderNeed] = include!(concat!(env!("OUT_DIR"), "/shader_needs.rs"));
 
 /// Positive-only bloom needs neither alpha nor signed channels. Keep temporal
 /// history at full RGBA16F precision on every adapter.

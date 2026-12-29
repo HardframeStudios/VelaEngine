@@ -7,6 +7,9 @@ use crate::contract::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, SampleKind, SamplerKind, ShaderContract,
     StageMask, StorageFormat, StorageTextureAccess, TextureDim, VertexStep,
 };
+use crate::features::ShaderFeatures;
+#[cfg(not(target_arch = "wasm32"))]
+use std::task::{Context, Poll, Waker};
 use wgpu as w;
 
 /// High-performance pipeline compilation options for verified shaders that explicitly initialize
@@ -166,15 +169,76 @@ pub fn wgpu_binding_entry(spec: &BindingSpec) -> w::BindGroupLayoutEntry {
     }
 }
 
+/// The error of the innermost scope. Outside a browser the answer is there at once.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn scope_error(scope: w::ErrorScopeGuard) -> Option<w::Error> {
+    let answer = std::pin::pin!(scope.pop());
+    match answer.poll(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(error) => error,
+        Poll::Pending => None,
+    }
+}
+
+/// The parts of [`ShaderFeatures::DEFAULT`] that `error` of a device names, in the words of naga.
+pub fn missing_in(error: &str) -> ShaderFeatures {
+    [
+        (ShaderFeatures::MULTISAMPLED_SHADING, "MULTISAMPLED_SHADING"),
+        (ShaderFeatures::CUBE_ARRAY_TEXTURES, "CUBE_ARRAY_TEXTURES"),
+        (
+            ShaderFeatures::SHADER_F16_IN_F32,
+            "SHADER_FLOAT16_IN_FLOAT32",
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, name)| error.contains(name))
+    .fold(ShaderFeatures::NONE, |all, (one, _)| all.union(one))
+}
+
+/// Call `create` with `label`. If the device refuses the shader for want of a part of
+/// [`ShaderFeatures::DEFAULT`], the label in the error, or in the panic without a handler, says
+/// so: `wgpu` names the shader by its label only. The error goes where it went without this.
+/// In a browser the answer comes later, and in the words of the browser.
+pub fn create_named_module(
+    device: &w::Device,
+    label: Option<&str>,
+    create: impl Fn(Option<&str>) -> w::ShaderModule,
+) -> w::ShaderModule {
+    #[cfg(target_arch = "wasm32")]
+    {
+        let _ = device;
+        create(label)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let scope = device.push_error_scope(w::ErrorFilter::Validation);
+        let module = create(label);
+        let Some(error) = scope_error(scope) else {
+            return module;
+        };
+        // The scope has taken the error. Once more for whoever handles errors of the device.
+        let missing = missing_in(&error.to_string());
+        if missing.is_empty() {
+            return create(label);
+        }
+        let label = label.unwrap_or("shader");
+        create(Some(&format!(
+            "{label} (needs {missing}, which this graphics card lacks: \
+             see vela::gpu::check_adapter)"
+        )))
+    }
+}
+
 /// Create a `wgpu::ShaderModule` with standard WebGPU runtime bounds checks (safe for any WGSL).
 pub fn create_checked_shader_module(
     device: &w::Device,
     label: Option<&str>,
     wgsl: &str,
 ) -> w::ShaderModule {
-    device.create_shader_module(w::ShaderModuleDescriptor {
-        label,
-        source: w::ShaderSource::Wgsl(wgsl.into()),
+    create_named_module(device, label, |label| {
+        device.create_shader_module(w::ShaderModuleDescriptor {
+            label,
+            source: w::ShaderSource::Wgsl(wgsl.into()),
+        })
     })
 }
 
@@ -192,16 +256,18 @@ pub unsafe fn create_trusted_shader_module(
     label: Option<&str>,
     wgsl: &str,
 ) -> w::ShaderModule {
-    // SAFETY: Caller upholds all `wgpu::ShaderRuntimeChecks::unchecked()` invariants above.
-    unsafe {
-        device.create_shader_module_trusted(
-            w::ShaderModuleDescriptor {
-                label,
-                source: w::ShaderSource::Wgsl(wgsl.into()),
-            },
-            w::ShaderRuntimeChecks::unchecked(),
-        )
-    }
+    create_named_module(device, label, |label| {
+        // SAFETY: Caller upholds all `wgpu::ShaderRuntimeChecks::unchecked()` invariants above.
+        unsafe {
+            device.create_shader_module_trusted(
+                w::ShaderModuleDescriptor {
+                    label,
+                    source: w::ShaderSource::Wgsl(wgsl.into()),
+                },
+                w::ShaderRuntimeChecks::unchecked(),
+            )
+        }
+    })
 }
 
 impl ShaderContract {

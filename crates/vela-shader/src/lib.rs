@@ -51,6 +51,8 @@ pub mod ir_interface;
 #[cfg(feature = "glsl")]
 pub mod ir_link;
 #[cfg(feature = "glsl")]
+pub mod ir_misread;
+#[cfg(feature = "glsl")]
 pub mod ir_remap;
 #[cfg(feature = "glsl")]
 pub mod ir_std140;

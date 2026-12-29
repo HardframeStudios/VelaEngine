@@ -552,6 +552,7 @@ pub fn compile_with_needs(
                 )));
             }
         }
+        crate::ir_misread::reject_misread_glsl(&module, &source, &pp, &ep_spec.name)?;
 
         crate::ir_shadow::reject_shadow_levels(&module, &source, &opts.defines)?;
         lower_glsl_atomic_stubs(&mut module)?;

@@ -4,6 +4,10 @@ use super::*;
 pub const VERSION: &[u8] = b"VANIM5-SLERP-BAKE-2";
 
 pub fn key(surface: &v::Prepared, input: Dense<'_>, o: &Options) -> v::Id {
+    motion_key(static_key(surface), input, o)
+}
+
+pub fn static_key(surface: &v::Prepared) -> blake3::Hasher {
     let mut h = blake3::Hasher::new();
     h.update(VERSION)
         .update(&surface.rig)
@@ -16,6 +20,10 @@ pub fn key(surface: &v::Prepared, input: Dense<'_>, o: &Options) -> v::Id {
         h.update(&(s.bytes.len() as u64).to_le_bytes())
             .update(&s.bytes);
     }
+    h
+}
+
+pub fn motion_key(mut h: blake3::Hasher, input: Dense<'_>, o: &Options) -> v::Id {
     for n in [
         input.name.len(),
         input.locals.len(),

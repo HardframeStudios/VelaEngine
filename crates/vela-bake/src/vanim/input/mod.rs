@@ -6,7 +6,9 @@ use std::path::Path;
 use vela_animation::{Local, archive::v5 as v};
 pub mod array;
 pub mod geometry;
+pub mod output;
 pub use array::{Field, Reader};
+pub use output::{Layout, Output, Summary};
 
 pub struct Motion {
     pub name: String,
@@ -138,14 +140,15 @@ impl Scene {
             root: base.as_ref().canonicalize()?,
             remaining: limits.memory,
         };
-        let surface = geometry::prepare(&mut reader, &root).context("job static input")?;
+        let surface = geometry::prepare(&mut reader, &root)?;
         let asset = static_asset(&surface).context("job.rig_asset or inline surface")?;
         let options = options(&root, asset.rig.skeleton.joints.len())?;
         let list = root.get("clips")?.list(4096)?;
         let mut clips = Vec::with_capacity(list.len());
         for f in list {
             let clip = Motion::read(&mut reader, &f, &asset)?;
-            Job::new(&asset, clip.dense(), &options).with_context(|| f.path)?;
+            Job::new(&asset, clip.dense(), &options)
+                .map_err(|e| anyhow::anyhow!("{}: {e:#}", f.path))?;
             clips.push(clip);
         }
         Ok(Self {

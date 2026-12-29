@@ -290,7 +290,15 @@ pub fn run(
 ) -> Result<Baked> {
     let start = Instant::now();
     let asset = static_asset(surface)?;
-    let job = Job::new(&asset, input, options)?;
+    let mut baked = bake_on(&asset, input, options, key)?;
+    baked.planning = start.elapsed().saturating_sub(baked.validation);
+    Ok(baked)
+}
+
+/// Reuse one validated static asset for a batch of dense clips.
+pub fn bake_on(asset: &v::Asset, input: Dense<'_>, options: &Options, key: v::Id) -> Result<Baked> {
+    let start = Instant::now();
+    let job = Job::new(asset, input, options)?;
     let mut plan = fit::Plan::new(&job)?;
     let mut validation = Duration::ZERO;
     let mut raw = options.max_surface_mm == 0.

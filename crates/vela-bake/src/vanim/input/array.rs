@@ -95,7 +95,7 @@ impl<'a> Field<'a> {
     }
 }
 
-pub trait Scalar: Copy {
+pub trait Scalar: Copy + Default {
     const DTYPE: &'static str;
     fn decode(bytes: &[u8]) -> Result<Self>;
 }
@@ -147,10 +147,11 @@ impl Reader {
         File::open(p).with_context(|| file.path.clone())
     }
     pub fn bytes(&mut self, mut file: File, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let file_len = file.metadata()?.len();
         ensure!(
             offset
                 .checked_add(len as u64)
-                .is_some_and(|end| end <= file.metadata().map_or(0, |m| m.len())),
+                .is_some_and(|end| end <= file_len),
             "offset or length outside buffer"
         );
         self.remaining = self
@@ -163,6 +164,18 @@ impl Reader {
         Ok(data)
     }
     pub fn array<T: Scalar>(&mut self, a: &Field<'_>, expected: &[usize]) -> Result<Vec<T>> {
+        Ok(self.rows::<T, 1>(a, expected)?.into_flattened())
+    }
+    pub fn rows<T: Scalar, const N: usize>(
+        &mut self,
+        a: &Field<'_>,
+        expected: &[usize],
+    ) -> Result<Vec<[T; N]>> {
+        ensure!(
+            N > 0 && (N == 1 || expected.last() == Some(&N)),
+            "{}.shape: row width",
+            a.path
+        );
         a.fields(&["file", "offset", "shape", "dtype"])?;
         let shape = a.shape()?;
         ensure!(
@@ -191,31 +204,26 @@ impl Reader {
         let data = self
             .bytes(file, offset, len)
             .with_context(|| format!("{}.offset={offset}, length={len}", a.path))?;
-        let mut out = Vec::with_capacity(len / size);
-        for (i, b) in data.chunks_exact(size).enumerate() {
-            out.push(T::decode(b).with_context(|| {
-                let mut at = i;
-                let mut indices = String::with_capacity(32);
-                for dim in shape.iter().rev() {
-                    indices.insert_str(0, &format!("[{}]", at % dim));
-                    at /= dim;
-                }
-                format!("{}{indices}", a.path)
-            })?);
+        let step = size
+            .checked_mul(N)
+            .filter(|&n| n > 0)
+            .context("invalid row size")?;
+        let mut out = Vec::with_capacity(len / step);
+        for (i, b) in data.chunks_exact(step).enumerate() {
+            let mut row = [T::default(); N];
+            for (j, chunk) in b.chunks_exact(size).enumerate() {
+                row[j] = T::decode(chunk).with_context(|| {
+                    let mut at = i * N + j;
+                    let mut indices = String::with_capacity(32);
+                    for dim in shape.iter().rev() {
+                        indices.insert_str(0, &format!("[{}]", at % dim));
+                        at /= dim;
+                    }
+                    format!("{}{indices}", a.path)
+                })?;
+            }
+            out.push(row);
         }
         Ok(out)
-    }
-    pub fn rows<T: Scalar, const N: usize>(
-        &mut self,
-        a: &Field<'_>,
-        shape: &[usize],
-    ) -> Result<Vec<[T; N]>> {
-        ensure!(
-            N > 0 && shape.last() == Some(&N),
-            "{}.shape: row width",
-            a.path
-        );
-        let data = self.array::<T>(a, shape)?;
-        Ok(data.as_chunks::<N>().0.to_vec())
     }
 }

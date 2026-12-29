@@ -141,6 +141,8 @@ same bytes as before, except with `--profile astc`.
   positions, and `SpatialHash3D::scan_pure_range` and `scan_mixed_range` read past the particles.
   They now panic, and so does a hash whose public tables were changed to sizes that do not fit.
 - `KHR_texture_transform` rotates textures in the right direction.
+- Bloom of a light of one pixel keeps its strength while it moves through a picture with an odd
+  width or height. It changed up to four times from pixel to pixel.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - Maps that need a second UV mapping are left out with a warning instead of

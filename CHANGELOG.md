@@ -144,6 +144,11 @@ same bytes as before, except with `--profile astc`.
 - Water, HDR crawlers, decals, and HDR liquid now dim direct sunlight by height-fog sun
   transmittance (`sun_transmission` in `lit_group0.glsl`), matching opaque surfaces under
   the same fog. With fog off the output is unchanged.
+- GPU `SphereCloud` rendering now applies height-fog optical depth, sun transmittance,
+  and aerial perspective using the shared `vela-shader/shaders/fog.glsl` helpers and
+  the validated `GpuFogUniform` from `LightingPipeline` (preserving world-altitude origin
+  rebasing and `fog_bounds`). Fog-free scenes use dedicated fog-free cloud entry points
+  with unchanged output and zero overhead.
 - `CloudRenderer` slices templates larger than `max_tiles` / `max_compute_workgroups_per_dimension`
   128-sphere tiles (8,388,480 spheres at 65,535 workgroups) across multiple tile dispatches instead
   of failing the frame with a work-tile byte error; oversized clouds now render whenever the

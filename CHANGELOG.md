@@ -121,6 +121,8 @@ same bytes as before, except with `--profile astc`.
   `pipelines().compile_each()` behind it; what is left out is built at its first use,
   and the picture stops for it. Native programs still build all of them in `new`.
 - GLSL functions declared by prototypes compile in any order of the prototypes.
+- `SpatialHash3D::query_radius` looks at each particle when the radius spans more cells than
+  there are particles. The callback then gets them in the order of the hash.
 - Pipeline fields of `LitRenderer`, `GpuClusterCuller`, `DagCullPipelines`,
   `Occlusion`, `DepthPyramid`, `VolumetricGpuState` and `VisResolveState` are
   `LazyPipeline` handles that dereference to the `wgpu` pipeline, and

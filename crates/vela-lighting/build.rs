@@ -41,6 +41,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         {
             compile("prepass", &all)?;
             compile("tonemap", &all)?;
+            #[cfg(feature = "area-lights")]
+            {
+                let mut flags = LitGroup0Flags::compiled();
+                flags.area_lights = false;
+                compile_with_flags(
+                    "forward_lit",
+                    contracts::vis_resolve_no_area_contract(),
+                    flags,
+                    &[],
+                )?;
+            }
         }
         #[cfg(feature = "baked-light")]
         {
@@ -101,9 +112,20 @@ fn compile_as(
     contract: vela_shader::ShaderContract,
     more: &[(bool, &str)],
 ) -> Result<(), Box<dyn std::error::Error>> {
+    compile_with_flags(file, contract, LitGroup0Flags::compiled(), more)
+}
+
+/// Compile `file` with explicit group-0 flags and extra defines into the WGSL named by `contract`.
+#[cfg(feature = "gpu")]
+fn compile_with_flags(
+    file: &str,
+    contract: vela_shader::ShaderContract,
+    flags: LitGroup0Flags,
+    more: &[(bool, &str)],
+) -> Result<(), Box<dyn std::error::Error>> {
     let name = contract.name.clone();
     let mut source = vela_shader::preprocess_file(format!("src/shaders/{file}.glsl"))?;
-    let defines = LitGroup0Flags::compiled().defines();
+    let defines = flags.defines();
     source.define_enabled(&defines);
     source.define_enabled(more);
     let compiled = vela_shader::glsl::compile_preprocessed(source, contract)

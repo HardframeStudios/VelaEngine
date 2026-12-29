@@ -180,6 +180,12 @@ same bytes as before, except with `--profile astc`.
   Bumpy surfaces look rougher in the distance, and their highlights are no longer
   about twice too bright. This is an approximation for small bumps, which leaves
   highlights about 20 % too bright. `--toksvig 0.5` gives the old strength.
+- The highlight of a `RectAreaLight` with `area-lights` follows GGX: at the peak within 8 %
+  for a roughness of 0.1 to 1 and views up to 70 degrees, within 12 % at 80 degrees. It was
+  up to 30 % too dark on rough surfaces and up to 90 % too bright at grazing views. Frames
+  without rectangular area lights now use a resolve shader without area-light evaluation, and
+  streaming polygon integration eliminates local polygon arrays in the rect-light path (with
+  a direct four-edge fast path when all corners lie above both horizons).
 
 - `NodeMaterial` took the environment of a mesh for part of its roughness: with
   `Mesh::environment` other than 0 its highlights and reflections were wrong.

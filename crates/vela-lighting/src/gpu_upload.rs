@@ -328,6 +328,13 @@ impl LitRenderer {
             let lights = &inputs.local_lights
                 [..inputs.local_lights.len().min(self.lights_capacity as usize)];
             self.active_local_lights = lights.len() as u32;
+            #[cfg(feature = "area-lights")]
+            {
+                self.has_area_lights = (mask & STAGE_CLUSTERED_LIGHTS != 0)
+                    && lights
+                        .iter()
+                        .any(crate::cluster::GpuLocalLight::is_rect_area);
+            }
             if mask & STAGE_CLUSTERED_LIGHTS == 0 {
                 // Volume shaders use the grid dimensions as their enable flag.
                 lit.grid_dims = [0; 4];

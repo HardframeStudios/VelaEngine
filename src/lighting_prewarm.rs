@@ -145,6 +145,8 @@ impl LightingPipeline {
                 || scene.iter::<PointLight>().next().is_some()
                 || scene.iter::<SpotLight>().next().is_some()
                 || scene.iter::<RectAreaLight>().next().is_some(),
+            #[cfg(feature = "area-lights")]
+            area_lights: scene.iter::<RectAreaLight>().next().is_some(),
             clusters,
             cluster_trees,
             whole,

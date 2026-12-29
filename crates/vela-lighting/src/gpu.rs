@@ -181,6 +181,8 @@ pub struct LitRenderer {
     pub active_grid_dims: [u32; 3],
     #[cfg(feature = "clustered-lights")]
     pub active_local_lights: u32,
+    #[cfg(feature = "area-lights")]
+    pub has_area_lights: bool,
     #[cfg(feature = "clustered-lights")]
     pub uploaded_lights: Vec<GpuLocalLight>,
     #[cfg(feature = "clustered-lights")]
@@ -855,6 +857,8 @@ impl LitRenderer {
             active_grid_dims: [0; 3],
             #[cfg(feature = "clustered-lights")]
             active_local_lights: 0,
+            #[cfg(feature = "area-lights")]
+            has_area_lights: false,
             #[cfg(feature = "clustered-lights")]
             uploaded_lights: Vec::with_capacity(lights_capacity as usize),
             #[cfg(feature = "clustered-lights")]

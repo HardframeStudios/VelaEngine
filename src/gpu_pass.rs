@@ -513,7 +513,20 @@ pub fn scene_pipeline_with(
     shader: &w::ShaderModule,
     spec: ScenePipelineSpec<'_>,
 ) -> w::RenderPipeline {
+    scene_pipeline_streams::<false>(device, shader, spec)
+}
+
+pub fn scene_pipeline_streams<const COLORS: bool>(
+    device: &w::Device,
+    shader: &w::ShaderModule,
+    spec: ScenePipelineSpec<'_>,
+) -> w::RenderPipeline {
     let is_blend = spec.blend.is_some();
+    let color = w::VertexBufferLayout {
+        array_stride: 4,
+        step_mode: w::VertexStepMode::Vertex,
+        attributes: &w::vertex_attr_array![4 => Unorm8x4],
+    };
     let depth_write_enabled = spec.depth_write.unwrap_or(!is_blend);
     let targets = [spec.format.map(|format| w::ColorTargetState {
         format,
@@ -546,12 +559,17 @@ pub fn scene_pipeline_with(
                     step_mode: w::VertexStepMode::Instance,
                     attributes: &ROW_ATTRIBUTES,
                 }),
-                Some(w::VertexBufferLayout {
-                    array_stride: 8,
-                    step_mode: w::VertexStepMode::Vertex,
-                    attributes: &w::vertex_attr_array![3 => Float32x2],
+                Some(if spec.textured {
+                    w::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode: w::VertexStepMode::Vertex,
+                        attributes: &w::vertex_attr_array![3 => Float32x2],
+                    }
+                } else {
+                    color.clone()
                 }),
-            ][..if spec.textured { 3 } else { 2 }],
+                Some(color),
+            ][..2 + usize::from(spec.textured) + usize::from(COLORS)],
         },
         primitive: Default::default(),
         depth_stencil: Some(w::DepthStencilState {

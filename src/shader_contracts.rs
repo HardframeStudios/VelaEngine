@@ -434,6 +434,31 @@ pub fn forward_pbr_hook_contract() -> ShaderContract {
         .sampler(2, 2, "app_sampler", StageMask::FRAGMENT)
 }
 
+#[cfg(feature = "vertex-colors")]
+pub fn vertex_color_contract(textured: bool) -> ShaderContract {
+    let mut contract = if textured {
+        scene_textured_contract()
+    } else {
+        scene_contract()
+    };
+    contract.name = if textured {
+        "scene_textured_vc"
+    } else {
+        "scene_vc"
+    }
+    .into();
+    contract.vertex_stream(
+        if textured { 3 } else { 2 },
+        4,
+        VertexStep::Vertex,
+        &[VertexAttrSpec {
+            location: 4,
+            offset: 0,
+            format: AttrFormat::Unorm8x4,
+        }],
+    )
+}
+
 /// All root crate shader contracts in build compilation order.
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
@@ -446,6 +471,10 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         sprites_contract(),
         #[cfg(feature = "textures")]
         scene_textured_builtin_contract(),
+        #[cfg(feature = "vertex-colors")]
+        vertex_color_contract(false),
+        #[cfg(feature = "vertex-colors")]
+        vertex_color_contract(true),
         #[cfg(feature = "texture-render-target")]
         mip_gen_contract(),
         #[cfg(feature = "pbr")]

@@ -145,6 +145,7 @@ packed-vertices = ["shader", "vela-shader/packed-vertices"]
 clouds = []
 gpu = ["shader", "dep:wgpu", "dep:bytemuck", "vela-shader/wgpu", "vela-lighting?/gpu"]
 # Renderer only; choose the on-device format(s) independently of the container.
+vertex-colors = ["textures"]
 textures = ["gpu", "dep:vela-texture", "vela-texture/gpu"]
 texture-render-target = ["textures", "vela-texture/render-target"]
 # Standard forward materials; select native texture formats separately.

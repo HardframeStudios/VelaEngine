@@ -261,6 +261,8 @@ pub struct Stream {
     /// Whether one multi-draw replaces a draw call per cluster run: needs
     /// [`w::Features::INDIRECT_FIRST_INSTANCE`].
     pub multi_draw: bool,
+    #[cfg(feature = "vertex-colors")]
+    pub has_vertex_colors: bool,
 }
 impl Stream {
     /// Upload `rows` (grouped by `batches`) and pool every batch geometry. Call
@@ -290,6 +292,10 @@ impl Stream {
         pool: &mut GeometryPool,
         gpu_culling: bool,
     ) -> Result<(), BufferTooLarge> {
+        #[cfg(feature = "vertex-colors")]
+        {
+            self.has_vertex_colors = false;
+        }
         self.draws.clear();
         self.draw_bounds.clear();
         self.clustered_instances.clear();
@@ -345,6 +351,10 @@ impl Stream {
                 .features()
                 .contains(w::Features::INDIRECT_FIRST_INSTANCE);
         for batch in batches {
+            #[cfg(feature = "vertex-colors")]
+            if !self.has_vertex_colors && vertex_colors::colors(&batch.geometry).is_some() {
+                self.has_vertex_colors = true;
+            }
             let key = batch.geometry.key();
             let bounds = batch.geometry.bounds();
             let local_bounds = (bounds.center.to_array(), bounds.half_size.to_array());
@@ -660,6 +670,10 @@ impl Stream {
 #[cfg(feature = "textures")]
 #[path = "gpu_texture.rs"]
 pub mod textures;
+
+#[cfg(feature = "vertex-colors")]
+#[path = "gpu_vertex_colors.rs"]
+pub mod vertex_colors;
 
 #[cfg(feature = "pbr")]
 #[path = "gpu_pbr.rs"]

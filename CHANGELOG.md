@@ -132,6 +132,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `LightingSettings::low` and `with_low_quality`: low-cost shading preset lowering god-ray
+  steps, GTAO spatial filtering, contact shadows, PCSS sun shadow filtering, and SSR steps
+  while keeping native resolution.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

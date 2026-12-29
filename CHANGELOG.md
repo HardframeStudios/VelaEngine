@@ -138,6 +138,9 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- GPU skinning dispatches workgroups in rows up to `MAX_SKIN_VERTICES` (`1 << 24`) vertices
+  when device buffer limits allow instead of stopping at `4,194,240`, and reports limit
+  rejections as `AnimationError::Limit { kind, value, limit }`.
 
 ### Added
 

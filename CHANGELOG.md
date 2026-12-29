@@ -144,6 +144,10 @@ same bytes as before, except with `--profile astc`.
   about twice too bright. This is an approximation for small bumps, which leaves
   highlights about 20 % too bright. `--toksvig 0.5` gives the old strength.
 
+- `NodeMaterial` took the environment of a mesh for part of its roughness: with
+  `Mesh::environment` other than 0 its highlights and reflections were wrong.
+- `NodeMaterial` draws roughness below 0.08 as 0.08, like the built-in shader: smoother meshes
+  had a smaller highlight and too little reflection.
 - glTF cameras without `zfar` see 2000 km, not 1000 times their near
   distance. Set `BakeOptions::open_far` to choose another one.
 

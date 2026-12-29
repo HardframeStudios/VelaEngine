@@ -82,6 +82,7 @@ pass.set_bind_group(0, &group, &[u32::try_from(index * stride)?]); // 1 offset p
 ## Reflection, `switch`, `parallax.glsl`, `ggx_interval` & Material Previews
 
 - **GLSL `switch` with `return`:** terminating cases (`case 0u: return 1u; ... default: return 0u;`) are normalized automatically for WGSL across all Naga backends. Validation and WGSL writer errors include contract name, entry points, and source path when compiled from file.
+- **Entries of one GLSL source** may declare different blocks at one binding, each reads its own; `block(group, binding)` is the block of the first entry, `layouts` has all.
 - **Reflected member layout (`CompiledShader::layouts`):** `compiled.block(group, binding)`, `compiled.member_offset(group, binding, "field")`, `compiled.member_size(group, binding, "field")`, `compiled.assert_member_offsets(group, binding, &[("a", 0), ("b", 16)])?` (swapped equal-sized lanes), `compiled.assert_member_layouts(group, binding, &[("a", 0, 16), ("b", 16, 16)])?` (also catches narrowed std140 `vec4`→`vec3` lanes at identical offsets/span; mirrored on `ReflectedBlock`), and `block.generate_offsets_rs("MAT")` in `build.rs`.
 - **Atomics in structs:** `atomicAdd(t.p, 1u)` works on members of `buffer` and `shared` structs, and `S c = t;` copies member by member, not as one step. Pass members, not such a struct, to a function.
 - **Binding-free parallax & finite-window GGX helpers:**

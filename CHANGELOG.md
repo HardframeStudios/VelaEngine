@@ -115,6 +115,11 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Vertices with more than 32 seam wedges or 64 canonical neighbors (such as
+  high-sector flat-shaded poles or hubs) no longer stall simplification or
+  receive spurious border penalty planes during `ClusterDag` construction.
+  Meshes with rings up to 32 wedges bake bit-for-bit the same.
+  `collect_wedge_ring` is gone, walk a ring with `wedge_ring_iter`.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

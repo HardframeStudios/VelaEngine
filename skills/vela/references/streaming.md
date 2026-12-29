@@ -6,7 +6,7 @@ Features: `asset-cache` (`ResourceCache`/`CachedAsset`/`SharedImage`), `async-as
 
 - Keep `AssetHandle` alive while using the asset (dropping all handles cancels work and releases CPU cache). `loader.invalidate(path)` reloads changed files; `ResourceCache::prune()` drops dead entries.
 - `ResourceBudget.texture_bytes` must include `manager.display_bytes` or `update()` returns `TextureError::InvalidSize`.
-- Do not draw when `prepare_view` returns `Ok(false)` (budget deferred): call `queue.submit([])` and retry next frame. A single mesh exceeding `upload_bytes_per_frame`/`geometry_bytes` returns `Err(BufferTooLarge { required, limit })`.
+- Do not draw when `prepare_view` returns `Ok(false)` (budget deferred): call `queue.submit([])` and retry next frame. A single mesh exceeding `upload_bytes_per_frame`/`geometry_bytes` returns `Err(BufferTooLarge { required, limit })` once everything else is resident, and again on later frames: report it once and draw instead of leaving the frame loop with `?`. Drawing uploads that mesh past the budget; hide it to stay within.
 - Drop the `gpu::lock_scene` guard **before** `set_materials` or `render_captured`. Rebind materials/environment only when `manager.generation` changes.
 
 ## Setup & Frame Loop
@@ -26,7 +26,11 @@ let mut manager = ResidencyManager::new(&device, &queue, ResourceBudget::default
 pipe.capture_view(&mut scene, camera, &target)?; // do not mutate transforms after
 let mut gpu = vela::gpu::lock_scene(&pipe.scene_gpu);
 manager.begin_frame(&mut gpu.pool);
-let ready = manager.prepare_view(&mut gpu.pool, asset, &pipe.list, height)?; // mesh LODs + projected mips
+let ready = manager.prepare_view(&mut gpu.pool, asset, &pipe.list, height) // mesh LODs + projected mips
+    .unwrap_or_else(|error| { // a mesh over the budget, the rest is resident; `told: bool` outlives the frame
+        if !std::mem::replace(&mut told, true) { eprintln!("a mesh is over the budget: {error}"); }
+        true
+    });
 let stats = manager.update(&mut gpu.pool)?; // writes queue, sets Budgeted pool policy
 drop(gpu);
 if !ready { queue.submit([]); return Ok(()); } // skipping a captured frame is safe: shadow caches read the scene journal

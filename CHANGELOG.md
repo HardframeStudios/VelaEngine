@@ -435,6 +435,10 @@ same bytes as before, except with `--profile astc`.
 - `vela_bake::meshopt` decodes version 1 of the vertex codec, what meshoptimizer writes by
   default, version 0 of the index codecs and the filter `COLOR`. glTF files may use
   `KHR_meshopt_compression`.
+- Physics rays no longer go through the common edge or corner of triangle colliders: 2 to 12 %
+  of those aimed at one did. Without the `simd` feature of `vela-physics` rays now give the
+  same answers as with it, in a third to a half of the time. `Ray::triangle_distance` tests a
+  triangle without its normal.
 - `vela-bake` turns KTX2 files into the formats of one profile, as files of their own
   (`vela-bake wall.ktx2 wall.astc.ktx2 --profile astc --role color`) and for material
   slots: RGBA8 (feature `ktx2`, on by default), ETC1S, UASTC and UASTC HDR 4x4 and 6x6

@@ -1,5 +1,5 @@
 //! Offline tool input. No JSON or file access is needed by the animation player.
-use super::{Dense, Job, Options, static_asset};
+use super::{Dense, InputKind, Job, Options, static_asset};
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::path::Path;
@@ -12,6 +12,7 @@ pub use output::{Layout, Output, Summary};
 
 pub struct Motion {
     pub name: String,
+    pub input_kind: Option<InputKind>,
     pub rate: [u32; 2],
     pub locals: Vec<Local>,
     pub weights: Vec<f32>,
@@ -30,9 +31,27 @@ impl Motion {
         }
     }
     pub fn read(reader: &mut Reader, f: &Field<'_>, asset: &v::Asset) -> Result<Self> {
-        f.fields(&["name", "rate", "trs", "weights", "matrices", "cuts", "loop"])?;
+        f.fields(&[
+            "name",
+            "rate",
+            "trs",
+            "weights",
+            "matrices",
+            "cuts",
+            "loop",
+            "input_kind",
+        ])?;
         let name = f.get("name")?.text()?.to_owned();
         let rate = f.get("rate")?.fixed(Field::number)?;
+        let input_kind = match f.opt("input_kind") {
+            Some(kind) => Some(match kind.text()? {
+                "keys" => InputKind::Keys,
+                "samples" => InputKind::Samples,
+                "sparse" => InputKind::Sparse,
+                _ => anyhow::bail!("{}: expected keys, samples or sparse", kind.path),
+            }),
+            None => None,
+        };
         let trs = f.get("trs")?;
         let n = trs.count(41_472_001)?;
         ensure!(
@@ -73,6 +92,7 @@ impl Motion {
             .unwrap_or_default();
         Ok(Self {
             name,
+            input_kind,
             rate,
             locals,
             weights,

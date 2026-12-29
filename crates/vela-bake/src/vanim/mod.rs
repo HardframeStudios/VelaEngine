@@ -15,7 +15,7 @@ pub mod cache;
 pub mod encode;
 pub mod fit;
 pub mod frequency;
-pub use frequency::{KeyRate, RateReport};
+pub use frequency::{InputKind, KeyRate, RateReport};
 pub mod input;
 pub mod surface;
 pub use cache::BakeCache;
@@ -29,6 +29,7 @@ pub enum Fallback {
 
 #[derive(Clone, Debug)]
 pub struct Options {
+    pub input_kind: InputKind,
     pub key_rate: KeyRate,
     pub max_surface_mm: f32,
     /// None selects one quarter of max_surface_mm.
@@ -52,6 +53,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            input_kind: InputKind::default(),
             key_rate: KeyRate::Auto,
             max_surface_mm: 0.1,
             rms_surface_mm: None,
@@ -96,6 +98,7 @@ pub struct Baked {
     pub coverage: v::Coverage,
     /// Moving source tracks stored as one value throughout the clip. Still present on disk.
     pub constant_channels: Vec<v::Target>,
+    /// Error against supplied samples and their SLERP/linear interpolation.
     pub measured: Measurement,
     pub raw: bool,
     /// Grid candidates decoded, including those rejected by the attachment pass.

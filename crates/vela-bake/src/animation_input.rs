@@ -88,6 +88,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "source_rate":c.frequency.source,"key_rate":c.frequency.stored,
             "grids":c.frequency.grids,"full_checks":c.frequency.full_checks,
             "warning":c.frequency.warning(),
+                "error_reference":"supplied samples and their SLERP/linear interpolation",
                 "raw":c.raw,
                 "surface":{"max_mm":m.all.max_mm,"rms_mm":m.all.rms_mm,"samples":m.all.samples},
                 "attachments":{

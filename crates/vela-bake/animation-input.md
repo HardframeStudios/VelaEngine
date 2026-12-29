@@ -15,6 +15,12 @@ The same Rust entry point is `vela_bake::vanim::input::Scene::read("scene.json")
 
 ### Choosing the key rate
 
+**Export at the original key rate.** For a 24 Hz action keyed on every frame,
+send those keys at 24 Hz with `"input_kind":"keys"`. Sampling the editor's
+interpolation at a higher rate can bake a different curve into the clip.
+Use dense evaluation for additional motion from constraints, simulations or
+higher-rate capture. Preserve the capture rate when it is available.
+
 The clip's `rate` always describes the input. The job field `key_rate`, CLI
 `--key-rate` and Rust `Options.key_rate` control the output.
 
@@ -24,15 +30,21 @@ The clip's `rate` always describes the input. The job field `key_rate`, CLI
 | `"source"` | Keep the source grid. |
 | Positive integer Hz | Require an exact subgrid, including the last sample. Fail if the rate is incompatible or violates the error limits. |
 
-Clips with cuts retain their original grid. Auto also keeps inputs below 240 Hz
-and reports a warning because the poses between samples are unknown. All modes
-validate against the original dense motion, including morphs and attachments.
-Inspect `source_rate`, `key_rate`, `grids`, `full_checks` and `warning` in the
-CLI report or `Baked.frequency` in Rust. Keep the dense input for subsequent bakes.
+Set each clip's `input_kind` or Rust `Options.input_kind` to describe the input.
+
+- `"keys"` preserves original keys in Auto without a warning.
+- `"samples"` (default) lets Auto compare grids at any input rate.
+- `"sparse"` preserves the grid in Auto and warns that the tool missed intermediate motion.
+
+Cuts always keep the input grid. The CLI reports **error against supplied samples**
+and their SLERP/linear interpolation, including morphs and attachments.
+The validation clock does not establish accuracy against unobserved motion.
+Inspect `error_reference`, `source_rate`, `key_rate`, `grids`, `full_checks` and
+`warning` in the CLI report or `Baked.frequency` in Rust.
 
 ## Python example
 
-Given an evaluated array `poses` and a matching prepared rig without morph slots, write one external clip. Use a sample rate that captures motion **between** authored keys.
+Given an array of authored keys `poses` and a matching prepared rig without morph slots, write one external clip.
 
 ```python
 import json
@@ -44,7 +56,7 @@ def export(poses, hz, joint):
     x = np.ascontiguousarray(poses, dtype="<f4")
     x.tofile("clip.bin")
     trs = dict(file="clip.bin", offset=0, dtype="f32", shape=list(x.shape))
-    clip = dict(name="Motion", rate=[hz, 1], trs=trs)
+    clip = dict(name="Motion", input_kind="keys", rate=[hz, 1], trs=trs)
     job = dict(version=1, rig_asset="rig.vanim", clips=[clip], arms=[[joint, 0.45]])
     Path("scene.json").write_text(json.dumps(job), encoding="utf-8")
     return json.loads(subprocess.check_output([

@@ -10,17 +10,29 @@ pub enum KeyRate {
     Hz(u32),
 }
 
+/// Provenance supplied by the tool. A clock rate alone cannot distinguish these.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InputKind {
+    /// Original keys, including low-rate authored animation. Auto retains each key.
+    Keys,
+    /// Evaluated poses available for decimation.
+    #[default]
+    Samples,
+    /// The exporter knows that intermediate motion was missed.
+    Sparse,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RateReport {
     pub source: [u32; 2],
     pub stored: [u32; 2],
     pub grids: usize,
     pub full_checks: usize,
-    pub sparse: bool,
+    pub input_kind: InputKind,
 }
 impl RateReport {
     pub fn warning(&self) -> Option<&'static str> {
-        self.sparse.then_some("Sparse input: intermediate source poses are unknown. Error is relative to interpolation of the supplied keys.")
+        (self.input_kind == InputKind::Sparse).then_some("Sparse input declared by exporter. Error against supplied samples excludes missing motion.")
     }
 }
 
@@ -35,8 +47,8 @@ pub fn grids(job: &Job<'_>) -> Result<Vec<(usize, v::Grid)>> {
     );
     let mut out = Vec::with_capacity((p / q).max(1) as usize);
     let choice = job.options.key_rate;
-    let sparse = u64::from(p) < 240 * u64::from(q);
-    if choice != KeyRate::Auto || sparse || !job.input.cuts.is_empty() {
+    let preserve = job.options.input_kind != InputKind::Samples;
+    if choice != KeyRate::Auto || preserve || !job.input.cuts.is_empty() {
         if matches!(choice, KeyRate::Auto | KeyRate::Source) || choice == KeyRate::Hz(p) && q == 1 {
             out.push((1, job.grid.clone()));
             return Ok(out);
@@ -245,7 +257,7 @@ pub fn choose(job: &Job<'_>, key: v::Id) -> Result<Baked> {
     let mut report = RateReport {
         source: job.input.rate,
         grids: grids.len(),
-        sparse: u64::from(job.input.rate[0]) < 240 * u64::from(job.input.rate[1]),
+        input_kind: job.options.input_kind,
         ..RateReport::default()
     };
     for (step, grid) in grids {

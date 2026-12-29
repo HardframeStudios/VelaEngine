@@ -17,9 +17,9 @@ same bytes as before.
 - Enable `vela-animation/streaming` to read V5 clips through a host range
   source. Playback holds the last local pose while the next block loads.
 
-- Dense animation baking compares encoded key rates against the original
-  samples. Use `--key-rate source` to preserve the input grid or specify
-  an integer rate. Sparse inputs carry an interpolation warning.
+- Animation baking measures error against supplied samples and their
+  interpolation. Set `input_kind` to `keys` for authored keys, `samples` for
+  automatic rate selection or `sparse` to report missed motion.
 
 - `vela-bake animation --input scene.json --output motion.vanim` accepts evaluated
   local poses, skins and morphs with the `vanim` feature. The [tool input guide](crates/vela-bake/animation-input.md)

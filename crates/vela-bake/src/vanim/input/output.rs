@@ -55,7 +55,9 @@ impl Scene {
                 n.checked_add(v::ENTRY)?.checked_add(s.bytes.len())
             })
             .context("archive size overflow")?;
+        let default_kind = self.options.input_kind;
         for (i, c) in self.clips.iter().enumerate() {
+            self.options.input_kind = c.input_kind.unwrap_or(default_kind);
             if let Some(s) = seconds {
                 self.options.intervals =
                     Some((s * f64::from(c.rate[0]) / f64::from(c.rate[1])).round() as u32);

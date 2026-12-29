@@ -158,6 +158,11 @@ same bytes as before, except with `--profile astc`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Bloom of a light of one pixel keeps its strength while it moves through a picture with an odd
   width or height. It changed up to four times from pixel to pixel.
+- A GLSL global takes an initial value that is not constant: `vec4 y = i;` for an input, a buffer,
+  another variable or a function. It stayed zero without a word, and so did a few constant values
+  such as `mix(1.0, 2.0, 0.5)`. The values are computed before `main`, in the order of the source.
+  Some are an error that names the line: a choice with `?:`, `++`, an assignment, an `out` argument,
+  a constant array with a changing index, and a specialization constant on its own.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - A GLSL `buffer` block in `std140` whose struct member is not a multiple of 16 bytes is an error:

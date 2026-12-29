@@ -12,7 +12,7 @@ use vela_shader::{LazyCompute, LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
 
 /// Room for every pipeline of [`LitRenderer`].
-pub const MAX_PIPELINES: usize = 58;
+pub const MAX_PIPELINES: usize = 60;
 
 /// [`make_compute`] at the first use.
 pub fn lazy_compute(
@@ -332,15 +332,15 @@ impl LitRenderer {
                 set.add(surface.pipeline(intermediate, false));
                 continue;
             }
-            #[cfg(feature = "baked-light")]
-            if let Some(baked) = baked {
-                set.add(baked.resolve_into(intermediate));
-                continue;
-            }
             #[cfg(feature = "area-lights")]
             let area = needs.area_lights && settings.stage_enabled(crate::STAGE_CLUSTERED_LIGHTS);
             #[cfg(not(feature = "area-lights"))]
             let area = false;
+            #[cfg(feature = "baked-light")]
+            if let Some(baked) = baked {
+                set.add(baked.resolve_for(intermediate, area));
+                continue;
+            }
             set.add(self.vis_resolve.resolve_for(intermediate, area));
         }
         #[cfg(feature = "hdr-transparency")]
@@ -368,12 +368,12 @@ impl LitRenderer {
         #[cfg(feature = "surface-shader")]
         let resolve = |baked_light| match &self.surface {
             Some(surface) => surface.pipeline(through, baked_light),
-            None if baked_light => baked.resolve_into(through),
+            None if baked_light => baked.resolve_for(through, area),
             None => self.vis_resolve.resolve_for(through, area),
         };
         #[cfg(not(feature = "surface-shader"))]
         let resolve = |baked_light| match baked_light {
-            true => baked.resolve_into(through),
+            true => baked.resolve_for(through, area),
             false => self.vis_resolve.resolve_for(through, area),
         };
         #[cfg(feature = "hdr-transparency")]

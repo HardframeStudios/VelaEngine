@@ -39,6 +39,12 @@ pub fn vis_resolve_baked_contract() -> ShaderContract {
         .sampler(BAKED_GROUP, 4, "baked_sampler", StageMask::FRAGMENT)
 }
 
+/// The visibility resolve with baked light, compiled without rectangular area light code.
+#[cfg(feature = "area-lights")]
+pub fn vis_resolve_baked_no_area_contract() -> ShaderContract {
+    vis_resolve_baked_contract().pass("vis_resolve_baked_no_area", |_| true, |_| true)
+}
+
 pub fn baked_maps() -> BindingSpec {
     BindingSpec {
         group: BAKED_GROUP,

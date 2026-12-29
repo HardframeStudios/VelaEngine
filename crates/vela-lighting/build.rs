@@ -63,6 +63,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 baked_contracts::vis_resolve_baked_contract(),
                 &baked,
             )?;
+            #[cfg(feature = "area-lights")]
+            {
+                let mut flags = LitGroup0Flags::compiled();
+                flags.area_lights = false;
+                compile_with_flags(
+                    "forward_lit",
+                    baked_contracts::vis_resolve_baked_no_area_contract(),
+                    flags,
+                    &baked,
+                )?;
+            }
             #[cfg(feature = "hdr-transparency")]
             compile_as(
                 "forward_lit",

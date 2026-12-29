@@ -167,6 +167,12 @@ pub struct GeometryPool {
     pub slots: KeyMap<Slot>,
     /// Incremented whenever the vertices of a geometry get a place, their first or another.
     pub vertex_moves: u64,
+    /// Incremented whenever [`Self::release_dead`] frees at least one geometry or page.
+    pub releases: u64,
+    /// Incremented whenever [`Self::repack`] compacts the pool.
+    pub repacks: u64,
+    /// Live element counts across all resident geometries and DAG pages, updated in O(1).
+    pub live: super::PoolLive,
     /// Incremented whenever any pool buffer is replaced or live slots move.
     pub generation: u64,
     /// Reusable scratch staging buffers for cluster uploads.
@@ -293,6 +299,9 @@ impl GeometryPool {
             streamer: VirtualStreamer::new(),
             slots: KeyMap::default(),
             vertex_moves: 0,
+            releases: 0,
+            repacks: 0,
+            live: super::PoolLive::default(),
             generation: 0,
             #[cfg(feature = "virtual-geometry")]
             scratch_meta: Vec::new(),
@@ -374,6 +383,7 @@ impl GeometryPool {
             if slot.owner.strong_count() > 0 {
                 return true;
             }
+            self.live.sub_slot(slot);
             self.free_vertices
                 .free(u64::from(slot.base_vertex), u64::from(slot.vertex_count));
             self.free_indices
@@ -430,6 +440,11 @@ impl GeometryPool {
                         .free(u64::from(a.vert_offset), u64::from(a.vert_count));
                     self.free_cluster_tris
                         .free(u64::from(a.tri_offset), u64::from(a.tri_count));
+                    self.live.sub_clusters(
+                        u64::from(a.cluster_count),
+                        u64::from(a.vert_count),
+                        u64::from(a.tri_count),
+                    );
                     self.streamer.resident_bytes =
                         self.streamer.resident_bytes.saturating_sub(a.payload_bytes);
                     freed_any = true;
@@ -437,6 +452,7 @@ impl GeometryPool {
             }
         }
         if freed_any {
+            self.releases = self.releases.wrapping_add(1);
             self.free_vertices.trim_tail(&mut self.vertex_len);
             self.free_indices.trim_tail(&mut self.index_len);
             #[cfg(feature = "virtual-geometry")]
@@ -543,6 +559,23 @@ impl GeometryPool {
         self.ensure_base(device, queue, g)
     }
 
+    /// Vertices, indices, clusters, cluster vertices and cluster triangles of the indexed
+    /// representation, with the flat meshlets.
+    pub fn base_need(g: &Geometry) -> [u64; 5] {
+        let (vertices, indices) = (g.vertices().len() as u64, g.indices().len() as u64);
+        #[cfg(feature = "virtual-geometry")]
+        if let Some(c) = g.clusters().filter(|c| c.dag.is_none()) {
+            let [clusters, verts, tris] = [
+                c.gpu_clusters.len(),
+                c.local_verts.len(),
+                c.local_tris.len(),
+            ]
+            .map(|n| n as u64);
+            return [vertices, indices, clusters, verts, tris];
+        }
+        [vertices, indices, 0, 0, 0]
+    }
+
     /// Request the indexed representation for whole meshes or CPU cluster runs.
     /// A fallback-only DAG does not consume any streaming budget.
     pub fn ensure_base(
@@ -554,20 +587,10 @@ impl GeometryPool {
         if self.slot(g.key()).is_some_and(|s| s.index_count > 0) {
             return Ok(());
         }
-        let (v_need, i_need) = (g.vertices().len() as u64, g.indices().len() as u64);
+        let need = Self::base_need(g);
+        let [v_need, i_need, ..] = need;
         #[cfg(feature = "virtual-geometry")]
-        let (c_need, cv_need, ct_need) =
-            g.clusters()
-                .filter(|c| c.dag.is_none())
-                .map_or((0, 0, 0), |c| {
-                    (
-                        c.gpu_clusters.len() as u64,
-                        c.local_verts.len() as u64,
-                        c.local_tris.len() as u64,
-                    )
-                });
-        #[cfg(not(feature = "virtual-geometry"))]
-        let (c_need, cv_need, ct_need) = (0u64, 0u64, 0u64);
+        let [.., c_need, cv_need, ct_need] = need;
 
         let can_fit = |free: &RangeFreeList, cursor: u64, cap: u64, len: u64| {
             len == 0 || cursor + len <= cap || free.ranges.iter().any(|&[_, avail]| avail >= len)
@@ -614,13 +637,13 @@ impl GeometryPool {
                     )
                     && (base_fits || self.grow_base_buffers(device, queue, v_need, i_need));
                 if !preserve {
-                    self.repack(device, queue, [v_need, i_need, c_need, cv_need, ct_need])?;
+                    self.repack(device, queue, need)?;
                 }
             }
         }
         #[cfg(not(feature = "virtual-geometry"))]
         if !base_fits {
-            self.repack(device, queue, [v_need, i_need, c_need, cv_need, ct_need])?;
+            self.repack(device, queue, need)?;
         }
         self.write_base(device, queue, g)
     }
@@ -780,6 +803,7 @@ impl GeometryPool {
         // A repack during capacity checks may have moved this DAG. Update the
         // current slot without registering a second copy of its streaming groups.
         self.vertex_moves += 1;
+        self.live.add_base(v_len, i_len, [c_cnt, cv_cnt, ct_cnt]);
         let slot = self.slots.entry(g.key()).or_default();
         slot.owner = Arc::downgrade(&g.0);
         slot.base_vertex = base_vertex as u32;
@@ -794,197 +818,7 @@ impl GeometryPool {
         slot.cluster_tri_count = ct_cnt;
         Ok(())
     }
-
-    /// Preallocate pool capacities so subsequent uploads avoid incremental repacks.
-    pub fn reserve(
-        &mut self,
-        device: &w::Device,
-        queue: &w::Queue,
-        hint: PoolReserve,
-    ) -> Result<(), BufferTooLarge> {
-        let need_v = hint.vertices.saturating_sub(self.vertex_len);
-        let need_i = hint.indices.saturating_sub(self.index_len);
-        #[cfg(feature = "virtual-geometry")]
-        let (need_c, need_cv, need_ct, cluster_ok) = (
-            hint.clusters.saturating_sub(self.cluster_len),
-            hint.cluster_verts.saturating_sub(self.cluster_vert_len),
-            hint.cluster_tris.saturating_sub(self.cluster_tri_len),
-            self.cluster_capacity >= hint.clusters
-                && self.cluster_vert_capacity >= hint.cluster_verts
-                && self.cluster_tri_capacity >= hint.cluster_tris,
-        );
-        #[cfg(not(feature = "virtual-geometry"))]
-        let (need_c, need_cv, need_ct, cluster_ok) = (0, 0, 0, true);
-        if self.vertex_capacity >= hint.vertices
-            && self.index_capacity >= hint.indices
-            && cluster_ok
-        {
-            return Ok(());
-        }
-        self.repack(device, queue, [need_v, need_i, need_c, need_cv, need_ct])
-    }
-
-    /// Compact all live geometries from offset 0, growing any buffer whose capacity is exceeded.
-    pub fn repack(
-        &mut self,
-        device: &w::Device,
-        queue: &w::Queue,
-        extra: [u64; 5],
-    ) -> Result<(), BufferTooLarge> {
-        let mut live = Vec::with_capacity(self.slots.len());
-        let mut need = extra;
-        for slot in self.slots.values() {
-            let Some(owner) = slot.owner.upgrade() else {
-                continue;
-            };
-            let g = Geometry(owner);
-            // Count only resident representations. In particular a CPU-only DAG
-            // has base ranges but no pages, and a GPU-only DAG has the reverse.
-            need[0] += u64::from(slot.vertex_count);
-            need[1] += u64::from(slot.index_count);
-            need[2] += u64::from(slot.cluster_count);
-            need[3] += u64::from(slot.cluster_vert_count);
-            need[4] += u64::from(slot.cluster_tri_count);
-            #[cfg(feature = "virtual-geometry")]
-            if slot.dag_group_count > 0
-                && let Some(dag) = g.dag()
-            {
-                let upload_count = self.policy.initial_group_count(dag);
-                for grp in dag.groups.iter().take(upload_count) {
-                    need[2] += u64::from(grp.cluster_count);
-                    need[3] += u64::from(self.streamer.light.vertex_words(grp));
-                    need[4] += u64::from(grp.tri_count);
-                }
-            }
-            live.push((g, slot.clone()));
-        }
-        let limit = Self::storage_limit(device);
-        let bytes = [
-            need[0] * Self::VERTEX_BYTES,
-            need[1] * 4,
-            need[2] * Self::CLUSTER_BYTES,
-            need[3] * 4,
-            need[4] * 4,
-        ];
-        for required in bytes {
-            if required > limit || need[0] > u64::from(u32::MAX) {
-                return Err(BufferTooLarge { required, limit });
-            }
-        }
-        let grow = |need_el: u64, elem_bytes: u64| {
-            need_el
-                .max(1)
-                .checked_next_power_of_two()
-                .unwrap_or(limit / elem_bytes)
-                .min(limit / elem_bytes)
-        };
-        #[cfg(feature = "virtual-geometry")]
-        for (need, max, stride) in [
-            (need[2], Self::MAX_CLUSTERS, Self::CLUSTER_BYTES),
-            (need[3], Self::MAX_CLUSTER_VERT_WORDS, 4),
-            (need[4], Self::MAX_CLUSTER_TRIS, 4),
-        ] {
-            if need > max {
-                return Err(BufferTooLarge {
-                    required: need * stride,
-                    limit: max * stride,
-                });
-            }
-        }
-        let mut poses = live
-            .iter()
-            .any(|(g, slot)| g.deformable() && slot.vertex_count != 0)
-            .then(|| {
-                (
-                    device.create_command_encoder(&Default::default()),
-                    self.vertices.clone(),
-                )
-            });
-        if poses.is_some() && need[0] <= self.vertex_capacity {
-            self.vertices = Self::vertex_buffer(device, self.vertex_capacity);
-            #[cfg(feature = "textures")]
-            if self.uvs.is_some() {
-                self.uvs = Some(Self::uv_buffer(device, self.vertex_capacity));
-            }
-        }
-        if need[0] > self.vertex_capacity {
-            self.vertex_capacity = grow(need[0], Self::VERTEX_BYTES);
-            self.vertices = Self::vertex_buffer(device, self.vertex_capacity);
-            #[cfg(feature = "textures")]
-            if self.uvs.is_some() {
-                self.uvs = Some(Self::uv_buffer(device, self.vertex_capacity));
-            }
-        }
-        if need[1] > self.index_capacity {
-            self.index_capacity = grow(need[1], 4);
-            self.indices = Self::index_buffer(device, self.index_capacity);
-        }
-        #[cfg(feature = "virtual-geometry")]
-        {
-            if need[2] > self.cluster_capacity {
-                self.cluster_capacity = grow(need[2], Self::CLUSTER_BYTES);
-                self.clusters = Self::storage_buffer(
-                    device,
-                    "vela cluster meta pool",
-                    self.cluster_capacity * Self::CLUSTER_BYTES,
-                );
-            }
-            if need[3] > self.cluster_vert_capacity {
-                self.cluster_vert_capacity = grow(need[3], 4);
-                self.cluster_verts = Self::storage_buffer(
-                    device,
-                    "vela cluster vert pool",
-                    self.cluster_vert_capacity * 4,
-                );
-            }
-            if need[4] > self.cluster_tri_capacity {
-                self.cluster_tri_capacity = grow(need[4], 4);
-                self.cluster_tris = Self::storage_buffer(
-                    device,
-                    "vela cluster tri pool",
-                    self.cluster_tri_capacity * 4,
-                );
-            }
-        }
-        self.slots.clear();
-        self.free_vertices.clear();
-        self.free_indices.clear();
-        self.vertex_len = 0;
-        self.index_len = 0;
-        #[cfg(feature = "virtual-geometry")]
-        {
-            self.free_clusters.clear();
-            self.free_cluster_verts.clear();
-            self.free_cluster_tris.clear();
-            self.free_dag_vec4s.clear();
-            self.free_residency.clear();
-            self.streamer.clear();
-            self.cluster_len = 0;
-            self.cluster_vert_len = 0;
-            self.cluster_tri_len = 0;
-            self.dag_vec4_len = 0;
-            self.residency_len = 0;
-        }
-        self.generation += 1;
-        for (g, slot) in live {
-            if slot.index_count > 0 {
-                let pose = poses
-                    .as_mut()
-                    .filter(|_| g.deformable())
-                    .map(|(encoder, buffer)| (encoder, &*buffer, slot.base_vertex));
-                self.write_base_from(device, queue, &g, pose)?;
-                #[cfg(all(feature = "gpu-skinning", feature = "post"))]
-                if let Some(next) = self.slots.get_mut(&g.key()) {
-                    next.deformation = slot.deformation;
-                }
-            }
-            if slot.dag_group_count > 0 {
-                self.write(device, queue, &g)?;
-            }
-        }
-        if let Some((encoder, _)) = poses {
-            queue.submit([encoder.finish()]);
-        }
-        Ok(())
-    }
 }
+
+#[path = "gpu_pool_repack.rs"]
+pub mod repack;

@@ -15,6 +15,7 @@ layout(std140,set=0,binding=0) uniform Frame {
 } frame;
 #endif
 #ifdef ENTRY_simulate
+#include "dispatch.glsl"
 layout(local_size_x=64,local_size_y=1,local_size_z=1) in;
 struct Particle { vec4 pos_age; vec4 velocity_seed; };
 layout(std430,set=0,binding=1) buffer Particles {Particle states[];};
@@ -23,7 +24,7 @@ float random01(uint x) {
     return float(x >> 8u) / 16777216.0;
 }
 void main(){
-    uint i = gl_GlobalInvocationID.x;
+    uint i = row_thread(gl_GlobalInvocationID);
     if(i >= uint(frame.settings.z)) return;
     Particle p = states[i];
     float dt = frame.origin_dt.w;

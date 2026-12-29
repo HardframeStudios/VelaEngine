@@ -425,6 +425,11 @@ impl Sprites {
     }
 }
 
+/// The fine ripples, caustics and ruler of [`WaterPatch`] repeat after this many metres on every
+/// axis: a whole number, and 1130 turns to within a millimetre.
+#[cfg(feature = "gpu-water")]
+pub const WATER_PATTERN_PERIOD: f64 = 7100.;
+
 #[cfg(feature = "gpu-water")]
 pub struct WaterPatch {
     pub stream: Stream,
@@ -438,6 +443,8 @@ pub struct WaterPatch {
     pub sun: glam::Vec3,
     pub grid: f32,
     pub sides: bool,
+    /// Where the zero of the scene lies in the fine ripples, caustics and ruler.
+    pub pattern: [f64; 3],
 }
 #[cfg(feature = "gpu-water")]
 impl WaterPatch {
@@ -456,7 +463,7 @@ impl WaterPatch {
         if count > u64::from(u32::MAX) || count * 4 > device.limits().max_buffer_size {
             return None;
         }
-        let stream = Stream::new(device, format, WATER_SHADER, 416, u64::from(n) * 16, None)?;
+        let stream = Stream::new(device, format, WATER_SHADER, 432, u64::from(n) * 16, None)?;
         let mut ids = Vec::with_capacity(count as usize);
         for y in 0..height - 1 {
             for x in 0..width - 1 {
@@ -491,7 +498,16 @@ impl WaterPatch {
             sun: glam::Vec3::new(-0.68, 0.46, -0.58).normalize(),
             grid: 0.,
             sides: false,
+            pattern: [0.; 3],
         })
+    }
+    /// Move the patch by `by` together with its fine pattern: the same patch in new
+    /// coordinates. Move the waves with [`crate::water::Water::shift_origin`].
+    pub fn shift_origin(&mut self, by: glam::Vec3) {
+        self.origin += glam::Vec2::new(by.x, by.z);
+        for (pattern, by) in self.pattern.iter_mut().zip(by.to_array()) {
+            *pattern -= f64::from(by);
+        }
     }
     /// Set `dynamic` to false for purely analytic waves or a static cell map.
     pub fn upload(
@@ -502,7 +518,7 @@ impl WaterPatch {
         time: f32,
         dynamic: bool,
     ) {
-        let mut frame = [[0.; 4]; 26];
+        let mut frame = [[0.; 4]; 27];
         frame[..4].copy_from_slice(&view.view_projection().to_cols_array_2d());
         frame[4] = view
             .parallel()
@@ -522,7 +538,10 @@ impl WaterPatch {
             .sun
             .extend(f32::from(view.parallel().is_some()))
             .to_array();
-        for (pair, w) in frame[10..]
+        for (to, p) in frame[26].iter_mut().zip(self.pattern) {
+            *to = (p - (p / WATER_PATTERN_PERIOD).round() * WATER_PATTERN_PERIOD) as f32;
+        }
+        for (pair, w) in frame[10..26]
             .as_chunks_mut::<2>()
             .0
             .iter_mut()

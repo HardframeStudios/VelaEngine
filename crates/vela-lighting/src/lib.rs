@@ -75,6 +75,7 @@ pub use volumetric::{
 
 #[cfg(feature = "ibl")]
 pub use vela_ibl as ibl;
+pub mod fog_bounds;
 #[cfg(all(feature = "ibl", feature = "gpu"))]
 pub mod gpu_ibl;
 pub mod simd_fog;
@@ -85,6 +86,8 @@ pub mod software;
 
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(all(feature = "gpu", feature = "vertex-colors"))]
+pub mod gpu_vertex_colors;
 
 #[cfg(feature = "baked-light")]
 pub mod gpu_baked;
@@ -133,7 +136,11 @@ pub mod gpu_vis;
 pub mod volumetric_layouts;
 
 #[cfg(feature = "gpu")]
+pub mod gpu_froxel_history;
+#[cfg(feature = "gpu")]
 pub mod gpu_volumetric;
+#[cfg(feature = "gpu")]
+pub mod gpu_volumetric_passes;
 
 use glam::{Affine3A, Mat4, Vec3};
 
@@ -587,6 +594,40 @@ impl Default for LightingSettings {
 }
 
 impl LightingSettings {
+    /// Low-cost shading preset that preserves native resolution and primary lighting:
+    /// disables local-light god rays (`god_rays.local_light_steps = 0`), GTAO spatial
+    /// filtering (`gtao.spatial_filter = false`), screen-space contact shadows
+    /// (`contact.enabled = false`), and sun PCSS filtering (`csm.pcf_radius_texels = 0.0`),
+    /// and lowers directional god-ray steps (`god_rays.steps <= 8`) and SSR steps
+    /// (`ssr.steps <= 12`). Disabling local-light shafts is noticeable in foggy scenes
+    /// with local lights.
+    pub fn low() -> Self {
+        Self::default().with_low_quality()
+    }
+
+    /// Apply the low-cost quality preset onto an existing [`LightingSettings`].
+    pub fn with_low_quality(mut self) -> Self {
+        self.god_rays.steps = self.god_rays.steps.min(8);
+        self.god_rays.local_light_steps = 0;
+        #[cfg(feature = "gtao")]
+        {
+            self.gtao.spatial_filter = false;
+        }
+        #[cfg(feature = "contact-shadows")]
+        {
+            self.contact.enabled = false;
+        }
+        #[cfg(feature = "csm")]
+        {
+            self.csm.pcf_radius_texels = 0.0;
+        }
+        #[cfg(feature = "ssr")]
+        {
+            self.ssr.steps = self.ssr.steps.min(12);
+        }
+        self
+    }
+
     /// Mask of stages compiled into this build via Cargo features.
     pub const fn compiled_stage_mask() -> u32 {
         (if cfg!(feature = "csm") { STAGE_CSM } else { 0 })

@@ -11,7 +11,7 @@ use vela::{
     asset::{ImageHeader, Slot},
     glam::Vec4,
 };
-use vela_texture::{AlphaMode, mips};
+use vela_texture::{AlphaMode, Wrap, mips};
 
 /// Per-bucket diagnostic record emitted into `--report`.
 #[derive(Clone, Debug)]
@@ -66,6 +66,11 @@ pub fn encode_bc(rgba: &[u8], w: u32, h: u32, settings: &Settings, out: &mut [u8
 /// 2-pass separable SIMD periodic triangle filter (`[1,3,3,1]/8`) for halving mips.
 /// Eliminates 4x redundant horizontal taps while producing identical weights.
 pub fn repeat_half(src: &Rgba32FImage) -> Rgba32FImage {
+    wrapped_half(src, [Wrap::Repeat; 2])
+}
+
+/// [`repeat_half`] for a map that goes on beyond its edges as `wrap` says, along U and V.
+pub fn wrapped_half(src: &Rgba32FImage, wrap: [Wrap; 2]) -> Rgba32FImage {
     let (w, h) = src.dimensions();
     let dw = (w / 2).max(1);
     let dh = (h / 2).max(1);
@@ -77,6 +82,15 @@ pub fn repeat_half(src: &Rgba32FImage) -> Rgba32FImage {
     let h_us = h as usize;
     let dw_us = dw as usize;
     let dh_us = dh as usize;
+    // Texels before the first and after the last. Next to its edge a mirrored map
+    // goes on with the edge texel, as a clamped one does.
+    let [(left, right), (top, bottom)] = [(wrap[0], w_us), (wrap[1], h_us)].map(|(wrap, n)| {
+        if wrap == Wrap::Repeat {
+            (n - 1, 0)
+        } else {
+            (0, n - 1)
+        }
+    });
 
     // Pass 1: horizontal [1, 3, 3, 1]/8 reduction (w x h -> dw x h)
     let mut horiz = vec![Vec4::ZERO; dw_us * h_us];
@@ -91,10 +105,10 @@ pub fn repeat_half(src: &Rgba32FImage) -> Rgba32FImage {
             let dst = &mut horiz[y * dw_us..(y + 1) * dw_us];
             for (x, out) in dst.iter_mut().enumerate() {
                 let x0 = x * 2;
-                let xm = if x0 == 0 { w_us - 1 } else { x0 - 1 } * 4;
+                let xm = if x0 == 0 { left } else { x0 - 1 } * 4;
                 let xa = x0 * 4;
                 let xb = (x0 + 1) * 4;
-                let xp = if x0 + 2 == w_us { 0 } else { x0 + 2 } * 4;
+                let xp = if x0 + 2 == w_us { right } else { x0 + 2 } * 4;
                 let a = Vec4::from_slice(&row[xm..xm + 4]);
                 let b = Vec4::from_slice(&row[xa..xa + 4]);
                 let c = Vec4::from_slice(&row[xb..xb + 4]);
@@ -113,10 +127,10 @@ pub fn repeat_half(src: &Rgba32FImage) -> Rgba32FImage {
     } else {
         for y in 0..dh_us {
             let y0 = y * 2;
-            let ym = if y0 == 0 { h_us - 1 } else { y0 - 1 } * dw_us;
+            let ym = if y0 == 0 { top } else { y0 - 1 } * dw_us;
             let ya = y0 * dw_us;
             let yb = (y0 + 1) * dw_us;
-            let yp = if y0 + 2 == h_us { 0 } else { y0 + 2 } * dw_us;
+            let yp = if y0 + 2 == h_us { bottom } else { y0 + 2 } * dw_us;
             let dst = &mut out_raw[y * dw_us * 4..(y + 1) * dw_us * 4];
             for x in 0..dw_us {
                 let v = ((horiz[ym + x] + horiz[yp + x]) + (horiz[ya + x] + horiz[yb + x]) * 3.0)
@@ -446,6 +460,7 @@ pub fn bucket_sources(
         }
     };
 
+    let wraps = layer_wraps(slot, &bake.materials, count);
     let mut remap = vec![0; count + 1];
     if let Some(out) = variance_out.as_deref_mut() {
         out.resize_with(count, || None);
@@ -462,12 +477,14 @@ pub fn bucket_sources(
             group_toksvig.push(toksvig_in.and_then(|t| t.get(i)).copied().flatten());
             remap[i + 1] = refs.len() as u32 | BUCKET_FLAGS[tier];
         }
+        let group_wraps: Vec<_> = group.iter().map(|&i| wraps[i]).collect();
         let mut group_var = variance_out
             .as_ref()
             .map(|_| Vec::with_capacity(group.len()));
-        let mut data = compress_sources(
+        let mut data = compress_wrapped(
             slot,
             &refs,
+            &group_wraps,
             &CompressOptions {
                 profile: bake.profile,
                 effort,
@@ -564,10 +581,30 @@ pub fn compress_layers_with_options(
 /// Build the RGBA8 mips of one layer at `width` by `height` and hand each to
 /// `level`, largest first. `toksvig` adds the variance of the layer's normal map,
 /// times a strength, to the roughness of an ORM map; `variance` collects that of
-/// a normal map.
+/// a normal map. The map repeats, see [`filter_wrapped_layer`].
 pub fn filter_layer(
     slot: Slot,
     src: &LayerSource<'_>,
+    size: [u32; 2],
+    toksvig: Option<(&NormalVariancePyramid, f32)>,
+    variance: Option<&mut NormalVariancePyramid>,
+    level: impl FnMut(u32, u32, &[u8]) -> Result<()>,
+) -> Result<()> {
+    filter_wrapped_layer(
+        slot,
+        (src, [Wrap::Repeat; 2]),
+        size,
+        toksvig,
+        variance,
+        level,
+    )
+}
+
+/// [`filter_layer`] for a map that goes on beyond its edges in the given way, see
+/// [`layer_wraps`].
+pub fn filter_wrapped_layer(
+    slot: Slot,
+    (src, wrap): (&LayerSource<'_>, [Wrap; 2]),
     [width, height]: [u32; 2],
     toksvig: Option<(&NormalVariancePyramid, f32)>,
     mut variance: Option<&mut NormalVariancePyramid>,
@@ -609,7 +646,7 @@ pub fn filter_layer(
             img = if mip == 0 {
                 resize(&img, w, h, FilterType::Triangle)
             } else {
-                repeat_half(&img)
+                wrapped_half(&img, wrap)
             };
         }
         let scale = mask.filter(|_| filtered).map_or(1., |(cutoff, coverage)| {
@@ -684,10 +721,22 @@ pub fn encode_level(
 }
 
 /// Build and compress the mip chain of every layer by the rules of its
-/// [`map_kind`]; `opts.masks` is not read.
+/// [`map_kind`]; `opts.masks` is not read. The maps repeat, see [`compress_wrapped`].
 pub fn compress_sources(
     slot: Slot,
     layers: &[LayerSource<'_>],
+    opts: &CompressOptions<'_>,
+    variance_out: Option<&mut Vec<Option<NormalVariancePyramid>>>,
+) -> Result<TextureData> {
+    compress_wrapped(slot, layers, &[], opts, variance_out)
+}
+
+/// [`compress_sources`] for layers that go on beyond their edges as `wraps` says, see
+/// [`layer_wraps`]. A layer without an entry repeats.
+pub fn compress_wrapped(
+    slot: Slot,
+    layers: &[LayerSource<'_>],
+    wraps: &[[Wrap; 2]],
     opts: &CompressOptions<'_>,
     mut variance_out: Option<&mut Vec<Option<NormalVariancePyramid>>>,
 ) -> Result<TextureData> {
@@ -754,9 +803,9 @@ pub fn compress_sources(
             });
         let mut offset = 0;
         let mut mip = 0;
-        filter_layer(
+        filter_wrapped_layer(
             slot,
-            src,
+            (src, wraps.get(layer).copied().unwrap_or_default()),
             [width, height],
             toksvig,
             variance.as_mut(),

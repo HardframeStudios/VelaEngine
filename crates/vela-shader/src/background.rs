@@ -49,3 +49,33 @@ impl<T> Background<T> {
         }
     }
 }
+
+/// A thread that prepares what may never be asked for, such as a pipeline for a light the scene
+/// does not have yet. Whoever owns the result keeps this beside it: dropping it waits for the
+/// thread. Left alone, the thread would still be inside the driver when the program ends and
+/// unloads it, and the program would crash after its last frame.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Debug, Default)]
+pub struct Warming(pub std::sync::OnceLock<Option<std::thread::JoinHandle<()>>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Warming {
+    /// Start `work` on a thread called `name`. Only the first call does anything. Without a free
+    /// thread nothing is prepared, and the first use of the result pays for it.
+    pub fn start(&self, name: &str, work: impl FnOnce() + Send + 'static) {
+        self.0.get_or_init(|| {
+            let thread = std::thread::Builder::new().name(name.into());
+            thread.spawn(work).ok()
+        });
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for Warming {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0.take().flatten() {
+            // A panic was reported by its own thread, and the first use builds again.
+            let _ = thread.join();
+        }
+    }
+}

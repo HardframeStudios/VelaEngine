@@ -538,9 +538,10 @@ pub fn import_selected_with_options(
         )?;
         #[cfg(not(feature = "texture-buckets"))]
         {
-            bake.textures[s_idx] = Some(maps::compress_sources(
+            bake.textures[s_idx] = Some(maps::compress_wrapped(
                 slot,
                 &layers,
+                &maps::layer_wraps(slot, &bake.materials, layers.len()),
                 &maps::CompressOptions {
                     profile,
                     effort,

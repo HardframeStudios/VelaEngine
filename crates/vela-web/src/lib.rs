@@ -25,14 +25,17 @@
 //! `examples/web` is a complete application.
 #![cfg(target_arch = "wasm32")]
 
+pub mod ahead;
 pub mod dom;
 pub mod error;
 pub mod fetch;
+pub mod flight;
 pub mod gpu;
 pub mod host;
 pub mod input;
 #[cfg(feature = "devtools")]
 pub mod panel;
+pub mod rest;
 pub mod restore;
 pub mod size;
 pub mod touch;
@@ -42,5 +45,7 @@ pub use fetch::Loading;
 pub use gpu::Gpu;
 pub use host::{Context, Frame, Host, Options, Stats, WebApp};
 pub use input::{Event, Input, Key};
+pub use rest::Waker;
 pub use vela;
+pub use vela::lighting::gpu::FrameNeeds;
 pub use web_sys::HtmlCanvasElement;

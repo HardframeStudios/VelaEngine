@@ -1,10 +1,10 @@
 //! Ray picking for [`RenderList`]: 4-wide SIMD cluster AABB slab batch culling,
-//! division-free 4-wide SIMD Möller–Trumbore mesh picking (reporting original source
+//! watertight 4-wide SIMD mesh picking (reporting original source
 //! triangle indices even on clustered/virtualized geometries), and analytical
 //! sphere-cloud picking.
 
 use crate::{scene::Object, simd, view::RenderList};
-use glam::{Vec2, Vec3};
+use glam::{Vec2, Vec3, Vec4};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
@@ -253,7 +253,7 @@ pub struct PickRay {
     pub instance: usize,
 }
 
-/// Exact scalar two-sided Möller–Trumbore test for one triangle.
+/// [`pick_triangles_mapped`] for one triangle.
 #[inline]
 pub fn pick_triangle_scalar(
     vertices: &[crate::geometry::Vertex],
@@ -264,45 +264,15 @@ pub fn pick_triangle_scalar(
     best: &mut f32,
     hit: &mut Option<Hit>,
 ) {
-    let (o, d) = (ray.local_origin, ray.local_dir);
-    let [a, b, c] = ids.map(|i| Vec3::from(vertices[i as usize].position));
-    let (e1, e2) = (b - a, c - a);
-    let h = d.cross(e2);
-    let det = e1.dot(h);
-    if det == 0. {
-        return;
-    }
-    let inv_det = 1.0 / det;
-    let s = o - a;
-    let u = s.dot(h) * inv_det;
-    const EDGE: f32 = 8. * f32::EPSILON;
-    if !(-EDGE..=1.0 + EDGE).contains(&u) {
-        return;
-    }
-    let q = s.cross(e1);
-    let v = d.dot(q) * inv_det;
-    if v < -EDGE || u + v > 1. + EDGE {
-        return;
-    }
-    let t = e2.dot(q) * inv_det;
-    if t >= 0. && t < *best {
-        *best = t;
-        let triangle = source_triangles
-            .and_then(|map| map.get(raw_triangle).copied())
-            .map_or(raw_triangle, |orig| orig as usize);
-        *hit = Some(Hit {
-            object: ray.object,
-            instance: ray.instance,
-            triangle,
-            raw_triangle,
-            position: ray.world_start + t * ray.world_ray,
-            barycentric: {
-                let w = Vec3::new(1. - u - v, u, v).max(Vec3::ZERO);
-                w / w.element_sum()
-            },
-            cloud_sphere: None,
-        });
-    }
+    pick_triangles_mapped(
+        vertices,
+        &[ids],
+        raw_triangle,
+        source_triangles,
+        ray,
+        best,
+        hit,
+    );
 }
 
 /// Packed SoA vertex/edge packet for 4 triangles tested simultaneously against one ray.
@@ -562,8 +532,30 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
     }
 }
 
-/// Test a contiguous slice of triangles against a ray using 4-wide division-free SIMD
-/// pre-filtering (0 divisions on misses) and exact scalar verification on hits.
+/// X, Y and Z of four points, one vector each.
+#[inline]
+pub fn axes(points: [Vec4; 4]) -> [Vec4; 3] {
+    // glam transposes lane by lane through memory here, slower than the whole ray test.
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vzip1q_f32, vzip2q_f32};
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            let [a, b, c, d] = points.map(Into::into);
+            let (ac, bd) = (vzip1q_f32(a, c), vzip1q_f32(b, d));
+            let z = vzip1q_f32(vzip2q_f32(a, c), vzip2q_f32(b, d));
+            [vzip1q_f32(ac, bd), vzip2q_f32(ac, bd), z].map(Vec4::from)
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let [a, b, c, d] = points;
+        let p = glam::Mat4::from_cols(a, b, c, d).transpose();
+        [p.x_axis, p.y_axis, p.z_axis]
+    }
+}
+
+/// Test a contiguous slice of triangles against a ray, see [`pick_triangles_mapped`].
 #[inline]
 pub fn pick_triangles(
     vertices: &[crate::geometry::Vertex],
@@ -577,6 +569,9 @@ pub fn pick_triangles(
 }
 
 /// Same as [`pick_triangles`], optionally remapping [`Hit::triangle`] through `source_triangles`.
+///
+/// Watertight: triangles that share an edge see it with the same rounding, so a ray through the
+/// edge hits one of them (Woop, Benthin, Wald: "Watertight Ray/Triangle Intersection").
 #[inline]
 pub fn pick_triangles_mapped(
     vertices: &[crate::geometry::Vertex],
@@ -587,63 +582,65 @@ pub fn pick_triangles_mapped(
     best: &mut f32,
     hit: &mut Option<Hit>,
 ) {
-    let mut offset = 0usize;
-    let n = triangles.len();
-    while offset + 4 <= n {
-        let mut pkt = TriPacket4 {
-            ax: [0.0; 4],
-            ay: [0.0; 4],
-            az: [0.0; 4],
-            e1x: [0.0; 4],
-            e1y: [0.0; 4],
-            e1z: [0.0; 4],
-            e2x: [0.0; 4],
-            e2y: [0.0; 4],
-            e2z: [0.0; 4],
+    // Shear space in which the ray is the Z axis: the longest axis of the direction becomes Z.
+    let (o, d) = (ray.local_origin, ray.local_dir);
+    let z = d.abs().max_position();
+    let (x, y) = ((z + 1) % 3, (z + 2) % 3);
+    let inv = 1. / d[z];
+    let [ox, oy, oz] = [o[x], o[y], o[z]].map(Vec4::splat);
+    let [sx, sy, sz] = [d[x] * inv, d[y] * inv, inv].map(Vec4::splat);
+    let (packets, rest) = triangles.as_chunks::<4>();
+    // Triangles without an area fill the last packet: nothing hits them.
+    let mut tail = [[0; 3]; 4];
+    tail[..rest.len()].copy_from_slice(rest);
+    let tail = (!rest.is_empty()).then_some(&tail);
+    for (packet, ids) in packets.iter().chain(tail).enumerate() {
+        let corner = |k: usize| {
+            let p = axes(ids.map(|ids| {
+                // The fourth lane is only there to load a vertex at once.
+                let v = &vertices[ids[k] as usize];
+                let [x, y, z] = v.position;
+                Vec4::new(x, y, z, v.normal[0])
+            }));
+            let depth = p[z] - oz;
+            (p[x] - ox - sx * depth, p[y] - oy - sy * depth, depth)
         };
-        for lane in 0..4 {
-            let [i0, i1, i2] = triangles[offset + lane];
-            let a = vertices[i0 as usize].position;
-            let b = vertices[i1 as usize].position;
-            let c = vertices[i2 as usize].position;
-            pkt.ax[lane] = a[0];
-            pkt.ay[lane] = a[1];
-            pkt.az[lane] = a[2];
-            pkt.e1x[lane] = b[0] - a[0];
-            pkt.e1y[lane] = b[1] - a[1];
-            pkt.e1z[lane] = b[2] - a[2];
-            pkt.e2x[lane] = c[0] - a[0];
-            pkt.e2y[lane] = c[1] - a[1];
-            pkt.e2z[lane] = c[2] - a[2];
+        let ((ax, ay, az), (bx, by, bz), (cx, cy, cz)) = (corner(0), corner(1), corner(2));
+        // Twice the signed areas between the ray and each edge: weights of the opposite corners.
+        let u = cx * by - cy * bx;
+        let v = ax * cy - ay * cx;
+        let w = bx * ay - by * ax;
+        let det = u + v + w;
+        let inside = u.min(v).min(w).cmpge(Vec4::ZERO) | u.max(v).max(w).cmple(Vec4::ZERO);
+        let mut mask = (inside & det.cmpne(Vec4::ZERO)).bitmask();
+        if mask == 0 {
+            continue;
         }
-        let mut mask = filter_triangles_x4(ray.local_origin, ray.local_dir, *best, &pkt);
+        let inv_det = det.recip();
+        let t = ((u * az + v * bz + w * cz) * sz * inv_det).to_array();
+        let (v, w) = ((v * inv_det).to_array(), (w * inv_det).to_array());
         while mask != 0 {
             let lane = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let idx = offset + lane;
-            pick_triangle_scalar(
-                vertices,
-                triangles[idx],
-                base_triangle + idx,
-                source_triangles,
-                ray,
-                best,
-                hit,
-            );
+            let t = t[lane];
+            if !(t >= 0. && t < *best) {
+                continue;
+            }
+            *best = t;
+            let raw_triangle = base_triangle + packet * 4 + lane;
+            let weights = Vec3::new(1. - v[lane] - w[lane], v[lane], w[lane]).max(Vec3::ZERO);
+            *hit = Some(Hit {
+                object: ray.object,
+                instance: ray.instance,
+                triangle: source_triangles
+                    .and_then(|map| map.get(raw_triangle).copied())
+                    .map_or(raw_triangle, |orig| orig as usize),
+                raw_triangle,
+                position: ray.world_start + t * ray.world_ray,
+                barycentric: weights / weights.element_sum(),
+                cloud_sphere: None,
+            });
         }
-        offset += 4;
-    }
-    while offset < n {
-        pick_triangle_scalar(
-            vertices,
-            triangles[offset],
-            base_triangle + offset,
-            source_triangles,
-            ray,
-            best,
-            hit,
-        );
-        offset += 1;
     }
 }
 

@@ -7,7 +7,39 @@
 //! - Branchless `snorm16x2` octahedral unit normal encoding & decoding
 
 use crate::simd::Slabs4;
-use glam::{Affine3A, Vec3, Vec3A, Vec4};
+use glam::{Affine3A, Mat4, Vec3, Vec3A, Vec4};
+
+/// Four rows of a column-major `Mat4` (transpose without memory round-trips on aarch64).
+#[inline]
+pub fn mat4_rows(m: Mat4) -> [Vec4; 4] {
+    // glam::Mat4::transpose on aarch64 rebuilds rows lane by lane through memory.
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vzip1q_f32, vzip2q_f32};
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            let (a, b, c, d) = (
+                m.x_axis.into(),
+                m.y_axis.into(),
+                m.z_axis.into(),
+                m.w_axis.into(),
+            );
+            let (ac0, bd0) = (vzip1q_f32(a, c), vzip1q_f32(b, d));
+            let (ac1, bd1) = (vzip2q_f32(a, c), vzip2q_f32(b, d));
+            [
+                vzip1q_f32(ac0, bd0),
+                vzip2q_f32(ac0, bd0),
+                vzip1q_f32(ac1, bd1),
+                vzip2q_f32(ac1, bd1),
+            ]
+            .map(Vec4::from)
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        m.transpose().to_cols_array_2d().map(Vec4::from)
+    }
+}
 
 /// Fast IEEE reciprocal `1.0 / d` (exact to 0.5 ULP and well-defined on `0.0`/`±inf`/subnormals).
 #[inline]
@@ -407,10 +439,50 @@ pub fn sphere_from_extremals(points: &[[f32; 3]], indices: [usize; 14]) -> Bound
     let mut radius_sq = radius * radius;
 
     // Pass 2: sqrt-free squared-distance Ritter refinement with SIMD fast skip.
-    #[cfg(not(target_arch = "aarch64"))]
     let mut i = 0usize;
     #[cfg(target_arch = "aarch64")]
-    let mut i = bounds_neon::ritter_refine_neon(points, &mut center, &mut radius, &mut radius_sq);
+    {
+        // SAFETY: NEON is mandatory on aarch64; `i + 4 <= points.len()` covers 12 contiguous floats.
+        unsafe {
+            use core::arch::aarch64::{
+                vaddq_f32, vcgtq_f32, vdupq_n_f32, vld3q_f32, vmaxvq_u32, vmulq_f32, vsubq_f32,
+            };
+            let mut vcx = vdupq_n_f32(center.x);
+            let mut vcy = vdupq_n_f32(center.y);
+            let mut vcz = vdupq_n_f32(center.z);
+            let mut vr2 = vdupq_n_f32(radius_sq);
+            while i + 4 <= points.len() {
+                let xyz = vld3q_f32(points.as_ptr().add(i).cast());
+                let dx = vsubq_f32(xyz.0, vcx);
+                let dy = vsubq_f32(xyz.1, vcy);
+                let dz = vsubq_f32(xyz.2, vcz);
+                let d2 = vaddq_f32(
+                    vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy)),
+                    vmulq_f32(dz, dz),
+                );
+                if vmaxvq_u32(vcgtq_f32(d2, vr2)) != 0 {
+                    for p_arr in &points[i..i + 4] {
+                        let p = Vec3::from(*p_arr);
+                        let delta = p - center;
+                        let dist_sq = delta.length_squared();
+                        if dist_sq > radius_sq {
+                            let dist = dist_sq.sqrt();
+                            let new_r = (radius + dist) * 0.5;
+                            let step = (new_r - radius) * rcp_nr_f32(dist);
+                            center += delta * step;
+                            radius = new_r;
+                            radius_sq = new_r * new_r;
+                        }
+                    }
+                    vcx = vdupq_n_f32(center.x);
+                    vcy = vdupq_n_f32(center.y);
+                    vcz = vdupq_n_f32(center.z);
+                    vr2 = vdupq_n_f32(radius_sq);
+                }
+                i += 4;
+            }
+        }
+    }
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is mandatory on x86_64; `i + 4 <= points.len()`.

@@ -136,6 +136,17 @@ impl Water {
         }
         w
     }
+    /// Move the surface by `by` together with its waves: the same water in new coordinates.
+    /// After `Scene::rebase_origin` that is the old origin less the new one.
+    pub fn shift_origin(&mut self, by: Vec3) {
+        self.level += by.y;
+        let [x, _, z] = by.to_array().map(f64::from);
+        for w in &mut self.waves {
+            let along = x * f64::from(w.direction.x) + z * f64::from(w.direction.y);
+            let phase = f64::from(w.phase) - f64::from(w.k) * along;
+            w.phase = phase.rem_euclid(std::f64::consts::TAU) as f32;
+        }
+    }
     /// Conservative world Y bound for broad-phase collision rejection.
     pub fn crest(&self) -> f32 {
         self.waves

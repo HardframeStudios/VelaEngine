@@ -189,33 +189,32 @@ impl RenderList {
             }
         }
         self.stats.cloud_instances_visible = self.cloud_visible.len();
-        let norm_planes = cloud::normalize_planes(planes);
-        for b in &self.cloud_batches {
-            let n_inst = b.instances.len();
-            let spheres = b.cloud.spheres();
-            if !self.skip_cpu_instances && n_inst.saturating_mul(spheres.len()) <= 4096 {
+        if self.count_visible_spheres {
+            let norm_planes = cloud::normalize_planes(planes);
+            for b in &self.cloud_batches {
+                let spheres = b.cloud.spheres();
                 let mut vis = 0usize;
                 for inst_idx in b.instances.clone() {
                     let inst = self.cloud_instances[inst_idx as usize];
                     let scale = inst.scale().abs();
-                    {
-                        for s in spheres {
-                            let r = s.outer_radius() * scale;
-                            if r > 0.0
-                                && cloud::sphere_in_frustum(
-                                    inst.transform_point(s.center_vec()),
-                                    r,
-                                    &norm_planes,
-                                )
-                            {
-                                vis += 1;
-                            }
+                    for s in spheres {
+                        let r = s.outer_radius() * scale;
+                        if r > 0.0
+                            && cloud::sphere_in_frustum(
+                                inst.transform_point(s.center_vec()),
+                                r,
+                                &norm_planes,
+                            )
+                        {
+                            vis += 1;
                         }
                     }
                 }
                 self.stats.spheres_visible += vis;
-            } else {
-                self.stats.spheres_visible += n_inst * spheres.len();
+            }
+        } else {
+            for b in &self.cloud_batches {
+                self.stats.spheres_visible += b.instances.len() * b.cloud.spheres().len();
             }
         }
         Ok(())

@@ -11,6 +11,7 @@ Features: `gpu`+`hdr` (`ScreenTargets`), `advanced-lighting` (`surface_view`), `
 | `vis_texture`, `vis_view` (`hdr`) | `Rg32Uint` | `utexture2D`: `vis.x == 0u` sky; `row = (vis.x & 0x7FFFFFFFu) - 1u`; `vis.y` = oct normal |
 | `surface_view` (`advanced-lighting`) | `Rgba32Uint` | `utexture2D` (no `surface_texture`): `.x`=[ao, r, m], `.y/.z/.w`=half2x16 base + emissive |
 | `hdr_texture`, `hdr_view`, `hdr_generation` | `Rgba16Float` | Linear HDR (`RENDER_ATTACHMENT\|TEXTURE_BINDING\|COPY_SRC`); rebuild bind groups on `hdr_generation` |
+| `gtao_raw_view`, `gtao_filtered_view` (`gtao`), `contact_view` (`contact-shadows`) | `AO_FORMAT` | 1x1 while the stage is off; `set_gtao` / `set_contact` size them in the frame that runs it and return true when bind groups need the new views |
 | `hdr_pyramid_view`, `hdr_blur_view` (`mip-blur`) | `Rgba16Float` | 5-level HDR pyramid (`hdr_blur_view` = disjoint mips `1..N`, safe to sample while writing mip 0 `hdr_view`) |
 
 ## Shadow Maps & Binding Limits

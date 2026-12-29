@@ -25,7 +25,10 @@ pub fn main() -> Result<()> {
     let bytes = std::fs::read(path)?;
     #[cfg(not(feature = "resource-streaming"))]
     let asset = vela::asset::Asset::read(&bytes)?;
-    let adapter = pollster::block_on(w::Instance::default().request_adapter(&Default::default()))?;
+    let adapter = pollster::block_on(gpu::request_adapter(
+        &w::Instance::default(),
+        &Default::default(),
+    ))?;
     let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     // Only this one-shot capture waits after GPU setup. Interactive frames

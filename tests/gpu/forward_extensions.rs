@@ -253,7 +253,7 @@ fn pbr_pipelines_prewarm_attach_materials_and_instance_materials() -> Result<()>
     scene
         .add("hemi")
         .with(HemisphereLight::new(Vec3::ONE, Vec3::ONE, 1.0));
-    scene.add("rooms").with(rooms);
+    let rooms = scene.add("rooms").with(rooms).id();
 
     let color = support::target(&device, format, [64, 32]);
     let view = color.create_view(&Default::default());
@@ -307,6 +307,14 @@ fn pbr_pipelines_prewarm_attach_materials_and_instance_materials() -> Result<()>
         right[2] > right[0] + 60,
         "instance 1 (material_id 1) should be blue in same batch: {right:?}"
     );
+    regressions::repaint_room(
+        &mut renderer,
+        &queue,
+        &mut scene,
+        (cam, rooms),
+        &color,
+        right,
+    )?;
     Ok(())
 }
 

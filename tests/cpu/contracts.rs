@@ -296,7 +296,7 @@ fn sphere_cloud_packing_culling_and_picking() -> anyhow::Result<()> {
         Sphere::new(Vec3::new(0., 0., 5.), 0.5, Vec3::ONE),
     ]);
     let obj = scene.add("atoms").with(cloud).id();
-    let mut list = RenderList::new();
+    let mut list = RenderList::new().with_count_visible_spheres(true);
     list.capture(&mut scene, camera, 320, 240)?;
     assert_eq!(list.stats().spheres_considered, 4);
     assert_eq!(list.stats().spheres_visible, 2);
@@ -956,36 +956,4 @@ fn simd_math_local_planes_spheres_cones_lod_and_octahedral() -> anyhow::Result<(
     Ok(())
 }
 
-#[cfg(feature = "glsl")]
-#[test]
-fn shared_shader_headers_resolve_from_vela_shader() -> anyhow::Result<()> {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-    assert!(vela::shader::LIGHTING_GLSL.contains("vec3 tonemap("));
-    assert!(vela::shader::LOD_GLSL.contains("float spatial_noise("));
-    assert!(vela::shader::MATERIAL_MAPS_GLSL.contains("struct SurfaceMaps"));
-    let scene = vela::shader::preprocess_file(root.join("src/shaders/scene.glsl"))?;
-    assert!(scene.source.contains("vec3 tonemap("));
-    let lighting = vela::shader::preprocess_file(
-        root.join("crates/vela-lighting/src/shaders/forward_lit.glsl"),
-    )?;
-    assert!(lighting.source.contains("vec3 tonemap("));
-    Ok(())
-}
-
-/// Every `HashMap` has a seed of its own, so one that decides the order of the WGSL shows up
-/// between compilations of one process: here each has an even chance to differ from the first.
-#[cfg(all(feature = "glsl", feature = "lighting"))]
-#[test]
-fn glsl_compiles_to_the_same_wgsl_every_time() -> anyhow::Result<()> {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("crates/vela-lighting/src/shaders/instance_cull.glsl");
-    let compile = || {
-        let contract = vela::lighting::contracts::instance_cull_contract();
-        vela::shader::compile_glsl_file(&path, contract)
-    };
-    let first = compile()?.wgsl;
-    for _ in 0..16 {
-        assert!(compile()?.wgsl == first, "the WGSL changed between runs");
-    }
-    Ok(())
-}
+include!("contracts/glsl.rs");

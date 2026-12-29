@@ -94,8 +94,9 @@ uint eval_clustered_local_lights(
 #ifdef VELA_AREA_LIGHTS
             vec3 from_rect = p - light.world_pos_radius.xyz;
             float rect_rad = light.world_pos_radius.w;
+            float rect_dist_sq = dot(from_rect, from_rect);
             if (dot(from_rect, light.spot_dir_cos.xyz) <= 1e-4
-                || dot(from_rect, from_rect) >= rect_rad * rect_rad) {
+                || rect_dist_sq >= rect_rad * rect_rad) {
                 continue;
             }
             // Exact receiver horizon support-function cull before shadows & LTC/Stokes.
@@ -108,7 +109,7 @@ uint eval_clustered_local_lights(
                 oct.y + ((oct.y >= 0.0) ? -oct_t : oct_t),
                 oct_z
             ));
-            vec3 ly = cross(light.spot_dir_cos.xyz, lx);
+            vec3 ly = cross(lx, light.spot_dir_cos.xyz);
             float rh = abs(dot(n, lx)) * light.attenuation.x + abs(dot(n, ly)) * light.attenuation.z;
             if (-dot(n, from_rect) + rh <= 0.0) {
                 continue;
@@ -123,7 +124,7 @@ uint eval_clustered_local_lights(
                 }
             }
 #endif
-            BrdfSplit ab = eval_rect_area_light(light, energy, rough, p, n, v);
+            BrdfSplit ab = eval_rect_area_light_frame(light, energy, rough, p, n, v, rect_dist_sq, lx, ly);
             direct_diff = direct_diff + ab.diffuse * vis;
             direct_spec = direct_spec + ab.specular * vis;
 #endif

@@ -344,3 +344,114 @@ fn motion_follows_objects_that_change_rows() -> Result<()> {
     ensure!(incremental > 200, "only {incremental} incremental frames");
     Ok(())
 }
+
+#[cfg(all(feature = "instance-materials", feature = "instance-uv-phase"))]
+#[test]
+fn instanced_edits_match_rebuilt_rows() -> Result<()> {
+    let mut world = World::new(2, 43)?;
+    let mut ids = Vec::with_capacity(96);
+    for n in [12, 0, 7] {
+        let mut mesh = InstancedMesh::new(world.shapes[0].clone(), Vec3::ONE, n);
+        mesh.mesh.double_sided = false;
+        ids.push(world.scene.add("span").with(mesh).id());
+    }
+    let mut table = InstanceTable::default();
+    world.scene.update_world();
+    table.sync(&world.scene);
+    let start = table.instanced_spans[0].start;
+    for step in 0..3 {
+        let mesh = world
+            .scene
+            .get_mut::<InstancedMesh>(ids[0])
+            .context("span")?;
+        match step {
+            0 => ensure!(mesh.set_material_id_at(5, Some(3))),
+            1 => {
+                ensure!(mesh.set_uv_phase_at(5, Vec2::splat(0.25)));
+                ensure!(mesh.set_material_id_at(5, None));
+            }
+            _ => mesh.transforms[5] = Affine3A::from_scale(Vec3::new(-1., 1., 1.)),
+        }
+        world.scene.update_world();
+        ensure!(table.sync(&world.scene) == 1);
+        ensure!(table.dirty == [(start + 5) as u32]);
+    }
+    let mut random = 91;
+    let mut incremental = 0;
+    for frame in 0..384 {
+        for _ in 0..=pick(&mut random, 4) {
+            let at = pick(&mut random, ids.len());
+            let action = pick(&mut random, 14);
+            match action {
+                0 => {
+                    let mesh = InstancedMesh::new(
+                        world.shapes[1].clone(),
+                        Vec3::ONE,
+                        pick(&mut random, 16),
+                    );
+                    ids.push(world.scene.add("new").with(mesh).id());
+                }
+                1 if ids.len() > 1 => {
+                    world.scene.remove(ids.swap_remove(at))?;
+                }
+                2 => world.scene.transform_mut(ids[at])?.position.y += 0.125,
+                3 => world.edit()?,
+                _ => {
+                    let mesh = world
+                        .scene
+                        .get_mut::<InstancedMesh>(ids[at])
+                        .context("missing span")?;
+                    let i = pick(&mut random, mesh.len());
+                    match action {
+                        4 => mesh
+                            .transforms
+                            .resize(pick(&mut random, 24), Affine3A::IDENTITY),
+                        5 => mesh.material_ids = None,
+                        6 => mesh.uv_phases = None,
+                        _ if mesh.is_empty() => continue,
+                        7 => mesh.transforms[i].matrix3.x_axis *= -1.,
+                        8 => mesh.transforms[i].translation.x += 1.,
+                        9 => mesh.mesh.double_sided ^= true,
+                        10 => ensure!(mesh.set_material_id_at(i, None)),
+                        11 => {
+                            ensure!(mesh.set_material_id_at(i, Some(pick(&mut random, 7) as u32)))
+                        }
+                        _ => {
+                            ensure!(mesh.set_uv_phase_at(i, Vec2::splat(lcg(&mut random))));
+                            ensure!(mesh.set_material_id_at(i, Some(frame)));
+                        }
+                    }
+                }
+            }
+        }
+        world.scene.update_world();
+        let rebuilds = table.rebuilds;
+        table.sync(&world.scene);
+        let mut fresh = InstanceTable::default();
+        fresh.sync(&world.scene);
+        ensure!(table.instanced_meta == fresh.instanced_meta && table.len() == fresh.len());
+        ensure!(table.material_ids == fresh.material_ids && table.uv_phases == fresh.uv_phases);
+        ensure!(
+            table.double_sided == fresh.double_sided && kind_counts(&table) == kind_counts(&fresh)
+        );
+        if rebuilds == table.rebuilds {
+            incremental += 1;
+            if table.refreshed != 0 {
+                let mut dirty = table.dirty.clone();
+                dirty.sort_unstable();
+                dirty.dedup();
+                ensure!(dirty.len() == table.refreshed);
+            }
+        }
+        for row in 0..table.len() {
+            ensure!(
+                row_bits(&table, row) == row_bits(&fresh, row),
+                "frame {frame}, row {row}"
+            );
+            ensure!(table.local_instance_index(row) == fresh.local_instance_index(row));
+        }
+        ensure!(table.local_instance_index(table.len()).is_none());
+    }
+    ensure!(incremental > 100);
+    Ok(())
+}

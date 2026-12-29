@@ -544,3 +544,25 @@ fn triangle_filter_keeps_grazing_edge_hits() {
     };
     assert_eq!(filter_triangles_x4(o, d, 1e4, &packet), 15);
 }
+
+/// A program that ends while a thread still compiles in the driver crashes, so whoever started
+/// the thread waits for it when it goes away.
+#[test]
+#[cfg(feature = "shader")]
+fn dropping_a_warming_waits_for_its_thread() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    };
+    let done = Arc::new(AtomicU32::new(0));
+    let warming = vela_shader::Warming::default();
+    for _ in 0..2 {
+        let done = Arc::clone(&done);
+        warming.start("vela-test-warming", move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            done.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+    drop(warming);
+    assert_eq!(done.load(Ordering::Relaxed), 1, "one thread, finished");
+}

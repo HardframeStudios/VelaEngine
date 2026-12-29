@@ -228,6 +228,10 @@ impl LitRenderer {
 impl LitRenderer {
     pub fn ensure_targets(&mut self, inputs: &FrameInputs<'_>) {
         let mut dirty = false;
+        #[cfg(feature = "gtao")]
+        let mut rebind = false;
+        #[cfg(not(feature = "gtao"))]
+        let rebind = false;
         let w = inputs.width.max(1);
         let h = inputs.height.max(1);
 
@@ -236,14 +240,7 @@ impl LitRenderer {
         #[cfg(not(feature = "gtao"))]
         let ds = 2u32;
 
-        #[cfg(feature = "gtao")]
-        let ds_changed = self.gtao_downsample != ds
-            || self.gtao_spatial_filter != inputs.settings.gtao.spatial_filter;
-        #[cfg(not(feature = "gtao"))]
-        let ds_changed = false;
-
-        let mut screen_reallocated = false;
-        if self.screen.width != w || self.screen.height != h || ds_changed {
+        if self.screen.width != w || self.screen.height != h {
             self.screen = ScreenTargets::new(&self.device, w, h, ds);
             #[cfg(feature = "gtao")]
             {
@@ -251,13 +248,65 @@ impl LitRenderer {
                 self.gtao_spatial_filter = inputs.settings.gtao.spatial_filter;
             }
             dirty = true;
-            screen_reallocated = true;
+        } else {
+            #[cfg(feature = "gtao")]
+            {
+                if self.gtao_downsample != ds {
+                    dirty |= self.screen.set_gtao_downsample(&self.device, ds);
+                    self.gtao_downsample = ds;
+                }
+                if self.gtao_spatial_filter != inputs.settings.gtao.spatial_filter {
+                    self.gtao_spatial_filter = inputs.settings.gtao.spatial_filter;
+                    rebind = true;
+                }
+            }
         }
+
+        #[cfg(feature = "hdr")]
+        let hdr_on = inputs.settings.hdr.enabled && inputs.settings.stage_enabled(crate::STAGE_HDR);
+        #[cfg(not(feature = "hdr"))]
+        let hdr_on = false;
 
         #[cfg(feature = "hdr")]
         {
             let settings = &inputs.settings;
-            let hdr_on = settings.hdr.enabled && settings.stage_enabled(crate::STAGE_HDR);
+            #[cfg(feature = "gtao")]
+            {
+                let gtao_active =
+                    hdr_on && settings.gtao.enabled && settings.stage_enabled(crate::STAGE_GTAO);
+                let keep_gtao = if gtao_active {
+                    self.gtao_idle_frames = 0;
+                    true
+                } else if self.screen.gtao_filtered_texture.width() > 1
+                    || self.screen.gtao_filtered_texture.height() > 1
+                {
+                    self.gtao_idle_frames = self.gtao_idle_frames.saturating_add(1);
+                    self.gtao_idle_frames <= self.idle_keep_frames
+                } else {
+                    false
+                };
+                dirty |= self.screen.set_gtao(&self.device, keep_gtao, ds);
+            }
+            #[cfg(feature = "contact-shadows")]
+            {
+                let sun_active = inputs.sun.radiance.max_element() > 1e-6;
+                let contact_active = hdr_on
+                    && settings.contact.enabled
+                    && settings.stage_enabled(crate::STAGE_CONTACT_SHADOWS)
+                    && (sun_active || settings.debug_view == crate::DebugView::ContactShadows);
+                let keep_contact = if contact_active {
+                    self.contact_idle_frames = 0;
+                    true
+                } else if self.screen.contact_texture.width() > 1
+                    || self.screen.contact_texture.height() > 1
+                {
+                    self.contact_idle_frames = self.contact_idle_frames.saturating_add(1);
+                    self.contact_idle_frames <= self.idle_keep_frames
+                } else {
+                    false
+                };
+                dirty |= self.screen.set_contact(&self.device, keep_contact);
+            }
             let hdr_scratch = hdr_on
                 && (settings.hdr.linear_output
                     || (settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit));
@@ -357,27 +406,45 @@ impl LitRenderer {
                 );
                 dirty = true;
             }
-            let max_entries = ((storage_limit / 4) as u32).max(1);
-            let need_entries = inputs
-                .settings
-                .light_grid
-                .max_culled_entries
-                .clamp(1024.min(max_entries), max_entries);
-            if need_entries > self.indices_capacity {
-                self.indices_capacity = need_entries
-                    .checked_next_power_of_two()
-                    .unwrap_or(max_entries)
-                    .min(max_entries);
-                self.cell_indices = storage_buffer(
-                    &self.device,
-                    "vela-lighting cell indices",
-                    (self.indices_capacity as u64) * 4,
-                );
-                dirty = true;
+            let lights_active = inputs.settings.stage_enabled(crate::STAGE_CLUSTERED_LIGHTS)
+                && inputs.settings.light_grid.enabled
+                && !inputs.local_lights.is_empty();
+            if lights_active {
+                self.lights_idle_frames = 0;
+                let max_entries = ((storage_limit / 4) as u32).max(1);
+                let need_entries = inputs
+                    .settings
+                    .light_grid
+                    .max_culled_entries
+                    .clamp(1024.min(max_entries), max_entries);
+                if need_entries > self.indices_capacity {
+                    self.indices_capacity = need_entries
+                        .checked_next_power_of_two()
+                        .unwrap_or(max_entries)
+                        .min(max_entries);
+                    self.cell_indices = storage_buffer(
+                        &self.device,
+                        "vela-lighting cell indices",
+                        (self.indices_capacity as u64) * 4,
+                    );
+                    dirty = true;
+                }
+            } else if self.indices_capacity > 1 {
+                self.lights_idle_frames = self.lights_idle_frames.saturating_add(1);
+                if self.lights_idle_frames > self.idle_keep_frames {
+                    self.indices_capacity = 1;
+                    self.cell_indices =
+                        storage_buffer(&self.device, "vela-lighting cell indices", 4);
+                    dirty = true;
+                }
             }
         }
 
-        let vol_mask = inputs.settings.stages & LightingSettings::compiled_stage_mask();
+        let vol_mask = if hdr_on {
+            inputs.settings.stages & LightingSettings::compiled_stage_mask()
+        } else {
+            0
+        };
         let shared_pyr = self.occlusion.is_some();
         if let Some(occ) = &mut self.occlusion {
             let ext = [w, h];
@@ -389,6 +456,7 @@ impl LitRenderer {
                 dirty = true;
             }
         }
+        self.volumetric.keep_frames = self.idle_keep_frames;
         if self
             .volumetric
             .ensure_resources(&self.device, inputs, vol_mask, shared_pyr)
@@ -396,11 +464,11 @@ impl LitRenderer {
             dirty = true;
         }
 
-        if dirty {
+        if dirty || rebind {
             self.rebuild_bind_groups();
         }
         if let Some(timers) = &mut self.timers {
-            timers.set_frame_meta([w, h], screen_reallocated || dirty);
+            timers.set_frame_meta([w, h], dirty);
         }
     }
 }

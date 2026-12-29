@@ -2,6 +2,7 @@
 //! Jendersie & d'Eon (SIGGRAPH 2023) Mie (`HG + Draine`) phase parameterization,
 //! spatial weather modifiers, and Local Fog Volume definitions.
 
+use crate::fog_bounds::{MAX_FOG_LIGHT, up_to};
 use glam::{Affine3A, Vec3, Vec4};
 use std::f32::consts::{FRAC_1_PI, PI};
 
@@ -261,12 +262,11 @@ pub fn erf_scalar(x: f32) -> f32 {
 pub struct HeightFogLayer {
     /// Base extinction coefficient at `height` (in inverse world units). Zero disables the layer.
     pub density: f32,
-    /// Reference altitude `y_0` where `sigma(y_0) == density`.
+    /// Reference altitude `y_0` where `sigma(y_0) == density`. In `LightingPipeline` an altitude
+    /// of the world: the fog stays in place when `Scene::rebase_origin` shifts the scene.
     pub height: f32,
     /// Exponential decay rate `b >= 0` (`1 / scale_height`). Zero yields homogeneous fog.
     pub falloff: f32,
-    /// Single-scattering albedo tint of this layer.
-    pub albedo: Vec3,
 }
 
 impl Default for HeightFogLayer {
@@ -275,7 +275,6 @@ impl Default for HeightFogLayer {
             density: 0.0,
             height: 0.0,
             falloff: 0.08,
-            albedo: Vec3::ONE,
         }
     }
 }
@@ -326,7 +325,7 @@ pub struct FogSettings {
     pub max_opacity: f32,
     /// iX-Ray quadratic horizon sky-dissolve factor `0..=1`.
     pub sky_dissolve: f32,
-    /// Effective optical integration distance for `vis.x == 0` sky rays.
+    /// How far a sky ray runs through the fog; `f32::INFINITY` for no limit.
     pub sky_max_distance: f32,
     /// Fade distant geometry into the same atmosphere as sky rays by `sky_max_distance`.
     /// Zero disables the fade. Distances are measured along the camera ray.
@@ -376,7 +375,6 @@ impl FogSettings {
                     density: sigma,
                     height: 0.0,
                     falloff: 0.0,
-                    albedo: Vec3::ONE,
                 },
                 HeightFogLayer::default(),
             ],
@@ -398,7 +396,6 @@ impl FogSettings {
                     density: 1.0 / span,
                     height: 0.0,
                     falloff: 0.0,
-                    albedo: Vec3::ONE,
                 },
                 HeightFogLayer::default(),
             ],
@@ -429,13 +426,11 @@ impl FogSettings {
                     density: valley_density,
                     height: valley_height,
                     falloff: valley_falloff,
-                    albedo: Vec3::new(0.88, 0.93, 1.0),
                 },
                 HeightFogLayer {
                     density: valley_density * 0.18,
                     height: valley_height + 24.0,
                     falloff: valley_falloff * 0.25,
-                    albedo: Vec3::new(0.68, 0.78, 0.94),
                 },
             ],
             inscatter_color: Vec3::new(0.36, 0.48, 0.66),
@@ -639,7 +634,7 @@ impl WeatherZone {
                 (1.0 - outside / m).clamp(0.0, 1.0)
             }
         };
-        att * self.weight.max(0.0)
+        att * up_to(self.weight, MAX_FOG_LIGHT)
     }
 
     /// Blend all active weather zones at `eye` into effective [`FogSettings`] and god-ray intensity.
@@ -714,7 +709,8 @@ pub struct GodRayConfig {
     pub max_distance: f32,
     /// Raymarch steps for directional CSM shafts (`4..=64`).
     pub steps: u32,
-    /// Homogeneous extinction along god-ray beams.
+    /// Homogeneous extinction along god-ray beams. Without height fog it also dims the sun over
+    /// `max_distance`: the picture goes black where their product is large.
     pub extinction: f32,
     /// Raymarch steps inside analytically bounded local spot/point cones (`0..=16`).
     pub local_light_steps: u32,
@@ -745,6 +741,7 @@ pub struct FroxelFogConfig {
     /// Exponential depth-doubling scale (`S` in `slice = log2(z * B + O) * S`).
     pub log_z_scale: f32,
     /// Far range covered by 3D froxels; analytic height fog seamlessly takes over beyond this!
+    /// The slices spread over all of it: past some 10 km they are too thick for what is near.
     pub max_distance: f32,
     /// Temporal EMA history blend weight (`0.0` disables temporal accumulation, typical `0.90`).
     pub history_weight: f32,

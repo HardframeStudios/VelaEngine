@@ -340,11 +340,17 @@ impl Renderer {
                 has_uv_phases: false,
                 phase_main: None,
             });
+            #[cfg(feature = "vertex-colors")]
+            let renderer = renderer.with_builtin_colors();
             renderer
         }
         #[cfg(not(feature = "instance-uv-phase"))]
         {
-            Self::with_textured_shader(device, format, shadow_size, maps, scene_gpu, &shader)
+            let renderer =
+                Self::with_textured_shader(device, format, shadow_size, maps, scene_gpu, &shader);
+            #[cfg(feature = "vertex-colors")]
+            let renderer = renderer.with_builtin_colors();
+            renderer
         }
     }
 

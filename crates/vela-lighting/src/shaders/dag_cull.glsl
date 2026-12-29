@@ -251,7 +251,8 @@ bool is_backface_cone(
     vec3 cy = cross(inst.c.xyz, inst.a.xyz);
     vec3 cz = cross(inst.a.xyz, inst.b.xyz);
     float det = dot(cx, inst.a.xyz);
-    if (det <= 1e-12) {
+    float abs_det = abs(det);
+    if (abs_det <= 1e-12) {
         return false;
     }
     if (params.hiz_near_ortho.w > 0.5) {
@@ -261,12 +262,18 @@ bool is_backface_cone(
             return false;
         }
         float proj = dot(adj_d, axis_l);
+        if (det < 0.0) {
+            proj = -proj;
+        }
         return proj > 0.0 && (proj * proj) >= (cutoff * cutoff) * d2;
     }
     vec3 v_w = world_center - params.eye_lod.xyz;
     vec3 adj_v = cx * v_w.x + cy * v_w.y + cz * v_w.z;
-    float r_scaled = local_radius * det;
-    float proj = dot(adj_v, axis_l) - r_scaled;
+    float p = dot(adj_v, axis_l);
+    if (det < 0.0) {
+        p = -p;
+    }
+    float proj = p - local_radius * abs_det;
     if (proj <= 0.0) {
         return false;
     }
@@ -360,7 +367,10 @@ void request_group_stream(uint res_idx, Instance inst, float stretch, vec4 spher
         float nearest = distance(center, params.eye_lod.xyz) - sphere.w * stretch;
         excess /= max(nearest, max(params.hiz_near_ortho.z, 1e-5));
     }
-    uint prio = uint(clamp(excess * 64.0, 1.0, 65535.0));
+    // Camera views (state.z bit 4) occupy the upper priority band (bit 15 = 1)
+    // so shadow views cannot displace visible camera detail under tight budgets.
+    uint band = (params.state.z & 16u) << 11u;
+    uint prio = band | uint(clamp(excess * 32.0, 1.0, 32767.0));
     uint word = params.stream_info.x + res_idx;
     if (group_residency[word] < prio) {
         atomicMax(group_residency[word], prio);
@@ -408,7 +418,7 @@ void cut_group(uint invocation, bool late) {
     }
 
     uint c_pool_base = (res >> 1u) & 0x3FFFFFFFu;
-    bool single_sided = (job1.w & 0x80000000u) != 0u;
+    bool single_sided = (job1.w & 0x90000000u) != 0u;
     uint flags = params.state.z;
     bool test_hiz = (flags & 2u) != 0u;
     bool record_stats = (flags & 4u) != 0u;
@@ -514,7 +524,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint tid = gl_GlobalInvocationID.x;
+    uint tid = row_thread(gl_GlobalInvocationID);
     if (tid >= params.state.x) {
         return;
     }
@@ -626,9 +636,10 @@ void main() {
 
     uint flat_rc = min(ctrl[15], params.state.w);
     ctrl[15] = flat_rc;
-    ctrl[4] = (flat_rc + 63u) / 64u;
-    ctrl[5] = 1u;
-    ctrl[6] = 1u;
+    uvec3 flat_rows = dispatch_rows((flat_rc + 63u) / 64u);
+    ctrl[4] = flat_rows.x;
+    ctrl[5] = flat_rows.y;
+    ctrl[6] = flat_rows.z;
 
     uint dag_rc = min(ctrl[31], params.stream_info.z);
     ctrl[31] = dag_rc;
@@ -639,21 +650,22 @@ void main() {
 
     uint tile_rc = min(ctrl[35], params.tile_reject_info.y);
     ctrl[35] = tile_rc;
-    ctrl[40] = (tile_rc + 63u) / 64u;
-    ctrl[41] = 1u;
-    ctrl[42] = 1u;
+    uvec3 tile_rows = dispatch_rows((tile_rc + 63u) / 64u);
+    ctrl[40] = tile_rows.x;
+    ctrl[41] = tile_rows.y;
+    ctrl[42] = tile_rows.z;
     dispatch_args[0] = dx;
     dispatch_args[1] = dy;
     dispatch_args[2] = 1u;
-    dispatch_args[4] = ctrl[4];
-    dispatch_args[5] = 1u;
-    dispatch_args[6] = 1u;
+    dispatch_args[4] = flat_rows.x;
+    dispatch_args[5] = flat_rows.y;
+    dispatch_args[6] = flat_rows.z;
     dispatch_args[32] = dag_rows.x;
     dispatch_args[33] = dag_rows.y;
     dispatch_args[34] = dag_rows.z;
-    dispatch_args[40] = ctrl[40];
-    dispatch_args[41] = 1u;
-    dispatch_args[42] = 1u;
+    dispatch_args[40] = tile_rows.x;
+    dispatch_args[41] = tile_rows.y;
+    dispatch_args[42] = tile_rows.z;
 }
 #endif
 
@@ -661,7 +673,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = row_thread(gl_GlobalInvocationID);
     uint tcount = min(ctrl[35], params.tile_reject_info.y);
     if (r >= tcount) {
         return;

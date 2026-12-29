@@ -5,10 +5,10 @@ Features: `post` (`gpu,hdr`), `taa`, `temporal-upscaling`, `dynamic-resolution`,
 
 ## Math & Invariants
 
-- **Exposure:** `target = clamp(middle_grey * 2^(-EV), min_gain, max_gain)` (default `0.125..8.0`); adapts by `1 - exp(-rate * dt_sec)`; `middle_grey = 0.` fixes `gain = 1`. Scene scale = `gain * max(frame.exposure, 0) * 2^clamp(compensation_ev, -16, 16)` (compensation is **outside** meter clamp). Leave `pipe.settings.exposure = 1.` when post is active.
+- **Exposure:** `target = clamp(middle_grey * 2^(-EV), min_gain, max_gain)` (default `0.125..8.0`); adapts by `1 - exp(-rate * dt_sec)`; `middle_grey = 0.` fixes `gain = 1`. Scene scale = `gain * max(frame.exposure, 0) * 2^clamp(compensation_ev, -16, 16)` (compensation is **outside** meter clamp). Leave `pipe.settings.exposure = 1.` when post is active. Meter state is 1×1 `Rgba32Float` (`post::graph::METER`).
 - **Linear grade:** `c' = max(0, (sat * diag(wb) * mixer * contrast) * c + lift + 0.18 * (1 - contrast))`. `bodycam()` sets `lift = (0.012, 0.014, 0.018)` + `contrast = 1.06` → cool black floor `(+0.0012, +0.0032, +0.0072)`. Use `PostSettings::bodycam_dark_interior()` for pitch-black indoor rooms (`[0, 0, 0]` floor + zero `glass.{fog_tint, ambient_glint}`).
 - **Pass order:** `[pre_tonemap]` → `[TAA]` → `[meter]` → `[shutter]` → `[bloom]` → `composite` (distortion → water/glass UV → CA → sharpen → exposure → bloom → water/flare/glass → 3×4 grade → vignette → `display_transform` | `agx` | `filmic` → grain → gamma).
-- **Standalone depth:** must be float-color `R32Float` reverse-Z (clear `0`; ray dist `d` → `n*(f-d)/((f-n)*d)`, sky `0`), **not** `Depth32Float`. `PostFrame` takes **unjittered** matrices; call `post.reset_history()` on cuts.
+- **Standalone depth:** must be float-color `R32Float` reverse-Z (clear `0`; ray dist `d` → `n*(f-d)/((f-n)*d)`, sky `0`), **not** `Depth32Float`. `PostFrame` takes **unjittered** matrices; call `post.reset_history()` on cuts. External `velocity.z < 2^-18` falls back to `f32` camera reprojection so `Rgba16Float` subnormals do not drop distant TAA history.
 
 ## `PostSettings` Defaults & Presets
 
@@ -22,6 +22,7 @@ Features: `post` (`gpu,hdr`), `taa`, `temporal-upscaling`, `dynamic-resolution`,
 //   color:      { mixer: IDENTITY, white_balance: ONE, lift: ZERO, saturation: 1., contrast: 1., gamma: 1., filmic: true, pbr_neutral: false, highlight_chroma: 0., peak_white: 1., agx: None }
 //   glass:      { condensation: 0., droplets: 0., refraction_px: 9., speed: 1., fog_tint: (0.41,0.49,0.57), ambient_glint: 0.27 }
 //   underwater: { amount: 0., tint: (0.016,0.165,0.214), absorption: (0.083,0.032,0.019), refraction_px: 2.8, caustics: 0.42 }
+// After scene.rebase_origin the caustics stay in place; with your own PostProcessor set post.origin = scene.origin
 // linear():  feedback=0, middle_grey=0, bloom.strength=0, lens=zeros, filmic=false, pbr_neutral=false, agx=None (inherits Glass::default(); zero fog_tint/ambient_glint if enabling droplets indoors)
 // bodycam(): shutter=180, lens={0.155, 1.35, 0.28, 0.42, 0.032, .., 0.52, 0.7}, wb=(1.045,1,0.953), lift=(0.012,0.014,0.018), sat=0.9, contrast=1.06
 // bodycam_dark_interior(): bodycam() with lift=ZERO, glass.fog_tint=ZERO, glass.ambient_glint=0.0
@@ -57,4 +58,4 @@ post.set_pre_tonemap(Some("return radiance / (1.0 + radiance);"))?;  // before T
 ```
 
 - **CMOS grain, custom params & serde:** `Lens { grain_model: GrainModel::CmosShadowToe, shadow_grain, chroma_grain, .. }`, `PostSettings::user_params: [[f32; 4]; 4]` (visible as **`f.user_params[0..4]`** in GLSL hooks), `post-serde` derives `Serialize`/`Deserialize` on settings, and `PostProcessor::time` wraps at `TIME_WRAP_PERIOD = 4096.0`.
-- **Dynamic resolution (`dynamic-resolution`):** `ResolutionController` tracks `min_scale_observed`, `max_scale_observed`, `frames_at_min_scale`, `ms_at_min_scale`, `total_frames`, `resize_count`, `rolling_scale_range()` (16-frame window), and `reset_stats()` (unconditional reset; `DynamicResolution::same_config` uses bit-equality so NaN configs do not trigger config-change resets). Pair with `PassTimings::{frame_ms, active_ms, elapsed_ms, extent, reallocated}` (`StageTimers::poll`).
+- **Dynamic resolution (`dynamic-resolution`):** `ResolutionController` tracks `min_scale_observed`, `max_scale_observed`, `frames_at_min_scale`, `ms_at_min_scale`, `total_frames`, `resize_count`, `rolling_scale_range()` (16-frame window), and `reset_stats()` (unconditional reset; `DynamicResolution::same_config` uses bit-equality so NaN configs do not trigger config-change resets). If you call `update` yourself, leave out times of frames drawn before the window or budget changed (`!is_view(display, config)`). Pair with `PassTimings::{frame_ms, active_ms, elapsed_ms, extent, reallocated}` (`StageTimers::poll`).

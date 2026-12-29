@@ -118,6 +118,22 @@ impl Style {
     }
 }
 
+/// Exact flight over `dt` under linear drag: what is left of the velocity, the path per unit of it,
+/// which is also the change of velocity per unit of acceleration, and the path per unit of that.
+pub fn flight(dt: f32, drag: f32) -> [f32; 3] {
+    let x = drag.max(0.) * dt;
+    if x < 0.001 {
+        [
+            1. - x + x * x * 0.5,
+            dt * (1. - 0.5 * x + x * x / 6.),
+            dt * dt * (0.5 - x / 6.),
+        ]
+    } else {
+        let travel = -(-x).exp_m1() / drag;
+        [(-x).exp(), travel, (dt - travel) / drag]
+    }
+}
+
 #[derive(Debug)]
 pub struct Pool {
     pub live: Vec<Particle>,
@@ -266,17 +282,7 @@ impl Pool {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
-        let x = drag.max(0.) * dt;
-        let (decay, travel, lift) = if x < 0.001 {
-            (
-                1. - x + x * x * 0.5,
-                dt * (1. - 0.5 * x + x * x / 6.),
-                dt * dt * (0.5 - x / 6.),
-            )
-        } else {
-            let travel = -(-x).exp_m1() / drag;
-            ((-x).exp(), travel, (dt - travel) / drag)
-        };
+        let [decay, travel, lift] = flight(dt, drag);
         let shift = acceleration * lift;
         let impulse = acceleration * travel;
         for p in &mut self.live {
@@ -292,17 +298,7 @@ impl Pool {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
-        let x = drag.max(0.) * dt;
-        let (decay, travel, lift) = if x < 0.001 {
-            (
-                1. - x + x * x * 0.5,
-                dt * (1. - 0.5 * x + x * x / 6.),
-                dt * dt * (0.5 - x / 6.),
-            )
-        } else {
-            let travel = -(-x).exp_m1() / drag;
-            ((-x).exp(), travel, (dt - travel) / drag)
-        };
+        let [decay, travel, lift] = flight(dt, drag);
         let shift = acceleration * lift;
         let impulse = acceleration * travel;
 

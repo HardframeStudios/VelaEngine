@@ -195,7 +195,7 @@ impl VoiceBudget {
                 continue;
             }
             let mut off = 0usize;
-            while off < len && voice.playing {
+            while off < len {
                 let n = (len - off).min(scratch.len());
                 let sub = &mut scratch[..n];
                 sub.fill([0.; 2]);
@@ -205,6 +205,10 @@ impl VoiceBudget {
                 }
                 if rev_g != 0. {
                     crate::simd::add(&mut reverb_send[off..off + n], sub, [rev_g; 2]);
+                }
+                // The ramp of a pause is shorter than the scratch block.
+                if !voice.playing {
+                    break;
                 }
                 off += n;
             }
@@ -220,6 +224,7 @@ impl Voice {
         if period == 0. || frames == 0 {
             return;
         }
+        let frames = self.audible_len(frames, &params);
         let frames = if self.fade_out_left == 0 {
             frames
         } else {
@@ -276,7 +281,7 @@ impl Voice {
             }
         } else {
             phase = (phase + params.ticks * remaining).min(period);
-            self.playing = phase < period;
+            self.playing &= phase < period;
         }
         self.phase_ticks = phase;
         self.cursor = phase / rate;
@@ -340,6 +345,32 @@ impl Default for Playback {
     }
 }
 
+/// Move the listener and the emitters of some voices at once, for new coordinates of the
+/// same places. What an application places itself, in either coordinates, is left out.
+#[cfg(feature = "spatial")]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct AudioShift {
+    pub by: glam::Vec3,
+    pub listener: bool,
+    /// One bit for each slot that moves.
+    pub slots: [u64; 8],
+}
+#[cfg(feature = "spatial")]
+impl AudioShift {
+    /// Include `slot`. `false` past the last one that a shift can name.
+    pub fn insert(&mut self, slot: usize) -> bool {
+        self.slots
+            .get_mut(slot / 64)
+            .map(|bits| *bits |= 1 << (slot % 64))
+            .is_some()
+    }
+    pub fn contains(&self, slot: usize) -> bool {
+        self.slots
+            .get(slot / 64)
+            .is_some_and(|bits| bits >> (slot % 64) & 1 != 0)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub enum AudioCommand {
     /// Issued by `AudioControl::play` after reserving a free slot.
@@ -357,6 +388,8 @@ pub enum AudioCommand {
     Listener(crate::spatial::Listener),
     #[cfg(feature = "spatial")]
     Spatial(AudioHandle, crate::spatial::Emitter, f32),
+    #[cfg(feature = "spatial")]
+    Shift(AudioShift),
     /// Toggle HRTF binaural processing on/off at runtime without rebuilding the renderer.
     #[cfg(feature = "hrtf")]
     Hrtf(bool),
@@ -591,6 +624,17 @@ impl AudioRenderer {
                 if let Some(v) = self.voice(h) {
                     v.emitter = Some(emitter);
                     v.transmission = transmission;
+                }
+            }
+            #[cfg(feature = "spatial")]
+            Shift(shift) => {
+                if shift.listener {
+                    self.mixer.bus.listener.position += shift.by;
+                }
+                for (slot, voice) in self.mixer.voices.iter_mut().enumerate() {
+                    if let Some(emitter) = voice.emitter.as_mut().filter(|_| shift.contains(slot)) {
+                        emitter.position += shift.by;
+                    }
                 }
             }
             #[cfg(feature = "hrtf")]

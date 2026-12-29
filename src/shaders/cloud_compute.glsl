@@ -125,6 +125,9 @@ void main() {
     if (local_id >= inst_count) {
         return;
     }
+    uint tile_start = frame.tile_u.x;
+    uint tile_end = frame.tile_u.y;
+    bool first_slice = tile_start == 0u;
     uint inst_idx = frame.batch_u.x + local_id;
     CloudInstance inst = instances[inst_idx];
     float abs_scale = abs(inst.pos_scale.w);
@@ -136,7 +139,9 @@ void main() {
     float far_z = frame.viewport.w;
 
     if (r_world <= 0.0 || cz + r_world <= near_z || cz - r_world >= far_z) {
-        atomicAdd(state[STAT_INST_CULLED], 1u);
+        if (first_slice) {
+            atomicAdd(state[STAT_INST_CULLED], 1u);
+        }
         return;
     }
 
@@ -155,7 +160,9 @@ void main() {
     float py0 = (0.5 - (by.y + shift.y) * 0.5) * h;
     float py1 = (0.5 - (by.x + shift.y) * 0.5) * h;
     if (px1 < 0.0 || px0 >= w || py1 < 0.0 || py0 >= h) {
-        atomicAdd(state[STAT_INST_CULLED], 1u);
+        if (first_slice) {
+            atomicAdd(state[STAT_INST_CULLED], 1u);
+        }
         return;
     }
 
@@ -196,14 +203,23 @@ void main() {
     // Pack both spans into 128-lane work tiles matching modern GPU wavefront occupancy.
     uint count = pin_n + shell_n;
     uint num_tiles = (count + 127u) / 128u;
-    uint base = atomicAdd(state[BATCH_TILES], num_tiles);
-    atomicAdd(state[STAT_INST_VIS], 1u);
-    atomicAdd(state[STAT_PARTICLES], count);
-    atomicAdd(state[STAT_WORK_TILES], num_tiles);
-    for (uint t = 0u; t < num_tiles; t++) {
-        uint dst = base + t;
+    if (first_slice) {
+        atomicAdd(state[STAT_INST_VIS], 1u);
+    }
+    uint slice_end = min(num_tiles, tile_end);
+    if (tile_start >= slice_end) {
+        return;
+    }
+    uint slice_tiles = slice_end - tile_start;
+    uint p_start = tile_start * 128u;
+    uint p_end = min(count, slice_end * 128u);
+    uint base = atomicAdd(state[BATCH_TILES], slice_tiles);
+    atomicAdd(state[STAT_PARTICLES], p_end - p_start);
+    atomicAdd(state[STAT_WORK_TILES], slice_tiles);
+    for (uint i = 0u; i < slice_tiles; i++) {
+        uint dst = base + i;
         if (dst < frame.config.z) {
-            uint start = t * 128u;
+            uint start = (tile_start + i) * 128u;
             uint n = min(128u, count - start);
             uint pins = min(128u, max(pin_n, start) - start);
             uint first = (pins > 0u) ? start : (start + (pin_total - pin_n));

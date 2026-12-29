@@ -79,6 +79,11 @@ same bytes as before, except with `--profile astc`.
   `gpu::Renderer` still builds its own in `new`.
 - `optics::gpu::Renderer` keeps its pipelines in `pipelines`, and so does `CloudRenderer`.
   Custom tone mapping and display transforms of the post chain are `LazyRender`.
+- Budgeted streaming of virtual geometry (`StreamingPolicy::Budgeted`) uploads what the
+  camera sees before what only shadows need, and shadows no longer evict it. Shadow views
+  that got nothing for `streaming::SHADOW_WAITS` readbacks go first once, so a camera that
+  never stops does not hold them up. With `max_resident_bytes` below what the camera needs,
+  shadows keep their coarse pages.
 - `--max-texture-size` averages colour in linear light. Capped textures are no
   longer darker than the original: a black and white checker becomes 188, not 128.
 - Base maps of `BLEND` materials weight colour by alpha, and so do those of `MASK`

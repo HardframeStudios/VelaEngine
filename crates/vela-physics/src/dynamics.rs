@@ -1,7 +1,7 @@
 //! Optional translation-only sphere bodies. Static-world CCD, no angular
 //! integration, articulated rigs, or general dynamic pair solver.
 use crate::{Capsule, Collider, Filter, SpatialWorld, Sphere, SweepHit, solver::Distance};
-use glam::Vec3;
+use glam::{Vec3, Vec3A};
 #[derive(Clone, Copy, Debug)]
 pub struct Body {
     pub sphere: Sphere,
@@ -45,25 +45,25 @@ impl Body {
         filter: Filter,
         physical: bool,
     ) -> Vec3 {
-        self.sweep_integrated(world, delta, filter, physical.then_some(Vec3::ZERO))
+        self.sweep_mean_delta(world, delta, filter, physical.then_some(Vec3::ZERO))
     }
     /// One tick of motion by `delta`. `acceleration_step` is the velocity added by forces during
     /// this tick, `velocity` already includes it, and `delta` is the mean velocity times `dt`:
     /// `(velocity - acceleration_step * 0.5) * dt`. With `velocity * dt` a bounce ends too low.
     /// `None` denotes a positional constraint rather than physical motion.
-    pub fn sweep_integrated(
+    pub fn sweep_mean_delta(
         &mut self,
         world: &SpatialWorld,
         delta: Vec3,
         filter: Filter,
         acceleration_step: Option<Vec3>,
     ) -> Vec3 {
-        self.sweep_integrated_with(delta, acceleration_step, |cap, d| {
+        self.sweep_mean_delta_with(delta, acceleration_step, |cap, d| {
             world.sweep_capsule(cap, d, filter)
         })
     }
-    /// Swept motion using a custom capsule sweep source (e.g. a shared island collider slice).
-    pub fn sweep_integrated_with(
+    /// Like [`Self::sweep_mean_delta`], with a custom capsule sweep source.
+    pub fn sweep_mean_delta_with(
         &mut self,
         delta: Vec3,
         acceleration_step: Option<Vec3>,
@@ -80,27 +80,45 @@ impl Body {
     /// loses speed with the tick length. With `dt == 0` the path after a contact ignores
     /// the acceleration still to come; the velocity does not. The body must be `valid`.
     #[doc(hidden)]
+    #[inline]
     pub fn sweep_tick(
+        &mut self,
+        delta: Vec3,
+        acceleration_step: Option<Vec3>,
+        restitution: f32,
+        dt: f32,
+        sweep: impl FnMut(Capsule, Vec3) -> Option<(u32, SweepHit)>,
+    ) -> Vec3 {
+        self.sweep_rebound(delta, acceleration_step, restitution, dt, sweep)
+            .0
+    }
+
+    /// The projected travel and whether the outgoing normal speed at an
+    /// impact cleared the same threshold as a new bounce.
+    #[inline(always)]
+    pub fn sweep_rebound(
         &mut self,
         mut delta: Vec3,
         acceleration_step: Option<Vec3>,
         restitution: f32,
         mut dt: f32,
         mut sweep: impl FnMut(Capsule, Vec3) -> Option<(u32, SweepHit)>,
-    ) -> Vec3 {
+    ) -> (Vec3, bool) {
         /// Gap left to the surface, so that the next sweep does not start inside it.
         const CLEARANCE: f32 = 1e-4;
+        const BOUNCE_SPEED: f32 = 0.5;
         let physical = acceleration_step.is_some();
         let mut force_step = acceleration_step.unwrap_or_default();
         if !(self.sphere.center + delta).is_finite() {
-            return Vec3::ZERO;
+            return (Vec3::ZERO, false);
         }
+        let mut bounced = false;
         let mut travel = Vec3::ZERO;
         for _ in 0..4 {
             let Some((_, hit)) = sweep(self.sphere.into(), delta) else {
                 let before = self.sphere.center;
                 self.sphere.center += delta;
-                return travel + (self.sphere.center - before);
+                return (travel + (self.sphere.center - before), bounced);
             };
             let n = hit.contact.normal;
             let step = delta * hit.fraction;
@@ -118,11 +136,12 @@ impl Body {
                 continue;
             }
             let respond = |v: Vec3, bounce: f32| {
-                let vn = v.dot(n);
+                let n = Vec3A::from(n);
+                let vn = Vec3A::from(v).dot(n);
                 if vn >= 0. {
                     return v;
                 }
-                let tangent = v - n * vn;
+                let tangent = Vec3A::from(v) - n * vn;
                 let drag = -vn * (1. + bounce) * self.friction.max(0.);
                 let length = tangent.length();
                 let keep = if length > 0. {
@@ -130,7 +149,7 @@ impl Body {
                 } else {
                     1.
                 };
-                tangent * keep - n * (vn * bounce)
+                Vec3::from(tangent * keep - n * (vn * bounce))
             };
             // Speed into the surface at the touch, from the energy over the distance
             // covered: v^2 = v0^2 + 2 a s. `touch` is the share of the tick before it.
@@ -153,7 +172,7 @@ impl Body {
             } else {
                 (0., hit.fraction)
             };
-            let bounce = if impact > 0.5 {
+            let bounce = if impact > BOUNCE_SPEED {
                 restitution.clamp(0., 1.)
             } else {
                 0.
@@ -164,6 +183,9 @@ impl Body {
             let bend = delta * (touch - hit.fraction) - force_step * (0.5 * touch * rest * dt);
             let bend = bend - n * bend.dot(n);
             if bounce > 0. {
+                // Small rebounds settle within the contact regime. Leave the
+                // ordinary distance solve alone for these and for free flight.
+                bounced |= bounce * impact > BOUNCE_SPEED;
                 // Only the speed at the touch is reflected. The acceleration of the
                 // rest of the tick then acts on the way out.
                 let left = force_step * rest;
@@ -199,7 +221,7 @@ impl Body {
                 break;
             }
         }
-        travel
+        (travel, bounced)
     }
 }
 /// Solver options for [`Dynamics::step`].
@@ -234,6 +256,8 @@ pub struct Dynamics {
     /// Pre-step sphere centers populated on the unswept fast path (`config.swept_constraints == false`,
     /// zero per-step allocations). Left untouched when `config.swept_constraints == true`.
     pub prev_centers: Vec<Vec3>,
+    /// Scratch flags for this tick's swept rebounds, populated only on a bounce.
+    pub rebounds: Vec<bool>,
     /// Shared island broadphase collider cache reused across unswept steps.
     pub scratch_colliders: Vec<Collider>,
 }
@@ -246,21 +270,45 @@ impl Dynamics {
         // The mean velocity over a tick is half a step behind the final one.
         let half_step = acceleration_step * 0.5;
         if self.config.swept_constraints {
-            for body in &mut self.bodies {
+            self.rebounds.clear();
+            let count = self.bodies.len();
+            for (i, body) in self.bodies.iter_mut().enumerate() {
                 if body.inverse_mass > 0. && body.valid() {
                     let velocity = body.velocity + acceleration_step;
                     let delta = (velocity - half_step) * dt;
                     if delta.is_finite() {
                         body.velocity = velocity;
-                        body.sweep_tick(
+                        let (_, bounced) = body.sweep_rebound(
                             delta,
                             Some(acceleration_step),
                             body.restitution,
                             dt,
                             |cap, d| world.sweep_capsule(cap, d, self.filter),
                         );
+                        if bounced && !self.constraints.is_empty() {
+                            self.rebounds.resize(count, false);
+                            self.rebounds[i] = true;
+                        }
                     }
                 }
+            }
+            if !self.rebounds.is_empty() {
+                for _ in 0..iterations {
+                    for &c in &self.constraints {
+                        let Ok([a, b]) = self.rebounds.get_disjoint_mut([c.a, c.b]) else {
+                            continue;
+                        };
+                        if *a || *b {
+                            // Each projection transmits the rebound to the next link.
+                            *a = true;
+                            *b = true;
+                            c.project::<true>(&mut self.bodies, world, self.filter, dt);
+                        } else {
+                            c.solve(&mut self.bodies, world, self.filter, dt);
+                        }
+                    }
+                }
+                return;
             }
             for _ in 0..iterations {
                 for constraint in &self.constraints {

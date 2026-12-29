@@ -32,6 +32,8 @@ pub mod glsl;
 #[cfg(feature = "glsl")]
 pub mod ir_atomic;
 #[cfg(feature = "glsl")]
+pub mod ir_atomic_parts;
+#[cfg(feature = "glsl")]
 pub mod ir_calls;
 #[cfg(feature = "glsl")]
 pub mod ir_interface;

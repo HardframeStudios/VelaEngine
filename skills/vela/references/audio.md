@@ -32,7 +32,7 @@ scene.add("src").at(3., 1., -4.).with(AudioSource::new(h));
 audio.sync(&scene)?; // or audio.sync_occluded(&scene, &space)?
 ```
 
-- **Streaming:** `let (track, worker) = Decoder::open(path)?.stream(rate, cap)?; mixer.music.push(track);` (retain `worker`). `qoa::QoaStream::open(reader)` + `spawn_music(output_rate, capacity, looping)` (`audio-stream`) requires `R: Read + Seek + Send + 'static`.
+- **Streaming:** `let (track, worker) = Decoder::open(path)?.stream(rate, cap)?; mixer.music.push(track);` (retain `worker`). `qoa::QoaStream::open(reader)` + `spawn_music(output_rate, capacity, looping)` (`audio-stream`) requires `R: Read + Seek + Send + 'static`. `mixer.music[i].paused = true` fades out over 128 frames and keeps the queue; `false` fades back in.
 - **DSP & EFX (note `Option` constructors):**
   - `efx::BiquadFilter::new(kind: efx::BiquadKind, sample_rate, freq_hz, q)` and `efx::SoftLimiter` (`Output::play_limited(limiter: SoftLimiter, render, on_err)`).
   - `Reverb::new(rate, ReverbSettings::default()) -> Option<Self>` → `rv.process(&mut blk)` (`rv.reset()` on teleport).

@@ -894,3 +894,30 @@ fn write_png_rgba_and_gray_alpha_encode_valid_pngs_with_exact_color_types() -> R
     assert!(readback::write_png_gray_alpha(&mut Vec::new(), w, h, &ga[1..]).is_err());
     Ok(())
 }
+
+#[test]
+fn pending_commands_track_queue_lifetime() -> Result<()> {
+    let recorder = Recorder::new(1);
+    let hub = recorder.hub.clone();
+    let submit = || hub.submit(Command::Control(Action::Pause));
+    for _ in 0..16 {
+        submit()?;
+    }
+    assert!(submit().is_err());
+    for _ in 0..16 {
+        assert!(recorder.pending().is_some());
+    }
+    assert!(!hub.has_pending_commands());
+    submit()?;
+    let mut expired = recorder.commands.try_recv()?;
+    expired.deadline = Instant::now();
+    hub.commands.try_send(expired)?;
+    assert!(recorder.pending().is_none());
+    assert!(!hub.has_pending_commands());
+    submit()?;
+    drop(recorder);
+    assert!(!hub.has_pending_commands());
+    assert!(submit().is_err());
+    assert!(!hub.has_active_demand());
+    Ok(())
+}

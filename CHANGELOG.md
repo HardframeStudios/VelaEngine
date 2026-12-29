@@ -131,6 +131,11 @@ same bytes as before, except with `--profile astc`.
 - Node matrices with a zero axis are imported.
 - On Mesa's software Vulkan driver (llvmpipe) occlusion culling no longer drops objects that show
   through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
+- An `OcclusionCacheConfig::ray_budget` of 1 to 4 never checked a source with a radius, and
+  under any limited budget a source could wait forever when cheaper ones overtook it or the
+  command queue was full on every call. The next call now resumes at the first that waited.
+  A budget is never exceeded: a source that needs 5 rays takes what is left and goes on in the
+  next call (`Binding::occlusion_probe`).
 
 ### Added
 

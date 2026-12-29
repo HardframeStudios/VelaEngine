@@ -41,6 +41,7 @@ impl ArticulatedContact {
             inv_mass_t2: 0.0,
             t1,
             t2,
+            floor_velocity: Vec3::ZERO,
         }
     }
 }

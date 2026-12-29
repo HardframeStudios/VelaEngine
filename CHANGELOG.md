@@ -84,26 +84,50 @@ same bytes as before.
 - `scene_pipeline`, `create_prepass_pipeline`, `shadow_depth_pipeline` and the other functions
   that make a pipeline with `material_maps.glsl` take the options of its fragment stage. Pass
   `WRAP_PIPELINE_OPTIONS` if the table mirrors or clamps, else `FAST_PIPELINE_OPTIONS`.
-- `ArticulatedBody` without damping flies and bounces the same at any `dt`. At 30 Hz a throw at
-  6 m/s fell 10 cm short, a ball with restitution 1 came back 20 % too high, and a body that
-  spun gained speed in the air. A fall along a smooth wall was 16 cm too long after a second:
-  midpoint gravity integration now uses the share of gravity impulse not cancelled by external
-  non-bouncing contacts, so free fall, smooth walls and elastic bounces stay exact while smooth
-  slopes, floor edges and frictionless ditches do not lift zero-restitution links.
-  - A doll with loose joints can still gain energy when it lands, at 60 Hz and restitution 0.5
-    20 J/kg on average, 470 before.
-  - A doll at rest at 30 Hz lies up to 7 mm deeper in the floor.
-  - `ArticulatedContact` has a new field, `push_bias`; `ArticulatedBody::contact_speed` is new.
-- Capsule links of `ArticulatedBody` resting on flat box or triangle faces now place up to two
-  outermost contacts on each plane (`OrientedCapsule::resting_ends`, `add_resting`), counting
-  ends whose motion under gravity reaches the plane within `dt`. At 30 Hz a resting capsule on
-  a box or tiled floor drifts under 0.4 mm over 2 s instead of rocking 65–72 mm; sliding over
-  0.1 m and 1 m box or triangle tiles keeps full speed with 0 mm hop.
-  - `ArticulatedBody` reuses a factored 6×6 root inertia (`RootSolve`) and cached `Link::axes`
-    across contacts with early PGS exit, matching or beating baseline step time even with
-    dual-end support.
-  - `TouchedSurface::contact` is now `Option<usize>`; `ArticulatedBody::prune_unsupported_resting`
-    and `Link::velocity_at` are new.
+- An undamped ball in an `ArticulatedBody` follows a ballistic arc. At 30 Hz a throw at
+  6 m/s fell 10 cm short and a ball with restitution 1 came back 20 % too high. A fall along
+  a smooth wall was 16 cm too long after a second: midpoint gravity integration scales by the
+  share of gravity impulse not cancelled by external post-gravity contacts, so free fall,
+  smooth walls and elastic bounces stay exact while smooth slopes, floor edges and
+  frictionless ditches do not lift zero-restitution links.
+  - Free joints used to speed each other up in flight. As the pose changes, the solver now
+    carries the momentum and energy of the body into the new pose. `max_angular_speed`
+    limits how far a joint turns in one step. The joint can keep a higher speed. For spherical
+    capsule links, axial spin and transverse swing are clamped separately so rapid spin about
+    the link axis does not stall swing out of a floor, and passive separating overlaps correct
+    link pose without lifting the centre of mass.
+  - A flat capsule or box link rests on both outermost ends per plane (`OrientedCapsule::resting_ends`,
+    `add_resting`), counting ends whose motion under gravity reaches the plane within `dt`.
+    At 30 Hz a resting capsule on a box or tiled floor drifts under 0.4 mm over 2 s instead
+    of rocking 65–72 mm; sliding over 0.1 m and 1 m box or triangle tiles keeps full speed
+    with 0 mm hop. With one point a capsule dropped flat from 1.8 m rebounded to 1.22 m at
+    240 Hz and spun; it now reaches 1.8 m.
+  - Contacts share the work stored in compression. Prescribing a rebound speed at each
+    point could let friction add energy through the joints. With friction 0.65, no damping
+    and restitution 0.05, 0.5 or 1, none of 300 drops gained over 1 % at 30, 60 or 240 Hz.
+    Even at restitution 1 a doll can lose more energy to friction at higher step rates.
+    Overlap recovery can still lift a fast spinning body, particularly without friction.
+  - A chain swinging freely on a `fixed_base` samples gravity at both ends of a step
+    and turns at the joint rates predicted halfway through it. A single pendulum keeps
+    its previous step. Hitting the turn limit can still cause energy drift.
+  - `ArticulatedConfig::angular_damping` is renamed to `angular_damping_rate` (rate in 1/s)
+    so old code referencing the previous unit fails to compile instead of silently changing
+    damping strength:
+
+    | Field | Default | Meaning / migration |
+    | --- | ---: | --- |
+    | Old `angular_damping` | `0.08` | Removed (old code does not compile); scaled by link mass |
+    | New `angular_damping_rate` | `8.0` | Decay rate in 1/s; to match old `c`, use `c * mass / inertia` (`2.5 * c / radius²` for a sphere) |
+
+    Linear damping acts at each link's centre of mass. Small joint inertias are now judged
+    relative to their scale, so light links can swing at the right period.
+  - `ArticulatedContact` gains `push_bias`. Its `restitution_bias` gives the separation
+    speed before support or the approach allowed across a gap. Use
+    `ArticulatedBody::contact_speed` for the current normal speed. `TouchedSurface::contact`
+    is `Option<usize>`; `ArticulatedBody::prune_unsupported_resting` and `Link::velocity_at`
+    are new. When building a `Link` as a literal, add `axes` and `hold`. For
+    `ArticulatedBody`, add two work vectors, `coasting` and `stops`. The constructors
+    initialise these fields.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
@@ -184,11 +208,14 @@ same bytes as before.
   through, and a fast one jumped over it. A body now keeps where its links were a tick ago, and
   they go back to the side they came from. Of dolls without motors dropped at 30 Hz, 62 % fell
   through, now none.
-  - A floor of triangles that moves takes the way of the links along, from the first tick and in
-    `SpatialWorld::dynamic` too. The body finds where a triangle was by the id of its collider
-    and by its corners: one that moves farther than half its shortest edge in a tick counts as
-    standing still. On a floor that rises at 1.5 m/s at 60 Hz all dolls ended up under it, now
-    2 %; at 4 m/s they still do.
+  - Moving triangles and boxes carry a ragdoll. Bounce, grip and support now use the floor
+    velocity at each contact. A single upward jump moves the links out of the floor without
+    launching them at the speed of the jump. At 30, 60 and 240 Hz all 100 drops in each run
+    ended above the floor, both on a lift rising at 1.5 m/s and after a 10 cm jump, with
+    motors on or off. A fast start can still put a link below the surface briefly.
+  - Keep collider ids and triangle corner order stable across ticks. Motion is usually tracked
+    within half the shortest edge. A lift moving straight across its plane can travel farther
+    when all three corners match, even on a fine horizontal mesh rebuilt in a different order.
   - A fast link may be past a triangle for a while before it is back: up to 0.4 s at 30 Hz and
     0.23 s at 60 Hz in drops at 2 to 30 m/s.
   - A link that a joint turned by hand moves through a triangle goes back to the side it came
@@ -202,6 +229,11 @@ same bytes as before.
   reading it at the old place or, after a long shift, starting anew. With a renderer of your own
   call `VolumetricGpuState::follow_origin` before `upload_volumetrics`. A sun that turns by more
   than `SHIFTED_SUN_SLACK` on the frame of a shift starts the fog anew, as on any other frame.
+    `from_shapes`, `from_bounds`, `sweep_scratch`, `crossed`, `floors`, `last_floors`,
+    `floor_moves`, `last_floor_moves` (empty vectors will do), `looked` (false), `last_root`
+    (`None`) and `last_epoch` (0). Set `ArticulatedContact::floor_velocity` to `Vec3::ZERO`
+    for a stationary floor or self-contact. `ArticulatedBody::new` also allocates the
+    two buffers for joint motion. A steady-state step reuses all these buffers.
 - The same goes for the post chain, glass, water, liquid, decals, crawlers, clouds,
   particles, HUD, debug lines, skinning and sparse instance updates. In a browser their
   constructors build no pipeline; `LightingPipeline::frame_pipelines` includes the post

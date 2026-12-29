@@ -122,6 +122,9 @@ same bytes as before, except with `--profile astc`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Bloom of a light of one pixel keeps its strength while it moves through a picture with an odd
   width or height. It changed up to four times from pixel to pixel.
+- A pixel of NaN or infinity in the linear picture no longer spoils the whole frame through
+  TAA and bloom, nor its neighbors through TAA alone. An infinite one glows like the largest
+  value.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - Maps that need a second UV mapping are left out with a warning instead of

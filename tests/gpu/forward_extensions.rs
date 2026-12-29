@@ -23,6 +23,21 @@ use vela::{
     view::Camera,
 };
 
+#[cfg(feature = "texture-rgba8")]
+fn white_maps(device: &w::Device, queue: &w::Queue) -> Result<vela::texture::Texture> {
+    use vela::texture::{Extent3d, Texture, TextureFormat, TextureLayout};
+    let layout = TextureLayout {
+        size: Extent3d {
+            width: 2,
+            height: 4,
+            depth_or_array_layers: 1,
+        },
+        format: TextureFormat::Rgba8UnormSrgb,
+        mip_count: 1,
+    };
+    Ok(Texture::upload(device, queue, layout, &[&[255; 32]])?)
+}
+
 #[cfg(all(
     feature = "textures",
     feature = "instance-uv-phase",
@@ -558,6 +573,24 @@ fn opaque_hook_equal_depth_and_shadow_cache_flythrough() -> Result<()> {
     let color = support::target(&device, format, [64, 64]);
     let view = color.create_view(&Default::default());
 
+    #[cfg(feature = "texture-rgba8")]
+    {
+        let maps = white_maps(&device, &queue)?;
+        let mut textured = Renderer::with_textures(&device, format, 256, maps);
+        textured.render_with_opaque_hook(
+            &queue,
+            &mut scene,
+            cam,
+            &view,
+            |r, encoder, tgt, depth| {
+                let mut pass = begin_load_pass(encoder, tgt, depth, true);
+                pass.set_pipeline(&equal_pipe);
+                pass.set_bind_group(0, &r.group, &[]);
+                let gpu = vela::gpu::lock_scene(&r.scene_gpu);
+                r.color.draw(&mut pass, &gpu.pool);
+            },
+        )?;
+    }
     // Frame 1: shadow cache miss (initial shadow map render) + opaque hook runs Equal-depth pass.
     let mut hook_ran = false;
     renderer.render_with_opaque_hook(

@@ -1,13 +1,14 @@
 //! Portable array sampling for the built-in forward renderer. The group is
 //! constant across draws; the packed instance row selects the layer, not the batch.
 use super::{
-    GeometryPool, GpuScene, Renderer, SharedGpuScene, pipeline, pipeline_with_uv, wgpu as w,
+    GeometryPool, GpuScene, Renderer, SharedGpuScene, pipeline, scene_pipeline, wgpu as w,
 };
 #[cfg(feature = "instance-uv-phase")]
-use super::{ScenePipelineSpec, scene_pipeline, scene_pipeline_with};
+use super::{ScenePipelineSpec, scene_pipeline_with};
 #[cfg(feature = "instance-uv-phase")]
+use crate::shader::scene_textured_builtin_contract;
 use crate::shader::{
-    FAST_PIPELINE_OPTIONS, bind_group_layout_from_contract, scene_textured_builtin_contract,
+    FAST_PIPELINE_OPTIONS, ShaderContract, bind_group_layout_from_contract, scene_textured_contract,
 };
 use crate::{
     geometry::Geometry, shader::create_checked_shader_module, texture::Texture, view::InstanceTable,
@@ -272,6 +273,16 @@ impl TextureBindings {
     }
 }
 
+pub fn textured_layout(device: &w::Device, contract: &ShaderContract) -> w::PipelineLayout {
+    let frame = super::scene_frame_layout(device);
+    let maps = bind_group_layout_from_contract(device, contract, 1, Some("vela base maps"));
+    device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+        label: Some("vela textured scene"),
+        bind_group_layouts: &[Some(&frame), Some(&maps)],
+        immediate_size: 0,
+    })
+}
+
 impl Renderer {
     /// Opt into base color mapping. Ordinary renderers retain the original
     /// vertex layout and shader, with no texture lookups or dummy bindings.
@@ -294,16 +305,7 @@ impl Renderer {
         let shader = create_checked_shader_module(device, Some("vela textured scene"), SHADER);
         #[cfg(feature = "instance-uv-phase")]
         {
-            let contract = scene_textured_builtin_contract();
-            let frame =
-                bind_group_layout_from_contract(device, &contract, 0, Some("vela textured frame"));
-            let maps_bgl =
-                bind_group_layout_from_contract(device, &contract, 1, Some("vela base maps"));
-            let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-                label: Some("vela textured scene"),
-                bind_group_layouts: &[Some(&frame), Some(&maps_bgl)],
-                immediate_size: 0,
-            });
+            let layout = textured_layout(device, &scene_textured_builtin_contract());
             let main = scene_pipeline(
                 device,
                 &shader,
@@ -348,7 +350,16 @@ impl Renderer {
         scene_gpu: SharedGpuScene,
         shader: &w::ShaderModule,
     ) -> Self {
-        let main = pipeline_with_uv(device, shader, Some(format), true);
+        let layout = textured_layout(device, &scene_textured_contract());
+        let main = scene_pipeline(
+            device,
+            shader,
+            Some(format),
+            true,
+            Some(&layout),
+            false,
+            FAST_PIPELINE_OPTIONS,
+        );
         let shadow = pipeline(device, shader, None);
         let ids = GeometryPool::storage_buffer(device, "vela map IDs", 1024);
         let group = TextureBindings::bind(device, &main, &maps, &ids);

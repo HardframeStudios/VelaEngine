@@ -365,7 +365,7 @@ impl Capsule {
                     origin: lo,
                     direction: Vec3::Y,
                 };
-                if let Some((t, _)) = ray.triangle(tri)
+                if let Some((t, _)) = ray.triangle_distance(tri)
                     && (0. ..=2. * self.half_segment).contains(&t)
                 {
                     // The axis-expanded triangle is a prism. From inside it,
@@ -631,7 +631,7 @@ pub fn oriented_capsule_triangle(
         origin: c.a,
         direction: dir,
     };
-    if let Some((t, _)) = ray.triangle(tri)
+    if let Some((t, _)) = ray.triangle_distance(tri)
         && (0. ..=ab_len).contains(&t)
     {
         let hit_pt = c.a + dir * t;

@@ -1,6 +1,6 @@
 use crate::OrientedCapsule;
 use crate::{Aabb, Capsule, Collider, Filter, OrientedBox, Shape, SpatialWorld};
-use glam::Vec3;
+use glam::{Mat3A, Vec3, Vec3A, Vec3Swizzles};
 
 #[derive(Clone, Copy, Debug)]
 pub struct RayHit {
@@ -68,21 +68,75 @@ impl Ray {
         }
         Some((near, normal))
     }
-    pub fn triangle(self, [a, b, c]: [Vec3; 3]) -> Option<(f32, Vec3)> {
+    /// Distance to a triangle and the normal of the side the ray comes from. A ray
+    /// through an edge or a corner that triangles have in common hits one of them.
+    pub fn triangle(self, corners: [Vec3; 3]) -> Option<(f32, Vec3)> {
+        let (distance, side) = self.triangle_distance(corners)?;
+        let [a, b, c] = corners.map(Vec3A::from);
+        let normal = (b - a).cross(c - a).try_normalize()?;
+        Some((distance, (normal * side).into()))
+    }
+    /// [`Self::triangle`] without the normal: the distance, and 1 if the ray comes from
+    /// the side the triangle is counter-clockwise on, else -1.
+    #[inline]
+    pub fn triangle_distance(self, corners: [Vec3; 3]) -> Option<(f32, f32)> {
+        let [a, b, c] = corners.map(Vec3A::from);
+        let d = Vec3A::from(self.direction);
         let (u, v) = (b - a, c - a);
-        let p = self.direction.cross(v);
+        let p = d.cross(v);
         let det = u.dot(p);
         if det == 0. {
             return None;
         }
-        let t = self.origin - a;
-        let x = t.dot(p) / det;
+        let side = det.signum();
+        let t = Vec3A::from(self.origin) - a;
         let q = t.cross(u);
-        let y = self.direction.dot(q) / det;
-        if x < 0. || y < 0. || x + y > 1. {
+        // Twice the areas the ray cuts the triangle into. Next to an edge the rounding
+        // of one may change its sign: there [`Self::crosses`] decides.
+        let (x, y) = (t.dot(p) * side, d.dot(q) * side);
+        let least = x.min(y).min(det.abs() - x - y);
+        let wide = u.abs() + v.abs();
+        let near = t.abs() + wide;
+        let sizes = Mat3A::from_cols(d.abs(), near, wide).transpose();
+        let rounding =
+            16. * f32::EPSILON * (sizes.x_axis + sizes.y_axis + sizes.z_axis).element_product();
+        if least < -rounding || least <= rounding && !self.crosses(corners) {
             return None;
         }
-        Some((q.dot(v) / det, u.cross(v).try_normalize()? * det.signum()))
+        Some((q.dot(v) / det, side))
+    }
+    /// Whether the line of the ray meets a triangle, its edges and corners included.
+    /// Two triangles with a common edge never both miss a line through it: along the
+    /// ray the corners become points of a plane, equal for both, and the side of an
+    /// edge a point is on comes out right or zero (Woop, Benthin and Wald 2013).
+    #[cold]
+    pub fn crosses(self, triangle: [Vec3; 3]) -> bool {
+        // Turn the axes until the ray runs mostly along the last one.
+        let d = self.direction.abs();
+        let axis = if d.x > d.y && d.x > d.z {
+            0
+        } else if d.y > d.z {
+            1
+        } else {
+            2
+        };
+        let turn = |v: Vec3| match axis {
+            0 => v.yzx(),
+            1 => v.zxy(),
+            _ => v,
+        };
+        let d = turn(self.direction);
+        let slope = d.truncate() / d.z;
+        let [a, b, c] = triangle.map(|p| {
+            let p = turn(p - self.origin);
+            p.truncate() - slope * p.z
+        });
+        let sides = [
+            c.x * b.y - c.y * b.x,
+            a.x * c.y - a.y * c.x,
+            b.x * a.y - b.y * a.x,
+        ];
+        sides.iter().all(|&s| s >= 0.) || sides.iter().all(|&s| s <= 0.)
     }
     pub fn capsule(self, c: Capsule) -> Option<(f32, Vec3)> {
         let p = self.origin - c.center;
@@ -282,16 +336,24 @@ impl crate::broadphase::Packet {
             )
         )))]
         {
+            // The same operations as with vectors, so both find the same boxes.
             let mut mask = 0;
             for lane in 0..4 {
-                let low = Vec3::from(self.min.map(|v| v[lane]));
-                let high = Vec3::from(self.max.map(|v| v[lane]));
-                if ray
-                    .relative_slabs(low - ray.origin, high - ray.origin, limit)
-                    .is_some()
-                {
-                    mask |= 1 << lane;
+                let (mut near, mut far, mut alive) = (0f32, limit, true);
+                for axis in 0..3 {
+                    let low = self.min[axis][lane] - ray.origin[axis];
+                    let high = self.max[axis][lane] - ray.origin[axis];
+                    if prep.axis_zero[axis] {
+                        alive &= low <= 0. && high >= 0.;
+                    } else {
+                        let a = low * prep.inv_dir[axis];
+                        let b = high * prep.inv_dir[axis];
+                        near = a.min(b).max(near);
+                        far = (a.max(b) * (1. + 4. * f32::EPSILON)).min(far);
+                        alive &= near <= far;
+                    }
                 }
+                mask |= u32::from(alive) << lane;
             }
             mask
         }

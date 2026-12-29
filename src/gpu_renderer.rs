@@ -31,6 +31,8 @@ pub struct Renderer {
     #[cfg(feature = "vertex-colors")]
     pub builtin_colors: bool,
     #[cfg(feature = "vertex-colors")]
+    pub color_pipeline_builds: u32,
+    #[cfg(feature = "vertex-colors")]
     pub vertex_colors: Option<Box<super::vertex_colors::ColorPass>>,
     #[cfg(feature = "textures")]
     pub textures: Option<super::textures::TextureBindings>,
@@ -281,6 +283,8 @@ impl Renderer {
             textures: None,
             #[cfg(feature = "vertex-colors")]
             builtin_colors: false,
+            #[cfg(feature = "vertex-colors")]
+            color_pipeline_builds: 0,
             #[cfg(feature = "vertex-colors")]
             vertex_colors: None,
             #[cfg(feature = "pbr")]
@@ -902,13 +906,12 @@ impl Renderer {
             })
             .unwrap_or(main_pipe);
         #[cfg(feature = "vertex-colors")]
-        if let Some(colors) = &self.vertex_colors {
-            let gpu = lock_scene(&self.scene_gpu);
-            colors.bind(pass, &gpu.pool);
-            self.color.draw(pass, &gpu.pool);
-            return;
+        let tinted = self.bind_colors(pass);
+        #[cfg(not(feature = "vertex-colors"))]
+        let tinted = false;
+        if !tinted {
+            pass.set_pipeline(main_pipe);
         }
-        pass.set_pipeline(main_pipe);
         pass.set_bind_group(0, &self.group, &[]);
         let gpu = lock_scene(&self.scene_gpu);
         #[cfg(feature = "textures")]

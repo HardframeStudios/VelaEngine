@@ -74,7 +74,10 @@ pub fn compile(
             cfg!(feature = "instance-uv-phase")
                 && matches!(
                     name,
-                    "scene_pbr" | "scene_pbr_transmittance" | "scene_textured"
+                    "scene_pbr"
+                        | "scene_pbr_transmittance"
+                        | "scene_textured"
+                        | "scene_textured_vc"
                 ),
             "VELA_UV_PHASE",
         ),

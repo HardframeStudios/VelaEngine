@@ -1,11 +1,10 @@
 //! Optional linear vertex tint for the built-in opaque forward shaders.
 use super::{
-    GeometryPool, GpuScene, Renderer, ScenePipelineSpec, bind_groups, scene_pipeline_streams,
-    textures::TextureBindings, wgpu as w,
+    GeometryPool, GpuScene, Renderer, ScenePipelineSpec, scene_pipeline_streams, wgpu as w,
 };
 use crate::{
     geometry::{Data, Geometry},
-    shader::{FAST_PIPELINE_OPTIONS, create_checked_shader_module},
+    shader::create_checked_shader_module,
 };
 use std::{collections::HashMap, sync::Weak};
 
@@ -37,65 +36,26 @@ pub fn pack_color([r, g, b, a]: [f32; 4]) -> [u8; 4] {
     [srgb(r), srgb(g), srgb(b), byte(a)]
 }
 
-/// Created only for a draw list with colors. Automatic layouts require fresh
-/// groups for the variant even though their resources are identical.
-pub struct ColorPass {
-    pub pipeline: w::RenderPipeline,
-    pub group: w::BindGroup,
-    pub maps: Option<w::BindGroup>,
-    pub stream: w::Buffer,
+/// Indexed by base vertex, including the global indices of flat clusters.
+pub struct ColorStream {
+    pub buffer: w::Buffer,
     pub vertices: w::Buffer,
-    pub instances: w::Buffer,
-    pub ids: Option<w::Buffer>,
     pub vertex_moves: Option<u64>,
     pub owners: HashMap<usize, (Weak<Data>, u32)>,
 }
 
-impl ColorPass {
-    pub fn new(renderer: &Renderer, gpu: &GpuScene) -> Self {
-        let device = &renderer.device;
-        let textured = renderer.textures.is_some();
-        let source = if textured { TEXTURED_SHADER } else { SHADER };
-        let shader = create_checked_shader_module(device, Some("vela vertex colors"), source);
-        let pipeline = scene_pipeline_streams::<true>(
-            device,
-            &shader,
-            ScenePipelineSpec {
-                format: Some(renderer.surface_format),
-                textured,
-                layout: None,
-                blend: None,
-                vertex_options: FAST_PIPELINE_OPTIONS,
-                fragment_options: FAST_PIPELINE_OPTIONS,
-                depth_compare: w::CompareFunction::Greater,
-                depth_write: None,
-            },
-        );
-        let (group, _) = bind_groups(
-            device,
-            (&pipeline, &renderer.shadow),
-            (&renderer.uniform, &gpu.instances.buffer),
-            (&renderer.map, &renderer.sampler),
-        );
-        let maps = renderer
-            .textures
-            .as_ref()
-            .map(|t| TextureBindings::bind(device, &pipeline, &t.maps, &t.ids));
+impl ColorStream {
+    pub fn new(device: &w::Device, pool: &GeometryPool) -> Self {
         Self {
-            pipeline,
-            group,
-            maps,
-            stream: GeometryPool::make_buffer(
+            buffer: GeometryPool::make_buffer(
                 device,
                 "vela sRGB8 + A8",
-                gpu.pool.vertex_capacity * 4,
-                w::BufferUsages::VERTEX | w::BufferUsages::COPY_DST,
+                pool.vertex_capacity * 4,
+                w::BufferUsages::VERTEX | w::BufferUsages::STORAGE | w::BufferUsages::COPY_DST,
             ),
-            vertices: gpu.pool.vertices.clone(),
-            instances: gpu.instances.buffer.clone(),
-            ids: renderer.textures.as_ref().map(|t| t.ids.clone()),
+            vertices: pool.vertices.clone(),
             vertex_moves: None,
-            owners: HashMap::with_capacity(gpu.pool.slots.len()),
+            owners: HashMap::with_capacity(pool.slots.len()),
         }
     }
 
@@ -121,7 +81,7 @@ impl ColorPass {
                 continue;
             };
             let Some(mut dst) =
-                queue.write_buffer_with(&self.stream, u64::from(slot.base_vertex) * 4, size)
+                queue.write_buffer_with(&self.buffer, u64::from(slot.base_vertex) * 4, size)
             else {
                 return;
             };
@@ -138,15 +98,39 @@ impl ColorPass {
         }
         self.vertex_moves = Some(pool.vertex_moves);
     }
+}
 
-    pub fn bind(&self, pass: &mut w::RenderPass<'_>, pool: &GeometryPool) {
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.group, &[]);
-        if let (Some(maps), Some(uvs)) = (&self.maps, &pool.uvs) {
-            pass.set_bind_group(1, maps, &[]);
-            pass.set_vertex_buffer(2, uvs.slice(..));
+/// The built-in variants share the ordinary frame and texture groups, including
+/// group replacements made when the instance or map ID buffer grows.
+pub struct ColorPass {
+    pub shader: w::ShaderModule,
+    pub layout: w::PipelineLayout,
+    pub pipeline: Option<w::RenderPipeline>,
+    #[cfg(feature = "instance-uv-phase")]
+    pub phase: Option<w::RenderPipeline>,
+    pub stream: ColorStream,
+}
+
+impl ColorPass {
+    pub fn new(renderer: &Renderer, pool: &GeometryPool) -> Self {
+        let device = &renderer.device;
+        let textured = renderer.textures.is_some();
+        let source = if textured { TEXTURED_SHADER } else { SHADER };
+        let frame = renderer.main.get_bind_group_layout(0);
+        let maps = textured.then(|| renderer.main.get_bind_group_layout(1));
+        let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+            label: Some("vela vertex colors"),
+            bind_group_layouts: &[Some(&frame), maps.as_ref()][..1 + usize::from(textured)],
+            immediate_size: 0,
+        });
+        Self {
+            shader: create_checked_shader_module(device, Some("vela vertex colors"), source),
+            layout,
+            pipeline: None,
+            #[cfg(feature = "instance-uv-phase")]
+            phase: None,
+            stream: ColorStream::new(device, pool),
         }
-        pass.set_vertex_buffer(2 + u32::from(self.maps.is_some()), self.stream.slice(..));
     }
 }
 
@@ -158,18 +142,62 @@ impl Renderer {
 
     pub fn prepare_colors(&mut self, queue: &w::Queue, gpu: &GpuScene) {
         if !self.color.has_vertex_colors {
-            self.vertex_colors = None;
             return;
         }
-        if self.vertex_colors.as_ref().is_none_or(|pass| {
-            pass.vertices != gpu.pool.vertices
-                || pass.instances != gpu.instances.buffer
-                || pass.ids.as_ref() != self.textures.as_ref().map(|t| &t.ids)
-        }) {
-            self.vertex_colors = Some(Box::new(ColorPass::new(self, gpu)));
+        if self.vertex_colors.is_none() {
+            self.vertex_colors = Some(Box::new(ColorPass::new(self, &gpu.pool)));
         }
-        if let Some(pass) = &mut self.vertex_colors {
-            pass.sync(queue, &gpu.pool);
+        let Some(pass) = &mut self.vertex_colors else {
+            return;
+        };
+        let spec = ScenePipelineSpec::opaque(Some(self.surface_format), self.textures.is_some())
+            .with_layout(&pass.layout);
+        let pipeline = &mut pass.pipeline;
+        #[cfg(feature = "instance-uv-phase")]
+        let (pipeline, spec) = if self.textures.as_ref().is_some_and(|t| t.has_uv_phases) {
+            (
+                &mut pass.phase,
+                ScenePipelineSpec {
+                    vertex_options: super::textures::TEXTURED_UV_PHASE_VERTEX_OPTIONS,
+                    ..spec
+                },
+            )
+        } else {
+            (pipeline, spec)
+        };
+        pipeline.get_or_insert_with(|| {
+            self.color_pipeline_builds += 1;
+            scene_pipeline_streams::<true>(&self.device, &pass.shader, spec)
+        });
+        if pass.stream.vertices != gpu.pool.vertices {
+            pass.stream = ColorStream::new(&self.device, &gpu.pool);
         }
+        pass.stream.sync(queue, &gpu.pool);
+    }
+
+    /// Bind the matching variant and tint stream for an opaque draw.
+    pub fn bind_colors(&self, pass: &mut w::RenderPass<'_>) -> bool {
+        if !self.color.has_vertex_colors || !self.builtin_colors {
+            return false;
+        }
+        let Some(colors) = &self.vertex_colors else {
+            return false;
+        };
+        let pipeline = &colors.pipeline;
+        #[cfg(feature = "instance-uv-phase")]
+        let pipeline = if self.textures.as_ref().is_some_and(|t| t.has_uv_phases) {
+            &colors.phase
+        } else {
+            pipeline
+        };
+        let Some(pipeline) = pipeline else {
+            return false;
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_vertex_buffer(
+            2 + u32::from(self.textures.is_some()),
+            colors.stream.buffer.slice(..),
+        );
+        true
     }
 }

@@ -437,7 +437,7 @@ pub fn forward_pbr_hook_contract() -> ShaderContract {
 #[cfg(feature = "vertex-colors")]
 pub fn vertex_color_contract(textured: bool) -> ShaderContract {
     let mut contract = if textured {
-        scene_textured_contract()
+        scene_textured_builtin_contract()
     } else {
         scene_contract()
     };

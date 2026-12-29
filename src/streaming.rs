@@ -279,6 +279,16 @@ impl VirtualStreamer {
         self.latest_stats = StreamingStats::default();
     }
 
+    /// Bytes of the resident pages that are never evicted, the coarsest of each hierarchy.
+    pub fn pinned_bytes(&self) -> u64 {
+        self.assets
+            .iter()
+            .flat_map(|a| a.groups.iter().take(a.dag.pinned_group_count()))
+            .filter(|g| g.resident)
+            .map(|g| g.payload_bytes)
+            .sum()
+    }
+
     /// Visible pages outrank cold leaves. Preserve the same coarse-to-fine
     /// order as admissions, then compare projected errors within a tier.
     pub fn retention_score(depth: u16, priority: u32) -> u64 {

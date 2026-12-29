@@ -144,13 +144,19 @@ pub fn main() -> Result<()> {
     let view = target.create_view(&Default::default());
     pipe.capture_view(&mut scene, camera, &view)?;
     #[cfg(feature = "resource-streaming")]
-    let mut bound = None;
+    let (mut bound, mut refused) = (None, None);
     #[cfg(feature = "resource-streaming")]
     loop {
         let ready = {
             let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
             manager.begin_frame(&mut gpu.pool);
-            let ready = manager.prepare_view(&mut gpu.pool, asset, &pipe.list, height)?;
+            let ready = manager
+                .prepare_view(&mut gpu.pool, asset, &pipe.list, height)
+                .unwrap_or_else(|error| {
+                    // Everything else is loaded: say it once and draw.
+                    refused.get_or_insert_with(|| eprintln!("a mesh is over the budget: {error}"));
+                    true
+                });
             let stats = manager.update(&mut gpu.pool)?;
             println!("frame {}: {stats:?}", manager.frame);
             ready

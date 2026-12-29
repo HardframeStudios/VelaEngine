@@ -6,6 +6,10 @@
 //! column logged as edited, added, removed or moved (see [`Column::rows_since`]);
 //! only an edit of all rows rebuilds the table. Views and shadow passes then cull
 //! the same streams and copy instances without touching the scene again.
+#[path = "view_table_instanced.rs"]
+pub mod instanced;
+pub use instanced::InstancedSpan;
+
 use super::{Instance, kinds::MeshKinds, stretch};
 use crate::{
     geometry::{Bounds, Mesh},
@@ -101,6 +105,13 @@ pub struct InstanceTable {
     pub base_mesh_rows: usize,
     /// `(object, instanced_column_row)` for each expanded [`InstancedMesh`] row (`len == len() - base_mesh_rows`).
     pub instanced_meta: Vec<(Object, usize)>,
+    /// Table rows of every row of the `InstancedMesh` column.
+    pub instanced_spans: Vec<InstancedSpan>,
+    /// Scratch bitsets over `instanced_spans`, zero between syncs.
+    pub moved_spans: Vec<u64>,
+    pub edited_spans: Vec<u64>,
+    /// Spans of which every row is to be written, with the queued rows up to their end.
+    pub fill_queue: Vec<(usize, usize)>,
     /// World box centers. NaN in `cx` marks a row that must never draw:
     /// hidden, non-finite or with a singular world matrix.
     pub cx: Vec<f32>,
@@ -130,6 +141,10 @@ pub struct InstanceTable {
     pub rebuild_kinds: Vec<Mutex<MeshKinds>>,
     /// Rows written by the last sync that changed anything, unless it was a rebuild.
     pub dirty: Vec<u32>,
+    /// Delta before `dirty`, put back by a sync with [`InstancedMesh`] that changed nothing.
+    pub prior_dirty: Vec<u32>,
+    /// Changed rows found by each worker in one large [`InstancedMesh`].
+    pub dirty_chunks: Vec<Mutex<Vec<u32>>>,
     /// Bitset scratch deduplicating moved/edited rows during incremental [`InstanceTable::sync`].
     pub seen_words: Vec<u64>,
     /// True if any mesh in the table has clustered geometry with `use_clusters == true`.
@@ -162,6 +177,10 @@ impl InstanceTable {
             instanced_epoch: 0,
             base_mesh_rows: 0,
             instanced_meta: Vec::new(),
+            instanced_spans: Vec::new(),
+            moved_spans: Vec::new(),
+            edited_spans: Vec::new(),
+            fill_queue: Vec::new(),
             cx: Vec::with_capacity(rows),
             cy: Vec::with_capacity(rows),
             cz: Vec::with_capacity(rows),
@@ -178,6 +197,8 @@ impl InstanceTable {
             kind_remap: Vec::new(),
             rebuild_kinds: Vec::new(),
             dirty: Vec::with_capacity(rows.min(4096)),
+            prior_dirty: Vec::new(),
+            dirty_chunks: Vec::new(),
             seen_words: Vec::with_capacity(rows.div_ceil(64)),
             any_clustered: false,
             any_lod: false,
@@ -459,155 +480,6 @@ impl InstanceTable {
         self.stamp(scene, meshes.epoch);
         self.refreshed
     }
-    /// Full-table sync path used only when the scene contains [`InstancedMesh`] components.
-    pub fn sync_with_instanced(
-        &mut self,
-        scene: &Scene,
-        meshes: Option<&Column<Mesh>>,
-        instanced: Option<&Column<InstancedMesh>>,
-    ) -> usize {
-        let mesh_epoch = meshes.map_or(0, |m| m.epoch);
-        let inst_epoch = instanced.map_or(0, |c| c.epoch);
-        let base_rows = meshes.map_or(0, |m| m.ids.len());
-        let extra_rows: usize =
-            instanced.map_or(0, |c| c.values.iter().map(InstancedMesh::len).sum());
-        let total = base_rows + extra_rows;
-        if !self.force_rebuild
-            && self.scene_id == scene.id.get()
-            && self.graph_epoch == scene.graph.epoch
-            && self.mesh_epoch == mesh_epoch
-            && self.instanced_epoch == inst_epoch
-            && self.base_mesh_rows == base_rows
-            && self.len() == total
-        {
-            self.refreshed = 0;
-            return 0;
-        }
-        let graph = &scene.graph;
-        // A camera, light or empty node moved: no row of either column changes.
-        let vacant =
-            |sparse: &[u32], slot: u32| sparse.get(slot as usize).is_none_or(|&row| row == VACANT);
-        if !self.force_rebuild
-            && self.scene_id == scene.id.get()
-            && self.mesh_epoch == mesh_epoch
-            && self.instanced_epoch == inst_epoch
-            && self.base_mesh_rows == base_rows
-            && self.len() == total
-            && let Some(moved) = graph.moved_since(self.graph_epoch)
-            && moved.into_iter().flatten().all(|&slot| {
-                meshes.is_none_or(|m| vacant(&m.sparse, slot))
-                    && instanced.is_none_or(|c| vacant(&c.sparse, slot))
-            })
-        {
-            self.stamp(scene, mesh_epoch);
-            self.refreshed = 0;
-            return 0;
-        }
-        self.resize(total);
-        self.kinds.clear();
-        self.dirty.clear();
-        self.instanced_meta.clear();
-        self.instanced_meta.reserve(extra_rows);
-        self.rebuilds += 1;
-        self.version = self.version.wrapping_add(1);
-        self.caster_version = self.version;
-        let (mut any_clustered, mut any_lod) = (false, false);
-        if let Some(meshes) = meshes {
-            let part = Rows {
-                first: 0,
-                boxes: [
-                    &mut self.cx[..base_rows],
-                    &mut self.cy[..base_rows],
-                    &mut self.cz[..base_rows],
-                    &mut self.hx[..base_rows],
-                    &mut self.hy[..base_rows],
-                    &mut self.hz[..base_rows],
-                ],
-                instances: &mut self.instances[..base_rows],
-                double_sided: &mut self.double_sided[..base_rows],
-                kind: &mut self.kind[..base_rows],
-                lod_scale: &mut self.lod_scale[..base_rows],
-            };
-            (any_clustered, any_lod) =
-                part.fill(meshes, &graph.worlds, &graph.inherited, &mut self.kinds);
-            for &kind in &self.kind[..base_rows] {
-                self.kinds.retain(kind);
-            }
-        }
-        #[cfg(feature = "instance-uv-phase")]
-        let has_uv_phases = instanced.is_some_and(|col| {
-            col.values
-                .iter()
-                .any(|im| !im.is_empty() && im.uv_phases.is_some())
-        });
-        #[cfg(feature = "instance-uv-phase")]
-        if has_uv_phases {
-            self.uv_phases.clear();
-            self.uv_phases.resize(total, 0);
-        } else {
-            self.uv_phases.clear();
-        }
-        let mut cursor = base_rows;
-        if let Some(col) = instanced {
-            for (im_row, (&id, im)) in col.ids.iter().zip(&col.values).enumerate() {
-                if im.is_empty() {
-                    continue;
-                }
-                #[cfg(feature = "instance-uv-phase")]
-                if has_uv_phases && let Some(phases) = &im.uv_phases {
-                    let count = im.transforms.len().min(phases.len());
-                    crate::simd::pack::pack_uv_phases_unorm16x2(
-                        &mut self.uv_phases[cursor..cursor + count],
-                        &phases[..count],
-                    );
-                }
-                let slot = id.index();
-                let visible = graph.inherited.get(slot).is_some_and(|&v| v != 0);
-                let parent_world = graph
-                    .worlds
-                    .get(slot)
-                    .copied()
-                    .unwrap_or(Affine3A::IDENTITY);
-                let kind = self.kinds.intern(&im.mesh);
-                // All transforms share this kind, including when the base
-                // column or a previous instanced mesh already used it.
-                self.kinds.kinds[kind as usize].rows += im.len() as u32;
-                let end = cursor + im.len();
-                self.instanced_meta.resize(end - base_rows, (id, im_row));
-                any_clustered |= im.mesh.use_clusters && im.mesh.geometry.has_clusters();
-                any_lod |= im.mesh.has_lod();
-                let ptrs = self.rebuild_ptrs();
-                let fill = |first, last| {
-                    // SAFETY: the table was sized for all transforms. Workers own
-                    // disjoint chunks of cursor..end and join before cursor advances.
-                    let part = unsafe { ptrs.rows_mut(first, last) };
-                    part.fill_instanced(im, cursor, parent_world, visible, kind);
-                };
-                let workers = rebuild_workers(im.len());
-                if workers == 1 {
-                    fill(cursor, end);
-                } else {
-                    let chunk = im.len().div_ceil(workers);
-                    crate::workers::parallel_workers(workers, |wid| {
-                        let first = cursor + wid * chunk;
-                        if first < end {
-                            fill(first, (first + chunk).min(end));
-                        }
-                    });
-                }
-                cursor = end;
-            }
-        }
-        self.base_mesh_rows = base_rows;
-        self.instanced_epoch = inst_epoch;
-        self.any_clustered = any_clustered;
-        self.any_lod = any_lod;
-        self.incremental_move_sync = false;
-        self.moved_static_caster = false;
-        self.stamp(scene, mesh_epoch);
-        self.refreshed = total;
-        total
-    }
     pub fn stamp(&mut self, scene: &Scene, mesh_epoch: u64) {
         self.scene_id = scene.id.get();
         self.graph_epoch = scene.graph.epoch;
@@ -665,6 +537,7 @@ impl InstanceTable {
     }
     /// [`Self::write_row`] for a row whose node moved but whose mesh was not
     /// edited: its kind stays.
+    #[inline]
     pub fn move_row(
         &mut self,
         row: usize,

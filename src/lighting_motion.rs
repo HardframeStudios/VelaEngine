@@ -267,7 +267,7 @@ impl MotionHistory {
         let incremental = same_table
             && self.rebuilds == table.rebuilds
             && self.version.wrapping_add(1) == table.version
-            && table.instanced_meta.is_empty();
+            && (table.instanced_meta.is_empty() || self.poses.len() == table.len());
         self.rebuilds = table.rebuilds;
         self.table_id = table.id;
         self.version = table.version;
@@ -318,6 +318,30 @@ impl MotionHistory {
             }
         };
         if incremental {
+            if !table.instanced_meta.is_empty() {
+                // With instances in the table, a row that changes its object is a rebuild,
+                // so the pose of every dirty row is still its own.
+                for &r in &table.dirty {
+                    let row = r as usize;
+                    let (object, instance) = if row < table.base_mesh_rows {
+                        (ids[row], 0u32)
+                    } else {
+                        let (id, im_row) = table.instanced_meta[row - table.base_mesh_rows];
+                        let start = table.instanced_spans[im_row].start;
+                        (id, (row - start + 1) as u32)
+                    };
+                    let old = (self.poses[row].object == object
+                        && self.poses[row].instance == instance)
+                        .then_some(self.poses[row].rows);
+                    self.poses[row] = Pose {
+                        object,
+                        instance,
+                        rows: table.instances[row].rows,
+                    };
+                    record(row, old);
+                }
+                return;
+            }
             // Objects that changed rows leave their pose in a dirty row or past the end.
             let old_len = self.poses.len();
             let resident = |poses: &[Pose], row: usize| {

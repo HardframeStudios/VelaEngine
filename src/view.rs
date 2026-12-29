@@ -967,7 +967,7 @@ impl RenderList {
 /// Unnormalized planes are exact for AABB tests via [`in_frustum`] and [`simd::cull_boxes`].
 #[inline]
 pub fn frustum_planes(clip: Mat4) -> [Vec4; 6] {
-    let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
+    let [x, y, z, w] = crate::simd::mat4_rows(clip);
     [w + x, w - x, w + y, w - y, z, w - z]
 }
 

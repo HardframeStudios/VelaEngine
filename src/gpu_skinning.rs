@@ -12,6 +12,13 @@ use w::util::DeviceExt;
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/skinning.wgsl"));
 
+/// First three rows of a `Mat4`, packed for GPU skinning palettes.
+#[inline]
+pub fn mat4_rows3(m: glam::Mat4) -> [[f32; 4]; 3] {
+    let [x, y, z, _] = crate::simd::mat4_rows(m);
+    [x.to_array(), y.to_array(), z.to_array()]
+}
+
 pub struct SkinningPipeline {
     pub pipeline: LazyCompute,
     pub layout: w::BindGroupLayout,
@@ -290,8 +297,8 @@ impl GpuSkin {
             .zip(&palette.current)
             .zip(&palette.previous)
         {
-            dst[..3].copy_from_slice(&now.transpose().to_cols_array_2d()[..3]);
-            dst[3..].copy_from_slice(&old.transpose().to_cols_array_2d()[..3]);
+            dst[..3].copy_from_slice(&mat4_rows3(*now));
+            dst[3..].copy_from_slice(&mat4_rows3(*old));
         }
         for ((dst, &now), &old) in morphs.iter_mut().zip(weights[0]).zip(weights[1]) {
             *dst = [now, old, 0., 0.];

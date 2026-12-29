@@ -236,6 +236,35 @@ impl AnimationTrack {
     }
 }
 
+/// Transpose four `Vec4` lanes (4×4 matrix of floats) between AoS and SoA.
+#[inline]
+pub fn transpose4(v: [Vec4; 4]) -> [Vec4; 4] {
+    // glam::Mat4::transpose on aarch64 rebuilds rows lane by lane through memory.
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        use core::arch::aarch64::{vzip1q_f32, vzip2q_f32};
+        // SAFETY: NEON is enabled at compile time on aarch64.
+        unsafe {
+            let [a, b, c, d] = v.map(Into::into);
+            let (ac0, bd0) = (vzip1q_f32(a, c), vzip1q_f32(b, d));
+            let (ac1, bd1) = (vzip2q_f32(a, c), vzip2q_f32(b, d));
+            [
+                vzip1q_f32(ac0, bd0),
+                vzip2q_f32(ac0, bd0),
+                vzip1q_f32(ac1, bd1),
+                vzip2q_f32(ac1, bd1),
+            ]
+            .map(Vec4::from)
+        }
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        let [x, y, z, w] = v;
+        let m = glam::Mat4::from_cols(x, y, z, w).transpose();
+        [m.x_axis, m.y_axis, m.z_axis, m.w_axis]
+    }
+}
+
 #[cfg(all(
     feature = "simd",
     any(
@@ -248,13 +277,9 @@ impl AnimationTrack {
 /// lane follows the same shortest-arc calculation as glam's Quat::slerp.
 #[inline]
 pub fn slerp4(a: [Vec4; 4], b: [Vec4; 4], u: [f32; 4]) -> [Vec4; 4] {
-    let transpose = |[x, y, z, w]: [Vec4; 4]| {
-        let m = glam::Mat4::from_cols(x, y, z, w).transpose();
-        [m.x_axis, m.y_axis, m.z_axis, m.w_axis]
-    };
     let dot = |[x, y, z, w]: [Vec4; 4], [i, j, k, l]: [Vec4; 4]| (x * i + z * k) + (y * j + w * l);
-    let a = transpose(a);
-    let b = transpose(b);
+    let a = transpose4(a);
+    let b = transpose4(b);
     let d = dot(a, b);
     let flip = d.cmplt(Vec4::ZERO);
     let b = b.map(|v| Vec4::select(flip, -v, v));
@@ -316,5 +341,5 @@ pub fn slerp4(a: [Vec4; 4], b: [Vec4; 4], u: [f32; 4]) -> [Vec4; 4] {
         let len = dot(lerp, lerp).sqrt();
         q = std::array::from_fn(|i| Vec4::select(linear, lerp[i] / len, q[i]));
     }
-    transpose(q)
+    transpose4(q)
 }

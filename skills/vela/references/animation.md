@@ -4,6 +4,8 @@ Features: `animation` (`Skeleton`, `Pose`, `PoseSolver`, `AnimationClip`, `Compi
 
 ## Invariants & Formulas
 
+- **Offline V5** uses the independent `vela-bake` feature `vanim`. Call `vela_bake::vanim::bake(&static_bundle, dense, &options)` with a `Prepared::bundle` and frame-major local poses and weights. Set `Options.max_surface_mm` and optional `rms_surface_mm` (defaults to max/4). Inspect `Baked.measured` and `coverage`. By default all authored channels stay, including joints with no direct influences. Set `protected` for attachments before opting into `allow_omissions`. Keep one `BakeCache` per asset when rebaking. The existing glTF importer is independent.
+
 - **V5** (`vela_animation::archive::v5`, feature `archive`). Use `Archive::read` for V1–V5, or `Header::read` → `Index::from_toc` → `Index::clip` with a matching `Rig` → `BoundClip::request` → `page` or `raw`. Fetch and decode off the frame thread. Call `Page::sample_local` with a pose from the same skeleton. Pass attachment joints in `Access::protected` to protect ancestors too. Inspect `Clip::inspect(...).coverage.omitted` before opting in with `Access::permit` sorted by `Target::word`. Default denies every omission. Tools supply encoded tracks to `write_block` and sections to `Prepared::write_v5`.
 
 - **`.vanim` V3/V4 archives:** preserve quantized `TEXCOORD_0` UVs (auto-attached by `Geometry::try_from(prim)?`) and prune/renormalize `>4` vertex joint influences to top-4 during baking. `asset.meshes` uses glTF pre-order DFS node order. Attach custom `.with_uvs()` **before** `SkinMesh::new`/`GpuSkin::new` (only needed when overriding V3/V4 UVs or loading V2).

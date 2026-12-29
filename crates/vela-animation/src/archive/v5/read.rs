@@ -279,6 +279,10 @@ impl Asset {
 pub fn check_loop(pages: &[Page], grid: &Grid, at: Location) -> Result<()> {
     let first = pages.first().ok_or(at.error("loop start"))?;
     let last = pages.last().ok_or(at.error("loop end"))?;
+    check_endpoints(first, last, grid, at)
+}
+
+pub fn check_endpoints(first: &Page, last: &Page, grid: &Grid, at: Location) -> Result<()> {
     let n = grid.tracks.len();
     let end = last
         .keys

@@ -590,9 +590,13 @@ impl Default for LightingSettings {
 }
 
 impl LightingSettings {
-    /// Low-cost quality preset lowering visually cheap shading knobs (`god_rays.steps`,
-    /// `gtao.spatial_filter`, `contact.enabled`, `csm.pcf_radius_texels`, `ssr.steps`)
-    /// while preserving native resolution and primary lighting.
+    /// Low-cost shading preset that preserves native resolution and primary lighting:
+    /// disables local-light god rays (`god_rays.local_light_steps = 0`), GTAO spatial
+    /// filtering (`gtao.spatial_filter = false`), screen-space contact shadows
+    /// (`contact.enabled = false`), and sun PCSS filtering (`csm.pcf_radius_texels = 0.0`),
+    /// and lowers directional god-ray steps (`god_rays.steps <= 8`) and SSR steps
+    /// (`ssr.steps <= 12`). Disabling local-light shafts is noticeable in foggy scenes
+    /// with local lights.
     pub fn low() -> Self {
         Self::default().with_low_quality()
     }

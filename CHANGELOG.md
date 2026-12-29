@@ -515,6 +515,10 @@ same bytes as before.
 - `LightingSettings::low` and `with_low_quality`: low-cost shading preset lowering god-ray
   steps, GTAO spatial filtering, contact shadows, PCSS sun shadow filtering, and SSR steps
   while keeping native resolution.
+- `LightingSettings::low` and `with_low_quality`: low-cost shading preset that keeps
+  native resolution while disabling local-light god rays (`god_rays.local_light_steps = 0`),
+  GTAO spatial filtering, screen-space contact shadows, and sun PCSS filtering, and
+  lowering directional god-ray steps (to 8) and SSR steps (to 12).
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `Emitter::rest_speed` (0.1 m/s) of `Aetherloom`: with `Collision::Bounce`, slower contacts send no

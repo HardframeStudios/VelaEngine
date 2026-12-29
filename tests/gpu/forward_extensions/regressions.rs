@@ -302,3 +302,49 @@ fn changed_pixels(a: &[u8], b: &[u8]) -> usize {
         .filter(|(p, q)| p != q)
         .count()
 }
+
+#[cfg(all(
+    feature = "pbr",
+    feature = "instance-materials",
+    feature = "texture-rgba8"
+))]
+pub fn repaint_room(
+    renderer: &mut Renderer,
+    queue: &w::Queue,
+    scene: &mut Scene,
+    (cam, rooms): (vela::scene::Object, vela::scene::Object),
+    color: &w::Texture,
+    right: &[u8],
+) -> Result<()> {
+    let mesh = scene
+        .get_mut::<vela::three::InstancedMesh>(rooms)
+        .ok_or_else(|| anyhow::anyhow!("missing rooms"))?;
+    assert!(mesh.set_material_id_at(0, Some(1)));
+    renderer.render(queue, scene, cam, &color.create_view(&Default::default()))?;
+    assert_eq!(renderer.list.table.refreshed, 1);
+    let pixels = support::read_pixels(&renderer.device, queue, color)?;
+    let left = &pixels[(16 * 64 + 20) * 4..][..4];
+    assert!(left[2] > left[0] + 60);
+    assert_eq!(&pixels[(16 * 64 + 44) * 4..][..4], right);
+    Ok(())
+}
+
+#[test]
+fn fixed_perspective_bias_survives_view_translation() -> Result<()> {
+    use glam::Mat4;
+    use vela::gpu::{AutoShadowFrustum, shadow_bias_scale};
+    let projection = Camera::perspective(60., 0.2, 70.).projection_matrix(1.5)?;
+    let view = Mat4::from_cols(
+        glam::Vec4::Z,
+        glam::Vec4::Y,
+        -glam::Vec4::X,
+        glam::Vec4::new(3., 4., 7., 1.),
+    );
+    let fixed = AutoShadowFrustum::fixed(projection * view, 256);
+    let scale = shadow_bias_scale(fixed.view_projection, fixed.texel_per_w);
+    let expected =
+        projection.w_axis.z * 2.0 / (projection.x_axis.x * 256.0) / vela::view::SHADOW_BIAS;
+    assert!((scale - expected).abs() < 1e-5);
+    assert_eq!(shadow_bias_scale(view, fixed.texel_per_w), 1.0);
+    Ok(())
+}

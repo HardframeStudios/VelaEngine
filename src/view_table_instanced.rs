@@ -1,6 +1,6 @@
 //! Incremental and full synchronization of [`InstanceTable`] when [`InstancedMesh`] components
 //! are present in the scene.
-use super::{InstanceTable, Rows, pack_instance, rebuild_workers, row_bounds};
+use super::{InstanceTable, Rows, pack_instance, rebuild_workers, row_bounds, sides};
 use crate::{
     geometry::{Bounds, Mesh},
     scene::{Graph, Object, Scene},
@@ -143,6 +143,7 @@ impl Rows<'_> {
             [cx[i], cy[i], cz[i]] = bounds.center.to_array();
             [hx[i], hy[i], hz[i]] = bounds.half_size.to_array();
             *instance = packed;
+            self.double_sided[i] = sides(&im.mesh, world);
             self.lod_scale[i] = stretch(world.matrix3);
             dirty.push((self.first + i) as u32);
         }
@@ -303,7 +304,7 @@ impl InstanceTable {
             self.any_clustered |= im.mesh.use_clusters && im.mesh.geometry.has_clusters();
             self.any_lod |= im.mesh.has_lod();
             whole |= span.kind != old.kind
-                || self.double_sided[span.start] != u8::from(im.mesh.double_sided);
+                || (self.double_sided[span.start] == 1) != im.mesh.double_sided;
         }
         let first_dirty = self.dirty.len();
         let pose = node_pose(graph, id);
@@ -450,7 +451,10 @@ impl InstanceTable {
                     .as_ref()
                     .and_then(|v| v.get(i))
                     .map_or(0, |&p| crate::simd::pack::pack_uv_phase(p));
-                changed |= std::mem::replace(&mut self.uv_phases[row], phase) != phase;
+                if self.uv_phases[row] != phase {
+                    self.uv_phases[row] = phase;
+                    changed = true;
+                }
             }
             #[cfg(feature = "instance-materials")]
             if materials {
@@ -460,7 +464,10 @@ impl InstanceTable {
                     .and_then(|v| v.get(i))
                     .copied()
                     .unwrap_or(u32::MAX);
-                changed |= std::mem::replace(&mut self.material_ids[row], id) != id;
+                if self.material_ids[row] != id {
+                    self.material_ids[row] = id;
+                    changed = true;
+                }
             }
             if !changed {
                 continue;

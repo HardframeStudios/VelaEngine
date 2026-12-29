@@ -7,8 +7,9 @@ use crate::{
     geometry::Geometry,
     gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, Slot, w},
     streaming::{
-        ResidentGroupAlloc, StreamedAsset, StreamingPolicy, StreamingStats, VirtualSlab,
-        evict_dag_group, group_light_starts, upload_dag_group,
+        CAMERA_PRIORITY_BAND, PRIORITY_ERROR_MASK, ResidentGroupAlloc, SHADOW_WAITS, StreamedAsset,
+        StreamingPolicy, StreamingStats, VirtualSlab, evict_dag_group, group_light_starts,
+        upload_dag_group,
     },
 };
 use std::sync::Arc;
@@ -495,6 +496,10 @@ impl GeometryPool {
             if mapped {
                 let mut reqs = std::mem::take(&mut self.streamer.req_scratch);
                 reqs.clear();
+                // Views of this band upload last: the shadows, or the camera in their turn.
+                let shadow_turn = self.streamer.shadow_waits >= SHADOW_WAITS;
+                let last_band = if shadow_turn { CAMERA_PRIORITY_BAND } else { 0 };
+                let (mut shadow_asks, mut shadow_gets) = (false, false);
                 if let Some(staging) = &self.streamer.staging {
                     let bytes_len = u64::from(self.streamer.readback_len) * 4;
                     if bytes_len != 0
@@ -521,7 +526,14 @@ impl GeometryPool {
                                     alloc.priority = priority as u16;
                                 } else {
                                     let depth = asset.dag.max_lod - asset.dag.groups[gid].lod_level;
-                                    reqs.push((depth, u16::MAX - priority as u16, ai, gid));
+                                    let prio = priority as u16;
+                                    let band = prio & CAMERA_PRIORITY_BAND;
+                                    shadow_asks |= band == 0;
+                                    let last = u16::from(band == last_band);
+                                    let tier_key = (last << 15) | (depth & PRIORITY_ERROR_MASK);
+                                    let inverse_err =
+                                        PRIORITY_ERROR_MASK - (prio & PRIORITY_ERROR_MASK);
+                                    reqs.push((tier_key, inverse_err, ai, gid));
                                 }
                             }
                         }
@@ -539,7 +551,15 @@ impl GeometryPool {
                 let strict = self.uses_strict_budget();
                 let budget = upload_bytes_per_frame.max(u64::from(!strict));
                 let mut ranked = false;
-                for &(_, inverse_priority, ai, req_gid) in &reqs {
+                for &(tier_key, inverse_err, ai, req_gid) in &reqs {
+                    let last = (tier_key & !PRIORITY_ERROR_MASK) != 0;
+                    let camera = last == shadow_turn;
+                    let err = PRIORITY_ERROR_MASK - inverse_err;
+                    let req_priority = if camera {
+                        CAMERA_PRIORITY_BAND | err
+                    } else {
+                        err
+                    };
                     if uploaded_bytes >= budget {
                         break;
                     }
@@ -606,7 +626,7 @@ impl GeometryPool {
                                 ai,
                                 &gid_parents[..gid_pcnt],
                                 depth,
-                                u16::MAX - inverse_priority,
+                                req_priority,
                             ) {
                                 continue;
                             }
@@ -635,6 +655,7 @@ impl GeometryPool {
                                 .resident_bytes
                                 .saturating_add(alloc.payload_bytes);
                             uploaded_bytes = uploaded_bytes.saturating_add(alloc.payload_bytes);
+                            shadow_gets |= !camera;
                             // Non-root group word 7 is the admission frame. Eager pages
                             // start at full coverage (0); the root uses it for max error.
                             let base = u64::from(self.streamer.assets[ai].group_offset);
@@ -659,6 +680,12 @@ impl GeometryPool {
                             }
                         }
                     }
+                }
+                // A cached layer does not ask in every frame: a turn waits until one does.
+                if shadow_asks {
+                    let waits = self.streamer.shadow_waits + 1;
+                    let served = shadow_gets || shadow_turn;
+                    self.streamer.shadow_waits = if served { 0 } else { waits };
                 }
                 self.streamer.ancestor_chain = chain;
                 self.streamer.ancestor_stack = stack;

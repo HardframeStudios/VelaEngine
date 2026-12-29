@@ -194,6 +194,11 @@ same bytes as before, except with `--profile astc`.
   batch size instead of frustum-culling individual spheres on the CPU up to 4096 spheres.
   Set `RenderList::count_visible_spheres` (or `with_count_visible_spheres(true)`) to opt in
   to per-sphere CPU frustum counting at any batch size.
+- Budgeted streaming of virtual geometry (`StreamingPolicy::Budgeted`) uploads what the
+  camera sees before what only shadows need, and shadows no longer evict it. Shadow views
+  that got nothing for `streaming::SHADOW_WAITS` readbacks go first once, so a camera that
+  never stops does not hold them up. With `max_resident_bytes` below what the camera needs,
+  shadows keep their coarse pages.
 - `--max-texture-size` averages colour in linear light. Capped textures are no
   longer darker than the original: a black and white checker becomes 188, not 128.
 - A call of a GLSL function that has a prototype and no body is an error. It did nothing, without

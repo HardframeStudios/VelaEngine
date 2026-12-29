@@ -15,6 +15,11 @@ same bytes as before, except with `--profile astc`.
   bone-row packing, frustum plane extraction, cloud culling and EPOS-14 sphere bounds use
   NEON register transposes and deinterleaved loads instead of memory-bound transposes or
   scalar gathers, keeping bit-identical results.
+- `AnimationClip::compile` builds a self-contained `CompiledClip` that deduplicates shared
+  keyframe timelines, packs constant channels, and interleaves 4-track linear rotation
+  batches so repeated pose sampling skips per-track interval searches without caching mutable
+  state inside `AnimationClip`. `slerp4_raw` normalizes and interpolates four quaternion
+  pairs with exact IEEE-754 operations across x86 and aarch64.
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,

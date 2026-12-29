@@ -532,6 +532,7 @@ pub fn compile_preprocessed(
             }
         }
 
+        crate::ir_shadow::reject_shadow_levels(&module, &source, &opts.defines)?;
         lower_glsl_atomic_stubs(&mut module)?;
         upgrade_glsl_atomics(&mut module, &contract)?;
         split_atomic_accesses(&mut module)?;

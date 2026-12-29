@@ -193,6 +193,7 @@ pub fn box_in_slabs(s: &Slabs4, c: [f32; 3], h: [f32; 3]) -> u8 {
     mask & s.active
 }
 /// Scalar reference of [`transform_boxes`]: transform one box `(c, h)` by `world`.
+/// The centre is rounded and `h` leaves no room for it: up to 0.25 mm at 6 km from the origin.
 #[inline]
 pub fn transform_box(world: &Affine3A, c: [f32; 3], h: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let (x, y, z, t) = (

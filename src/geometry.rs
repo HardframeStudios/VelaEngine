@@ -700,7 +700,8 @@ pub struct Mesh {
     pub static_caster: bool,
     /// Whether clustered culling is active when the geometry carries cluster metadata.
     pub use_clusters: bool,
-    /// Whether this mesh uses two-sided shading (disables backface normal-cone culling).
+    /// Whether back faces are drawn. `false` drops them, from shadows too, only where the mesh is
+    /// drawn by clusters or by a hierarchy. A mesh drawn whole always shows both sides.
     pub double_sided: bool,
     /// Maximum view distance from bounding-sphere surface before culling (`0.0` = infinite).
     pub max_distance: f32,
@@ -813,7 +814,8 @@ impl Mesh {
         self.use_clusters = enabled;
         self
     }
-    /// Control whether this mesh is rendered two-sided (`true`) or single-sided (`false`).
+    /// Keep (`true`) or drop (`false`) the back faces of clusters and hierarchies. A mesh drawn
+    /// whole shows both sides either way, see [`Mesh::double_sided`].
     pub fn with_double_sided(mut self, double_sided: bool) -> Self {
         self.double_sided = double_sided;
         self

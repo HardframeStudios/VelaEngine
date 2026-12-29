@@ -7,7 +7,7 @@
 - **Built-in GPU shaders (`LightingPipeline`, `gpu::Renderer`) ignore `with_colors` & `with_tangents`** — they read `Vertex { position, normal }` + `uvs` only (tangents come from screen-space derivatives).
 - `with_light_uvs` (`asset-light`) holds the second UV set for lightmaps; `virtualized*` keeps it, `virtualized_lit` carries light by vertex.
 - `with_uvs`, `with_colors`, `with_tangents`, `with_light_uvs`, `clustered`, `virtualized`, and `virtualized_lit` fail with `GeometryError::Deformable` on a deformable `Geometry` (such as `GpuSkin.geometry`) — attach UVs **before** `SkinMesh::new`/`GpuSkin::new`.
-- `Mesh::new` defaults `double_sided: true` and `cast_shadows: true` (set `.with_double_sided(false)` on closed solids; `.as_static()` only on immobile casters). Linear RGB (`0xRRGGBB` converts sRGB → linear).
+- `Mesh::new` defaults `double_sided: true` and `cast_shadows: true` (set `.with_double_sided(false)` on closed solids: it drops back faces, from shadows too, only in clusters and hierarchies, a mesh drawn whole shows both sides; `.as_static()` only on immobile casters). Linear RGB (`0xRRGGBB` converts sRGB → linear).
 - `LodGroup::update_all(&mut scene, cam, h)?` fails with `ViewError::DirtyScene` if `scene.is_dirty()` (call `scene.update_world()` first) and initializes visibility even when the first evaluation is culled (`active == None`). Use `Scene::set_visible` to toggle visibility without invalidating unchanged rows.
 
 ## Structs, Defaults & Primitives

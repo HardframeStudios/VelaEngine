@@ -176,6 +176,7 @@ pub use raw::*;
 
 pub mod read;
 pub use read::*;
+pub mod lod;
 
 #[cfg(feature = "streaming")]
 pub mod stream;

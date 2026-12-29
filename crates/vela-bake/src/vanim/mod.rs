@@ -12,6 +12,7 @@ use vela_animation::{
 };
 
 pub mod cache;
+pub mod certify;
 pub mod encode;
 pub mod fit;
 pub mod frequency;

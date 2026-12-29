@@ -492,6 +492,12 @@ same bytes as before, except with `--profile astc`.
 - `vela_devtools::Hub::submit` queues a command without waiting for its reply.
 - `cargo run -p vela-web-tests` checks a browser build: a lint, tests in Node, one
   frame and the web host in headless Chrome.
+- `vela_web::WebApp::rests` (default `false`) lets an application pause rendering and
+  animation frames while nothing changes so the canvas keeps its picture; input, resize or
+  pixel ratio change, tab return, finished `Loading`, device restore, `Host::with`,
+  `Host::request` and `Context::waker` wake one frame with an ordinary `Frame::delta`,
+  while `Host::read` and `Host::stats` (`Stats::resting`) inspect without waking.
+  A frame that `frames_on_the_way` puts off stays due, so its wake is not lost.
 - `Bake::warnings` lists what an import left out. `vela-bake` prints it,
   `--report` stores it under `warnings`, and `--strict` turns it into an error.
 - `OwnedExtraLayer::from_rgba8_with_alpha` for blended and cut-out layers.

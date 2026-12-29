@@ -5,6 +5,7 @@ use crate::{
     flight::Flight,
     gpu::AdjustDevice,
     input::{Event, Input, InputOptions},
+    rest::{Loop, Waker, add_host},
     restore::{Restores, restore},
     size::CanvasSize,
 };
@@ -134,6 +135,21 @@ pub trait WebApp: Sized + 'static {
         context.draw(target)
     }
 
+    /// Whether the next frame would show what the last one does. The host then draws nothing
+    /// and asks for no animation frame, and the canvas keeps its picture. Asked before every
+    /// frame, before [`Self::update`] and before acquiring the canvas texture. Defaults to
+    /// `false`.
+    ///
+    /// An [`Event`], a new canvas size or pixel ratio, returning to the tab, [`Host::with`],
+    /// [`Host::request`], [`Waker::wake`] on [`Context::waker`], a finished
+    /// [`crate::fetch::Loading`] and a restored device each draw one frame without asking,
+    /// with an ordinary [`Frame::delta`]. While [`Options::frames_on_the_way`] puts that frame
+    /// off, it stays due. A step of DevTools is drawn without asking, too.
+    fn rests(&mut self, context: &Context) -> bool {
+        let _ = context;
+        false
+    }
+
     /// Something went wrong while running. The picture goes on after [`WebError::Gpu`], and
     /// after [`WebError::Lost`] as soon as there is another device. Anything else stops it.
     fn error(&mut self, context: &mut Context, error: &WebError) {
@@ -163,6 +179,8 @@ pub struct Stats {
     pub gpu_ms: Option<f64>,
     /// Smoothed time between frames.
     pub interval_ms: f64,
+    /// Nothing is drawn, see [`WebApp::rests`].
+    pub resting: bool,
 }
 
 /// Everything the host made, for the application to use.
@@ -171,6 +189,8 @@ pub struct Context {
     pub size: CanvasSize,
     pub pixel_ratio: f32,
     pub input: Input,
+    /// Ends a rest. Clone it into what answers later: a timer, a socket.
+    pub waker: Waker,
     pub app: App,
     /// The camera frames are drawn from.
     pub camera: Object,
@@ -198,6 +218,7 @@ impl Context {
             lighting: Self::lighting(&gpu, &options),
             size,
             pixel_ratio: 1.,
+            waker: input.queue.waker.clone(),
             input,
             app,
             camera,
@@ -222,10 +243,15 @@ impl Context {
         )
     }
 
+    /// The size the picture should have now, and its pixels per CSS pixel.
+    pub fn wanted_size(&self) -> Result<([u32; 2], f32)> {
+        let max_side = self.gpu.device.limits().max_texture_dimension_2d;
+        self.size.pixels(self.options.max_pixel_ratio, max_side)
+    }
+
     /// Bring the picture to the size of the canvas. `false`: there is nothing to draw on.
     pub fn fit(&mut self) -> Result<bool> {
-        let max_side = self.gpu.device.limits().max_texture_dimension_2d;
-        let (size, ratio) = self.size.pixels(self.options.max_pixel_ratio, max_side)?;
+        let (size, ratio) = self.wanted_size()?;
         if size.contains(&0) {
             return Ok(false);
         }
@@ -291,21 +317,72 @@ pub const TOLD_ERRORS: usize = 16;
 /// Weight of the newest frame in [`Stats::interval_ms`].
 pub const INTERVAL_WEIGHT: f64 = 0.1;
 
+/// The time the first frame after a rest stands for, before any was measured.
+pub const FIRST_INTERVAL_MS: f64 = 1000. / 60.;
+
+/// What became of one animation frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Turn {
+    Drawn,
+    /// The canvas has no size. The size it gets wakes the host.
+    NoSize,
+    /// The graphics card is behind, see [`Options::frames_on_the_way`]. Nothing was taken from
+    /// the input, and the frame is still due.
+    Late,
+    /// The application rests, see [`WebApp::rests`].
+    Rested,
+}
+
 impl<A: WebApp> State<A> {
-    pub fn frame(&mut self, time_ms: f64) -> Result<()> {
+    /// Ask the application whether it can do without the next frame.
+    pub fn rests(&mut self) -> Result<bool> {
+        let context = &mut self.context;
+        let (size, ratio) = context.wanted_size()?;
+        // On a hidden canvas nobody sees that it does not fit.
+        let fits = size.contains(&0) || (size, ratio) == (context.gpu.size(), context.pixel_ratio);
+        // A step that DevTools asked for is a frame of its own.
+        let steps = context.step && !size.contains(&0);
+        if !fits || steps || !self.page.rests(context) {
+            return Ok(false);
+        }
+        context.size.watch_ratio()?;
+        context.stats.resting = true;
+        #[cfg(feature = "devtools")]
+        if let Some(panel) = &mut self.panel {
+            panel.rest(context);
+        }
+        // The last frame may have failed only after its end.
+        self.tell_gpu_errors();
+        Ok(true)
+    }
+
+    /// Draw, or rest if nobody has `woken` the host and the application agrees.
+    pub fn turn(&mut self, time_ms: f64, woken: bool) -> Result<Turn> {
+        if !woken && self.rests()? {
+            return Ok(Turn::Rested);
+        }
+        self.frame(time_ms)
+    }
+
+    pub fn frame(&mut self, time_ms: f64) -> Result<Turn> {
         let started = dom::now();
         if self
             .flight
             .should_wait(self.context.options.frames_on_the_way, started)
         {
             self.tell_gpu_errors();
-            return Ok(());
+            return Ok(Turn::Late);
         }
         let context = &mut self.context;
+        let passed = (time_ms - self.last_ms).max(0.);
+        let rested = std::mem::take(&mut context.stats.resting);
         let since = if context.input.queue.away.take() {
             0.
+        } else if rested {
+            let usual = Some(context.stats.interval_ms).filter(|ms| *ms > 0.);
+            passed.min(usual.unwrap_or(FIRST_INTERVAL_MS))
         } else {
-            (time_ms - self.last_ms).max(0.)
+            passed
         };
         self.last_ms = time_ms;
         let events = context.input.take();
@@ -314,7 +391,7 @@ impl<A: WebApp> State<A> {
         }
         context.input.reuse(events);
         if !context.fit()? {
-            return Ok(());
+            return Ok(Turn::NoSize);
         }
         let delta = Duration::from_secs_f64(since / 1000.).min(context.options.max_delta);
         let frame = Frame {
@@ -351,7 +428,7 @@ impl<A: WebApp> State<A> {
             panel.show(context, time_ms);
         }
         self.tell_gpu_errors();
-        Ok(())
+        Ok(Turn::Drawn)
     }
 
     /// Hand everything to the device and compile what the next frame needs. Returns the
@@ -386,6 +463,10 @@ pub struct Shared<A> {
     pub request: Cell<Option<i32>>,
     pub tick: RefCell<Option<Tick>>,
     pub closed: Cell<bool>,
+    /// An error ended the loop, or the device did not come back.
+    pub stopped: Cell<bool>,
+    /// Draw the next frame without asking [`WebApp::rests`].
+    pub woken: Cell<bool>,
     pub visibility: RefCell<Option<Listener>>,
     pub stalls_before: u64,
 }
@@ -393,7 +474,7 @@ pub struct Shared<A> {
 impl<A: WebApp> Shared<A> {
     /// Ask for the next animation frame.
     pub fn request(&self) {
-        if self.closed.get() || self.request.get().is_some() {
+        if self.closed.get() || self.stopped.get() || self.request.get().is_some() {
             return;
         }
         if let (Ok(window), Some(tick)) = (dom::window(), &*self.tick.borrow()) {
@@ -417,22 +498,39 @@ impl<A: WebApp> Shared<A> {
         if self.restore_if_lost() {
             return;
         }
-        let mut failed = false;
+        // Without the application, while it gets a new device, there is nothing to draw.
+        let mut goes_on = false;
         if let Ok(mut state) = self.state.try_borrow_mut()
             && let Some(state) = &mut *state
         {
-            if let Err(error) = state.frame(time_ms) {
-                failed = true;
-                state.page.error(&mut state.context, &error);
+            match state.turn(time_ms, self.woken.take()) {
+                Ok(turn) => {
+                    // The frame is owed, whatever the application says by the next turn.
+                    if turn == Turn::Late {
+                        self.woken.set(true);
+                    }
+                    goes_on = turn != Turn::Rested;
+                }
+                Err(error) => {
+                    self.stopped.set(true);
+                    self.cancel_request();
+                    state.page.error(&mut state.context, &error);
+                }
             }
             state.context.stats.stalls = stalls() - self.stalls_before;
         }
         if self.closed.get() {
             // It was stopped from inside the frame.
             self.state.take();
-        } else if !failed {
+        } else if goes_on {
             self.request();
         }
+    }
+
+    /// Draw the next frame, also if the application rests.
+    pub fn wake(&self) {
+        self.woken.set(true);
+        self.request();
     }
 
     /// Take the application out of the loop while a new device is on its way.
@@ -457,6 +555,16 @@ impl<A: WebApp> Shared<A> {
         // A running frame holds the state and drops it at its end.
         let state = self.state.try_borrow_mut().ok().and_then(|mut s| s.take());
         drop(state);
+    }
+}
+
+impl<A: WebApp> Loop for Shared<A> {
+    fn wake(&self) {
+        self.wake();
+    }
+
+    fn look(&self) {
+        self.request();
     }
 }
 
@@ -491,7 +599,7 @@ impl<A: WebApp> Host<A> {
         context.stats.loaded_ms = dom::now() - started_ms;
         #[cfg(feature = "devtools")]
         let panel = if context.options.panel {
-            Some(crate::panel::Panel::new(&canvas)?)
+            Some(crate::panel::Panel::with_waker(&canvas, &context.waker)?)
         } else {
             None
         };
@@ -511,11 +619,18 @@ impl<A: WebApp> Host<A> {
         state.frame(state.last_ms)?;
         state.context.stats.drawn_ms = dom::now() - started_ms;
 
+        let wakers = [
+            state.context.waker.clone(),
+            state.context.size.waker.clone(),
+        ];
         let shared = Rc::new(Shared {
             state: RefCell::new(Some(state)),
             request: Cell::new(None),
             tick: RefCell::new(None),
             closed: Cell::new(false),
+            stopped: Cell::new(false),
+            // Whatever came before anybody could be woken.
+            woken: Cell::new(true),
             visibility: RefCell::new(None),
             stalls_before,
         });
@@ -527,13 +642,19 @@ impl<A: WebApp> Host<A> {
             }
         });
         shared.tick.replace(Some(tick));
+        let host: Rc<dyn Loop> = shared.clone();
+        for waker in &wakers {
+            waker.host.replace(Some(Rc::downgrade(&host)));
+        }
+        add_host(Rc::downgrade(&host));
         shared.request();
         spawn_local(compile_behind(rest, Rc::downgrade(&shared), 0));
         Ok(Self { shared })
     }
 
     /// Reach into the running application, for example from a button of the page. Fails
-    /// with [`WebError::Busy`] when called from inside a frame.
+    /// with [`WebError::Busy`] when called from inside a frame. Ends a rest: to ask often,
+    /// use [`Self::read`].
     pub fn with<R>(&self, run: impl FnOnce(&mut A, &mut Context) -> R) -> Result<R> {
         let mut state = self
             .shared
@@ -541,11 +662,30 @@ impl<A: WebApp> Host<A> {
             .try_borrow_mut()
             .map_err(|_| WebError::Busy)?;
         let state = state.as_mut().ok_or(WebError::Busy)?;
-        Ok(run(&mut state.page, &mut state.context))
+        let answer = run(&mut state.page, &mut state.context);
+        self.shared.wake();
+        Ok(answer)
+    }
+
+    /// Look at the running application. Unlike [`Self::with`] this does not end a rest.
+    pub fn read<R>(&self, run: impl FnOnce(&A, &Context) -> R) -> Result<R> {
+        let state = self.shared.state.try_borrow().map_err(|_| WebError::Busy)?;
+        let state = state.as_ref().ok_or(WebError::Busy)?;
+        Ok(run(&state.page, &state.context))
+    }
+
+    /// Draw a frame, also if the application rests: [`WebApp::rests`].
+    pub fn request(&self) {
+        self.shared.wake();
     }
 
     pub fn stats(&self) -> Result<Stats> {
-        self.with(|_, context| context.stats)
+        // Whoever woke the host has ended the rest, although the frame is still to come.
+        let woken = self.shared.woken.get();
+        self.read(|_, context| Stats {
+            resting: context.stats.resting && !woken,
+            ..context.stats
+        })
     }
 
     pub fn stop(self) {}
@@ -563,12 +703,16 @@ pub fn watch_visibility<A: WebApp>(shared: &Rc<Shared<A>>) -> Result<Listener> {
     let (shared, page) = (Rc::downgrade(shared), document.clone());
     Listener::new(&document, "visibilitychange", move |_: web_sys::Event| {
         let visible = page.visibility_state() == web_sys::VisibilityState::Visible;
-        if let Some(shared) = shared.upgrade()
-            && let Ok(mut state) = shared.state.try_borrow_mut()
+        let Some(shared) = shared.upgrade() else {
+            return;
+        };
+        if let Ok(mut state) = shared.state.try_borrow_mut()
             && let Some(state) = &mut *state
         {
             state.page.visible(&mut state.context, visible);
         }
+        // A browser may have thrown the picture away.
+        shared.wake();
     })
 }
 

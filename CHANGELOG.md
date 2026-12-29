@@ -11,6 +11,17 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- **Rust API migration.** For full `gpu::ScenePipelineSpec` literals add
+  `depth_compare: wgpu::CompareFunction::Greater` and `depth_write: None` to keep
+  the previous depth behaviour. Alternatively start with
+  `ScenePipelineSpec::opaque(format, textured)` or
+  `ScenePipelineSpec::blended(format, textured, blend)`.
+  For full `PbrMaterial` literals add `diffuse_transmission: 0.` and
+  `diffuse_transmission_tint: [1.; 3]`, or end the literal with `..Default::default()`.
+- Build a DevTools recorder with `Recorder::new(capacity)`. Its new `drain` guard
+  clears outstanding command demand when the receiver closes.
+- ARM64 bounds, fog and UV packing use NEON. Small Morton sorts preserve ties.
+  Invalid LOD references now report errors during instantiation.
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,
@@ -115,6 +126,16 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Rebuild paired shell volumes with non-planar sides to match the surface
+  diagonals. Missing partners and incompatible diagonals return errors.
+- Small meshes keep their cut caps. A repeated plane makes one cap. Caps keep
+  their UVs even on a surface without texture coordinates.
+- Picking keeps rays along box faces on WebAssembly and grazing triangle hits
+  on ARM64. Large DAG cuts subtract retired triangles before clamping the count.
+- An empty or closed DevTools queue no longer keeps an occluded window drawing.
+  Clearing static voxel patches preserves dynamic blocks.
+- `vela-bake` exposes `volume` without `gltf`. The paths
+  `gpu::renderer::{begin_pass, pipeline}` remain available.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
@@ -132,6 +153,14 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `shell-clip` cuts indexed surfaces with per-cap materials. Bake tetrahedra
+  with `vela-bake/volume` and load the optional stream with `asset-volume`.
+- Forward rendering gains per-instance materials and UV offsets, pipeline
+  prewarming, layer mip generation, opaque-pass hooks, shadow reuse, glass
+  transmission, shader hooks and contact AO.
+- `Raycaster::intersect_scene_nearest`, `surface_grid_with_uvs`, DevTools wake
+  hooks and fallible publication, preview device events, colour input options,
+  shared scrollbar handling and RGBA and greyscale-alpha PNG export.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

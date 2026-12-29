@@ -33,6 +33,9 @@ Features: `asset`, `asset-compress` (compact geometry decoder), `asset-volume` (
 
 ## Bake & Load
 
+- Enable `volume` alone for `vela_bake::volume`. Pass mesh vertex indices to `build_paired_shell_volume(&mesh, &outer_tris, &inner_of_outer, options)?`. Supply a mapping slot for every vertex and a valid partner for every outer index used.
+  Side triangles determine diagonals after position quantization. Conflicting or cyclic choices return `Err`. Preserve the same diagonal on both sides of each shared quad.
+
 ```sh
 # audio = WAV/QOA only; add vorbis,opus,flac as needed; omit texture-buckets* for WebGPU 16-texture builds
 cargo install vela-bake --features scene,texture-buckets-4,animation,audio,vorbis,opus,flac,baked-light

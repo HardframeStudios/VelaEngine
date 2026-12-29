@@ -57,3 +57,4 @@ let dag = terrain.virtualized_fast(128)?; // fast QEM-only, or .virtualized(128)
 
 - **Indexed shell clipping (`shell-clip`):** `IndexedSurface::{from_geometry, from_submeshes, to_geometries, to_merged_geometry}` + `IndexedSurfaceClipper::with_capacity(v, t)` → `clip_plane` / `clip_planes(&surface, geom.volume(), &planes, |ctx: CutCapContext| CutCapMaterial { material_id, uvs: ctx.planar_uvs(1.) })` (`ClipPlane::from_point_normal`).
   - Preserves inner/outer `SurfaceSubmesh` boundaries and UV seams (edge crossings cached per vertex-index pair); optional `TetraVolume` (`asset-volume`, positive `orient3d_f64 > 0` tetrahedra via `geom.with_volume(vol)?` / `geom.volume()`) emits watertight cross-section caps on concave thin-walled shells.
+  - Pass normalized planes from `ClipPlane::new`. Exact duplicates use the first `CutCapContext::plane_index`. Without surface UVs the first cap creates a UV stream with `[0., 0.]` for existing vertices.

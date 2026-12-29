@@ -320,6 +320,8 @@ pub fn choose(job: &Job<'_>, key: v::Id) -> Result<Baked> {
             )?;
             continue;
         }
+        let accepted = decoded.clips.first().context("missing decoded clip")?;
+        measured.bound_m_s = speed::bound(job, accepted, measured.observed_m_s);
         let bytes = encoded.finish(job, &measured)?;
         report.stored = [trial.grid.numerator, trial.grid.denominator];
         return Ok(Baked {

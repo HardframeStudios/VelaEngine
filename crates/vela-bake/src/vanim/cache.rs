@@ -1,7 +1,7 @@
 use super::*;
 
 /// Invalidate cached output on any change to the allocator, sampler or file layout.
-pub const VERSION: &[u8] = b"VANIM5-SLERP-BAKE-4";
+pub const VERSION: &[u8] = b"VANIM5-SLERP-BAKE-5";
 
 pub fn key(surface: &v::Prepared, input: Dense<'_>, o: &Options) -> v::Id {
     motion_key(static_key(surface), input, o)

@@ -90,6 +90,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             "warning":c.frequency.warning(),
                 "error_reference":"supplied samples and their SLERP/linear interpolation",
                 "raw":c.raw,
+                "speed_m_s":{"observed":m.observed_m_s,"bound":m.bound_m_s,"sample_hz":m.observed_hz},
                 "surface":{"max_mm":m.all.max_mm,"rms_mm":m.all.rms_mm,"samples":m.all.samples},
                 "attachments":{
                     "max_mm":p.stats.max_mm,"rms_mm":p.stats.rms_mm,"samples":p.stats.samples,

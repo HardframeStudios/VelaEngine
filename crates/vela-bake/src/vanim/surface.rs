@@ -12,6 +12,9 @@ pub struct Measurement {
     pub all: ErrorStats,
     pub without_cuts: ErrorStats,
     pub observed_m_s: f32,
+    pub observed_hz: f32,
+    /// Continuous decoded grid within one playback period, excluding a loop reset.
+    pub bound_m_s: Option<f32>,
     pub protection: Protection,
     pub mesh: usize,
     pub vertex: usize,
@@ -335,6 +338,7 @@ pub fn measure(job: &Job<'_>, decoded: &v::Asset) -> Result<Measurement> {
         prev = Some(time);
     }
     worst.all = full.stats();
+    worst.observed_hz = job.hz();
     worst.without_cuts = clean.stats();
     Ok(worst)
 }

@@ -17,6 +17,7 @@ pub mod fit;
 pub mod frequency;
 pub use frequency::{InputKind, KeyRate, RateReport};
 pub mod input;
+pub mod speed;
 pub mod surface;
 pub use cache::BakeCache;
 pub use surface::{ErrorStats, Measurement};

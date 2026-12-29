@@ -118,7 +118,7 @@ impl PreparedClip {
             measured_mm: m.all.max_mm,
             hz: job.hz(),
             observed: m.observed_m_s,
-            bound: None,
+            bound: m.bound_m_s,
         });
         self.file.sections[0] = self.clip.section(l)?;
         let size = self

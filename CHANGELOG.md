@@ -430,6 +430,9 @@ same bytes as before, except with `--profile astc`.
 - GPU skinning dispatches workgroups in rows up to `MAX_SKIN_VERTICES` (`1 << 24`) vertices
   when device buffer limits allow instead of stopping at `4,194,240`, and reports limit
   rejections as `AnimationError::Limit { kind, value, limit }`.
+- `LightingPipeline::render_captured_with_effects` submits what its first hook encoded even
+  if the frame then fails. A character that was skinned in such a frame and then held still
+  kept the pose before it.
 
 ### Added
 

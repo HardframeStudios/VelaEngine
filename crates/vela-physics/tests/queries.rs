@@ -83,7 +83,8 @@ fn gravity_alone_cannot_launch_a_resting_elastic_sphere() {
     }
     sim.bodies[0].velocity = Vec3::NEG_Y * 3.;
     sim.step(&world, Vec3::NEG_Y * 19.6, 1. / 30., 0);
-    assert!((sim.bodies[0].velocity.y - 3.).abs() < 1e-5);
+    // It leaves at 3 and gravity slows it for the rest of the tick.
+    assert!((sim.bodies[0].velocity.y - (3. - 19.6 / 30.)).abs() < 1e-5);
     assert!(sim.bodies[0].sphere.center.y > rest.y);
 }
 
@@ -684,7 +685,9 @@ fn wall_clips_only_the_blocked_ramp_rise() {
             assert!(player.ground.is_some());
             for (jump, speed) in [(true, 5.22), (false, 4.24)] {
                 let d = player.step(&world, Vec3::X, jump, dt);
-                assert!((d.y - speed * dt).abs() < 1e-5, "{d:?}");
+                // The rise follows the mean speed of the tick.
+                let mean = speed + 0.5 * player.gravity * dt;
+                assert!((d.y - mean * dt).abs() < 1e-5, "{d:?}");
                 assert!(player.ground.is_none());
             }
         }
@@ -709,8 +712,10 @@ fn steep_contacts_preserve_airborne_rise_but_cannot_lift_a_walker() {
     for (jump, speed) in [(true, 5.22), (false, 4.24), (false, 3.26)] {
         let d = player.step(&ramp, Vec3::new(0.6, 0., 0.1), jump, 0.05);
         assert!((player.vertical_speed - speed).abs() < 1e-5);
+        // The rise follows the mean speed of the tick, half a gravity step above the last.
+        let mean = speed + 0.5 * player.gravity * 0.05;
         assert!(
-            (d.y - speed * 0.05).abs() < 1e-5 && (d.z - 0.1).abs() < 1e-5,
+            (d.y - mean * 0.05).abs() < 1e-5 && (d.z - 0.1).abs() < 1e-5,
             "{d:?}"
         );
         assert!(player.ground.is_none());
@@ -2769,3 +2774,7 @@ fn articulated_ragdoll_stack_damping_energy_and_moving_floor() {
 #[cfg(feature = "articulated")]
 #[path = "suite/slope.rs"]
 pub mod slope;
+
+#[cfg(feature = "dynamics")]
+#[path = "suite/rebound.rs"]
+pub mod rebound;

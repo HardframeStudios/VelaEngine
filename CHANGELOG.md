@@ -373,6 +373,19 @@ same bytes as before.
     `a ? true : f()`. `if (a && ray(p, t)) { … }` stays if only that block reads `t`.
   - `continue` in `do … while` skipped the condition. Put the rest of the body into an `if`.
   - `float a[2][3]` was three arrays of two, in buffers as well. Write `float[3] a[2]`.
+- `Character` jumps as high as `jump_speed² / (2 * gravity)` says, at any tick length: 2 %
+  higher than before at 144 Hz, 6 % at 60 Hz and 11 % at 30 Hz. To keep the height a game was
+  tuned for at a tick of `dt`, set `jump_speed` to `sqrt(jump_speed * max(jump_speed - gravity * dt, 0))`.
+  Zero means it did not leave the ground before.
+  `last_landing_speed` is the speed at the touch, not at the end of that tick.
+- Rename `Body::sweep_integrated` to `sweep_mean_delta` and `sweep_integrated_with` to
+  `sweep_mean_delta_with`. After adding `acceleration_step` to `velocity`, replace
+  `velocity * dt` with `(velocity - acceleration_step * 0.5) * dt` for the displacement.
+  With `None` the displacement is still a position correction.
+- `Dynamics` gains `rebounds`, a reusable scratch vector. Use `..Default::default()`
+  in struct literals or initialize it with `Vec::with_capacity(body_count)`.
+- `Body::velocity` in `Dynamics` is the velocity at the end of the tick. A body that hangs still
+  on a link reads half a tick of gravity (0.08 m/s at 60 Hz) instead of zero.
 
 ### Fixed
 
@@ -567,6 +580,13 @@ same bytes as before.
   all outer taps and the center blocker agree (full umbra or lit), sampling the two
   inner rings (16 taps total) only inside true penumbras. Narrow contact shadows keep
   the 8-tap path.
+- A `Body` in `Dynamics` bounces to the height its `restitution` gives, at any tick length. It
+  lost 4 % per bounce at 60 Hz, and with `swept_constraints = false` it hardly bounced at all.
+  With `swept_constraints = false`, a body that a link pulls in that tick does not bounce.
+  With swept constraints, distance links now limit velocity corrections after a bounce.
+  A link can still be stretched when its endpoints are already moving together. Turning
+  that stretch into speed used to accelerate the rebound. Residual stretch can still
+  add energy in later ticks.
 
 ### Added
 

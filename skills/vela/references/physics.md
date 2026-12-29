@@ -96,6 +96,10 @@ sim.constraints.push(Distance { a: 0, b: 1, length: 2. });
 sim.step(&space, Vec3::NEG_Y * 19.6, dt, 4);
 ```
 
+- **`Body::velocity`:** velocity at the end of the tick. A body hanging still on a link reads `gravity * dt / 2`, not zero: put a sleep threshold above it.
+- **Jump height (`Character`):** `jump_speed² / (2 * gravity)` at any `dt`.
+- **Bodies stepped by hand (`Body::sweep_mean_delta`, `sweep_mean_delta_with`):** add the acceleration to `velocity` first, then pass `delta = (velocity - acceleration_step * 0.5) * dt`, not `velocity * dt`.
+
 - **Fracture (`fracture`):** `Voronoi::new(sites, cuts).fracture(aabb, &cuts /* &[Vec4] */, &sites /* &[Vec3] */, |face| ...) -> bool` (extra planes `n.dot(p) <= w`; copy face in callback; outward winding; vol = `Σ a·(b×c)/6`, first moment = `Σ (a·(b×c)/6)*(a+b+c)/4`).
 
 ## Stairs, Voxel Cache & Unbounded Spatial Hash
@@ -104,6 +108,7 @@ sim.step(&space, Vec3::NEG_Y * 19.6, dt, 4);
 - **BVH & ray fast paths (`spatial`):** `SpatialWorld::raycast_any(origin, dir, limit, filter) -> bool` early-exit occlusion raycast; `SpatialWorld::overlaps_aabb(aabb, filter) -> bool`; `Capsule::separation(Shape::Triangle)` fast-paths `half_segment == 0.` to `Sphere::contact_triangle`; `raycast::PreparedRay::new(ray)` stores `{ ray, inv_dir, axis_zero }` (SIMD `Packet::ray_mask_prepared` applies a 4-ULP outward slab pad). A ray through the common edge or corner of `Shape::Triangle` colliders hits one of them.
 - **Voxel `PlanePatchCache` (`voxel-cache`):** caches static `Triangle`, `Box`, `OrientedBox`, `Sphere`, and `Capsule` colliders (leaving `world.dynamic` live) into `PlanePatch` blocks (`PlanePatchConfig { cell_size, query_pad, normal_cos, plane_epsilon, merge_gap, min_wall_rise, max_patches_per_voxel, max_scratch_patches, backside_tolerance_factor, max_back_pen, max_voxels, max_cached_blocks }`). Call **`cache.sync_dynamic(&world, filter)`** once per tick for dynamic OBB culling (`resolve_spheres_a`, `support_for_spheres_a`, `resolve_sphere_synced`, `support_for_sphere_synced`, `support_for_sphere`).
 - **Dense chains / fabric (`dynamics`, `spatial`):**
-  - `sim.config = DynamicsConfig { swept_constraints, island_broadphase }` reuses scratch buffers with zero steady-state allocs (disable `swept_constraints` for soft chains; enable `island_broadphase` to share one broadphase slice per island).
+  - Reserve `sim.rebounds` for the body count before the first swept bounce with links to avoid an allocation. For an outgoing normal speed above 0.5 m/s, links reached by the impact limit their velocity correction during that tick to avoid adding kinetic energy.
+  - `sim.config = DynamicsConfig { swept_constraints, island_broadphase }` reuses scratch buffers with zero steady-state allocs (disable `swept_constraints` for soft chains: linked bodies then do not bounce; enable `island_broadphase` to share one broadphase slice per island).
   - `vela::physics::spatial_hash::SpatialHash3D` handles unbounded coordinates (`build`/`build_a`, `for_each_pair`/`for_each_pair_a`, `visit_built_pairs`, in-place Gauss-Seidel `project_built`). Its arrays are public to read; lengths that do not fit panic, as do ranges past the particles in `scan_pure_range`/`scan_mixed_range` (the `_unchecked` pair skips the check). Pair callbacks are unordered (`i < j` and `j < i` both occur across cells) — skip bonded neighbors symmetrically with `i.abs_diff(j) == 1` rather than `j == i + 1` so opposite-order pairs are not double-pushed.
 - **Articulated resting & solver (`articulated`):** `OrientedCapsule::resting_ends` + `add_resting` keep the outermost two coplanar contacts per flat face (including gravity-arriving ends within `dt`), paired with `flatten_seams` and `prune_unsupported_resting` for seamless tiled floors. `RootSolve` caches the 6×6 root Schur complement and `Link::axes` caches the world rotation matrix per step.

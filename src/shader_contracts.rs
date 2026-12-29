@@ -447,8 +447,13 @@ pub fn vertex_color_contract(textured: bool) -> ShaderContract {
         "scene_vc"
     }
     .into();
+    with_vertex_color_stream(contract, if textured { 3 } else { 2 })
+}
+
+#[cfg(feature = "vertex-colors")]
+pub fn with_vertex_color_stream(contract: ShaderContract, slot: u32) -> ShaderContract {
     contract.vertex_stream(
-        if textured { 3 } else { 2 },
+        slot,
         4,
         VertexStep::Vertex,
         &[VertexAttrSpec {
@@ -459,7 +464,33 @@ pub fn vertex_color_contract(textured: bool) -> ShaderContract {
     )
 }
 
-/// All root crate shader contracts in build compilation order.
+#[cfg(all(feature = "vertex-colors", feature = "pbr"))]
+pub fn colored_pbr(mut contract: ShaderContract) -> ShaderContract {
+    contract.name = format!("{}_vc", contract.name).into();
+    with_vertex_color_stream(contract, 3)
+}
+
+/// Extra vertex interfaces for the built-in PBR passes. Custom hooks keep their own inputs.
+#[cfg(all(feature = "vertex-colors", feature = "pbr"))]
+pub fn pbr_color_contracts() -> impl Iterator<Item = ShaderContract> {
+    [
+        scene_pbr_contract(),
+        #[cfg(feature = "forward-transmittance")]
+        scene_pbr_transmittance_contract(),
+    ]
+    .into_iter()
+    .map(colored_pbr)
+}
+
+/// Include every built-in variant when building shaders or translating them for other backends.
+pub fn root_contracts_with_variants() -> impl Iterator<Item = ShaderContract> {
+    let contracts = all_root_contracts().into_iter();
+    #[cfg(all(feature = "vertex-colors", feature = "pbr"))]
+    let contracts = contracts.chain(pbr_color_contracts());
+    contracts
+}
+
+/// Root crate shader contracts before the optional PBR vertex variants.
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
         scene_contract(),

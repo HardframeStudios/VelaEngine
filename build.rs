@@ -9,7 +9,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(feature = "gpu")]
     {
         println!("cargo::rerun-if-changed=src/shader_contracts.rs");
-        for contract in shader_contracts::all_root_contracts() {
+        for contract in shader_contracts::root_contracts_with_variants() {
             let name = contract.name.clone();
             compile(&name, contract)?;
         }
@@ -43,9 +43,16 @@ pub fn compile(
     name: &str,
     contract: vela_shader::ShaderContract,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let output = name;
+    let name = match output {
+        "scene_pbr_vc" => "scene_pbr",
+        "scene_pbr_transmittance_vc" => "scene_pbr_transmittance",
+        _ => output,
+    };
     let path = format!("src/shaders/{name}.glsl");
     let mut source = vela_shader::preprocess_file(&path)?;
     source.define_enabled(&[
+        (output != name, "VELA_VERTEX_COLORS"),
         (cfg!(feature = "ui-kit") && name == "hud", "VELA_PANELS"),
         (
             cfg!(feature = "morph-targets") && name == "skinning",
@@ -86,7 +93,7 @@ pub fn compile(
         .map_err(|error| format!("GLSL ({name}): {error}"))?;
     compiled.emit_rerun_if_changed();
     compiled
-        .write_to_out_dir(name)
+        .write_to_out_dir(output)
         .map_err(|error| format!("WGSL artifact ({name}): {error}"))?;
     Ok(())
 }

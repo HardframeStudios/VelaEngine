@@ -77,6 +77,10 @@ impl Index {
         rig.compatible(&self.header)?;
         let e = self.entry(Key::clip(id))?;
         let clip = Clip::read(e.input(bytes)?, rig, access, b)?;
+        e.start().plus(28).ensure(
+            clip.metrics.is_none() || self.header.surface != [0; 32],
+            "missing surface ID",
+        )?;
         let first = self
             .clips
             .get(id.saturating_sub(1) as usize)
@@ -99,6 +103,7 @@ impl Index {
                     .is_none_or(|next| next.key.tag[0] & 128 != 0 || next.key.owner != id),
             "clip data count",
         )?;
+        b.charge(size_of::<Clip>() + 2 * size_of::<usize>(), e.start())?;
         Ok(BoundClip {
             clip: Arc::new(clip),
             rig: rig.clone(),
@@ -192,6 +197,14 @@ impl Asset {
         source: impl Fn(usize, &Entry) -> Result<&'a [u8]>,
     ) -> Result<Self> {
         let mut b = index.budget()?;
+        // Reserve room for one incoming range. The caller owns any complete source buffer.
+        let staging = index
+            .entries
+            .iter()
+            .map(|e| e.length)
+            .max()
+            .unwrap_or_default();
+        b.charge(staging, HEAD.at(16))?;
         let rig = if index.embedded {
             let entry = index.entry(Key::new(RIG, 0, 0))?;
             Rig::read(entry.input(source(0, entry)?)?, &index.header, &mut b)?

@@ -46,7 +46,11 @@ impl Location {
         }
     }
     pub fn error(self, field: &'static str) -> Error {
-        Error { at: self, field }
+        Error {
+            at: self,
+            field,
+            shortage: None,
+        }
     }
     pub fn ensure(self, valid: bool, field: &'static str) -> Result<()> {
         if valid {
@@ -60,6 +64,8 @@ impl Location {
 pub struct Error {
     pub at: Location,
     pub field: &'static str,
+    /// Requested and remaining bytes for a memory budget failure.
+    pub shortage: Option<(usize, usize)>,
 }
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -72,7 +78,11 @@ impl std::fmt::Display for Error {
             k.id,
             self.at.offset,
             self.field
-        )
+        )?;
+        if let Some((need, left)) = self.shortage {
+            write!(f, " ({need} bytes required, {left} available)")?;
+        }
+        Ok(())
     }
 }
 impl std::error::Error for Error {}
@@ -126,10 +136,10 @@ impl Budget {
         }
     }
     pub fn charge(&mut self, bytes: usize, at: Location) -> Result<()> {
-        self.remaining = self
-            .remaining
-            .checked_sub(bytes)
-            .ok_or(at.error("memory limit"))?;
+        self.remaining = self.remaining.checked_sub(bytes).ok_or(Error {
+            shortage: Some((bytes, self.remaining)),
+            ..at.error("memory limit")
+        })?;
         Ok(())
     }
     pub fn vector<T>(&mut self, n: usize, at: Location) -> Result<Vec<T>> {

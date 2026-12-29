@@ -165,6 +165,11 @@ impl Coverage {
                 t.channel == Channel::Weight || flags[t.index as usize] & 128 == 0,
                 "protected channel removed",
             )?;
+        }
+        self.check_permit(access, at)
+    }
+    pub fn check_permit(&self, access: Access<'_>, at: Location) -> Result<()> {
+        for t in &self.omitted {
             at.ensure(
                 access
                     .permit
@@ -464,6 +469,13 @@ impl Clip {
             at.ensure((first & 65535) + more <= 65535, "coverage range")?;
             at.ensure(prev.is_none_or(|x| x < (group, first)), "coverage order")?;
             prev = Some((group, first + more));
+            let end = (first & 65535) + more;
+            let limit = if group != 0 && first >> 16 == 3 {
+                rig.skeleton.weights.len()
+            } else {
+                rig.skeleton.joints.len()
+            };
+            at.ensure((end as usize) < limit, "coverage target")?;
             sizes[group] += more as usize + 1;
             at.ensure(sizes[group] <= MAX_CHANNELS, "coverage count")?;
         }
@@ -503,6 +515,9 @@ impl Clip {
             let mut targets = b.vector(g.tracks.len(), loc)?;
             targets.extend(g.tracks.iter().map(|t| t.target));
             coverage.validate(&rig.skeleton, &targets, access, loc, b)?;
+        }
+        if matches!(clip.layout, Layout::Raw { .. }) {
+            coverage.check_permit(access, loc)?;
         }
         // RAW targets arrive later. Carry the caller's constraints across range requests.
         if matches!(clip.layout, Layout::Raw { .. }) && !access.protected.is_empty() {

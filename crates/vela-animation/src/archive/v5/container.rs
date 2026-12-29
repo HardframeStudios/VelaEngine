@@ -13,7 +13,11 @@ pub struct Header {
 impl Header {
     pub fn read(bytes: &[u8], length: u64, limits: Limits) -> Result<Self> {
         let mut r = Input::new(bytes, HEAD.at(0));
-        HEAD.at(0).ensure(r.take(8)? == MAGIC, "version")?;
+        let magic = r.take(8)?;
+        if magic[..6] == MAGIC[..6] && (1..=4).contains(&magic[6]) && magic[7] == 0 {
+            return Err(HEAD.at(0).error("need whole legacy archive"));
+        }
+        HEAD.at(0).ensure(magic == MAGIC, "version")?;
         HEAD.at(8).ensure(
             r.long()? == length && length <= limits.file.min(64 << 30),
             "file length",

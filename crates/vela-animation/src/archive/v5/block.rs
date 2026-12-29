@@ -195,6 +195,14 @@ impl Page {
             .plus(size)
             .ensure(bytes[size..].iter().all(|v| *v == 0), "stream padding")?;
         let width = g.tracks.len();
+        // Even constant tracks require a flag and one literal per component.
+        let min_bits = g.tracks.iter().try_fold(0usize, |total, d| {
+            total.checked_add(1 + d.lanes() * (usize::from(d.exponent) + 2))
+        });
+        start.ensure(
+            min_bits.is_some_and(|bits| bits <= size * 8),
+            "missing literals",
+        )?;
         let count = frames
             .checked_mul(width)
             .filter(|v| *v <= b.limits.page.min(16 << 20) / 16)

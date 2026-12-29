@@ -118,6 +118,12 @@ same bytes as before, except with `--profile astc`.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
+- The seams of a flat floor of triangles no longer push the links of an `ArticulatedBody`. The
+  neighbour of the triangle under a link pushed it aside from their common edge: on cells of up
+  to 0.25 m a capsule laid down at rest moved by up to 33 mm in two seconds, and a smooth ball
+  at 2 m/s lost up to 0.3 m/s at 60 Hz and most of its speed at 30 Hz.
+  `ArticulatedBody::flatten_seams` turns such contacts into contacts with the face under the
+  link. Seams between boxes still push.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.

@@ -114,6 +114,8 @@ same bytes as before, except with `--profile astc`.
   In `lit_group0.glsl` bindings 9 and 17 are gone and binding 16 is `shadow_blockers`:
   build your own shaders of group 0 again.
 - `gpu::Renderer` casts no shadow from a mesh with `layers = 0`, as `LightingPipeline` does.
+- A `SpatialHash3D` built from no particles, or with a cell size it cannot use, is empty. It
+  went on to find the particles of the build before. `clear` empties it as well.
 - In a browser `LightingPipeline::new` no longer compiles every pipeline before the
   first frame. Wait for `frame_pipelines(&scene).compile()` before it and spawn
   `pipelines().compile_each()` behind it; what is left out is built at its first use,

@@ -1,5 +1,5 @@
 //! Offline dense local TRS and morph weights → stand-alone V5 clip.
-//! No source format parser, runtime optimizer or hidden global cache.
+//! The input module reads tool jobs. The optimizer only takes typed, dense data.
 use anyhow::{Context, Result, bail, ensure};
 use std::time::Duration;
 use vela::{
@@ -14,6 +14,7 @@ use vela_animation::{
 pub mod cache;
 pub mod encode;
 pub mod fit;
+pub mod input;
 pub mod surface;
 pub use cache::BakeCache;
 pub use surface::{ErrorStats, Measurement};

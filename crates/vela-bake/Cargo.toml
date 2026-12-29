@@ -41,7 +41,7 @@ ktx2 = [
 # Basis Universal sources (ETC1S, UASTC, UASTC HDR), decoded in Rust.
 basis = ["ktx2", "dep:basisu"]
 animation = ["gltf", "vela/animation-asset"]
-vanim = ["dep:vela-animation", "dep:blake3"]
+vanim = ["dep:vela-animation", "dep:blake3", "dep:serde_json"]
 audio = ["vela/audio-asset", "vela/audio-qoa", "vela/audio-wav"]
 vorbis = ["audio", "vela/audio-vorbis"]
 opus = ["audio", "vela/audio-opus"]

@@ -107,6 +107,7 @@ pub fn write_rig(s: &Skeleton, names: &[String], limits: Limits) -> Result<(Sect
         w.word(parent)?;
         let q = j.rest.rotation;
         w.at().ensure(q.is_normalized(), "rest rotation")?;
+        let q = q.normalize();
         let q = if canonical(q) { q } else { -q };
         for x in j
             .rest

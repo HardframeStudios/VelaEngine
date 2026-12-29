@@ -107,7 +107,7 @@ pub struct Coverage {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Access<'a> {
     pub protected: &'a [u16],
-    /// Explicit opt-in for each omitted channel. Does not override protection.
+    /// Sorted by Target::word. Explicit opt-in for each omitted channel. Does not override protection.
     pub permit: &'a [Target],
 }
 impl Coverage {
@@ -302,12 +302,7 @@ impl Clip {
         w.word(intervals)?;
         w.word(count)?;
         let c = &self.coverage;
-        w.count(
-            c.protected
-                .len()
-                .saturating_add(c.omitted.len())
-                .saturating_add(c.rest.len()),
-        )?;
+        w.word(0)?;
         if self.seamless {
             flags |= LOOP_FLAG
         }
@@ -331,19 +326,32 @@ impl Clip {
                 w.word(t.word())?;
             }
         }
+        let start = w.data.len();
         for &j in &c.protected {
             w.word(PROTECT_FLAG | u32::from(j))?;
         }
-        for &t in &c.rest {
-            w.word(REST_FLAG | t.word())?;
+        for (flag, mut list) in [(REST_FLAG, c.rest.as_slice()), (0, c.omitted.as_slice())] {
+            while let Some((&t, rest)) = list.split_first() {
+                let more = rest
+                    .iter()
+                    .take(4095)
+                    .enumerate()
+                    .take_while(|(i, x)| {
+                        x.channel == t.channel && x.word() == t.word() + 1 + *i as u32
+                    })
+                    .count();
+                w.word(flag | t.word() | (more as u32) << 18)?;
+                list = &rest[more..];
+            }
         }
-        for &t in &c.omitted {
-            w.word(t.word())?;
-        }
+        let count =
+            u32::try_from((w.data.len() - start) / 4).map_err(|_| w.at().error("coverage size"))?;
+        w.data[24..28].copy_from_slice(&count.to_le_bytes());
         w.push(self.name.as_bytes())?;
         w.finish()
     }
-    pub fn read(mut r: Input<'_>, rig: &Rig, access: Access<'_>, b: &mut Budget) -> Result<Self> {
+    /// Inspect declarations before choosing an omission policy. Binding also checks access.
+    pub fn inspect(mut r: Input<'_>, rig: &Rig, b: &mut Budget) -> Result<Self> {
         let at = r.start;
         let id = at.key.owner;
         let frames = r.word()?;
@@ -446,14 +454,18 @@ impl Clip {
             let v = u32::from_le_bytes(word);
             let group = match v >> 30 {
                 2 if v & 0x7fff0000 == 0 => 0,
-                1 if v & 0x3ffc0000 == 0 => 1,
-                0 if v & 0x3ffc0000 == 0 => 2,
+                1 => 1,
+                0 => 2,
                 _ => return Err(loc.plus(4 * i).error("coverage flags")),
             };
-            loc.plus(4 * i)
-                .ensure(prev.is_none_or(|x| x < (group, v)), "coverage order")?;
-            prev = Some((group, v));
-            sizes[group] += 1;
+            let at = loc.plus(4 * i);
+            let first = v & 0x3ffff;
+            let more = (v >> 18) & 4095;
+            at.ensure((first & 65535) + more <= 65535, "coverage range")?;
+            at.ensure(prev.is_none_or(|x| x < (group, first)), "coverage order")?;
+            prev = Some((group, first + more));
+            sizes[group] += more as usize + 1;
+            at.ensure(sizes[group] <= MAX_CHANNELS, "coverage count")?;
         }
         coverage.protected = b.vector(sizes[0], loc)?;
         coverage.rest = b.vector(sizes[1], loc)?;
@@ -462,17 +474,38 @@ impl Clip {
             let v = u32::from_le_bytes(word);
             match v >> 30 {
                 2 => coverage.protected.push(v as u16),
-                1 => coverage.rest.push(Target::from_word(v)),
-                _ => coverage.omitted.push(Target::from_word(v)),
+                kind => {
+                    let group = if kind == 1 {
+                        &mut coverage.rest
+                    } else {
+                        &mut coverage.omitted
+                    };
+                    group.extend((0..=((v >> 18) & 4095)).map(|i| Target::from_word(v + i)));
+                }
             }
         }
-        if let Layout::Grid(g) = &layout {
-            let mut targets = b.vector(n, loc)?;
+        let name = r.text(name_len, b)?;
+        r.finish()?;
+        Ok(Self {
+            id,
+            name,
+            layout,
+            seamless: flags & LOOP_FLAG != 0,
+            metrics,
+            coverage,
+        })
+    }
+    pub fn read(r: Input<'_>, rig: &Rig, access: Access<'_>, b: &mut Budget) -> Result<Self> {
+        let loc = r.start.plus(24);
+        let mut clip = Self::inspect(r, rig, b)?;
+        let coverage = &mut clip.coverage;
+        if let Layout::Grid(g) = &clip.layout {
+            let mut targets = b.vector(g.tracks.len(), loc)?;
             targets.extend(g.tracks.iter().map(|t| t.target));
             coverage.validate(&rig.skeleton, &targets, access, loc, b)?;
         }
         // RAW targets arrive later. Carry the caller's constraints across range requests.
-        if matches!(layout, Layout::Raw { .. }) && !access.protected.is_empty() {
+        if matches!(clip.layout, Layout::Raw { .. }) && !access.protected.is_empty() {
             let joints = rig.skeleton.joints.len();
             loc.ensure(access.protected.len() <= joints, "protected count")?;
             let mut required = b.vector(coverage.protected.len() + access.protected.len(), loc)?;
@@ -486,16 +519,8 @@ impl Clip {
             )?;
             coverage.protected = required;
         }
-        let name = r.text(name_len, b)?;
-        r.finish()?;
-        Ok(Self {
-            id,
-            name,
-            layout,
-            seamless: flags & LOOP_FLAG != 0,
-            metrics,
-            coverage,
-        })
+
+        Ok(clip)
     }
 }
 pub fn check_pose(rig: &Arc<Skeleton>, pose: &Pose) -> Result<()> {

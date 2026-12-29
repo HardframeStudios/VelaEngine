@@ -48,6 +48,12 @@ impl<'a> Input<'a> {
         let at = self.at();
         let v = f32::from_le_bytes(self.array()?);
         at.ensure(v.is_finite(), "non-finite float")?;
+        if at.key.tag == RIG {
+            at.ensure(
+                v.to_bits() != (-0.0f32).to_bits(),
+                "noncanonical negative zero",
+            )?;
+        }
         Ok(v)
     }
     pub fn floats<const N: usize>(&mut self) -> Result<[f32; N]> {

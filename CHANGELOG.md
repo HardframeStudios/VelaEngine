@@ -145,6 +145,8 @@ same bytes as before, except with `--profile astc`.
   calls in one encoder keep their own options.
 - `vela-bake` exposes `volume` without `gltf`. The paths
   `gpu::renderer::{begin_pass, pipeline}` remain available.
+- A static caster that moves after another object was removed or added leaves no shadow behind
+  in the cascades it stood in. They could keep it since 0.1.15, until something else redrew them.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

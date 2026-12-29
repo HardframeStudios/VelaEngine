@@ -1,4 +1,5 @@
 //! 6D Spatial Vector Algebra (Featherstone) with SIMD-aligned `Vec3A`/`Mat3A` kernels.
+use super::safe_inv_mat3a;
 use glam::{Mat3, Mat3A, Vec3, Vec3A};
 
 /// 6D spatial motion or force vector `[angular; linear]` in 16-byte SIMD alignment.
@@ -194,6 +195,19 @@ impl SpatialTransform {
             d: symmetrize(d_rot),
         }
     }
+
+    /// [`Self::child_to_parent_inertia`] of a matrix with nothing but `d`: what a free ball joint
+    /// passes on.
+    #[inline]
+    pub fn joint_to_parent_mass(&self, d: Mat3A) -> SpatialMat {
+        let rx = skew(self.pos);
+        let d_rot = self.rot * d * self.rot.transpose();
+        SpatialMat {
+            a: symmetrize(rx * -(d_rot * rx)),
+            b: rx * d_rot,
+            d: symmetrize(d_rot),
+        }
+    }
 }
 
 /// 6×6 symmetric spatial inertia / articulated body inertia matrix:
@@ -261,23 +275,36 @@ impl SpatialMat {
         }
     }
 
+    /// Least inertia about any axis that rounding lets us tell from zero. A light link between
+    /// heavy ones has less, and the difference of their inertias can even be negative.
+    #[inline(always)]
+    pub fn least_turn(&self) -> f32 {
+        /// Share of the mean eigenvalue, ten times the rounding of an `f32`.
+        const TOLD: f32 = 1e-6;
+        (self.a.x_axis.x + self.a.y_axis.y + self.a.z_axis.z) / 3.0 * TOLD
+    }
+
+    /// What a parent feels past a ball joint, `self - U * D^{-1} * U^T` where `U = [a; b^T]` and
+    /// `d_inv` is the inverse of `D = a + hold`. A free joint passes no turning on: with `hold` of
+    /// zero `a` and `b` come out as zeros, not as what rounding leaves of a heavy link.
+    #[inline(always)]
+    pub fn past_ball(&self, d_inv: Mat3A, hold: f32) -> Self {
+        let held = d_inv * hold;
+        Self {
+            a: symmetrize(held * self.a),
+            b: held * self.b,
+            d: symmetrize(self.d - self.b.transpose() * d_inv * self.b),
+        }
+    }
+
     /// Invert this symmetric 6×6 positive-definite spatial inertia matrix via block Schur complement,
     /// returning the 3×3 inverse-mass block at point offset `r` from the link origin.
     #[inline]
     pub fn point_inverse_mass_3x3(&self, r: Vec3A) -> Mat3 {
         // Solve [[a, b], [b^T, d]]^{-1} via Schur complement S = d - b^T a^{-1} b.
-        let det_a = self.a.determinant();
-        if det_a.abs() <= 1e-12 {
-            return Mat3::ZERO;
-        }
-        let a_inv = self.a.inverse();
+        let a_inv = safe_inv_mat3a(self.a);
         let bt = self.b.transpose();
-        let schur = self.d - bt * a_inv * self.b;
-        let det_s = schur.determinant();
-        if det_s.abs() <= 1e-12 {
-            return Mat3::ZERO;
-        }
-        let inv_d = schur.inverse();
+        let inv_d = safe_inv_mat3a(self.d - bt * a_inv * self.b);
         let inv_b = -(a_inv * self.b * inv_d);
         let inv_a = a_inv - inv_b * bt * a_inv;
         // Point velocity v_p = lin + ang × r = lin - r × ang.

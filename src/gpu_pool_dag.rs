@@ -86,7 +86,7 @@ impl GeometryPool {
         SlabGrowth {
             label: "vela clusters",
             stride: size_of::<GpuClusterMeta>() as u64,
-            max_elems: u64::MAX,
+            max_elems: Self::MAX_CLUSTERS,
             free: &mut self.free_clusters,
             buffer: &mut self.clusters,
             len: &mut self.cluster_len,
@@ -126,8 +126,7 @@ impl GeometryPool {
         SlabGrowth {
             label: "vela cluster tris",
             stride: 4,
-            // Visibility records reserve the high bit of the triangle offset for sidedness.
-            max_elems: 1 << 31,
+            max_elems: Self::MAX_CLUSTER_TRIS,
             free: &mut self.free_cluster_tris,
             buffer: &mut self.cluster_tris,
             len: &mut self.cluster_tri_len,

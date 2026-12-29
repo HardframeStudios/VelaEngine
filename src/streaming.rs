@@ -510,8 +510,8 @@ pub fn upload_dag_group(
         let format = format | if dc.packed_uvs() { FULL_VERT_FLAG } else { 0 };
         let vert_off_u = (v_off as u32 + rel_v) | format;
         let tri_off_u = t_off as u32 + rel_t;
-        // Word offsets use at most 30 bits in a 4 GiB storage binding.
-        // Bit 31 remains the double-sided flag in the visible-cluster list.
+        // `MAX_CLUSTER_TRIS` leaves the four high bits to flags; the other three
+        // join in the visible-cluster list.
         #[cfg(feature = "textured-geometry")]
         let tri_off_u = tri_off_u | (u32::from(dc.has_uvs()) << 30);
         let gen_err = if dc.generating_group != INVALID_GROUP {

@@ -31,10 +31,10 @@ pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 /// A preprocessor symbol, whether the build script sets it now, and the symbol it depends on.
 pub type Switch = (&'static str, bool, Option<&'static str>);
 
-/// Switches of `build.rs`. The first three are never set by it: `scene_textured.glsl` and
-/// `scene_pbr.glsl` define two of them, and the third belongs to the lighting crate.
+/// The scene wrappers set the first three switches. The fourth belongs to lighting.
 pub const ROOT_SWITCHES: &[Switch] = &[
     ("VELA_TEXTURES", false, None),
+    ("VELA_VERTEX_COLORS", false, None),
     ("VELA_PBR", false, None),
     ("VELA_MATERIALS", false, None),
     ("VELA_BUCKETS", cfg!(feature = "texture-buckets"), None),

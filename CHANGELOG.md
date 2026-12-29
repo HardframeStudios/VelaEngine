@@ -47,6 +47,8 @@ same bytes as before, except with `--profile astc`.
 - A cluster hierarchy whose pages have no room for baked light no longer costs a frame, nor its
   light for good. `LightingPipeline` draws what comes from pages with live light, says why in
   `pipe.baked.pages_full`, and shows the baked light once there is room.
+- `SphereCloud` is drawn on the GPU under an orthographic camera with a flipped axis, as the
+  software renderer does. Small spheres were missing altogether, large ones lost up to a pixel.
 - `asset::Surface::double_sided` is a `u16`: the upper half of its word is now `wrap`. Files
   baked before read as they did. An older engine refuses a file with a mirrored or clamped
   material. In `material_maps.glsl` the `*_sample` functions take the mode after the layer,

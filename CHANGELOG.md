@@ -62,6 +62,8 @@ same bytes as before, except with `--profile astc`.
   `(offset << 16) | count`: a shader of the application that reads the tiles has to follow.
   Local fog of many large volumes no longer ends in a stair of squares above the lower part
   of a large picture.
+- A cloud whose frame was refused with `BufferTooLarge` while the frame size changed draws whole
+  again in the frames after it. Its small spheres were missing or in the wrong places.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a

@@ -65,6 +65,25 @@ same bytes as before, except with `--profile astc`.
   `LazyPipeline` handles that dereference to the `wgpu` pipeline, and
   `filtered_pipeline` is no `Option` any more. `VisResolveState::with_pipeline` is
   gone, and `draw_shadow_stream` takes the handles.
+- Links of an `ArticulatedBody` no longer fall through a floor of triangles. The side of a
+  triangle was taken from where the link stood, so one that ended a tick past it was pushed on
+  through, and a fast one jumped over it. A body now keeps where its links were a tick ago, and
+  they go back to the side they came from. Of dolls without motors dropped at 30 Hz, 62 % fell
+  through, now none.
+  - A floor of triangles that moves takes the way of the links along, from the first tick and in
+    `SpatialWorld::dynamic` too. The body finds where a triangle was by the id of its collider
+    and by its corners: one that moves farther than half its shortest edge in a tick counts as
+    standing still. On a floor that rises at 1.5 m/s at 60 Hz all dolls ended up under it, now
+    2 %; at 4 m/s they still do.
+  - A fast link may be past a triangle for a while before it is back: up to 0.4 s at 30 Hz and
+    0.23 s at 60 Hz in drops at 2 to 30 m/s.
+  - A link that a joint turned by hand moves through a triangle goes back to the side it came
+    from. If it is meant to be there, set `last_root = None` before the step: the way of all
+    links then starts anew. Setting `root_pos` or `root_rot` does that by itself.
+  - New fields, to be filled by who builds the body as a literal and not with `new`:
+    `from_shapes`, `from_bounds`, `sweep_scratch`, `crossed`, `floors`, `last_floors` (empty
+    vectors will do), `last_root` (`None`) and `last_epoch` (0). `new` makes 17 allocations for
+    a doll of 5 links, not 11; a step makes none, as before.
 - The same goes for the post chain, glass, water, liquid, decals, crawlers, clouds,
   particles, HUD, debug lines, skinning and sparse instance updates. In a browser their
   constructors build no pipeline; `LightingPipeline::frame_pipelines` includes the post

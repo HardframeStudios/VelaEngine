@@ -6,8 +6,10 @@
 //! environment collision.
 pub mod solver;
 pub mod spatial;
+pub mod trail;
 
 pub use solver::*;
+pub use trail::*;
 
 use crate::{Aabb, OrientedBox, OrientedCapsule, Shape, Sphere};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
@@ -286,6 +288,23 @@ pub struct ArticulatedBody {
     /// Reusable preallocated scratch buffers (zero steady-state allocations).
     pub aabb_scratch: Vec<Aabb>,
     pub shape_scratch: Vec<Option<Shape>>,
+    /// Shape and bounds of each link a tick ago, which tell the side of a triangle to push it to.
+    /// For a link that is past a triangle they stay where it was before that, and go along with
+    /// the triangle.
+    pub from_shapes: Vec<Option<Shape>>,
+    pub from_bounds: Vec<Aabb>,
+    /// Bounds of the way of each link in this tick.
+    pub sweep_scratch: Vec<Aabb>,
+    /// Links that are past a triangle, with where they came from.
+    pub crossed: Vec<(usize, Shape)>,
+    /// Triangles the links touched in this tick and the last one, by [`crate::Collider::id`]: a
+    /// floor that moves takes the way along.
+    pub floors: Vec<(u32, [Vec3; 3])>,
+    pub last_floors: Vec<(u32, [Vec3; 3])>,
+    /// [`crate::SpatialWorld::epoch`] of the last step.
+    pub last_epoch: u64,
+    /// Where the last step left the root.
+    pub last_root: Option<(Vec3, Quat)>,
     pub contacts: Vec<ArticulatedContact>,
     pub chain_scratch: Vec<usize>,
     pub delta_pa_scratch: Vec<SpatialVec>,
@@ -340,6 +359,14 @@ impl ArticulatedBody {
                 n
             ],
             shape_scratch: vec![None; n],
+            from_shapes: vec![None; n],
+            from_bounds: Vec::with_capacity(n),
+            sweep_scratch: Vec::with_capacity(n),
+            crossed: Vec::with_capacity(n),
+            floors: Vec::with_capacity(n * 4),
+            last_floors: Vec::with_capacity(n * 4),
+            last_epoch: 0,
+            last_root: None,
             contacts: Vec::with_capacity(n * 4),
             chain_scratch: Vec::with_capacity(n),
             delta_pa_scratch: vec![SpatialVec::ZERO; n],

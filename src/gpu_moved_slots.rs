@@ -5,9 +5,9 @@
 //! resolved points at other geometry.
 use super::*;
 
-/// High bits of the second word of a flat cluster job, above [`GeometryPool::MAX_CLUSTERS`]:
+/// High bits of the second word of a flat cluster job, above the 2^28 clusters of a pool:
 /// single-sided, cutout and mirrored.
-const FLAT_JOB_FLAGS: u32 = !(GeometryPool::MAX_CLUSTERS as u32 - 1);
+const FLAT_JOB_FLAGS: u32 = 0b1111 << 28;
 
 impl GeometryPool {
     /// Changes whenever a slot may have moved or gone, or a buffer was replaced.

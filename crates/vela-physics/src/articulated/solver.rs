@@ -379,7 +379,6 @@ impl ArticulatedBody {
             } else {
                 self.solve_contacts::<false>(iters);
             }
-            self.flush_velocities();
         }
 
         // Split impulses move overlapping shapes apart without changing real velocities.
@@ -499,7 +498,7 @@ impl ArticulatedBody {
             }
             let mut total_root = self.root_vel.plus(pr);
             total_root.ang = self.root_vel.ang.clamp_length_max(max_ang) + pr.ang;
-            let w_mat = Mat3A::from_quat(self.root_rot);
+            let w_mat = self.links[0].axes;
             let v_world_lin = Vec3::from(w_mat * total_root.lin);
             let v_world_ang = Vec3::from(w_mat * total_root.ang);
             self.root_pos += (v_world_lin - half_step) * dt;

@@ -38,7 +38,10 @@ same bytes as before, except with `--profile astc`.
   the body counts as support (`articulated::carries`).
   - Free joints used to speed each other up in flight. As the pose changes, the solver now
     carries the momentum and energy of the body into the new pose. `max_angular_speed`
-    limits how far a joint turns in one step. The joint can keep a higher speed.
+    limits how far a joint turns in one step. The joint can keep a higher speed. For spherical
+    capsule links, axial spin and transverse swing are clamped separately so rapid spin about
+    the link axis does not stall swing out of a floor, and passive separating overlaps correct
+    link pose without lifting the centre of mass.
   - A flat capsule or box link rests on both ends. With one point a capsule dropped flat
     from 1.8 m rebounded to 1.22 m at 240 Hz and spun. It now reaches 1.8 m.
     A resting doll can still lie several millimetres deep in the floor. In a frictionless

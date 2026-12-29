@@ -133,11 +133,6 @@ impl ArticulatedBody {
         for c in 0..self.contacts.len() {
             self.contacts[c].restitution_bias = self.contact_speed(c);
         }
-        let pre_world_lin = if self.fixed_base {
-            Vec3::ZERO
-        } else {
-            self.root_rot * Vec3::from(self.root_vel.lin)
-        };
 
         // 3. Featherstone ABA forward dynamics (implicit joint damping) -> unconstrained velocity update
         self.compute_aba_with_dt(dt);
@@ -254,12 +249,9 @@ impl ArticulatedBody {
         let baumgarte = self.config.baumgarte.max(0.0);
         let slop = self.config.slop;
         let mut needs_push = false;
-        // A body that stands on something does not fall in this tick. One contact may carry it, or
-        // all of them together, as the walls of a ditch do.
-        let mut stands = false;
-        let mut bounced = false;
-        let up = -Vec3::from_array(self.config.gravity).normalize_or_zero();
-        let (mut support, mut grip) = (Vec3::ZERO, 0.0);
+        let gravity = Vec3::from_array(self.config.gravity);
+        let up = -gravity.normalize_or_zero();
+        let mut support_up = 0.0_f32;
         for ct in &mut self.contacts {
             let share = if ct.restitution_bias > 0.0 {
                 1.0 - ct.restitution * ct.restitution
@@ -268,19 +260,13 @@ impl ArticulatedBody {
             };
             ct.push_bias = ((ct.depth - slop) * share).max(0.0) * inv_dt;
             needs_push |= ct.push_bias > 0.0;
-            if ct.link_b.is_none() && ct.normal_impulse > 0.0 {
-                if ct.restitution_bias > 0.0 {
-                    bounced = true;
-                } else {
-                    let push = ct.normal * ct.normal_impulse;
-                    let hold = ct.friction * ct.normal_impulse;
-                    stands |= carries(push, hold, up);
-                    support += push;
-                    grip += hold;
-                }
+            if ct.link_b.is_none() && ct.normal_impulse > 0.0 && ct.restitution_bias <= 0.0 {
+                let impulse = ct.normal * ct.normal_impulse
+                    + ct.t1 * ct.tangent_impulse[0]
+                    + ct.t2 * ct.tangent_impulse[1];
+                support_up += impulse.dot(up);
             }
         }
-        stands |= carries(support, grip, up);
         if needs_push {
             for _ in 0..iters {
                 for c in 0..self.contacts.len() {
@@ -337,25 +323,20 @@ impl ArticulatedBody {
             let w_mat = Mat3A::from_quat(self.root_rot);
             let v_world_lin = Vec3::from(w_mat * total_root.lin);
             let v_world_ang = Vec3::from(w_mat * total_root.ang);
-            // The mean velocity of a fall is half a step of gravity behind the final one. Only
-            // gravity that was not cancelled by contacts counts: subtracting full gravity on a
-            // smooth slope or floor edge lifts the body upward and injects potential energy.
-            let gravity = Vec3::from_array(self.config.gravity);
-            let half_step = if stands {
-                Vec3::ZERO
-            } else if bounced {
-                gravity * (0.5 * dt)
+            // The mean velocity of a fall is half a step of gravity behind the final one. Only the
+            // share of gravity impulse not cancelled by external contacts counts.
+            let weight = if support_up > 0.0 {
+                let mass: f32 = self.links.iter().map(|l| l.inertia.mass).sum();
+                mass * gravity.length() * dt
             } else {
-                let g_step = gravity * dt;
-                let g_len2 = g_step.length_squared();
-                if g_len2 > 1e-12 {
-                    let post_lin = Vec3::from(w_mat * self.root_vel.lin);
-                    let frac = ((post_lin - pre_world_lin).dot(g_step) / g_len2).clamp(0.0, 1.0);
-                    g_step * (0.5 * frac)
-                } else {
-                    Vec3::ZERO
-                }
+                0.0
             };
+            let free_fall = if weight > 1e-12 {
+                (1.0 - support_up / weight).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let half_step = gravity * (0.5 * dt * free_fall);
             self.root_pos += (v_world_lin - half_step) * dt;
             self.root_rot = (Quat::from_scaled_axis(v_world_ang * dt) * self.root_rot).normalize();
             // The velocity does not turn with the body: express it in the new axes.

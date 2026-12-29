@@ -48,6 +48,7 @@ pub struct PbrBindings {
     pub group: w::BindGroup,
     pub stamp: Option<(u32, u64, u64, usize)>,
     pub blend_count: usize,
+    pub coverage_dirty: bool,
     /// Whether the pipelines can mirror maps and hold their edge: see [`Self::set_material`].
     pub wraps: bool,
     pub blend_pipeline: Option<w::RenderPipeline>,
@@ -387,6 +388,7 @@ impl Renderer {
         {
             self.textures = None;
         }
+        self.invalidate_shadow_cache();
         self.pbr = Some(Box::new(bindings));
         Ok(())
     }
@@ -530,6 +532,7 @@ impl PbrBindings {
             group,
             stamp: None,
             blend_count,
+            coverage_dirty: false,
             wraps,
             shader,
             layout,
@@ -741,6 +744,10 @@ impl PbrBindings {
         };
         self.blend_count -= usize::from(slot.alpha.blends());
         self.blend_count += usize::from(entry.alpha.blends());
+        self.coverage_dirty |= slot.alpha != entry.alpha
+            || slot.opacity != entry.opacity
+            || slot.base_map != entry.base_map
+            || slot.wrap != entry.wrap;
         *slot = entry;
         queue.write_buffer(
             &self.materials,

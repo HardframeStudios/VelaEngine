@@ -72,6 +72,7 @@ impl ShadowCache {
         }
     }
 
+    /// Use the same orthographic world-to-clip matrix for culling, drawing and sampling.
     pub fn with_fixed_light_vp(mut self, light_vp: Mat4) -> Self {
         self.fixed_light_vp = Some(light_vp);
         self
@@ -128,6 +129,25 @@ impl ShadowCache {
         self.light_vp = light_vp;
         self.texel_per_w = texel_per_w;
         self.misses += 1;
+    }
+}
+
+impl AutoShadowFrustum {
+    pub fn fixed(vp: Mat4, shadow_size: u32) -> Self {
+        // The view is already included. Rotation preserves the projection row lengths.
+        let scale = vp
+            .row(0)
+            .truncate()
+            .length()
+            .min(vp.row(1).truncate().length());
+        Self {
+            light_world: Affine3A::IDENTITY,
+            projection: vp,
+            view_projection: vp,
+            near: 0.0,
+            far: 1.0,
+            texel_per_w: 2.0 / (scale.max(1e-6) * shadow_size.max(1) as f32),
+        }
     }
 }
 

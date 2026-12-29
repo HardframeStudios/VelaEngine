@@ -9,6 +9,8 @@
 
 #![cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
 
+pub mod regressions;
+
 use crate::support;
 use anyhow::Result;
 use glam::Vec3;
@@ -538,13 +540,7 @@ fn layer_mip_generator_filters_dirty_layer_srgb_normal_and_orm_without_touching_
     Ok(())
 }
 
-#[test]
-fn opaque_hook_equal_depth_and_shadow_cache_flythrough() -> Result<()> {
-    let Some(lease) = support::lease() else {
-        return Ok(());
-    };
-    let (device, queue, _pipelines) = lease.open()?;
-
+fn shadow_scene() -> Result<(Scene, vela::scene::Object)> {
     let mut scene = Scene::new();
     scene.background = Vec3::ZERO;
     let cam = scene
@@ -566,10 +562,21 @@ fn opaque_hook_equal_depth_and_shadow_cache_flythrough() -> Result<()> {
         Geometry::box_geometry(6.0, 0.2, 6.0)?,
         0xcccccc_u32,
     ));
-    scene.add("post").at(0.0, 0.5, 0.0).with(Mesh::new(
-        Geometry::box_geometry(0.8, 1.8, 0.8)?,
-        0xdd6644_u32,
-    ));
+    let post = Mesh::new(Geometry::box_geometry(0.8, 1.8, 0.8)?, 0xdd6644_u32);
+    #[cfg(feature = "pbr")]
+    let post = post.with_material_id(1);
+    scene.add("post").at(0.0, 0.5, 0.0).with(post);
+    Ok((scene, cam))
+}
+
+#[test]
+fn opaque_hook_equal_depth_and_shadow_cache_flythrough() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+
+    let (mut scene, cam) = shadow_scene()?;
 
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let mut renderer = Renderer::new(&device, format, 256);
@@ -657,6 +664,7 @@ fn opaque_hook_equal_depth_and_shadow_cache_flythrough() -> Result<()> {
         px_cached, px_fresh,
         "cached shadow frame must match freshly rendered shadow map pixel-for-pixel"
     );
+
     Ok(())
 }
 

@@ -373,17 +373,24 @@ impl Renderer {
             let mut cached_override: Option<(Mat4, f32)> = None;
             let mut use_shadow = false;
             if let Some(shadow_extent) = sun_cfg {
-                let frustum = compute_auto_shadow_frustum(
-                    &list,
-                    light.direction,
-                    shadow_extent,
-                    self.shadow_size,
-                );
+                #[cfg(feature = "pbr")]
+                if let (Some(cache), Some(pbr)) = (&mut self.shadow_cache, &mut self.pbr)
+                    && std::mem::take(&mut pbr.coverage_dirty)
+                {
+                    cache.invalidate();
+                }
+                let fixed = self.shadow_cache.as_ref().and_then(|c| c.fixed_light_vp);
+                let frustum = match fixed {
+                    Some(vp) => Some(super::AutoShadowFrustum::fixed(vp, self.shadow_size)),
+                    None => compute_auto_shadow_frustum(
+                        &list,
+                        light.direction,
+                        shadow_extent,
+                        self.shadow_size,
+                    ),
+                };
                 if let Some(frustum) = frustum {
-                    let check_vp = self
-                        .shadow_cache
-                        .and_then(|c| c.fixed_light_vp)
-                        .unwrap_or(frustum.view_projection);
+                    let check_vp = frustum.view_projection;
                     if let Some(cache) = &mut self.shadow_cache
                         && cache.matches(&list, self.shadow_size, check_vp)
                     {
@@ -404,6 +411,7 @@ impl Renderer {
                                 || !shadow_list.instances().is_empty());
                         if let Some(cache) = &mut self.shadow_cache {
                             if use_shadow {
+                                cached_override = Some((check_vp, frustum.texel_per_w));
                                 cache.record(
                                     &list,
                                     self.shadow_size,
@@ -762,15 +770,15 @@ impl Renderer {
         }
         let mut data = [[0_f32; 4]; 14];
         data[..4].copy_from_slice(&view.view_projection().to_cols_array_2d());
-        let (shadow_vp, shadow_texel_per_w) = if let Some(s) = shadow {
+        let (shadow_vp, shadow_texel_per_w) = if let Some(pair) = cached_shadow {
+            pair
+        } else if let Some(s) = shadow {
             let p = s.projection_matrix();
             let scale = p.x_axis.x.abs().min(p.y_axis.y.abs()).max(1e-6);
             (
                 s.view_projection(),
                 2.0 / (scale * self.shadow_size.max(1) as f32),
             )
-        } else if let Some((vp, texel)) = cached_shadow {
-            (vp, texel)
         } else {
             (Mat4::IDENTITY, 0.0)
         };

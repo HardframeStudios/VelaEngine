@@ -11,6 +11,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
+  release with all features. Omit `--save` to run without recording. The supplemental
+  report separates launch-to-exit times from frame timings. On Linux with one Radeon,
+  `vela-compare` reports GPU load before each comparison.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.
@@ -124,6 +128,12 @@ same bytes as before, except with `--profile astc`.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
+- The seams of a flat floor of triangles or boxes (axis-aligned, oriented, or mixed) no longer
+  push the links of an `ArticulatedBody`. The neighbour of the face under a link pushed it aside
+  from their common edge: on cells of up to 0.25 m a capsule laid down at rest moved by up to
+  33 mm in two seconds, and a smooth link at 2 m/s lost up to 1.0 m/s at 60 Hz and most of its
+  speed at 30 Hz. `ArticulatedBody::flatten_seams` turns such contacts into contacts with the
+  face under the link, leaving real edges, walls and steps untouched.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.

@@ -69,6 +69,8 @@ pub mod neon;
 
 #[cfg(target_arch = "x86_64")]
 pub mod x86;
+#[cfg(target_arch = "x86_64")]
+pub mod x86_height;
 
 // ---------------------------------------------------------------------------
 // Portable 4-Wide Public SIMD Primitives (NEON / SSE2 / Scalar)

@@ -39,6 +39,15 @@ Factors read_maps(inout vec3 normal, vec3 world, vec3 view_dir) {
     vec2 dy = dFdy(v_uv) * footprint.y;
     vec3 px = dFdx(world);
     vec3 py = dFdy(world);
+    // Slot zero is the plain mesh. Differentiate before branching so mapped
+    // neighbours in a mixed quad still get their full footprint.
+    if (v_map == 0u) {
+        return Factors(vec4(1.0), vec3(1.0), vec3(1.0), false
+#ifdef BLENDED
+            , 1.0, 1.0
+#endif
+        );
+    }
     SurfaceMaps mat = materials[v_map];
 #if defined(ENTRY_prepass_fs) && !defined(NO_DISCARD)
     if ((mat.layers.x >> 30u) >= 2u) { discard; }

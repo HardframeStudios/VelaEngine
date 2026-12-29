@@ -319,3 +319,195 @@ fn voxelized_box_crossing_handoff_is_counted_once() -> Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn height_fog_simd_matches_scalar_across_tails_masks_and_visibility() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    for (curve, cutoff, sun_dir, falloff) in [
+        (
+            FogFalloffCurve::Exponential,
+            60.0,
+            Vec3::new(0.4, 0.7, -0.5),
+            0.11,
+        ),
+        (
+            FogFalloffCurve::Gaussian,
+            60.0,
+            Vec3::new(0.4, 0.7, -0.5),
+            0.11,
+        ),
+        (
+            FogFalloffCurve::Linear,
+            80.0,
+            Vec3::new(0.4, 0.7, -0.5),
+            0.11,
+        ),
+        (
+            FogFalloffCurve::Exponential,
+            60.0,
+            Vec3::new(0.0, -0.5, 0.0),
+            0.11,
+        ),
+        (
+            FogFalloffCurve::Exponential,
+            60.0,
+            Vec3::new(0.4, 0.7, -0.5),
+            0.0,
+        ),
+    ] {
+        let mut fog = FogSettings::dual_layer_valley(0.015, 2.0, 0.11, 12.0);
+        fog.curve = curve;
+        fog.cutoff_distance = cutoff;
+        fog.layers[0].falloff = falloff;
+        let mut ctx = SimdHeightFogCtx::new(
+            fog,
+            6.0,
+            sun_dir,
+            Vec3::new(4.0, 3.0, 2.0),
+            Vec3::new(0.3, 0.5, 0.8),
+            0.0,
+        );
+        ctx.shaft_end = 5.0;
+        // At 32 rays even the shortest optional stream (shafts) fills an AVX2 packet.
+        for n in (1..=17usize).chain([32, 33]) {
+            let mut dx = Vec::with_capacity(n);
+            let mut dy = Vec::with_capacity(n);
+            let mut dz = Vec::with_capacity(n);
+            let mut dist = Vec::with_capacity(n);
+            for i in 0..n {
+                let f = i as f32 / 17.0;
+                let d =
+                    Vec3::new(f - 0.45, (f * 5.7).sin() * 0.7, -1.0 + f * 0.2).normalize_or_zero();
+                dx.push(d.x);
+                dy.push(d.y);
+                dz.push(d.z);
+                dist.push(if i % 5 == 0 {
+                    15.0
+                } else if i % 5 == 1 {
+                    80.0
+                } else {
+                    5.0 + f * 70.0
+                });
+            }
+            let rays = SimdRayPacket {
+                dir_x: &dx,
+                dir_y: &dy,
+                dir_z: &dz,
+                dist: &dist,
+            };
+            let origins: Vec<Vec3> = (0..n / 2 + 1)
+                .map(|i| Vec3::new(i as f32 * 0.3, 4.0 + i as f32 * 0.25, -(i as f32) * 0.2))
+                .collect();
+            let exclude: Vec<f32> = (0..(n / 3).max(1))
+                .map(|i| if i % 4 == 0 { 14.0 } else { 2.0 + i as f32 })
+                .collect();
+            let shafts: Vec<Vec3> = (0..(n / 4).max(1))
+                .map(|i| Vec3::new(i as f32 * 0.1, 0.2, -(i as f32) * 0.05))
+                .collect();
+            let calls = AtomicUsize::new(0);
+            let visibility = |p: Vec3| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                (0.5 + 0.4 * (p.x * 0.7 + p.y * 0.4 + p.z * 0.2).sin()).clamp(0.0, 1.0)
+            };
+            let paths = HeightFogPaths {
+                origins: &origins,
+                exclude: &exclude,
+                visibility: Some(&visibility),
+                shafts: &shafts,
+            };
+            let mut simd_l = vec![[0.0f32; 3]; n];
+            let mut simd_t = vec![1.0f32; n];
+            let mut scalar_l = vec![[0.0f32; 3]; n];
+            let mut scalar_t = vec![1.0f32; n];
+            eval_height_fog_paths::<true>(&ctx, &rays, &paths, &mut simd_l, &mut simd_t);
+            let simd_calls = calls.swap(0, Ordering::Relaxed);
+            eval_height_fog_paths::<false>(&ctx, &rays, &paths, &mut scalar_l, &mut scalar_t);
+            let scalar_calls = calls.swap(0, Ordering::Relaxed);
+            assert_eq!(simd_calls, scalar_calls, "n={n} curve={curve:?}");
+            for i in 0..n {
+                assert!(
+                    (simd_t[i] - scalar_t[i]).abs() <= 2e-5,
+                    "n={n} i={i} curve={curve:?} transmittance {} vs {}",
+                    simd_t[i],
+                    scalar_t[i]
+                );
+                for c in 0..3 {
+                    let want = scalar_l[i][c];
+                    assert!(
+                        (simd_l[i][c] - want).abs() <= 2e-5 * (1.0 + want.abs()),
+                        "n={n} i={i} c={c} curve={curve:?} inscatter {} vs {want}",
+                        simd_l[i][c]
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn height_fog_infinite_ray_with_dark_sun_stays_finite() {
+    let mut fog = FogSettings::dual_layer_valley(0.015, 2.0, 0.11, 12.0);
+    fog.cutoff_distance = 0.0;
+    let ctx = SimdHeightFogCtx::new(
+        fog,
+        6.0,
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(4.0, 3.0, 2.0),
+        Vec3::new(0.3, 0.5, 0.8),
+        0.0,
+    );
+    let dx = [0.0f32; 9];
+    let dy = [-0.2f32; 9];
+    let dz = [-0.98f32; 9];
+    let dist = [f32::INFINITY; 9];
+    let rays = SimdRayPacket {
+        dir_x: &dx,
+        dir_y: &dy,
+        dir_z: &dz,
+        dist: &dist,
+    };
+    let vis = |_p: Vec3| 0.75f32;
+    for visibility in [None, Some(&vis as &(dyn Fn(Vec3) -> f32 + Sync))] {
+        let paths = HeightFogPaths {
+            visibility,
+            ..Default::default()
+        };
+        let mut simd_l = [[0.0f32; 3]; 9];
+        let mut simd_t = [1.0f32; 9];
+        let mut scalar_l = [[0.0f32; 3]; 9];
+        let mut scalar_t = [1.0f32; 9];
+        eval_height_fog_paths::<true>(&ctx, &rays, &paths, &mut simd_l, &mut simd_t);
+        eval_height_fog_paths::<false>(&ctx, &rays, &paths, &mut scalar_l, &mut scalar_t);
+        for i in 0..9 {
+            assert!(simd_t[i].is_finite(), "transmittance NaN at {i}");
+            assert!((simd_t[i] - scalar_t[i]).abs() <= 1e-5);
+            for c in 0..3 {
+                assert!(simd_l[i][c].is_finite(), "inscatter NaN at {i}[{c}]");
+                assert!((simd_l[i][c] - scalar_l[i][c]).abs() <= 1e-5);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        use vela::lighting::simd_fog_cull::integrate_plane_avx2;
+        let inv_cos = [1.0f32; 16];
+        let short = [0.5f32; 4];
+        let src = [1.0f32; 8];
+        let mut dst = [[0.0f32; 8]; 4];
+        let [dr, dg, db, dt] = dst.each_mut();
+        // A non-empty `prev` shorter than one AVX2 packet must integrate 0 packets,
+        // never misinterpret the plane as plane 0 or panic out of bounds.
+        let done = unsafe {
+            integrate_plane_avx2(
+                0.5,
+                &inv_cos,
+                [&short; 4],
+                [&src; 4],
+                [dr.as_mut_slice(), dg, db, dt],
+            )
+        };
+        assert_eq!(done, 0);
+        assert_eq!(dst, [[0.0f32; 8]; 4]);
+    }
+}

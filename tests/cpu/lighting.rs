@@ -678,6 +678,34 @@ fn froxel_z_bijection_multibounce_and_spot_attenuation() {
 }
 
 #[test]
+fn area_light_axes_round_at_half_steps_and_recover_from_parallel_inputs() {
+    use vela::lighting::cluster::{GpuLocalLight, pack_oct_normal_f32};
+
+    // Probe both sides of all 12-bit rounding boundaries in the upper hemisphere.
+    // The original scalar round() is the reference; zero maps to a tie.
+    for i in 0..4095 {
+        let x = (i as f32 + 0.5) / 4095. * 2. - 1.;
+        for u in [x.next_down(), x, x.next_up()] {
+            let input = Vec3::new(u, 0., 1. - u.abs());
+            let axis = input.normalize();
+            let projected = axis.x * (axis.x.abs() + axis.z.abs()).recip();
+            let q = ((projected * 0.5 + 0.5) * 4095.).round() as u32;
+            assert_eq!(pack_oct_normal_f32(input), ((q << 12) | 2048) as f32);
+        }
+    }
+
+    for (dir, right, fallback) in [
+        (Vec3::Y, Vec3::Y, Vec3::X),
+        (Vec3::Z, Vec3::NEG_Z, Vec3::NEG_X),
+        (Vec3::ZERO, Vec3::ZERO, Vec3::NEG_X),
+        (Vec3::NEG_Z, Vec3::NEG_Y, Vec3::NEG_Y),
+    ] {
+        let packed = GpuLocalLight::pack_rect_area(Vec3::ZERO, dir, right, Vec3::ONE, 1., 1., 4.);
+        assert_eq!(packed.attenuation[3], pack_oct_normal_f32(fallback));
+    }
+}
+
+#[test]
 fn rect_area_radiometry_packing_and_color_management() {
     use vela::lighting::cluster::{GpuLocalLight, pack_oct_normal_f32};
     let rect =

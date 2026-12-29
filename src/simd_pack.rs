@@ -289,9 +289,61 @@ pub fn pack_uv_phases_scalar(dst: &mut [u32], src: &[glam::Vec2]) {
     }
 }
 
-/// Batch-pack per-instance UV phase translations (`Vec2`) into `unorm16x2` (`u32`) words using
-/// 4-float SIMD (`aarch64` NEON `vrndmq_f32` + `vqmovn_u32`, `x86_64` SSE2, `wasm32` simd128)
-/// with bit-exact scalar tail fallback.
+/// Pack eight UV pairs at a time, retaining the scalar multiply-then-add rounding.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub fn pack_uv_phases_avx2(dst: &mut [[u32; 8]], src: &[[glam::Vec2; 8]]) {
+    use core::arch::x86_64::*;
+    let one = _mm256_set1_ps(1.);
+    let scale = _mm256_set1_ps(65535.);
+    let half = _mm256_set1_ps(0.5);
+    for (out, phases) in dst.iter_mut().zip(src) {
+        let [a, b] = [0, 4].map(|offset| {
+            // SAFETY: Vec2 is a repr(C) pair of f32s. Each unaligned load
+            // covers four complete pairs within this eight-element block.
+            let v = unsafe { _mm256_loadu_ps(phases.as_ptr().add(offset).cast()) };
+            let frac = _mm256_sub_ps(v, _mm256_floor_ps(v));
+            // Finite fractions are nonnegative. Reject NaNs (including inf - inf)
+            // and tiny negative inputs whose fraction rounded up to exactly one.
+            let wrapped = _mm256_and_ps(frac, _mm256_cmp_ps::<_CMP_LT_OQ>(frac, one));
+            _mm256_cvttps_epi32(_mm256_add_ps(_mm256_mul_ps(wrapped, scale), half))
+        });
+        // PACKUSDW acts on each 128-bit half: restore the original pair order.
+        let words = _mm256_permute4x64_epi64::<0xd8>(_mm256_packus_epi32(a, b));
+        // SAFETY: `out` has eight u32s; an unaligned store writes exactly 32 bytes.
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr().cast(), words) };
+    }
+}
+
+/// Pack two interleaved UV pairs into the low 64 bits on baseline x86-64.
+///
+/// # Safety
+/// Requires SSE2, guaranteed by the x86-64 baseline.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "sse2")]
+pub fn pack_uv_pairs_sse2(v: core::arch::x86_64::__m128) -> core::arch::x86_64::__m128i {
+    use core::arch::x86_64::*;
+    let one = _mm_set1_ps(1.);
+    // The ordered magnitude test rejects infinities, NaNs and numbers too
+    // large to have a fractional part, keeping truncation in i32 range.
+    let abs = _mm_andnot_ps(_mm_set1_ps(-0.), v);
+    let clean = _mm_and_ps(_mm_cmplt_ps(abs, _mm_set1_ps(8388608.)), v);
+    let trunc = _mm_cvtepi32_ps(_mm_cvttps_epi32(clean));
+    let floor = _mm_sub_ps(trunc, _mm_and_ps(_mm_cmpgt_ps(trunc, clean), one));
+    let frac = _mm_sub_ps(clean, floor);
+    let wrapped = _mm_and_ps(_mm_cmplt_ps(frac, one), frac);
+    let scaled = _mm_add_ps(_mm_mul_ps(wrapped, _mm_set1_ps(65535.)), _mm_set1_ps(0.5));
+    // Sign-extend the low words so SSE2's signed pack preserves all 16 bits.
+    let signed = _mm_srai_epi32::<16>(_mm_slli_epi32::<16>(_mm_cvttps_epi32(scaled)));
+    _mm_packs_epi32(signed, signed)
+}
+
+/// Batch-pack per-instance UV phase translations into `unorm16x2` words using
+/// AVX2, SSE2, NEON or wasm SIMD with bit-exact tail handling.
 pub fn pack_uv_phases_unorm16x2(dst: &mut [u32], src: &[glam::Vec2]) {
     let n = dst.len().min(src.len());
     let mut i = 0usize;
@@ -332,39 +384,23 @@ pub fn pack_uv_phases_unorm16x2(dst: &mut [u32], src: &[glam::Vec2]) {
     #[cfg(target_arch = "x86_64")]
     {
         use core::arch::x86_64::*;
-        // SAFETY: SSE2 is mandatory on x86_64; `i + 2 <= n` keeps loads and stores in-bounds.
+        if n >= 8 && crate::simd::avx2() {
+            let (blocks, _) = dst[..n].as_chunks_mut::<8>();
+            // SAFETY: runtime detection above guarantees AVX2.
+            unsafe { pack_uv_phases_avx2(blocks, src[..n].as_chunks::<8>().0) };
+            i = blocks.len() * 8;
+        }
+        // SAFETY: SSE2 is mandatory on x86-64. Each iteration reads two
+        // repr(C) Vec2 pairs and writes exactly two u32s, bounded by n.
         unsafe {
-            let zero = _mm_setzero_ps();
-            let one = _mm_set1_ps(1.0);
-            let half = _mm_set1_ps(0.5);
-            let scale = _mm_set1_ps(65535.0);
-            let max_flt = _mm_set1_ps(8388608.0); // 2^23: integers above this have zero fractional part
-            let sign_mask = _mm_set1_ps(-0.0);
             while i + 2 <= n {
-                let v = _mm_setr_ps(
-                    src.get_unchecked(i).x,
-                    src.get_unchecked(i).y,
-                    src.get_unchecked(i + 1).x,
-                    src.get_unchecked(i + 1).y,
-                );
-                let fin = _mm_cmpeq_ps(_mm_sub_ps(v, v), zero);
-                let abs_v = _mm_andnot_ps(sign_mask, v);
-                let small = _mm_and_ps(fin, _mm_cmplt_ps(abs_v, max_flt));
-                let clean = _mm_and_ps(small, v);
-                // Exact SSE2 floor for |x| < 2^23: trunc(x) - (trunc(x) > x ? 1 : 0).
-                let trunc = _mm_cvtepi32_ps(_mm_cvttps_epi32(clean));
-                let adjust = _mm_and_ps(_mm_cmpgt_ps(trunc, clean), one);
-                let fl = _mm_sub_ps(trunc, adjust);
-                let frac_raw = _mm_sub_ps(clean, fl);
-                let in_unit = _mm_and_ps(_mm_cmpge_ps(frac_raw, zero), _mm_cmplt_ps(frac_raw, one));
-                let frac = _mm_and_ps(in_unit, frac_raw);
-                let scaled = _mm_add_ps(_mm_mul_ps(frac, scale), half);
-                let ints = _mm_cvttps_epi32(scaled);
-                let mut lanes = [0u32; 4];
-                _mm_storeu_si128(lanes.as_mut_ptr().cast(), ints);
-                *dst.get_unchecked_mut(i) = lanes[0].min(65535) | (lanes[1].min(65535) << 16);
-                *dst.get_unchecked_mut(i + 1) = lanes[2].min(65535) | (lanes[3].min(65535) << 16);
+                let v = _mm_loadu_ps(src.as_ptr().add(i).cast());
+                _mm_storel_epi64(dst.as_mut_ptr().add(i).cast(), pack_uv_pairs_sse2(v));
                 i += 2;
+            }
+            if i < n {
+                let v = _mm_setr_ps(src[i].x, src[i].y, 0., 0.);
+                dst[i] = _mm_cvtsi128_si32(pack_uv_pairs_sse2(v)) as u32;
             }
         }
     }
@@ -403,6 +439,7 @@ pub fn pack_uv_phases_unorm16x2(dst: &mut [u32], src: &[glam::Vec2]) {
         }
     }
 
+    #[cfg(not(target_arch = "x86_64"))]
     while i < n {
         dst[i] = pack_uv_phase(src[i]);
         i += 1;

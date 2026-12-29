@@ -185,8 +185,11 @@ impl MeshKinds {
         }
     }
     pub fn clear(&mut self) {
-        self.kinds.clear();
-        if self.kinds.capacity() > 0 {
+        // Slot zero is never interned or released. Only its row count changes.
+        self.kinds.truncate(1);
+        if let Some(blank) = self.kinds.first_mut() {
+            blank.rows = 0;
+        } else if self.kinds.capacity() > 0 {
             self.kinds.push(MeshKind::blank());
         }
         self.map.clear();
@@ -221,12 +224,18 @@ impl MeshKinds {
             clusters: None,
         };
         let lods = mesh.levels.as_deref().map_or(&[][..], Vec::as_slice);
-        let mut levels = Vec::with_capacity(1 + lods.len());
-        levels.push(level(&mesh.geometry, 0.));
-        levels.extend(lods.iter().map(|l| level(&l.geometry, l.error)));
+        let base = level(&mesh.geometry, 0.);
+        let levels = if lods.is_empty() {
+            Box::new([base]) as Box<[KindLevel]>
+        } else {
+            let mut levels = Vec::with_capacity(1 + lods.len());
+            levels.push(base);
+            levels.extend(lods.iter().map(|l| level(&l.geometry, l.error)));
+            levels.into_boxed_slice()
+        };
         self.push(MeshKind {
             key,
-            levels: levels.into_boxed_slice(),
+            levels,
             owner: mesh.levels.clone(),
             first_slot: 0,
             rows: 0,
@@ -288,7 +297,7 @@ impl MeshKinds {
             }
         }
     }
-    /// Move the kinds a rebuild worker found into this set. `remap[i]` receives
+    /// Merge a worker's kinds and row counts into this set. `remap[i]` receives
     /// the index here of the worker's kind `i`.
     pub fn absorb(&mut self, worker: &mut MeshKinds, remap: &mut Vec<u32>) {
         remap.clear();
@@ -297,7 +306,10 @@ impl MeshKinds {
         if worker.kinds.len() > 1 {
             for kind in worker.kinds.drain(1..) {
                 let index = match self.map.get(&kind.key) {
-                    Some(&index) => index,
+                    Some(&index) => {
+                        self.kinds[index as usize].rows += kind.rows;
+                        index
+                    }
                     None => self.push(kind),
                 };
                 remap.push(index);

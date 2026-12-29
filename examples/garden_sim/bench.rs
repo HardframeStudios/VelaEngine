@@ -18,6 +18,11 @@ use vela::{
     simd,
 };
 
+#[path = "bench_instances.rs"]
+pub mod instances;
+#[path = "bench_lights.rs"]
+pub mod light_bench;
+
 #[derive(Clone, Copy, Debug)]
 pub struct Stats {
     pub p50: f64,
@@ -92,6 +97,7 @@ pub struct RowResult {
     pub movable_updates: [u32; 4],
     pub shadow_stats: Option<Stats>,
     pub geometry_stats: Option<Stats>,
+    pub batch_build_us: Option<f64>,
     pub streamed_bytes: u64,
     pub evicted_groups: u64,
     pub peak_resident_bytes: u64,
@@ -120,6 +126,9 @@ pub struct MicroResults {
     pub scene_get_mut_ns: f64,
     pub table_rebuild_ms: f64,
     pub table_sync_kinetic_ms: f64,
+    pub instanced_rebuild_ms: f64,
+    pub uv: instances::UvTimings,
+    pub light_timings: Vec<light_bench::LightTiming>,
     pub simd_cull_boxes_scalar_ms: f64,
     pub simd_cull_boxes_active_ms: f64,
     pub simd_cull_boxes_speedup: f64,
@@ -198,6 +207,34 @@ pub fn reset_pose(demo: &mut GardenDemo) {
     demo.world.time = 0.0;
     demo.paused = true;
     demo.last = None;
+}
+
+/// Replay the last frame's whole-mesh batch preparation outside the frame timer.
+pub fn batch_build_us(demo: &GardenDemo) -> Option<f64> {
+    let pipe = &demo.pipeline;
+    if pipe.renderer.culler.whole_insts.active_instances == 0 {
+        return None;
+    }
+    let gpu = vela::gpu::lock_scene(&pipe.scene_gpu);
+    let rows = pipe.row_coverages(&demo.view, pipe.splits_cutouts);
+    let mut whole = vela::lighting::material_runs::WholeBatches::with_capacity(
+        pipe.whole_batches.batches.len(),
+    );
+    whole.all_solid = pipe.whole_batches.all_solid;
+    let mut build = || {
+        whole.build(black_box(&pipe.color), &gpu.pool, &demo.view, rows);
+        black_box(&whole);
+    };
+    build();
+    let mut samples = [0.; 61];
+    for sample in &mut samples {
+        let start = Instant::now();
+        for _ in 0..8 {
+            build();
+        }
+        *sample = start.elapsed().as_secs_f64() * 1e6 / 8.;
+    }
+    Some(Stats::compute(&mut samples).p50)
 }
 
 pub fn measure_row(
@@ -356,6 +393,11 @@ pub fn measure_row(
         movable_updates,
         shadow_stats,
         geometry_stats: (!geometry.is_empty()).then(|| Stats::compute(&mut geometry)),
+        batch_build_us: if spec.occlusion && spec.stages & STAGE_HDR != 0 {
+            batch_build_us(demo)
+        } else {
+            None
+        },
         streamed_bytes,
         evicted_groups,
         peak_resident_bytes,
@@ -504,6 +546,9 @@ pub fn run_micro(scale: usize, lights: usize) -> Result<MicroResults> {
         scene_get_mut_ns,
         table_rebuild_ms: Stats::compute(&mut rebuild_samples).p50,
         table_sync_kinetic_ms: Stats::compute(&mut sync_samples).p50,
+        instanced_rebuild_ms: instances::instanced_rebuild_ms()?,
+        uv: instances::uv_timings()?,
+        light_timings: light_bench::sweep()?,
         simd_cull_boxes_scalar_ms,
         simd_cull_boxes_active_ms,
         simd_cull_boxes_speedup: simd_cull_boxes_scalar_ms / simd_cull_boxes_active_ms.max(1e-9),
@@ -552,6 +597,9 @@ pub fn print_table(title: &str, rows: &[RowResult]) {
             fmt_opt(r.gpu.total_ms),
             r.wall_fps,
         );
+        if let Some(us) = r.batch_build_us {
+            println!("  Whole-mesh batch preparation: {us:.3} us CPU p50");
+        }
         if r.camera_move
             && let Some(s) = r.geometry_stats
         {
@@ -588,6 +636,23 @@ pub fn print_micro(m: &MicroResults) {
         "  InstanceTable::rebuild:      {:>7.3} ms | delta sync (kinetic): {:>6.3} ms",
         m.table_rebuild_ms, m.table_sync_kinetic_ms
     );
+    println!(
+        "  InstancedMesh (65537 colored): {:>7.3} ms",
+        m.instanced_rebuild_ms
+    );
+    println!(
+        "  UV packing (65537 pairs):    {:>7.3} ms scalar -> {:>6.3} ms {} ({:.2}x)",
+        m.uv.scalar_ms, m.uv.active_ms, m.simd_level, m.uv.speedup
+    );
+    for row in &m.light_timings {
+        println!(
+            "  Local light extraction ({:?}): {:.3} us | {}/{} visible",
+            row.fixture,
+            row.p50_us,
+            row.visible,
+            light_bench::LIGHT_COUNT
+        );
+    }
     println!(
         "  simd::cull_boxes:            {:>7.3} ms scalar -> {:>6.3} ms {} ({:.2}x)",
         m.simd_cull_boxes_scalar_ms,
@@ -633,6 +698,7 @@ pub fn row_to_json(r: &RowResult) -> Value {
         "movable_updates": r.movable_updates,
         "geometry": {
             "gpu_ms_p50": opt_round3(r.geometry_stats.map(|s| s.p50)),
+            "batch_build_us_p50": opt_round3(r.batch_build_us),
             "gpu_ms_p95": opt_round3(r.geometry_stats.map(|s| s.p95)),
             "stream_budget_kb": r.stream_budget_kb,
             "stream_cap_mb": r.stream_cap_mb,
@@ -693,6 +759,11 @@ pub fn garden_payload(
             "scene_get_mut_ns": (m.scene_get_mut_ns * 100.0).round() / 100.0,
             "table_rebuild_ms": round3(m.table_rebuild_ms),
             "table_sync_kinetic_ms": round3(m.table_sync_kinetic_ms),
+            "instanced_rebuild_ms": round3(m.instanced_rebuild_ms),
+            "uv_pack_scalar_ms": round3(m.uv.scalar_ms),
+            "uv_pack_active_ms": round3(m.uv.active_ms),
+            "uv_pack_speedup": (m.uv.speedup * 100.).round() / 100.,
+            "local_light_extraction": m.light_timings.iter().map(light_bench::LightTiming::json).collect::<Vec<_>>(),
             "simd_cull_boxes_scalar_ms": round3(m.simd_cull_boxes_scalar_ms),
             "simd_cull_boxes_active_ms": round3(m.simd_cull_boxes_active_ms),
             "simd_cull_boxes_speedup": (m.simd_cull_boxes_speedup * 100.0).round() / 100.0,

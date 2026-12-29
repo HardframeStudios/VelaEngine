@@ -5,7 +5,7 @@
 use crate::{
     dag::{DyadicLattice, MeshletRaw},
     geometry::Vertex,
-    simd::{compute_normal_cone, compute_sphere_epos14},
+    simd::{compute_packed_normal_cone, compute_sphere_epos14},
     workers::parallel_map,
 };
 use glam::Vec3;
@@ -436,7 +436,6 @@ pub fn merge_small_meshlets(
             dst.source_tris.extend_from_slice(&src.source_tris);
             let mut min_p = Vec3::INFINITY;
             let mut max_p = Vec3::NEG_INFINITY;
-            let mut pts = Vec::with_capacity(dst.tris.len() * 3);
             let mut tpos = Vec::with_capacity(dst.tris.len());
             let mut tnrm = Vec::with_capacity(dst.tris.len());
             for &t in &dst.tris {
@@ -447,7 +446,6 @@ pub fn merge_small_meshlets(
                     let p = Vec3::from(v.position);
                     min_p = min_p.min(p);
                     max_p = max_p.max(p);
-                    pts.push(v.position);
                     tp[k] = v.position;
                     tn[k] = v.normal;
                 }
@@ -456,15 +454,15 @@ pub fn merge_small_meshlets(
             }
             let center = (min_p + max_p) * 0.5;
             let mut r2 = 0.0_f32;
-            for &p in &pts {
+            for &p in tpos.as_flattened() {
                 r2 = r2.max((Vec3::from(p) - center).length_squared());
             }
             dst.aabb_min = min_p;
             dst.aabb_max = max_p;
             dst.center = center;
             dst.box_radius = r2.sqrt() * (1.0 + 4.0 * f32::EPSILON);
-            dst.sphere = compute_sphere_epos14(&pts);
-            dst.cone = compute_normal_cone(&tpos, Some(&tnrm)).pack_snorm8x4();
+            dst.sphere = compute_sphere_epos14(tpos.as_flattened());
+            dst.cone = compute_packed_normal_cone(&tpos, Some(&tnrm));
         }
     }
 }

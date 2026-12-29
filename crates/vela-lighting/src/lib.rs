@@ -584,6 +584,36 @@ impl Default for LightingSettings {
 }
 
 impl LightingSettings {
+    /// Low-cost quality preset lowering visually cheap shading knobs (`god_rays.steps`,
+    /// `gtao.spatial_filter`, `contact.enabled`, `csm.pcf_radius_texels`, `ssr.steps`)
+    /// while preserving native resolution and primary lighting.
+    pub fn low() -> Self {
+        Self::default().with_low_quality()
+    }
+
+    /// Apply the low-cost quality preset onto an existing [`LightingSettings`].
+    pub fn with_low_quality(mut self) -> Self {
+        self.god_rays.steps = self.god_rays.steps.min(8);
+        self.god_rays.local_light_steps = 0;
+        #[cfg(feature = "gtao")]
+        {
+            self.gtao.spatial_filter = false;
+        }
+        #[cfg(feature = "contact-shadows")]
+        {
+            self.contact.enabled = false;
+        }
+        #[cfg(feature = "csm")]
+        {
+            self.csm.pcf_radius_texels = 0.0;
+        }
+        #[cfg(feature = "ssr")]
+        {
+            self.ssr.steps = self.ssr.steps.min(12);
+        }
+        self
+    }
+
     /// Mask of stages compiled into this build via Cargo features.
     pub const fn compiled_stage_mask() -> u32 {
         (if cfg!(feature = "csm") { STAGE_CSM } else { 0 })

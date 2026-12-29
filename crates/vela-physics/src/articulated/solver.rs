@@ -4,17 +4,6 @@ use super::{ArticulatedBody, ArticulatedContact, JointKind, JointLimits, Spatial
 use crate::{Aabb, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
 
-/// Whether contacts that push with the impulse `push`, and hold with up to `grip` of friction, can
-/// carry a body: it slides down a steeper slope, and a wall or a ceiling carries nothing.
-#[inline]
-pub fn carries(push: Vec3, grip: f32, up: Vec3) -> bool {
-    /// Slope that counts as level even without friction, for rounding.
-    const LEVEL: f32 = 1e-3;
-    let height = push.dot(up);
-    let aside = (push - up * height).length();
-    height > 0.0 && aside <= height * (grip / push.length() + LEVEL)
-}
-
 impl ArticulatedBody {
     /// Step this articulated body by `dt` seconds against a [`SpatialWorld`] using:
     /// 1. Single batched SIMD BVH query (`SpatialWorld::query_batch`) across all link AABBs.

@@ -35,6 +35,10 @@ scene.update_world();
 let mut list = RenderList::default();
 list.extract(&scene, cam, 640, 360)?; // or list.extract_at(&scene, cam, world_affine, w, h)?
 let hit = list.pick(Vec2::ZERO); // NDC [-1,1]^2 (+Y up); picks Mesh + InstancedMesh tris
+// Map RenderList draw row back to InstancedMesh transform index (or read GPU-quantized UV phase):
+// let local_idx = list.local_instance_index(hit.instance); let uv_phase = list.uv_phase_at(hit.instance as usize);
+// Zero-alloc nearest-only scene query returning mesh-local Hit::instance:
+// let nearest = Raycaster::new(origin, dir).intersect_scene_nearest(&scene);
 ```
 
 - **Hierarchy & layers:** `set_parent(child, Option<parent>)` preserves local TRS; `set_visible(id, bool)` inherits; `remove(id)` is recursive; `scene.group(name)`, `scene.get_object_by_name(name)`, `scene.traverse(root, |id| ...)`; `slot_visible_world(id)` is the unchecked fast path after sync. Visible iff `cam.layers & mesh.layers != 0` (default `Mesh.layers = 1`).

@@ -101,6 +101,9 @@ pub struct InstanceTable {
     pub base_mesh_rows: usize,
     /// `(object, instanced_column_row)` for each expanded [`InstancedMesh`] row (`len == len() - base_mesh_rows`).
     pub instanced_meta: Vec<(Object, usize)>,
+    /// First table row of each [`InstancedMesh`] column entry (`col_row -> start_row`), enabling
+    /// O(1) [`Self::local_instance_index`] without per-instance overhead.
+    pub instanced_row_starts: Vec<usize>,
     /// World box centers. NaN in `cx` marks a row that must never draw:
     /// hidden, non-finite or with a singular world matrix.
     pub cx: Vec<f32>,
@@ -116,6 +119,10 @@ pub struct InstanceTable {
     /// defines per-instance UV phases.
     #[cfg(feature = "instance-uv-phase")]
     pub uv_phases: Vec<u32>,
+    /// Per-row material/array slot overrides (`u32::MAX` = inherit mesh material). Stays empty
+    /// (zero bytes) when no `InstancedMesh` defines per-instance material indices.
+    #[cfg(feature = "instance-materials")]
+    pub material_ids: Vec<u32>,
     /// Per-row double-sided flag (`1` = two-sided default, `0` = single-sided backface cone culling).
     pub double_sided: Vec<u8>,
     /// Index into `kinds` of every row: its geometry, levels, layers and flags.
@@ -161,6 +168,7 @@ impl InstanceTable {
             instanced_epoch: 0,
             base_mesh_rows: 0,
             instanced_meta: Vec::new(),
+            instanced_row_starts: Vec::new(),
             cx: Vec::with_capacity(rows),
             cy: Vec::with_capacity(rows),
             cz: Vec::with_capacity(rows),
@@ -170,6 +178,8 @@ impl InstanceTable {
             instances: Vec::with_capacity(rows),
             #[cfg(feature = "instance-uv-phase")]
             uv_phases: Vec::new(),
+            #[cfg(feature = "instance-materials")]
+            material_ids: Vec::new(),
             double_sided: Vec::with_capacity(rows),
             kind: Vec::with_capacity(rows),
             lod_scale: Vec::with_capacity(rows),
@@ -313,6 +323,52 @@ impl InstanceTable {
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
     }
+
+    /// Return the 0-based index within the owning [`InstancedMesh::transforms`] slice for `row`
+    /// (`0` for single-mesh rows).
+    #[inline]
+    pub fn local_instance_index(&self, row: usize) -> Option<usize> {
+        if row >= self.instances.len() {
+            return None;
+        }
+        if row < self.base_mesh_rows {
+            Some(0)
+        } else {
+            let &(_, col_row) = self.instanced_meta.get(row - self.base_mesh_rows)?;
+            let start = *self.instanced_row_starts.get(col_row)?;
+            row.checked_sub(start)
+        }
+    }
+
+    /// Return the GPU-packed (`unorm16x2`) UV phase translation decoded to `[0.0, 1.0]` for `row`.
+    /// Returns `Vec2::ZERO` when `instance-uv-phase` is disabled or no mesh uses UV phases.
+    #[cfg(feature = "instance-uv-phase")]
+    #[inline]
+    pub fn uv_phase_at(&self, row: usize) -> glam::Vec2 {
+        self.uv_phases
+            .get(row)
+            .copied()
+            .map_or(glam::Vec2::ZERO, crate::simd::pack::unpack_uv_phase)
+    }
+    /// Per-instance material slot override for `row`, if set by an [`InstancedMesh`].
+    #[inline]
+    pub fn instance_material_id_at(&self, row: usize) -> Option<u32> {
+        #[cfg(feature = "instance-materials")]
+        if let Some(&id) = self.material_ids.get(row)
+            && id != u32::MAX
+        {
+            return Some(id);
+        }
+        let _ = row;
+        None
+    }
+    /// Effective PBR material ID for `row` (per-instance override if set, else mesh `material_id`).
+    #[cfg(feature = "pbr")]
+    #[inline]
+    pub fn material_id_of(&self, row: usize) -> Option<u32> {
+        self.instance_material_id_at(row)
+            .or_else(|| self.kind_of(row).key.material_id)
+    }
     /// True when `row` is two-sided (default `true` for unknown rows).
     #[inline]
     pub fn is_double_sided(&self, row: u32) -> bool {
@@ -378,6 +434,8 @@ impl InstanceTable {
             self.instanced_epoch = 0;
             #[cfg(feature = "instance-uv-phase")]
             self.uv_phases.clear();
+            #[cfg(feature = "instance-materials")]
+            self.material_ids.clear();
             self.any_clustered = false;
             self.any_lod = false;
             self.incremental_move_sync = false;
@@ -442,6 +500,8 @@ impl InstanceTable {
         self.instanced_epoch = 0;
         #[cfg(feature = "instance-uv-phase")]
         self.uv_phases.clear();
+        #[cfg(feature = "instance-materials")]
+        self.material_ids.clear();
         self.stamp(scene, meshes.epoch);
         self.refreshed
     }
@@ -494,6 +554,7 @@ impl InstanceTable {
         self.dirty.clear();
         self.instanced_meta.clear();
         self.instanced_meta.reserve(extra_rows);
+        self.instanced_row_starts.clear();
         self.rebuilds += 1;
         self.version = self.version.wrapping_add(1);
         self.caster_version = self.version;
@@ -533,9 +594,24 @@ impl InstanceTable {
         } else {
             self.uv_phases.clear();
         }
+        #[cfg(feature = "instance-materials")]
+        let has_material_ids = instanced.is_some_and(|col| {
+            col.values
+                .iter()
+                .any(|im| !im.is_empty() && im.material_ids.is_some())
+        });
+        #[cfg(feature = "instance-materials")]
+        if has_material_ids {
+            self.material_ids.clear();
+            self.material_ids.resize(total, u32::MAX);
+        } else {
+            self.material_ids.clear();
+        }
         let mut cursor = base_rows;
         if let Some(col) = instanced {
-            for (im_row, (&id, im)) in col.ids.iter().zip(&col.values).enumerate() {
+            self.instanced_row_starts.reserve(col.values.len());
+            for (col_row, (&id, im)) in col.ids.iter().zip(&col.values).enumerate() {
+                self.instanced_row_starts.push(cursor);
                 if im.is_empty() {
                     continue;
                 }
@@ -546,6 +622,11 @@ impl InstanceTable {
                         &mut self.uv_phases[cursor..cursor + count],
                         &phases[..count],
                     );
+                }
+                #[cfg(feature = "instance-materials")]
+                if has_material_ids && let Some(ids) = &im.material_ids {
+                    let count = im.transforms.len().min(ids.len());
+                    self.material_ids[cursor..cursor + count].copy_from_slice(&ids[..count]);
                 }
                 let slot = id.index();
                 let visible = graph.inherited.get(slot).is_some_and(|&v| v != 0);
@@ -559,7 +640,8 @@ impl InstanceTable {
                 // column or a previous instanced mesh already used it.
                 self.kinds.kinds[kind as usize].rows += im.len() as u32;
                 let end = cursor + im.len();
-                self.instanced_meta.resize(end - base_rows, (id, im_row));
+                self.instanced_meta
+                    .extend(std::iter::repeat_n((id, col_row), im.len()));
                 any_clustered |= im.mesh.use_clusters && im.mesh.geometry.has_clusters();
                 any_lod |= im.mesh.has_lod();
                 let ptrs = self.rebuild_ptrs();

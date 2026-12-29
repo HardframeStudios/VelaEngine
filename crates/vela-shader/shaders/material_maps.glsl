@@ -10,12 +10,8 @@ layout(location = 6) flat in uint v_map;
 layout(set = 1, binding = 1) uniform sampler base_sampler;
 struct SurfaceMaps {
     uvec4 layers;
-#ifdef VELA_PARALLAX
     vec3 factors; // normal scale, AO strength, opacity
-    uint extra;   // low 16 = cutoff unorm16, high 16 = parallax_scale unorm16 (0..0.25)
-#else
-    vec4 factors; // normal scale, AO strength, opacity, cutoff
-#endif
+    uint extra;   // mode 1: low 16 = cutoff unorm16; mode 3: low 16 = RGB565 diffuse transmission; high 16 = parallax_scale unorm16
 };
 layout(std430, set = 1, binding = 3) readonly buffer MaterialBuffer {
     SurfaceMaps materials[];
@@ -30,11 +26,19 @@ layout(set = 1, binding = 17) uniform texture2DArray base_b3;
 #endif
 
 float mat_cutoff(SurfaceMaps mat) {
-#ifdef VELA_PARALLAX
     return float(mat.extra & 0xffffu) * (1.0 / 65535.0);
-#else
-    return mat.factors.w;
-#endif
+}
+
+vec3 mat_glass_transmission(SurfaceMaps mat) {
+    uint packed = mat.extra & 0xffffu;
+    if (packed == 0u) {
+        return vec3(0.0);
+    }
+    return vec3(
+        float((packed >> 11u) & 31u) * (1.0 / 31.0),
+        float((packed >> 5u) & 63u) * (1.0 / 63.0),
+        float(packed & 31u) * (1.0 / 31.0)
+    );
 }
 
 #ifdef VELA_PARALLAX

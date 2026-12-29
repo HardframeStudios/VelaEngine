@@ -48,17 +48,28 @@ pub fn intersects(p: Vec3, d: Vec3, h: Vec3, mut far: f32) -> bool {
     true
 }
 
-/// Slab test using a hoisted reciprocal direction `inv_d` (caller guarantees non-zero `d`).
+/// Order one slab pair `(a, b)` cleanly even when an axis-aligned ray lies on a slab face
+/// (`0.0 * ±Inf = NaN`), which maps to the full `(-Inf, +Inf)` interval.
+#[inline]
+pub fn slab_minmax(a: f32, b: f32) -> (f32, f32) {
+    if a.is_nan() || b.is_nan() {
+        (f32::NEG_INFINITY, f32::INFINITY)
+    } else if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// Slab test using a hoisted reciprocal direction `inv_d = [1/dx, 1/dy, 1/dz]`.
+/// IEEE-754 exact for axis-aligned rays (`±Inf` reciprocals, including rays lying on a slab face).
 #[inline]
 pub fn intersects_inv(p: Vec3, inv_d: [f32; 3], h: Vec3, far: f32) -> bool {
-    let ax = (-h.x - p.x) * inv_d[0];
-    let bx = (h.x - p.x) * inv_d[0];
-    let ay = (-h.y - p.y) * inv_d[1];
-    let by = (h.y - p.y) * inv_d[1];
-    let az = (-h.z - p.z) * inv_d[2];
-    let bz = (h.z - p.z) * inv_d[2];
-    let near = 0.0_f32.max(ax.min(bx)).max(ay.min(by)).max(az.min(bz));
-    let tmax = far.min(ax.max(bx)).min(ay.max(by)).min(az.max(bz));
+    let (x0, x1) = slab_minmax((-h.x - p.x) * inv_d[0], (h.x - p.x) * inv_d[0]);
+    let (y0, y1) = slab_minmax((-h.y - p.y) * inv_d[1], (h.y - p.y) * inv_d[1]);
+    let (z0, z1) = slab_minmax((-h.z - p.z) * inv_d[2], (h.z - p.z) * inv_d[2]);
+    let near = 0.0_f32.max(x0).max(y0).max(z0);
+    let tmax = far.min(x1).min(y1).min(z1);
     near <= tmax * (1. + 8. * f32::EPSILON)
 }
 
@@ -83,7 +94,7 @@ pub fn ray_boxes_x4(
         unsafe {
             use core::arch::aarch64::{
                 vaddq_f32, vaddvq_u32, vandq_u32, vcleq_f32, vdupq_n_f32, vld1q_f32, vld1q_u32,
-                vmaxq_f32, vminq_f32, vmulq_f32, vsubq_f32,
+                vmaxnmq_f32, vmaxq_f32, vminnmq_f32, vminq_f32, vmulq_f32, vsubq_f32,
             };
             const BITS: [u32; 4] = [1, 2, 4, 8];
             let cx = vld1q_f32(boxes.cx.as_ptr().add(offset));
@@ -107,13 +118,15 @@ pub fn ray_boxes_x4(
             let z0 = vmulq_f32(vsubq_f32(vsubq_f32(cz, hz), oz), iz);
             let z1 = vmulq_f32(vsubq_f32(vaddq_f32(cz, hz), oz), iz);
 
-            let near = vmaxq_f32(
-                vmaxq_f32(vdupq_n_f32(0.0), vminq_f32(x0, x1)),
-                vmaxq_f32(vminq_f32(y0, y1), vminq_f32(z0, z1)),
+            // ARMv8 `vminq`/`vmaxq` propagate NaN (`0.0 * Inf` when an axis-aligned ray lies
+            // on a slab face), while `vmaxnmq`/`vminnmq` prefer the finite `0.0`/`far` bound.
+            let near = vmaxnmq_f32(
+                vmaxnmq_f32(vdupq_n_f32(0.0), vminq_f32(x0, x1)),
+                vmaxnmq_f32(vminq_f32(y0, y1), vminq_f32(z0, z1)),
             );
-            let tmax = vminq_f32(
-                vminq_f32(vdupq_n_f32(far), vmaxq_f32(x0, x1)),
-                vminq_f32(vmaxq_f32(y0, y1), vmaxq_f32(z0, z1)),
+            let tmax = vminnmq_f32(
+                vminnmq_f32(vdupq_n_f32(far), vmaxq_f32(x0, x1)),
+                vminnmq_f32(vmaxq_f32(y0, y1), vmaxq_f32(z0, z1)),
             );
             let ok = vcleq_f32(near, vmulq_f32(tmax, vdupq_n_f32(1.0 + 8.0 * f32::EPSILON)));
             vaddvq_u32(vandq_u32(ok, vld1q_u32(BITS.as_ptr()))) as u8
@@ -148,14 +161,18 @@ pub fn ray_boxes_x4(
             let z0 = _mm_mul_ps(_mm_sub_ps(_mm_sub_ps(cz, hz), oz), iz);
             let z1 = _mm_mul_ps(_mm_sub_ps(_mm_add_ps(cz, hz), oz), iz);
 
-            let near = _mm_max_ps(
-                _mm_max_ps(_mm_set1_ps(0.0), _mm_min_ps(x0, x1)),
-                _mm_max_ps(_mm_min_ps(y0, y1), _mm_min_ps(z0, z1)),
-            );
-            let tmax = _mm_min_ps(
-                _mm_min_ps(_mm_set1_ps(far), _mm_max_ps(x0, x1)),
-                _mm_min_ps(_mm_max_ps(y0, y1), _mm_max_ps(z0, z1)),
-            );
+            // Map NaN (`0.0 * Inf` on an exact slab face) to `-Inf` for min and `+Inf` for max
+            // via SSE2's second-operand NaN rule (`max(NaN, -Inf) = -Inf`, `min(NaN, +Inf) = +Inf`).
+            let neg_inf = _mm_set1_ps(f32::NEG_INFINITY);
+            let pos_inf = _mm_set1_ps(f32::INFINITY);
+            let xl = _mm_min_ps(_mm_max_ps(x0, neg_inf), _mm_max_ps(x1, neg_inf));
+            let yl = _mm_min_ps(_mm_max_ps(y0, neg_inf), _mm_max_ps(y1, neg_inf));
+            let zl = _mm_min_ps(_mm_max_ps(z0, neg_inf), _mm_max_ps(z1, neg_inf));
+            let xh = _mm_max_ps(_mm_min_ps(x0, pos_inf), _mm_min_ps(x1, pos_inf));
+            let yh = _mm_max_ps(_mm_min_ps(y0, pos_inf), _mm_min_ps(y1, pos_inf));
+            let zh = _mm_max_ps(_mm_min_ps(z0, pos_inf), _mm_min_ps(z1, pos_inf));
+            let near = _mm_max_ps(_mm_max_ps(_mm_set1_ps(0.0), xl), _mm_max_ps(yl, zl));
+            let tmax = _mm_min_ps(_mm_min_ps(_mm_set1_ps(far), xh), _mm_min_ps(yh, zh));
             _mm_movemask_ps(_mm_cmple_ps(
                 near,
                 _mm_mul_ps(tmax, _mm_set1_ps(1.0 + 8.0 * f32::EPSILON)),
@@ -191,13 +208,13 @@ pub fn ray_boxes_x4(
             let z0 = f32x4_mul(f32x4_sub(f32x4_sub(cz, hz), oz), iz);
             let z1 = f32x4_mul(f32x4_sub(f32x4_add(cz, hz), oz), iz);
 
-            let near = f32x4_max(
-                f32x4_max(f32x4_splat(0.0), f32x4_min(x0, x1)),
-                f32x4_max(f32x4_min(y0, y1), f32x4_min(z0, z1)),
+            let near = core::arch::wasm32::f32x4_pmax(
+                core::arch::wasm32::f32x4_pmax(f32x4_min(x0, x1), f32x4_splat(0.0)),
+                core::arch::wasm32::f32x4_pmax(f32x4_min(y0, y1), f32x4_min(z0, z1)),
             );
-            let tmax = f32x4_min(
-                f32x4_min(f32x4_splat(far), f32x4_max(x0, x1)),
-                f32x4_min(f32x4_max(y0, y1), f32x4_max(z0, z1)),
+            let tmax = core::arch::wasm32::f32x4_pmin(
+                core::arch::wasm32::f32x4_pmin(f32x4_max(x0, x1), f32x4_splat(far)),
+                core::arch::wasm32::f32x4_pmin(f32x4_max(y0, y1), f32x4_max(z0, z1)),
             );
             i32x4_bitmask(f32x4_le(
                 near,
@@ -312,8 +329,8 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
         unsafe {
             use core::arch::aarch64::{
                 vaddq_f32, vaddvq_u32, vandq_u32, vcgeq_f32, vcgtq_f32, vcleq_f32, vdupq_n_f32,
-                vdupq_n_u32, veorq_u32, vld1q_f32, vld1q_u32, vmulq_f32, vnegq_f32,
-                vreinterpretq_f32_u32, vreinterpretq_u32_f32, vsubq_f32,
+                vdupq_n_u32, veorq_u32, vfmaq_f32, vfmsq_f32, vld1q_f32, vld1q_u32, vmaxvq_u32,
+                vmulq_f32, vnegq_f32, vreinterpretq_f32_u32, vreinterpretq_u32_f32, vsubq_f32,
             };
             const BITS: [u32; 4] = [1, 2, 4, 8];
             let (ox, oy, oz) = (vdupq_n_f32(o.x), vdupq_n_f32(o.y), vdupq_n_f32(o.z));
@@ -326,14 +343,11 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
             let e2y = vld1q_f32(p.e2y.as_ptr());
             let e2z = vld1q_f32(p.e2z.as_ptr());
 
-            let hx = vsubq_f32(vmulq_f32(dy, e2z), vmulq_f32(dz, e2y));
-            let hy = vsubq_f32(vmulq_f32(dz, e2x), vmulq_f32(dx, e2z));
-            let hz = vsubq_f32(vmulq_f32(dx, e2y), vmulq_f32(dy, e2x));
+            let hx = vfmsq_f32(vmulq_f32(dy, e2z), dz, e2y);
+            let hy = vfmsq_f32(vmulq_f32(dz, e2x), dx, e2z);
+            let hz = vfmsq_f32(vmulq_f32(dx, e2y), dy, e2x);
 
-            let det = vaddq_f32(
-                vaddq_f32(vmulq_f32(e1x, hx), vmulq_f32(e1y, hy)),
-                vmulq_f32(e1z, hz),
-            );
+            let det = vfmaq_f32(vfmaq_f32(vmulq_f32(e1x, hx), e1y, hy), e1z, hz);
             let sign = vandq_u32(vreinterpretq_u32_f32(det), vdupq_n_u32(0x8000_0000));
             let abs_det = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(det), sign));
             let eps = vmulq_f32(abs_det, vdupq_n_f32(1e-5));
@@ -342,10 +356,7 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
             let sx = vsubq_f32(ox, vld1q_f32(p.ax.as_ptr()));
             let sy = vsubq_f32(oy, vld1q_f32(p.ay.as_ptr()));
             let sz = vsubq_f32(oz, vld1q_f32(p.az.as_ptr()));
-            let u_raw = vaddq_f32(
-                vaddq_f32(vmulq_f32(sx, hx), vmulq_f32(sy, hy)),
-                vmulq_f32(sz, hz),
-            );
+            let u_raw = vfmaq_f32(vfmaq_f32(vmulq_f32(sx, hx), sy, hy), sz, hz);
             let su = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(u_raw), sign));
 
             let ok_det = vcgtq_f32(abs_det, vdupq_n_f32(0.0));
@@ -354,23 +365,17 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
                 vcleq_f32(su, vaddq_f32(abs_det, eps)),
             );
             let mask_u = vandq_u32(ok_det, ok_u);
-            if vaddvq_u32(vandq_u32(mask_u, vld1q_u32(BITS.as_ptr()))) == 0 {
+            if vmaxvq_u32(mask_u) == 0 {
                 return 0;
             }
 
-            let qx = vsubq_f32(vmulq_f32(sy, e1z), vmulq_f32(sz, e1y));
-            let qy = vsubq_f32(vmulq_f32(sz, e1x), vmulq_f32(sx, e1z));
-            let qz = vsubq_f32(vmulq_f32(sx, e1y), vmulq_f32(sy, e1x));
+            let qx = vfmsq_f32(vmulq_f32(sy, e1z), sz, e1y);
+            let qy = vfmsq_f32(vmulq_f32(sz, e1x), sx, e1z);
+            let qz = vfmsq_f32(vmulq_f32(sx, e1y), sy, e1x);
 
-            let v_raw = vaddq_f32(
-                vaddq_f32(vmulq_f32(dx, qx), vmulq_f32(dy, qy)),
-                vmulq_f32(dz, qz),
-            );
+            let v_raw = vfmaq_f32(vfmaq_f32(vmulq_f32(dx, qx), dy, qy), dz, qz);
             let sv = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v_raw), sign));
-            let t_raw = vaddq_f32(
-                vaddq_f32(vmulq_f32(e2x, qx), vmulq_f32(e2y, qy)),
-                vmulq_f32(e2z, qz),
-            );
+            let t_raw = vfmaq_f32(vfmaq_f32(vmulq_f32(e2x, qx), e2y, qy), e2z, qz);
             let st = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(t_raw), sign));
 
             let ok_v = vandq_u32(
@@ -379,7 +384,7 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
             );
             let ok_t = vandq_u32(
                 vcgeq_f32(st, neg_eps),
-                vcleq_f32(st, vaddq_f32(vmulq_f32(vdupq_n_f32(best), abs_det), eps)),
+                vcleq_f32(st, vfmaq_f32(eps, vdupq_n_f32(best), abs_det)),
             );
             let ok = vandq_u32(mask_u, vandq_u32(ok_v, ok_t));
             vaddvq_u32(vandq_u32(ok, vld1q_u32(BITS.as_ptr()))) as u8
@@ -634,6 +639,27 @@ pub fn pick_triangles_mapped(
 }
 
 impl RenderList {
+    /// Map a draw-list `draw_index` (such as [`Hit::instance`] returned by [`Self::pick`] or
+    /// [`crate::three::Raycaster::intersect_list`]) back to its 0-based index within the owning
+    /// [`crate::three::InstancedMesh::transforms`] slice (`0` for single-mesh draws).
+    #[inline]
+    pub fn local_instance_index(&self, draw_index: usize) -> Option<usize> {
+        let row = (*self.rows.get(draw_index)? & super::lod::ROW_MASK) as usize;
+        self.table.local_instance_index(row)
+    }
+
+    /// Return the quantized GPU UV phase translation for `draw_index` (matching `unpackUnorm2x16`),
+    /// or `Vec2::ZERO` when unused.
+    #[cfg(feature = "instance-uv-phase")]
+    #[inline]
+    pub fn uv_phase_at(&self, draw_index: usize) -> glam::Vec2 {
+        let Some(&packed_row) = self.rows.get(draw_index) else {
+            return glam::Vec2::ZERO;
+        };
+        let row = (packed_row & super::lod::ROW_MASK) as usize;
+        self.table.uv_phase_at(row)
+    }
+
     /// Exact two-sided triangle and analytical sphere picking in normalized device
     /// coordinates (Y up). The ray is clipped to the camera range and uses the selected LOD.
     /// Clustered geometries prune ray tests against cluster AABBs in local space via 4-wide SIMD
@@ -650,15 +676,29 @@ impl RenderList {
         let ray = inverse.project_point3(ndc.extend(0.)) - start;
         let mut best = 1.;
         let mut hit = None;
+        let inv_ray = [1.0 / ray.x, 1.0 / ray.y, 1.0 / ray.z];
+        let use_table_boxes = !self.rows.is_empty() && !self.table.is_empty();
+        let table_boxes = self.table.boxes();
         for b in &self.batches {
             for index in b.instances.clone() {
-                let Some(inst) = self.instance_at(index as usize) else {
+                let draw_idx = index as usize;
+                if use_table_boxes {
+                    let row = (self.rows[draw_idx] & super::lod::ROW_MASK) as usize;
+                    if row < table_boxes.len() {
+                        let c = Vec3::from(table_boxes.center(row));
+                        let h = Vec3::from(table_boxes.half(row));
+                        if !intersects_inv(start - c, inv_ray, h, best) {
+                            continue;
+                        }
+                    }
+                }
+                let Some(inst) = self.instance_at(draw_idx) else {
                     continue;
                 };
                 crate::three::raycast_geometry(
                     &b.geometry,
                     inst.world(),
-                    (self.objects[index as usize], index as usize),
+                    (self.objects[draw_idx], draw_idx),
                     start,
                     ray,
                     &mut best,

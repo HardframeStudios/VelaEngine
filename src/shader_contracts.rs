@@ -49,16 +49,22 @@ pub fn scene_textured_contract() -> ShaderContract {
         )
 }
 
+/// Built-in `scene_textured` contract including optional per-instance UV phase buffer (`binding = 21`).
+#[cfg(feature = "textures")]
+pub fn scene_textured_builtin_contract() -> ShaderContract {
+    let contract = scene_textured_contract();
+    #[cfg(feature = "instance-uv-phase")]
+    let contract = contract.storage_ro(1, 21, "uv_phases", StageMask::VERTEX, Some(4));
+    contract
+}
+
 #[cfg(feature = "pbr")]
 pub fn scene_pbr_contract() -> ShaderContract {
     use vela_shader::{BindingKind, BindingSpec, SampleKind, TextureDim};
-    let mut contract = scene_textured_contract()
+    let mut contract = scene_textured_builtin_contract()
         .storage_ro(1, 3, "materials", StageMask::FRAGMENT, Some(32))
         .fragment_entry("coverage");
-    #[cfg(feature = "instance-uv-phase")]
-    {
-        contract = contract.storage_ro(1, 21, "uv_phases", StageMask::VERTEX, Some(4));
-    }
+    contract.name = "scene_pbr".into();
     contract.name = "scene_pbr".into();
     for (binding, name) in [
         (4, "normal_maps"),
@@ -343,6 +349,91 @@ pub fn debug_lines_contract() -> ShaderContract {
         .fragment_entry("fs")
 }
 
+/// Contract for `src/shaders/mip_gen.glsl` (`texture-render-target` dirty-layer GPU mip generator).
+#[cfg(feature = "texture-render-target")]
+pub fn mip_gen_contract() -> ShaderContract {
+    use vela_shader::{BindingKind, BindingSpec, SampleKind, TextureDim};
+    ShaderContract::new("mip_gen")
+        .with_binding(BindingSpec {
+            group: 0,
+            binding: 0,
+            name: "src_tex".into(),
+            visibility: StageMask::FRAGMENT,
+            kind: BindingKind::Texture {
+                dim: TextureDim::D2,
+                sample: SampleKind::Float { filterable: false },
+                multisampled: false,
+            },
+        })
+        .vertex_entry("vs")
+        .fragment_entry("fs")
+}
+
+/// Contract for `src/shaders/forward_ao.glsl` (`forward-ao` screen-space contact AO from depth).
+#[cfg(feature = "forward-ao")]
+pub fn forward_ao_contract() -> ShaderContract {
+    use vela_shader::{BindingKind, BindingSpec, SampleKind, TextureDim};
+    ShaderContract::new("forward_ao")
+        .uniform(0, 0, "ao_u", StageMask::FRAGMENT, Some(112))
+        .with_binding(BindingSpec {
+            group: 0,
+            binding: 1,
+            name: "depth_tex".into(),
+            visibility: StageMask::FRAGMENT,
+            kind: BindingKind::Texture {
+                dim: TextureDim::D2,
+                sample: SampleKind::Float { filterable: false },
+                multisampled: false,
+            },
+        })
+        .vertex_entry("vs")
+        .fragment_entry("fs")
+}
+
+/// Contract for `src/shaders/scene_pbr_transmittance.glsl` (`forward-transmittance` planar atlas projector).
+#[cfg(feature = "forward-transmittance")]
+pub fn scene_pbr_transmittance_contract() -> ShaderContract {
+    use vela_shader::{BindingKind, BindingSpec, SampleKind, TextureDim};
+    let mut contract = scene_pbr_contract();
+    contract.name = "scene_pbr_transmittance".into();
+    contract
+        .uniform(2, 0, "sun_trans", StageMask::FRAGMENT, Some(80))
+        .with_binding(BindingSpec {
+            group: 2,
+            binding: 1,
+            name: "sun_trans_map".into(),
+            visibility: StageMask::FRAGMENT,
+            kind: BindingKind::Texture {
+                dim: TextureDim::D2,
+                sample: SampleKind::Float { filterable: true },
+                multisampled: false,
+            },
+        })
+        .sampler(2, 2, "sun_trans_sampler", StageMask::FRAGMENT)
+}
+
+/// Contract for runtime-compiled `forward-hooks` PBR shaders (`app_forward_surface` /
+/// `app_sun_transmittance` / `app_forward_lighting` on Group 2).
+#[cfg(feature = "forward-hooks")]
+pub fn forward_pbr_hook_contract() -> ShaderContract {
+    use vela_shader::{BindingKind, BindingSpec, SampleKind, TextureDim};
+    scene_pbr_contract()
+        .pass("forward_pbr_hook", |_| true, |_| true)
+        .uniform(2, 0, "app_params", StageMask::FRAGMENT, None)
+        .with_binding(BindingSpec {
+            group: 2,
+            binding: 1,
+            name: "app_maps".into(),
+            visibility: StageMask::FRAGMENT,
+            kind: BindingKind::Texture {
+                dim: TextureDim::D2Array,
+                sample: SampleKind::Float { filterable: true },
+                multisampled: false,
+            },
+        })
+        .sampler(2, 2, "app_sampler", StageMask::FRAGMENT)
+}
+
 /// All root crate shader contracts in build compilation order.
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
@@ -354,9 +445,15 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         #[cfg(feature = "particle-sprites")]
         sprites_contract(),
         #[cfg(feature = "textures")]
-        scene_textured_contract(),
+        scene_textured_builtin_contract(),
+        #[cfg(feature = "texture-render-target")]
+        mip_gen_contract(),
         #[cfg(feature = "pbr")]
         scene_pbr_contract(),
+        #[cfg(feature = "forward-transmittance")]
+        scene_pbr_transmittance_contract(),
+        #[cfg(feature = "forward-ao")]
+        forward_ao_contract(),
         #[cfg(feature = "gpu-skinning")]
         skinning_contract(),
         #[cfg(all(feature = "gpu-skinning", feature = "post"))]

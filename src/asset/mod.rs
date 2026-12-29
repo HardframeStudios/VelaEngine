@@ -22,7 +22,8 @@ pub mod light;
 pub mod loader;
 pub mod lod;
 pub use lod::{
-    LodInstantiateOptions, LodInstantiation, LodPlan, LodTierThreshold, parse_lod_carrier_name,
+    LodAttachCause, LodAttachError, LodInstantiateError, LodInstantiateOptions, LodInstantiation,
+    LodPlan, LodTierThreshold, parse_lod_carrier_name,
 };
 #[cfg(feature = "range-streaming")]
 pub mod ranges;
@@ -148,6 +149,8 @@ pub const DAG: u32 = 8;
 pub const LIGHT_UV: u32 = 16;
 /// Compressed geometry payload immediately follows [`MeshHeader`] via [`CompressedMeshHeader`].
 pub const COMPRESSED: u32 = 32;
+/// Optional conforming tetrahedral volume payload follows optional `DAG` via [`VolumeHeader`].
+pub const VOLUME: u32 = 64;
 /// [`CompressedMeshHeader::codec`] tag: 4-byte SIMD byte-shuffle + raw DEFLATE.
 pub const COMPRESS_SHUFFLE4_DEFLATE: u32 = 1;
 /// Default upper bound on a single compressed mesh's decoded byte length checked before allocation.
@@ -204,6 +207,16 @@ pub struct CompressedMeshHeader {
     pub decoded_bytes: u32,
     pub packed_bytes: u32,
     pub flags: u32,
+}
+
+/// POD header for an optional conforming tetrahedral volume stream (`attributes & VOLUME != 0`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct VolumeHeader {
+    pub tetrahedra: u32,
+    pub extra_vertices: u32,
+    pub flags: u32,
+    pub reserved: u32,
 }
 
 /// Exact uncompressed byte length of the meshlet streams following [`MeshHeader`]

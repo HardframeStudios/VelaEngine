@@ -12,7 +12,7 @@ use crate::{
         application::ApplicationHandler,
         dpi::PhysicalSize,
         event::{DeviceEvent, DeviceId, WindowEvent},
-        event_loop::{ActiveEventLoop, EventLoop},
+        event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
         window::{Window, WindowAttributes, WindowId},
     },
 };
@@ -263,38 +263,87 @@ impl WindowSession {
         }
     }
 
+    /// Wire an [`EventLoopProxy`] into the host's [`Inspector`] wake hook (when `devtools` is
+    /// enabled) so parked/minimized windows wake immediately when remote demand arrives.
+    pub fn install_wake_proxy(&mut self, proxy: Option<&EventLoopProxy<()>>) {
+        #[cfg(feature = "devtools")]
+        if let (Some(proxy), Some(inspector)) = (proxy, self.host.inspector()) {
+            let proxy = proxy.clone();
+            inspector.set_wake_hook(move || {
+                let _ = proxy.send_event(());
+            });
+        }
+        #[cfg(not(feature = "devtools"))]
+        let _ = proxy;
+    }
+
+    /// Service offscreen rendering while minimized (zero extent) or occluded, reusing the last
+    /// nonzero surface extent stored in `self.config`. Returns `true` when the pacer should keep
+    /// pumping via [`FramePacer::starved`] instead of parking (finite frame limit or remaining
+    /// inspector capture/command demand).
+    pub fn draw_occluded(&mut self, events: &ActiveEventLoop) -> Result<bool> {
+        let mut target = None;
+        #[cfg(feature = "devtools-capture")]
+        if let Some(inspector) = self.host.inspector() {
+            target = inspector.occluded_target(&self.device, &self.config);
+        }
+        #[cfg(all(feature = "devtools", not(feature = "devtools-capture")))]
+        {
+            let needs_tick = self.host.inspector().is_some_and(|inspector| {
+                inspector.has_active_demand() || inspector.recorder.hub.watch.watched()
+            });
+            if needs_tick {
+                target = Some(self.fallback_view());
+            }
+        }
+        if target.is_none() && self.frame_limit.is_some() {
+            target = Some(self.fallback_view());
+        }
+        if let Some(view) = target {
+            let now = Instant::now();
+            let dt = now - self.last;
+            self.last = now;
+            self.host.draw(FrameTick {
+                target: &view,
+                size: [self.config.width, self.config.height],
+                dt,
+                frame: self.frame,
+                vsync: self.vsync,
+            })?;
+            #[cfg(feature = "devtools-capture")]
+            if let Some(inspector) = self.host.inspector() {
+                inspector.capture_surface(&self.device, &self.queue, view.texture());
+            }
+            self.frame += 1;
+            if self.host.should_exit()
+                || self.frame_limit.is_some_and(|n| self.frame >= u64::from(n))
+            {
+                events.exit();
+            }
+        }
+        #[cfg(feature = "devtools")]
+        let active_demand = self
+            .host
+            .inspector()
+            .is_some_and(|inspector| inspector.has_active_demand());
+        #[cfg(not(feature = "devtools"))]
+        let active_demand = false;
+        Ok(active_demand || self.frame_limit.is_some())
+    }
+
     pub fn draw(&mut self, events: &ActiveEventLoop) -> Result<()> {
         self.apply_vsync_if_requested();
         use w::CurrentSurfaceTexture::*;
         let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            if self.frame_limit.is_none() {
-                self.pacer.park();
-            } else {
+        if size.width == 0
+            || size.height == 0
+            || (self.pacer.occluded && self.frame_limit.is_none())
+        {
+            if self.draw_occluded(events)? {
                 self.pacer.starved(&self.window);
+            } else {
+                self.pacer.park();
             }
-            return Ok(());
-        }
-        if self.pacer.occluded && self.frame_limit.is_none() {
-            #[cfg(feature = "devtools-capture")]
-            if let Some(inspector) = self.host.inspector()
-                && let Some(view) = inspector.occluded_target(&self.device, &self.config)
-            {
-                let now = Instant::now();
-                let dt = now - self.last;
-                self.last = now;
-                self.host.draw(FrameTick {
-                    target: &view,
-                    size: [self.config.width, self.config.height],
-                    dt,
-                    frame: self.frame,
-                    vsync: self.vsync,
-                })?;
-                if let Some(inspector) = self.host.inspector() {
-                    inspector.capture_surface(&self.device, &self.queue, view.texture());
-                }
-            }
-            self.pacer.park();
             return Ok(());
         }
         match self.surface.get_current_texture() {
@@ -335,37 +384,8 @@ impl WindowSession {
                 }
             }
             tex @ (Timeout | Occluded) => {
-                let mut target = None;
-                #[cfg(feature = "devtools-capture")]
-                if let Some(inspector) = self.host.inspector() {
-                    target = inspector.occluded_target(&self.device, &self.config);
-                }
-                if target.is_none() && self.frame_limit.is_some() {
-                    target = Some(self.fallback_view());
-                }
-                if let Some(view) = target {
-                    let now = Instant::now();
-                    let dt = now - self.last;
-                    self.last = now;
-                    self.host.draw(FrameTick {
-                        target: &view,
-                        size: [self.config.width, self.config.height],
-                        dt,
-                        frame: self.frame,
-                        vsync: self.vsync,
-                    })?;
-                    #[cfg(feature = "devtools-capture")]
-                    if let Some(inspector) = self.host.inspector() {
-                        inspector.capture_surface(&self.device, &self.queue, view.texture());
-                    }
-                    self.frame += 1;
-                    if self.host.should_exit()
-                        || self.frame_limit.is_some_and(|n| self.frame >= u64::from(n))
-                    {
-                        events.exit();
-                    }
-                }
-                if self.frame_limit.is_none() && (matches!(tex, Occluded) || self.pacer.occluded) {
+                let keep_pumping = self.draw_occluded(events)?;
+                if !keep_pumping && (matches!(tex, Occluded) || self.pacer.occluded) {
                     self.pacer.park();
                 } else {
                     self.pacer.starved(&self.window);
@@ -414,18 +434,47 @@ pub struct WindowRunner {
     pub init: Option<HostFactory>,
     pub session: Option<WindowSession>,
     pub error: Option<anyhow::Error>,
+    pub proxy: Option<EventLoopProxy<()>>,
+}
+
+impl WindowRunner {
+    pub fn new(config: WindowConfig, init: HostFactory) -> Self {
+        Self {
+            config,
+            init: Some(init),
+            session: None,
+            error: None,
+            proxy: None,
+        }
+    }
+
+    pub fn with_proxy(mut self, proxy: EventLoopProxy<()>) -> Self {
+        self.proxy = Some(proxy);
+        self
+    }
 }
 
 impl ApplicationHandler for WindowRunner {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if let Some(init) = self.init.take() {
             match WindowSession::new(events, &self.config, init) {
-                Ok(session) => self.session = Some(session),
+                Ok(mut session) => {
+                    session.install_wake_proxy(self.proxy.as_ref());
+                    self.session = Some(session);
+                }
                 Err(e) => {
                     self.error = Some(e);
                     events.exit();
                 }
             }
+        }
+    }
+    fn user_event(&mut self, events: &ActiveEventLoop, _: ()) {
+        if let Some(session) = &mut self.session
+            && let Err(e) = session.draw(events)
+        {
+            self.error = Some(e);
+            events.exit();
         }
     }
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
@@ -454,13 +503,9 @@ impl ApplicationHandler for WindowRunner {
 
 /// Run a windowed GPU app with zero per-type monomorphization of winit/surface/pacer loops.
 pub fn run_window(config: WindowConfig, init: HostFactory) -> Result<()> {
-    let mut runner = WindowRunner {
-        config,
-        init: Some(init),
-        session: None,
-        error: None,
-    };
-    EventLoop::new()?.run_app(&mut runner)?;
+    let event_loop = EventLoop::new()?;
+    let mut runner = WindowRunner::new(config, init).with_proxy(event_loop.create_proxy());
+    event_loop.run_app(&mut runner)?;
     runner.error.map_or(Ok(()), Err)
 }
 

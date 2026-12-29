@@ -545,22 +545,22 @@ pub fn validate_vertices_and_bounds_simd(vertices: &[Vertex]) -> Option<Bounds> 
 }
 
 impl Geometry {
-    /// A regular grid on `[0, 1]²` writing caller-provided UVs directly into the same
-    /// preallocated buffer (`du × dv` is the outward winding). Keeps duplicate boundary
-    /// vertices whose positions and normals coincide while UVs differ (e.g. wrap repeats).
-    pub fn surface_with_uvs(
-        u: u32,
-        v: u32,
-        mut sample: impl FnMut(f32, f32) -> (Vertex, [f32; 2]),
+    /// Build a `(columns + 1) × (rows + 1)` surface grid sampled by exact integer `(column, row)`
+    /// indices (`column in 0..=columns`, `row in 0..=rows`), preserving independent UVs on
+    /// coincident seam vertices without welding or float-to-index rounding.
+    pub fn surface_grid_with_uvs(
+        columns: u32,
+        rows: u32,
+        mut sample: impl FnMut(u32, u32) -> (Vertex, [f32; 2]),
     ) -> Result<Self, GeometryError> {
-        if u == 0 || v == 0 {
+        if columns == 0 || rows == 0 {
             return Err(GeometryError::Empty);
         }
-        if u as u64 * v as u64 > u32::MAX as u64 / 6 {
+        if columns as u64 * rows as u64 > u32::MAX as u64 / 6 {
             return Err(GeometryError::TooLarge);
         }
-        let vert_count = ((u + 1) * (v + 1)) as usize;
-        let index_count = (u * v * 6) as usize;
+        let vert_count = ((columns + 1) * (rows + 1)) as usize;
+        let index_count = (columns * rows * 6) as usize;
         let mut vertices = Vec::new();
         let mut uvs = Vec::new();
         let mut indices = Vec::new();
@@ -572,18 +572,14 @@ impl Geometry {
         indices
             .try_reserve_exact(index_count)
             .map_err(|_| GeometryError::TooLarge)?;
-        let inv_u = 1.0 / u as f32;
-        let inv_v = 1.0 / v as f32;
-        for y in 0..=v {
-            let vf = if y == v { 1.0 } else { y as f32 * inv_v };
-            for x in 0..=u {
-                let uf = if x == u { 1.0 } else { x as f32 * inv_u };
-                let (vert, uv) = sample(uf, vf);
+        for row in 0..=rows {
+            for col in 0..=columns {
+                let (vert, uv) = sample(col, row);
                 vertices.push(vert);
                 uvs.push(uv);
             }
         }
-        push_grid_indices_simd(&mut indices, 0, u, v);
+        push_grid_indices_simd(&mut indices, 0, columns, rows);
         // Indices are guaranteed in `0..vert_count` and multiple of 3; validate vertices & UVs via SIMD.
         if !all_finite_f32_simd(uvs.as_flattened()) {
             return Err(GeometryError::InvalidVertex);
@@ -603,5 +599,24 @@ impl Geometry {
             #[cfg(feature = "virtual-geometry")]
             clusters: None,
         })))
+    }
+
+    /// A regular grid on `[0, 1]²` writing caller-provided UVs directly into the same
+    /// preallocated buffer (`du × dv` is the outward winding). Keeps duplicate boundary
+    /// vertices whose positions and normals coincide while UVs differ (e.g. wrap repeats).
+    /// For discrete profile tables, prefer [`Self::surface_grid_with_uvs`] to receive exact
+    /// integer `(column, row)` indices directly.
+    pub fn surface_with_uvs(
+        u: u32,
+        v: u32,
+        mut sample: impl FnMut(f32, f32) -> (Vertex, [f32; 2]),
+    ) -> Result<Self, GeometryError> {
+        let inv_u = 1.0 / u.max(1) as f32;
+        let inv_v = 1.0 / v.max(1) as f32;
+        Self::surface_grid_with_uvs(u, v, |x, y| {
+            let uf = if x == u { 1.0 } else { x as f32 * inv_u };
+            let vf = if y == v { 1.0 } else { y as f32 * inv_v };
+            sample(uf, vf)
+        })
     }
 }

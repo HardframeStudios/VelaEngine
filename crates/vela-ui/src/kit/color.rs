@@ -162,6 +162,94 @@ pub struct ColorInputIds<M, F> {
     pub apply: M,
 }
 
+/// Zero-allocation static decimal strings `"0"`..`"255"` for numeric sRGB byte readouts.
+pub const U8_LABELS: [&str; 256] = [
+    "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16",
+    "17", "18", "19", "20", "21", "22", "23", "24", "25", "26", "27", "28", "29", "30", "31", "32",
+    "33", "34", "35", "36", "37", "38", "39", "40", "41", "42", "43", "44", "45", "46", "47", "48",
+    "49", "50", "51", "52", "53", "54", "55", "56", "57", "58", "59", "60", "61", "62", "63", "64",
+    "65", "66", "67", "68", "69", "70", "71", "72", "73", "74", "75", "76", "77", "78", "79", "80",
+    "81", "82", "83", "84", "85", "86", "87", "88", "89", "90", "91", "92", "93", "94", "95", "96",
+    "97", "98", "99", "100", "101", "102", "103", "104", "105", "106", "107", "108", "109", "110",
+    "111", "112", "113", "114", "115", "116", "117", "118", "119", "120", "121", "122", "123",
+    "124", "125", "126", "127", "128", "129", "130", "131", "132", "133", "134", "135", "136",
+    "137", "138", "139", "140", "141", "142", "143", "144", "145", "146", "147", "148", "149",
+    "150", "151", "152", "153", "154", "155", "156", "157", "158", "159", "160", "161", "162",
+    "163", "164", "165", "166", "167", "168", "169", "170", "171", "172", "173", "174", "175",
+    "176", "177", "178", "179", "180", "181", "182", "183", "184", "185", "186", "187", "188",
+    "189", "190", "191", "192", "193", "194", "195", "196", "197", "198", "199", "200", "201",
+    "202", "203", "204", "205", "206", "207", "208", "209", "210", "211", "212", "213", "214",
+    "215", "216", "217", "218", "219", "220", "221", "222", "223", "224", "225", "226", "227",
+    "228", "229", "230", "231", "232", "233", "234", "235", "236", "237", "238", "239", "240",
+    "241", "242", "243", "244", "245", "246", "247", "248", "249", "250", "251", "252", "253",
+    "254", "255",
+];
+
+/// Zero-allocation `#RRGGBB` sRGB caption view formatting onto a 7-byte stack buffer during mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HexSrgbLabel {
+    pub srgb: [u8; 3],
+}
+
+impl<M: Copy> View<M> for HexSrgbLabel {
+    fn mount(self, tree: &mut super::Tree<M>) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let [r, g, b] = self.srgb;
+        let bytes = [
+            b'#',
+            HEX[(r >> 4) as usize],
+            HEX[(r & 15) as usize],
+            HEX[(g >> 4) as usize],
+            HEX[(g & 15) as usize],
+            HEX[(b >> 4) as usize],
+            HEX[(b & 15) as usize],
+        ];
+        let text = core::str::from_utf8(&bytes).unwrap_or("#000000");
+        caption(text).mount(tree);
+    }
+}
+
+/// Configuration options for [`color_input_with`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorInputOptions {
+    /// Optional number of swatches per palette row. `None` keeps a single row.
+    pub palette_columns: Option<usize>,
+    /// Show numeric `0..=255` sRGB byte readouts beside each channel slider.
+    pub show_srgb_readouts: bool,
+    /// Show a `#RRGGBB` sRGB hex readout beside the preview header.
+    pub show_hex: bool,
+    /// Logical pixel gap between palette swatches (both horizontally and vertically).
+    pub swatch_gap: f32,
+}
+
+impl Default for ColorInputOptions {
+    fn default() -> Self {
+        Self {
+            palette_columns: None,
+            show_srgb_readouts: false,
+            show_hex: false,
+            swatch_gap: 6.0,
+        }
+    }
+}
+
+impl ColorInputOptions {
+    pub fn with_palette_columns(mut self, columns: usize) -> Self {
+        self.palette_columns = (columns > 0).then_some(columns);
+        self
+    }
+
+    pub fn with_srgb_readouts(mut self, show: bool) -> Self {
+        self.show_srgb_readouts = show;
+        self
+    }
+
+    pub fn with_hex(mut self, show: bool) -> Self {
+        self.show_hex = show;
+        self
+    }
+}
+
 /// Composable pigment editor with before/after linear HUD preview, stepped sRGB byte sliders,
 /// preset palette swatches, and cancel/apply actions.
 pub fn color_input<'a, M: Copy + 'a, F: Fn(usize) -> M + Copy + 'a>(
@@ -169,9 +257,28 @@ pub fn color_input<'a, M: Copy + 'a, F: Fn(usize) -> M + Copy + 'a>(
     palette: &'a [[u8; 3]],
     ids: ColorInputIds<M, F>,
 ) -> impl View<M> + 'a {
+    color_input_with(editor, palette, ids, ColorInputOptions::default())
+}
+
+/// Configurable variant of [`color_input`] supporting multi-column palette grids and numeric
+/// `0..=255` / `#RRGGBB` sRGB readouts without per-frame heap allocations.
+pub fn color_input_with<'a, M: Copy + 'a, F: Fn(usize) -> M + Copy + 'a>(
+    editor: ColorEditor,
+    palette: &'a [[u8; 3]],
+    ids: ColorInputIds<M, F>,
+    options: ColorInputOptions,
+) -> impl View<M> + 'a {
     const NAMES: [&str; 3] = ["R", "G", "B"];
     const ACCENTS: [Color; 3] = [[220, 48, 48, 255], [48, 200, 72, 255], [64, 132, 240, 255]];
     let step = 1. / 255.;
+    let gap = if options.swatch_gap.is_finite() && options.swatch_gap >= 0. {
+        options.swatch_gap
+    } else {
+        6.0
+    };
+    let cols = options.palette_columns.filter(|&c| c > 0);
+    let show_readouts = options.show_srgb_readouts;
+    let show_hex = options.show_hex;
     column((
         row((
             column((
@@ -184,7 +291,11 @@ pub fn color_input<'a, M: Copy + 'a, F: Fn(usize) -> M + Copy + 'a>(
             .gap(4.)
             .grow(1.),
             column((
-                caption("After"),
+                row((
+                    caption("After"),
+                    spacer(),
+                    show_hex.then_some(HexSrgbLabel { srgb: editor.srgb }),
+                )),
                 text("")
                     .width(96.)
                     .height(28.)
@@ -195,26 +306,35 @@ pub fn color_input<'a, M: Copy + 'a, F: Fn(usize) -> M + Copy + 'a>(
         ))
         .gap(10.),
         each((0..3).map(move |c| {
+            let value = editor.srgb[c];
             row((
                 caption(NAMES[c]).width(18.),
-                slider(f32::from(editor.srgb[c]) / 255., ids.channels[c])
+                slider(f32::from(value) / 255., ids.channels[c])
                     .step(step)
                     .accent(ACCENTS[c])
                     .grow(1.),
+                show_readouts.then(|| caption(U8_LABELS[usize::from(value)]).width(32.)),
             ))
             .gap(8.)
         })),
         (!palette.is_empty()).then(move || {
-            row(each(palette.iter().copied().enumerate().map(
-                move |(i, rgb)| {
-                    swatch(
-                        srgb_to_linear_rgb(rgb),
-                        editor.srgb == rgb,
-                        (ids.palette)(i),
-                    )
+            let row_width = cols.unwrap_or(palette.len());
+            column(each(palette.chunks(row_width).enumerate().map(
+                move |(row_idx, chunk)| {
+                    let base = row_idx * row_width;
+                    row(each(chunk.iter().copied().enumerate().map(
+                        move |(col_idx, rgb)| {
+                            swatch(
+                                srgb_to_linear_rgb(rgb),
+                                editor.srgb == rgb,
+                                (ids.palette)(base + col_idx),
+                            )
+                        },
+                    )))
+                    .gap(gap)
                 },
             )))
-            .gap(6.)
+            .gap(gap)
         }),
         row((
             button("Cancel", ids.cancel),

@@ -1,8 +1,8 @@
 //! Bind standard materials once per pass. Mesh rows select immutable-size
 //! table slots; changing a slot never invalidates geometry or instance data.
 use super::{
-    GeometryPool, GpuScene, Renderer, ScenePipelineSpec, SharedGpuScene, Stream, lock_scene,
-    scene_pipeline, scene_pipeline_with, wgpu as w,
+    GeometryPool, GpuScene, Renderer, ScenePipelineSpec, SharedGpuScene, Stream, bind_groups,
+    lock_scene, scene_pipeline, scene_pipeline_with, wgpu as w,
 };
 use crate::{
     shader::{
@@ -66,6 +66,8 @@ pub struct PbrBindings {
     pub phase_shadow: Option<w::RenderPipeline>,
     #[cfg(feature = "instance-uv-phase")]
     pub phase_blend: Option<w::RenderPipeline>,
+    #[cfg(any(feature = "forward-hooks", feature = "forward-transmittance"))]
+    pub forward_ext: Option<super::pbr_hooks::ForwardExtension>,
 }
 
 pub type DrawBounds = ([f32; 3], [f32; 3]);
@@ -130,7 +132,7 @@ pub fn write_material_ids(
             .0
             .write_iter((0..rows.len()).map(|row| {
                 let key = rows.kind_of(row).key;
-                match key.material_id {
+                match rows.material_id_of(row) {
                     Some(i) if i < count => i + 1,
                     Some(_) => 0,
                     None => key
@@ -140,6 +142,173 @@ pub fn write_material_ids(
                 }
                 .to_ne_bytes()
             }));
+    }
+}
+
+/// Options for prewarming forward PBR pipelines separately from [`MaterialTable`] allocation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PbrPipelineOptions {
+    /// Compile mirror/clamp wrap-mode shaders (`MaterialTable::wraps`).
+    pub wraps: bool,
+    /// Pre-compile the blended/glass pipeline eagerly instead of lazily on the first blended draw.
+    pub warm_blend: bool,
+    /// Pre-compile per-instance UV phase pipelines eagerly (when `instance-uv-phase` is enabled).
+    pub warm_uv_phase: bool,
+}
+
+/// Pre-compiled forward PBR shader, pipeline layouts, and render pipelines built without
+/// allocating renderable texture array slices. Pair with [`Renderer::with_materials_and_pipelines`]
+/// or [`Renderer::attach_materials`] for stall-free lazy Massing -> PBR upgrades.
+pub struct PbrPipelines {
+    pub format: w::TextureFormat,
+    pub wraps: bool,
+    pub shader: w::ShaderModule,
+    pub layout: w::PipelineLayout,
+    pub depth_layout: w::PipelineLayout,
+    pub main: w::RenderPipeline,
+    pub shadow: w::RenderPipeline,
+    pub blend: Option<w::RenderPipeline>,
+    #[cfg(feature = "instance-uv-phase")]
+    pub phase_main: Option<w::RenderPipeline>,
+    #[cfg(feature = "instance-uv-phase")]
+    pub phase_shadow: Option<w::RenderPipeline>,
+    #[cfg(feature = "instance-uv-phase")]
+    pub phase_blend: Option<w::RenderPipeline>,
+}
+
+impl PbrPipelines {
+    /// Prewarm default forward PBR pipelines for `format` without allocating texture arrays.
+    pub fn new(device: &w::Device, format: w::TextureFormat) -> Self {
+        Self::with_options(device, format, PbrPipelineOptions::default())
+    }
+
+    /// Prewarm forward PBR pipelines with explicit wrap/blend/UV-phase options.
+    pub fn with_options(
+        device: &w::Device,
+        format: w::TextureFormat,
+        options: PbrPipelineOptions,
+    ) -> Self {
+        let shader = create_checked_shader_module(device, Some("vela PBR"), SHADER);
+        let mut contract = scene_pbr_contract();
+        let maps = bind_group_layout_from_contract(device, &contract, 1, Some("vela PBR maps"));
+        let make_layout = |contract: &crate::shader::ShaderContract| {
+            let frame =
+                bind_group_layout_from_contract(device, contract, 0, Some("vela PBR frame"));
+            device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+                label: Some("vela PBR"),
+                bind_group_layouts: &[Some(&frame), Some(&maps)],
+                immediate_size: 0,
+            })
+        };
+        let layout = make_layout(&contract);
+        // Never bind the shadow attachment as a sampled image in its own pass.
+        contract
+            .bindings
+            .retain(|b| b.group == 0 && matches!(b.binding, 0 | 3));
+        let depth_layout = make_layout(&contract);
+        let wraps = options.wraps;
+        let main = scene_pipeline(
+            device,
+            &shader,
+            Some(format),
+            true,
+            Some(&layout),
+            false,
+            PbrBindings::map_options(wraps),
+        );
+        let shadow = scene_pipeline(
+            device,
+            &shader,
+            None,
+            true,
+            Some(&depth_layout),
+            false,
+            PbrBindings::map_options(wraps),
+        );
+        let blend_state = PbrBindings::blend_spec_for(wraps).0;
+        let blend = options.warm_blend.then(|| {
+            scene_pipeline_with(
+                device,
+                &shader,
+                ScenePipelineSpec {
+                    format: Some(format),
+                    textured: true,
+                    layout: Some(&layout),
+                    blend: Some(blend_state),
+                    vertex_options: FAST_PIPELINE_OPTIONS,
+                    fragment_options: PbrBindings::blend_spec_for(wraps).1,
+                    depth_compare: w::CompareFunction::Greater,
+                    depth_write: None,
+                },
+            )
+        });
+        #[cfg(feature = "instance-uv-phase")]
+        let (phase_main, phase_shadow, phase_blend) = if options.warm_uv_phase {
+            (
+                Some(scene_pipeline_with(
+                    device,
+                    &shader,
+                    ScenePipelineSpec {
+                        format: Some(format),
+                        textured: true,
+                        layout: Some(&layout),
+                        blend: None,
+                        vertex_options: UV_PHASE_VERTEX_OPTIONS,
+                        fragment_options: PbrBindings::map_options(wraps),
+                        depth_compare: w::CompareFunction::Greater,
+                        depth_write: None,
+                    },
+                )),
+                Some(scene_pipeline_with(
+                    device,
+                    &shader,
+                    ScenePipelineSpec {
+                        format: None,
+                        textured: true,
+                        layout: Some(&depth_layout),
+                        blend: None,
+                        vertex_options: UV_PHASE_VERTEX_OPTIONS,
+                        fragment_options: PbrBindings::map_options(wraps),
+                        depth_compare: w::CompareFunction::Greater,
+                        depth_write: None,
+                    },
+                )),
+                options.warm_blend.then(|| {
+                    scene_pipeline_with(
+                        device,
+                        &shader,
+                        ScenePipelineSpec {
+                            format: Some(format),
+                            textured: true,
+                            layout: Some(&layout),
+                            blend: Some(blend_state),
+                            vertex_options: UV_PHASE_VERTEX_OPTIONS,
+                            fragment_options: PbrBindings::blend_spec_for(wraps).1,
+                            depth_compare: w::CompareFunction::Greater,
+                            depth_write: None,
+                        },
+                    )
+                }),
+            )
+        } else {
+            (None, None, None)
+        };
+        Self {
+            format,
+            wraps,
+            shader,
+            layout,
+            depth_layout,
+            main,
+            shadow,
+            blend,
+            #[cfg(feature = "instance-uv-phase")]
+            phase_main,
+            #[cfg(feature = "instance-uv-phase")]
+            phase_shadow,
+            #[cfg(feature = "instance-uv-phase")]
+            phase_blend,
+        }
     }
 }
 
@@ -162,62 +331,64 @@ impl Renderer {
         table: MaterialTable,
         scene: SharedGpuScene,
     ) -> Result<Self, TextureError> {
-        let materials = material_buffer(device, &table)?;
-        let ids = GeometryPool::storage_buffer(device, "vela material IDs", 1024);
-        let shader = create_checked_shader_module(device, Some("vela PBR"), SHADER);
-        let mut contract = scene_pbr_contract();
-        let maps = bind_group_layout_from_contract(device, &contract, 1, Some("vela PBR maps"));
-        let make_layout = |contract: &crate::shader::ShaderContract| {
-            let frame =
-                bind_group_layout_from_contract(device, contract, 0, Some("vela PBR frame"));
-            device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-                label: Some("vela PBR"),
-                bind_group_layouts: &[Some(&frame), Some(&maps)],
-                immediate_size: 0,
-            })
-        };
-        let layout = make_layout(&contract);
-        // Never bind the shadow attachment as a sampled image in its own pass.
-        contract
-            .bindings
-            .retain(|b| b.group == 0 && matches!(b.binding, 0 | 3));
-        let depth_layout = make_layout(&contract);
-        let wraps = table.wraps();
-        let opaque = |format, layout| {
-            let options = PbrBindings::map_options(wraps);
-            scene_pipeline(device, &shader, format, true, Some(layout), false, options)
-        };
-        let main = opaque(Some(format), &layout);
-        let shadow = opaque(None, &depth_layout);
-        let group = PbrBindings::bind(device, &main, &table, &materials, &ids);
-        let blend_count = table.entries.iter().filter(|m| m.alpha.blends()).count();
+        let pipelines = PbrPipelines::with_options(
+            device,
+            format,
+            PbrPipelineOptions {
+                wraps: table.wraps(),
+                ..Default::default()
+            },
+        );
+        Self::with_materials_and_pipelines(device, format, shadow_size, table, pipelines, scene)
+    }
+
+    /// Construct a forward PBR renderer reusing pre-compiled [`PbrPipelines`] without
+    /// recompiling shaders or main/shadow pipelines.
+    pub fn with_materials_and_pipelines(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        table: MaterialTable,
+        pipelines: PbrPipelines,
+        scene: SharedGpuScene,
+    ) -> Result<Self, TextureError> {
+        let (main, shadow, bindings) =
+            PbrBindings::from_pipelines(device, format, table, pipelines)?;
         let mut renderer = Self::from_pipelines(device, format, shadow_size, main, shadow, scene);
-        renderer.pbr = Some(Box::new(PbrBindings {
-            table,
-            materials,
-            ids,
-            group,
-            stamp: None,
-            blend_count,
-            wraps,
-            shader,
-            layout,
-            depth_layout,
-            blend_pipeline: None,
-            blended: Vec::with_capacity(blend_count.min(64)),
-            runs: Vec::with_capacity(blend_count.min(64)),
-            #[cfg(feature = "instance-uv-phase")]
-            uv_phases: None,
-            #[cfg(feature = "instance-uv-phase")]
-            has_uv_phases: false,
-            #[cfg(feature = "instance-uv-phase")]
-            phase_main: None,
-            #[cfg(feature = "instance-uv-phase")]
-            phase_shadow: None,
-            #[cfg(feature = "instance-uv-phase")]
-            phase_blend: None,
-        }));
+        renderer.pbr = Some(Box::new(bindings));
         Ok(renderer)
+    }
+
+    /// Upgrade an existing plain/massing or textured renderer in place to forward PBR using
+    /// pre-compiled [`PbrPipelines`], keeping uploaded geometry, instances, and depth targets live.
+    pub fn attach_materials(
+        &mut self,
+        table: MaterialTable,
+        pipelines: PbrPipelines,
+    ) -> Result<(), TextureError> {
+        let (main, shadow, bindings) =
+            PbrBindings::from_pipelines(&self.device, self.surface_format, table, pipelines)?;
+        let (group, shadow_group, bound_instances) = {
+            let gpu = lock_scene(&self.scene_gpu);
+            let (g, sg) = bind_groups(
+                &self.device,
+                (&main, &shadow),
+                (&self.uniform, &gpu.instances.buffer),
+                (&self.map, &self.sampler),
+            );
+            (g, sg, gpu.instances.generation)
+        };
+        self.main = main;
+        self.shadow = shadow;
+        self.group = group;
+        self.shadow_group = shadow_group;
+        self.bound_instances = bound_instances;
+        #[cfg(feature = "textures")]
+        {
+            self.textures = None;
+        }
+        self.pbr = Some(Box::new(bindings));
+        Ok(())
     }
 
     /// Draw after all depth writers. The same row buffer retains LOD fade tags.
@@ -226,13 +397,26 @@ impl Renderer {
             return;
         };
         #[cfg(feature = "instance-uv-phase")]
-        let active_blend = if pbr.has_uv_phases {
+        let has_phases = pbr.has_uv_phases;
+        #[cfg(not(feature = "instance-uv-phase"))]
+        let has_phases = false;
+        #[cfg(feature = "instance-uv-phase")]
+        let base_blend = if has_phases {
             pbr.phase_blend.as_ref().or(pbr.blend_pipeline.as_ref())
         } else {
             pbr.blend_pipeline.as_ref()
         };
         #[cfg(not(feature = "instance-uv-phase"))]
-        let active_blend = pbr.blend_pipeline.as_ref();
+        let base_blend = pbr.blend_pipeline.as_ref();
+        #[cfg(any(feature = "forward-hooks", feature = "forward-transmittance"))]
+        let active_blend = pbr
+            .forward_ext
+            .as_ref()
+            .and_then(|ext| ext.active_blend(has_phases))
+            .or(base_blend);
+        #[cfg(not(any(feature = "forward-hooks", feature = "forward-transmittance")))]
+        let active_blend = base_blend;
+        let _ = has_phases;
         let (Some(pipeline), Some(rows)) = (active_blend, &self.color.buffer) else {
             return;
         };
@@ -240,6 +424,10 @@ impl Renderer {
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pbr.bind_pass(pass, &gpu.pool);
+        #[cfg(any(feature = "forward-hooks", feature = "forward-transmittance"))]
+        if let Some(ext) = &pbr.forward_ext {
+            pass.set_bind_group(super::pbr_hooks::FORWARD_EXT_GROUP, &ext.group2, &[]);
+        }
         pass.set_vertex_buffer(0, gpu.pool.vertices.slice(..));
         pass.set_vertex_buffer(1, rows.slice(..));
         pass.set_index_buffer(gpu.pool.indices.slice(..), w::IndexFormat::Uint32);
@@ -271,16 +459,106 @@ impl PbrBindings {
         Self::map_options(self.wraps)
     }
 
-    pub fn blend_spec(
-        &self,
+    pub fn from_pipelines(
+        device: &w::Device,
         format: w::TextureFormat,
-    ) -> (w::BlendState, w::PipelineCompilationOptions<'static>) {
-        let _ = format;
+        table: MaterialTable,
+        pipelines: PbrPipelines,
+    ) -> Result<(w::RenderPipeline, w::RenderPipeline, Self), TextureError> {
+        let materials = material_buffer(device, &table)?;
+        let ids = GeometryPool::storage_buffer(device, "vela material IDs", 1024);
+        let need_wraps = table.wraps();
+        let compatible = pipelines.format == format && (!need_wraps || pipelines.wraps);
+        let wraps = if compatible {
+            pipelines.wraps
+        } else {
+            need_wraps || pipelines.wraps
+        };
+        let (shader, layout, depth_layout, main, shadow, blend_pipeline) = if compatible {
+            (
+                pipelines.shader,
+                pipelines.layout,
+                pipelines.depth_layout,
+                pipelines.main,
+                pipelines.shadow,
+                pipelines.blend,
+            )
+        } else {
+            let main = scene_pipeline(
+                device,
+                &pipelines.shader,
+                Some(format),
+                true,
+                Some(&pipelines.layout),
+                false,
+                Self::map_options(wraps),
+            );
+            let shadow = scene_pipeline(
+                device,
+                &pipelines.shader,
+                None,
+                true,
+                Some(&pipelines.depth_layout),
+                false,
+                Self::map_options(wraps),
+            );
+            (
+                pipelines.shader,
+                pipelines.layout,
+                pipelines.depth_layout,
+                main,
+                shadow,
+                None,
+            )
+        };
+        #[cfg(feature = "instance-uv-phase")]
+        let (phase_main, phase_shadow, phase_blend) = if compatible {
+            (
+                pipelines.phase_main,
+                pipelines.phase_shadow,
+                pipelines.phase_blend,
+            )
+        } else {
+            (None, None, None)
+        };
+        let group = Self::bind(device, &main, &table, &materials, &ids);
+        let blend_count = table.entries.iter().filter(|m| m.alpha.blends()).count();
+        let bindings = Self {
+            table,
+            materials,
+            ids,
+            group,
+            stamp: None,
+            blend_count,
+            wraps,
+            shader,
+            layout,
+            depth_layout,
+            blend_pipeline,
+            blended: Vec::with_capacity(blend_count.min(64)),
+            runs: Vec::with_capacity(blend_count.min(64)),
+            #[cfg(feature = "instance-uv-phase")]
+            uv_phases: None,
+            #[cfg(feature = "instance-uv-phase")]
+            has_uv_phases: false,
+            #[cfg(feature = "instance-uv-phase")]
+            phase_main,
+            #[cfg(feature = "instance-uv-phase")]
+            phase_shadow,
+            #[cfg(feature = "instance-uv-phase")]
+            phase_blend,
+            #[cfg(any(feature = "forward-hooks", feature = "forward-transmittance"))]
+            forward_ext: None,
+        };
+        Ok((main, shadow, bindings))
+    }
+
+    pub fn blend_spec_for(wraps: bool) -> (w::BlendState, w::PipelineCompilationOptions<'static>) {
         #[cfg(feature = "pbr-glass")]
         {
             (
                 w::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-                if self.wraps {
+                if wraps {
                     GLASS_WRAP_OPTIONS
                 } else {
                     GLASS_FAST_OPTIONS
@@ -289,11 +567,27 @@ impl PbrBindings {
         }
         #[cfg(not(feature = "pbr-glass"))]
         {
-            (w::BlendState::ALPHA_BLENDING, self.options())
+            (w::BlendState::ALPHA_BLENDING, Self::map_options(wraps))
         }
     }
 
+    pub fn blend_spec(
+        &self,
+        format: w::TextureFormat,
+    ) -> (w::BlendState, w::PipelineCompilationOptions<'static>) {
+        let _ = format;
+        Self::blend_spec_for(self.wraps)
+    }
+
     pub fn ensure_blend_pipeline(&mut self, device: &w::Device, format: w::TextureFormat) {
+        #[cfg(any(feature = "forward-hooks", feature = "forward-transmittance"))]
+        if let Some(ext) = &mut self.forward_ext {
+            #[cfg(feature = "instance-uv-phase")]
+            let has_phases = self.has_uv_phases;
+            #[cfg(not(feature = "instance-uv-phase"))]
+            let has_phases = false;
+            ext.ensure_blend_pipeline(device, format, has_phases);
+        }
         let (blend_state, frag_options) = self.blend_spec(format);
         #[cfg(feature = "instance-uv-phase")]
         if self.has_uv_phases {
@@ -308,6 +602,8 @@ impl PbrBindings {
                         blend: Some(blend_state),
                         vertex_options: UV_PHASE_VERTEX_OPTIONS,
                         fragment_options: frag_options,
+                        depth_compare: w::CompareFunction::Greater,
+                        depth_write: None,
                     },
                 )
             });
@@ -324,6 +620,8 @@ impl PbrBindings {
                     blend: Some(blend_state),
                     vertex_options: FAST_PIPELINE_OPTIONS,
                     fragment_options: frag_options,
+                    depth_compare: w::CompareFunction::Greater,
+                    depth_write: None,
                 },
             )
         });
@@ -539,6 +837,8 @@ impl PbrBindings {
                         blend: None,
                         vertex_options: UV_PHASE_VERTEX_OPTIONS,
                         fragment_options: Self::map_options(wraps),
+                        depth_compare: w::CompareFunction::Greater,
+                        depth_write: None,
                     },
                 )
             });
@@ -553,9 +853,15 @@ impl PbrBindings {
                         blend: None,
                         vertex_options: UV_PHASE_VERTEX_OPTIONS,
                         fragment_options: Self::map_options(wraps),
+                        depth_compare: w::CompareFunction::Greater,
+                        depth_write: None,
                     },
                 )
             });
+        }
+        #[cfg(any(feature = "forward-hooks", feature = "forward-transmittance"))]
+        if has_phases && let Some(ext) = &mut self.forward_ext {
+            ext.ensure_phase_main(device, surface_format);
         }
         self.has_uv_phases = has_phases;
         if rebind {
@@ -585,9 +891,7 @@ impl PbrBindings {
         let mut blend = |instance: u32, key, indices| {
             let row = (rows[instance as usize] & crate::view::lod::ROW_MASK) as usize;
             let entry = table
-                .kind_of(row)
-                .key
-                .material_id
+                .material_id_of(row)
                 .and_then(|i| self.table.entries.get(i as usize));
             if !entry.is_some_and(|m| m.alpha.blends()) {
                 return false;

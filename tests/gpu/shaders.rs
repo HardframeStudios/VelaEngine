@@ -222,7 +222,10 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
         + usize::from(cfg!(feature = "gpu-water"))
         + usize::from(cfg!(feature = "gpu-liquid"))
         + usize::from(cfg!(feature = "textures"))
+        + usize::from(cfg!(feature = "texture-render-target"))
         + usize::from(cfg!(feature = "pbr"))
+        + usize::from(cfg!(feature = "forward-transmittance"))
+        + usize::from(cfg!(feature = "forward-ao"))
         + usize::from(cfg!(feature = "gpu-skinning"))
         + usize::from(cfg!(all(feature = "gpu-skinning", feature = "post")))
         + usize::from(cfg!(feature = "crawler-view"))
@@ -245,8 +248,14 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             "liquid" => Cow::Borrowed(gpu::liquid::SHADER),
             #[cfg(feature = "textures")]
             "scene_textured" => Cow::Borrowed(gpu::textures::SHADER),
+            #[cfg(feature = "texture-render-target")]
+            "mip_gen" => Cow::Borrowed(gpu::mips::MIP_GEN_SHADER),
             #[cfg(feature = "pbr")]
             "scene_pbr" => Cow::Borrowed(gpu::pbr::SHADER),
+            #[cfg(feature = "forward-transmittance")]
+            "scene_pbr_transmittance" => Cow::Borrowed(gpu::pbr_hooks::TRANSMITTANCE_SHADER),
+            #[cfg(feature = "forward-ao")]
+            "forward_ao" => Cow::Borrowed(gpu::ao::FORWARD_AO_SHADER),
             #[cfg(feature = "gpu-skinning")]
             "skinning" => Cow::Borrowed(gpu::skinning::SHADER),
             #[cfg(all(feature = "gpu-skinning", feature = "post"))]

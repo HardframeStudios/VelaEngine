@@ -59,3 +59,11 @@ let base = Texture::allocate_renderable(&device, unorm_layout, opts)?; // or all
 let rt_view = base.layer_view(layer, mip)?;
 let hud_view = base.layer_view_with_format(layer, 0, TextureFormat::Rgba8UnormSrgb)?;
 ```
+
+```rust
+// GPU dirty-layer mip generation (no STORAGE_BINDING, no CPU readback, sibling layers untouched):
+use vela::gpu::{LayerMipGenerator, MipFilter};
+let mut mipgen = LayerMipGenerator::new(&device);
+// MipFilter::{ SrgbBase, Linear, Normal, Orm { energy: bool } } (`energy: true` preserves GGX r^4 roughness variance)
+mipgen.generate_layer(&device, &mut encoder, &base, dirty_layer, MipFilter::SrgbBase)?;
+```

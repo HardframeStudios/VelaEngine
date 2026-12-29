@@ -911,6 +911,8 @@ fn simd_uv_phase_packing_matches_scalar_across_edge_values_and_tails() {
         Vec2::new(f32::INFINITY, f32::NEG_INFINITY),
         Vec2::new(0.99999, 0.00001),
         Vec2::new(-0.0, 2.0),
+        Vec2::new(-f32::MIN_POSITIVE, 1.0 - f32::EPSILON * 0.5),
+        Vec2::new(f32::MAX, f32::MIN),
     ];
     for len in 0..=19 {
         let src: Vec<Vec2> = (0..len).map(|i| edge_cases[i % edge_cases.len()]).collect();
@@ -938,4 +940,391 @@ fn simd_uv_phase_packing_matches_scalar_across_edge_values_and_tails() {
     let unpacked = unpack_uv_phase(packed);
     assert!(unpacked.x.abs() < 1e-5);
     assert!((unpacked.y - 0.5).abs() < 1e-4);
+}
+
+#[test]
+fn raycaster_intersect_scene_nearest_and_render_list_local_instance_index() -> Result<()> {
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("cam")
+        .at(0.0, 0.0, 12.0)
+        .with(Camera::perspective(60.0f32.to_radians(), 0.1, 100.0))
+        .id();
+
+    let door_geom = Geometry::box_geometry(0.8, 2.0, 0.2)?;
+    let mut doors = InstancedMesh::new(door_geom, Material::default(), 24);
+    for i in 0..24 {
+        let z = -(i as f32) * 1.5;
+        let x = if i % 4 == 2 {
+            0.0
+        } else {
+            (i as f32 + 1.0) * 3.0
+        };
+        doors.set_matrix_at(i, Affine3A::from_translation(Vec3::new(x, 0.0, z)));
+    }
+    let doors_id = scene.add("doors").at(0.0, 0.0, 2.0).with(doors).id();
+    scene.update_world();
+
+    // Axis-aligned ray along -Z (zero X and Y direction components) hits door #2 nearest, then #6, #10, ...
+    let ray = Raycaster::new(Vec3::new(0.0, 0.0, 10.0), Vec3::NEG_Z);
+    let all = ray.intersect_scene(&scene);
+    let Some(nearest) = ray.intersect_scene_nearest(&scene) else {
+        anyhow::bail!("expected nearest door hit");
+    };
+    assert_eq!(nearest.object, doors_id);
+    assert_eq!(nearest.instance, 2);
+    assert!(!all.is_empty());
+    assert_eq!(all[0].object, nearest.object);
+    assert_eq!(all[0].instance, nearest.instance);
+    assert!((all[0].position - nearest.position).length() < 1e-5);
+
+    // Axis-aligned ray grazing an exact box face (`x == 0.4`, `dx == 0.0` -> `0.0 * Inf = NaN` slab test)
+    let grazing = Raycaster::new(Vec3::new(0.4, 0.0, 10.0), Vec3::NEG_Z);
+    let graze_hit = grazing.intersect_scene_nearest(&scene);
+    assert!(
+        graze_hit.is_some_and(|h| h.object == doors_id && h.instance == 2),
+        "axis-aligned ray on exact box face must not falsely miss: {graze_hit:?}"
+    );
+
+    // RenderList::pick + RenderList::local_instance_index recovers exact InstancedMesh transform index.
+    let mut list = RenderList::default();
+    list.capture(&mut scene, cam, 1280, 720)?;
+    let Some(pick_hit) = list.pick(Vec2::ZERO) else {
+        anyhow::bail!("expected RenderList::pick hit");
+    };
+    assert_eq!(pick_hit.object, doors_id);
+    assert_eq!(list.local_instance_index(pick_hit.instance), Some(2));
+    Ok(())
+}
+
+#[test]
+fn surface_grid_with_uvs_passes_exact_indices_and_preserves_independent_seam_uvs() -> Result<()> {
+    let mut visited = Vec::with_capacity(20);
+    let cols = 4u32;
+    let rows = 3u32;
+    let grid = Geometry::surface_grid_with_uvs(cols, rows, |col, row| {
+        visited.push((col, row));
+        let u = col as f32 / cols as f32;
+        let v = row as f32 / rows as f32;
+        let angle = u * std::f32::consts::TAU;
+        // Closed cylinder meridian where col == 0 and col == cols share exact 3D position
+        // while retaining independent seam UVs (0.0 vs 1.0).
+        let pos = Vec3::new(angle.cos(), v * 2.0, angle.sin());
+        let normal = Vec3::new(angle.cos(), 0.0, angle.sin());
+        (Vertex::new(pos, normal), [u, v * 3.0])
+    })?;
+    let expected_verts = ((cols + 1) * (rows + 1)) as usize;
+    assert_eq!(visited.len(), expected_verts);
+    assert_eq!(grid.vertices().len(), expected_verts);
+    assert_eq!(grid.indices().len(), (cols * rows * 6) as usize);
+    // Exact row-major (col, row) visit order
+    assert_eq!(visited[0], (0, 0));
+    assert_eq!(visited[cols as usize], (cols, 0));
+    assert_eq!(visited[(cols + 1) as usize], (0, 1));
+    assert_eq!(visited[expected_verts - 1], (cols, rows));
+    // Independent seam UVs at shared 3D meridian
+    let uvs = grid.uvs().ok_or_else(|| anyhow::anyhow!("expected UVs"))?;
+    let seam_start = 0usize;
+    let seam_end = cols as usize;
+    assert!(
+        (Vec3::from(grid.vertices()[seam_start].position)
+            - Vec3::from(grid.vertices()[seam_end].position))
+        .length()
+            < 1e-5
+    );
+    assert!((uvs[seam_start][0] - 0.0).abs() < 1e-6);
+    assert!((uvs[seam_end][0] - 1.0).abs() < 1e-6);
+    Ok(())
+}
+
+#[test]
+fn directional_light_primary_selection_follows_visibility_over_zero_intensity() -> Result<()> {
+    let mut scene = Scene::new();
+    let sun_a = scene
+        .add("sun_a")
+        .at(5.0, 10.0, 2.0)
+        .with(DirectionalLight::new(Vec3::new(1.0, 0.2, 0.1), 0.0).with_shadows(true))
+        .id();
+    let sun_b = scene
+        .add("sun_b")
+        .at(-3.0, 8.0, 4.0)
+        .with(DirectionalLight::new(Vec3::new(0.2, 0.9, 1.0), 3.0).with_shadows(true))
+        .id();
+    scene.update_world();
+
+    // First visible DirectionalLight wins even with intensity == 0.0.
+    let (first_world, first_sun) = DirectionalLight::primary_from_scene(&scene)
+        .ok_or_else(|| anyhow::anyhow!("expected visible primary directional light"))?;
+    assert_eq!(first_sun.intensity, 0.0);
+    assert!((Vec3::from(first_world.translation) - Vec3::new(5.0, 10.0, 2.0)).length() < 1e-5);
+    let light_a = Light::from_scene(&scene);
+    assert!(light_a.radiance.max_element() == 0.0);
+
+    // Switching visibility selects sun_b cleanly.
+    let _ = scene.set_visible(sun_a, false);
+    scene.update_world();
+    let (second_world, second_sun) = DirectionalLight::primary_from_scene(&scene)
+        .ok_or_else(|| anyhow::anyhow!("expected sun_b once sun_a is hidden"))?;
+    assert_eq!(second_sun.intensity, 3.0);
+    assert!((Vec3::from(second_world.translation) - Vec3::new(-3.0, 8.0, 4.0)).length() < 1e-5);
+    let _ = sun_b;
+    let light_b = Light::from_scene(&scene);
+    assert!(light_b.radiance.z > 2.5);
+    Ok(())
+}
+
+#[cfg(feature = "shader")]
+#[test]
+fn ggx_rect_subtract_and_signed_rim_coverage_match_exact_integrals() {
+    use vela::shader::ggx::{
+        ggx_interval, ggx_rect_integral, ggx_rect_subtract, signed_coverage,
+        signed_interval_coverage, signed_rim_coverage,
+    };
+    let alpha = [0.05, 0.15];
+    let outer = ggx_rect_integral([0.0, 0.0], [0.5, 0.4], alpha);
+    assert!((outer - ggx_interval(0.0, 0.5, 0.05) * ggx_interval(0.0, 0.4, 0.15)).abs() < 1e-6);
+
+    // Subtracting a central vertical mullion reduces the integral strictly; outside hole leaves it intact.
+    let with_rail = ggx_rect_subtract([0.0, 0.0], [0.5, 0.4], [0.0, 0.0], [0.05, 0.5], alpha);
+    assert!(with_rail < outer && with_rail > 0.0);
+    let disjoint = ggx_rect_subtract([0.0, 0.0], [0.5, 0.4], [2.0, 0.0], [0.1, 0.4], alpha);
+    assert!((disjoint - outer).abs() < 1e-6);
+
+    // Signed coverage & subpixel rim conservation.
+    assert!((signed_coverage(0.0, 1.0) - 0.5).abs() < 1e-6);
+    assert!((signed_coverage(1.0, 1.0) - 1.0).abs() < 1e-6);
+    assert!((signed_coverage(-1.0, 1.0) - 0.0).abs() < 1e-6);
+    // A 0.2-px wide rim centered on a 1.0-px filter footprint preserves exact 0.2 coverage.
+    assert!((signed_rim_coverage(0.0, 0.1, 1.0) - 0.2).abs() < 1e-6);
+    assert!((signed_interval_coverage(0.0, 0.0, 0.3, 1.0) - 0.3).abs() < 1e-6);
+}
+
+#[cfg(feature = "shell-clip")]
+#[test]
+fn shell_clip_thin_walled_bowl_preserves_inner_outer_materials_uv_seams_and_caps() -> Result<()> {
+    use vela::geometry::{
+        ClipPlane, CutCapMaterial, IndexedSurface, IndexedSurfaceClipper, SurfaceSubmesh,
+        TetraVolume, clip, orient3d_f64,
+    };
+
+    // Build a concave thin-walled hemispherical bowl with:
+    // - outer shell (material 0, R = 1.0)
+    // - inner shell (material 1, R = 0.85, inward-facing normals)
+    // - explicit UV seam at col == 0 (u = 0.0) and col == cols (u = 1.0) sharing exact 3D positions
+    // - conforming positive prism tetrahedra sharing mesh positions (zero Steiner points)
+    let cols = 16usize;
+    let rows = 8usize;
+    let stride = (cols + 1) * (rows + 1);
+    let mut vertices = Vec::with_capacity(stride * 2);
+    let mut uvs = Vec::with_capacity(stride * 2);
+
+    for (shell, radius) in [(0usize, 1.0f32), (1usize, 0.85f32)] {
+        let sign = if shell == 0 { 1.0f32 } else { -1.0f32 };
+        for r in 0..=rows {
+            // Avoid degenerate pole by starting at polar angle 0.15 rad up to pi/2 (open rim at y = 0).
+            let v = r as f32 / rows as f32;
+            let phi = 0.15 + v * (std::f32::consts::FRAC_PI_2 - 0.15);
+            let sin_p = phi.sin();
+            let cos_p = phi.cos();
+            for c in 0..=cols {
+                let u = c as f32 / cols as f32;
+                let th = u * std::f32::consts::TAU;
+                let dir = Vec3::new(sin_p * th.cos(), -cos_p, sin_p * th.sin());
+                vertices.push(Vertex::new(dir * radius, dir * sign));
+                uvs.push([u, v]);
+            }
+        }
+    }
+
+    let mut outer_idx = Vec::with_capacity(cols * rows * 6);
+    let mut inner_idx = Vec::with_capacity(cols * rows * 6);
+    let mut tets = Vec::with_capacity(cols * rows * 6);
+
+    let canon = |r: usize, c: usize, shell: usize| -> u32 {
+        // Canonical position index wraps seam col == cols -> col == 0 for tet connectivity,
+        // while outer_idx / inner_idx retain distinct seam indices (col == 0 vs col == cols)!
+        let cc = if c == cols { 0 } else { c };
+        (shell * stride + r * (cols + 1) + cc) as u32
+    };
+
+    let push_prism = |tets: &mut Vec<[u32; 4]>, o: [u32; 3], i: [u32; 3]| {
+        let rot = if o[0] <= o[1] && o[0] <= o[2] {
+            0
+        } else if o[1] <= o[2] {
+            1
+        } else {
+            2
+        };
+        let a = [o[rot], o[(rot + 1) % 3], o[(rot + 2) % 3]];
+        let b = [i[rot], i[(rot + 1) % 3], i[(rot + 2) % 3]];
+        let mut raw = if a[1] < a[2] {
+            [
+                [a[0], a[1], a[2], b[2]],
+                [a[0], a[1], b[2], b[1]],
+                [a[0], b[1], b[2], b[0]],
+            ]
+        } else {
+            [
+                [a[0], a[1], a[2], b[1]],
+                [a[0], a[2], b[2], b[1]],
+                [a[0], b[1], b[2], b[0]],
+            ]
+        };
+        for tet in &mut raw {
+            let det = orient3d_f64(
+                vertices[tet[0] as usize].position,
+                vertices[tet[1] as usize].position,
+                vertices[tet[2] as usize].position,
+                vertices[tet[3] as usize].position,
+            );
+            if det < 0.0 {
+                tet.swap(1, 2);
+            }
+            tets.push(*tet);
+        }
+    };
+
+    for r in 0..rows {
+        for c in 0..cols {
+            let o00 = (r * (cols + 1) + c) as u32;
+            let o10 = o00 + 1;
+            let o01 = o00 + (cols + 1) as u32;
+            let o11 = o01 + 1;
+            outer_idx.extend_from_slice(&[o00, o10, o11, o00, o11, o01]);
+
+            let i00 = o00 + stride as u32;
+            let i10 = o10 + stride as u32;
+            let i01 = o01 + stride as u32;
+            let i11 = o11 + stride as u32;
+            inner_idx.extend_from_slice(&[i00, i11, i10, i00, i01, i11]);
+
+            let co00 = canon(r, c, 0);
+            let co10 = canon(r, c + 1, 0);
+            let co01 = canon(r + 1, c, 0);
+            let co11 = canon(r + 1, c + 1, 0);
+            let ci00 = canon(r, c, 1);
+            let ci10 = canon(r, c + 1, 1);
+            let ci01 = canon(r + 1, c, 1);
+            let ci11 = canon(r + 1, c + 1, 1);
+            push_prism(&mut tets, [co00, co10, co11], [ci00, ci10, ci11]);
+            push_prism(&mut tets, [co00, co11, co01], [ci00, ci11, ci01]);
+        }
+    }
+
+    let volume = TetraVolume::new(Vec::new(), tets);
+    volume.validate(&vertices)?;
+
+    let surface = IndexedSurface::from_submeshes(
+        vertices.clone(),
+        Some(uvs.clone()),
+        vec![
+            SurfaceSubmesh {
+                material_id: Some(0),
+                indices: outer_idx,
+            },
+            SurfaceSubmesh {
+                material_id: Some(1),
+                indices: inner_idx,
+            },
+        ],
+    );
+
+    // Verify SIMD plane evaluation matches scalar bit-for-bit across odd vertex counts.
+    let pos_all: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
+    let plane = ClipPlane::from_point_normal(Vec3::new(0.0, -0.35, 0.0), Vec3::new(0.2, -1.0, 0.1));
+    let mut dist_simd = vec![0.0f32; pos_all.len()];
+    let mut side_simd = vec![0u8; pos_all.len()];
+    let mut dist_scalar = vec![0.0f32; pos_all.len()];
+    let mut side_scalar = vec![0u8; pos_all.len()];
+    clip::eval_plane_and_side(
+        &pos_all,
+        plane.normal.to_array(),
+        plane.offset,
+        &mut dist_simd,
+        &mut side_simd,
+    );
+    clip::eval_plane_and_side_scalar(
+        &pos_all,
+        plane.normal.to_array(),
+        plane.offset,
+        &mut dist_scalar,
+        &mut side_scalar,
+        0,
+        pos_all.len(),
+    );
+    assert_eq!(side_simd, side_scalar);
+    for (a, b) in dist_simd.iter().zip(&dist_scalar) {
+        assert!((a - b).abs() < 1e-6);
+    }
+
+    // Clip bowl with an angled plane + interior porcelain callback (material 2).
+    let mut clipper = IndexedSurfaceClipper::with_capacity(
+        vertices.len(),
+        surface.submeshes[0].indices.len() / 3,
+    );
+    let mut cap_callbacks = 0usize;
+    let cut = clipper.clip_plane(&surface, Some(&volume), plane, |ctx| {
+        cap_callbacks += 1;
+        // Every cap triangle must face outward (-plane.normal) and lie strictly on the cut plane!
+        assert!(ctx.cap_normal.dot(-plane.normal) > 0.999);
+        for p in ctx.triangle {
+            assert!(
+                plane.signed_distance(p).abs() < 1e-4,
+                "cap vertex off cut plane: d={}",
+                plane.signed_distance(p)
+            );
+        }
+        CutCapMaterial {
+            material_id: Some(2),
+            uvs: ctx.planar_uvs(1.0),
+        }
+    });
+
+    assert!(
+        cap_callbacks >= 24,
+        "expected watertight ring cap triangles, got {cap_callbacks}"
+    );
+    let geoms = cut.to_geometries()?;
+    let mat_ids: Vec<Option<u32>> = geoms.iter().map(|(id, _)| *id).collect();
+    assert_eq!(mat_ids, vec![Some(0), Some(1), Some(2)]);
+
+    // Verify UV seam preservation on the outer shell: both u == 0.0 and u == 1.0 survive distinctly!
+    let cut_uvs = cut
+        .uvs
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("expected preserved UVs"))?;
+    let outer_sub = &cut.submeshes[0];
+    let has_u0 = outer_sub
+        .indices
+        .iter()
+        .any(|&i| cut_uvs[i as usize][0] < 1e-5);
+    let has_u1 = outer_sub
+        .indices
+        .iter()
+        .any(|&i| (cut_uvs[i as usize][0] - 1.0).abs() < 1e-5);
+    assert!(
+        has_u0 && has_u1,
+        "UV meridian seam (u=0 and u=1) must stay unmerged"
+    );
+
+    // Multi-plane corner notch cut (2 planes intersecting the thin-walled concave bowl)
+    let plane2 = ClipPlane::from_point_normal(Vec3::new(0.1, 0.0, 0.0), Vec3::new(-1.0, 0.0, 0.0));
+    let mut planes_seen = [false; 2];
+    let notch = clipper.clip_planes(&surface, Some(&volume), &[plane, plane2], |ctx| {
+        planes_seen[ctx.plane_index] = true;
+        CutCapMaterial {
+            material_id: Some(2 + ctx.plane_index as u32),
+            uvs: ctx.planar_uvs(1.0),
+        }
+    });
+    assert!(
+        planes_seen[0] && planes_seen[1],
+        "both cut planes must emit caps"
+    );
+    let notch_geoms = notch.to_geometries()?;
+    assert!(
+        notch_geoms.len() >= 4,
+        "expected outer + inner + 2 cap submeshes"
+    );
+    Ok(())
 }

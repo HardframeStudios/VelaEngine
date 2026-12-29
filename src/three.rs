@@ -1,22 +1,22 @@
 //! Three.js-style high-level scene building blocks: [`Group`], [`Lod`],
 //! [`InstancedMesh`], [`Raycaster`], and [`Clock`].
 
+#[path = "three_raycast.rs"]
+pub mod raycast;
 #[cfg(feature = "clouds")]
-use crate::cloud::{self, SphereCloud};
+pub use raycast::raycast_cloud_inst;
+pub use raycast::{
+    Raycaster, raycast_geometry, raycast_geometry_local, visit_instanced_ray_candidates,
+};
+
 #[cfg(feature = "shader")]
 pub use crate::shader::{CompiledShader, NodeMaterial, ShaderContract, tsl};
-#[cfg(feature = "virtual-geometry")]
-use crate::view::pick::ray_boxes_x4;
 use crate::{
     geometry::{Geometry, GeometryError, Material, Mesh},
     scene::{Builder, Object, Scene},
-    simd,
-    view::{
-        Camera, Hit, RenderList, ViewError,
-        pick::{PickRay, intersects, intersects_inv, pick_triangles_mapped},
-    },
+    view::{Camera, ViewError},
 };
-use glam::{Affine3A, Mat4, Vec2, Vec3};
+use glam::{Affine3A, Vec3};
 pub use vela_time::Clock;
 
 /// Marker component for transform-only hierarchy containers, matching three.js `Group`.
@@ -334,6 +334,9 @@ pub struct InstancedMesh {
     /// Optional per-instance UV translation (repeat-addressed) for repeated PBR stock.
     #[cfg(feature = "instance-uv-phase")]
     pub uv_phases: Option<Vec<glam::Vec2>>,
+    /// Optional per-instance array/material slot overrides (`u32::MAX` inherits `mesh.material_id`).
+    #[cfg(feature = "instance-materials")]
+    pub material_ids: Option<Vec<u32>>,
 }
 
 impl InstancedMesh {
@@ -344,6 +347,8 @@ impl InstancedMesh {
             colors: None,
             #[cfg(feature = "instance-uv-phase")]
             uv_phases: None,
+            #[cfg(feature = "instance-materials")]
+            material_ids: None,
         }
     }
 
@@ -425,355 +430,55 @@ impl InstancedMesh {
         self.uv_phase_at(index)
             .map_or(0, crate::simd::pack::pack_uv_phase)
     }
-}
 
-/// Three.js-style raycaster (`Raycaster`) over an extracted [`RenderList`] or directly over a clean [`Scene`].
-#[derive(Clone, Copy, Debug)]
-pub struct Raycaster {
-    pub origin: Vec3,
-    pub direction: Vec3,
-    pub near: f32,
-    pub far: f32,
-    pub layers: u32,
-}
-
-impl Default for Raycaster {
-    fn default() -> Self {
-        Self::new(Vec3::ZERO, Vec3::NEG_Z)
-    }
-}
-
-impl Raycaster {
-    pub fn new(origin: Vec3, direction: Vec3) -> Self {
-        Self {
-            origin,
-            direction: direction.try_normalize().unwrap_or(Vec3::NEG_Z),
-            near: 0.0,
-            far: f32::INFINITY,
-            layers: u32::MAX,
-        }
+    /// Quantized `[0.0, 1.0]` UV phase matching the GPU shader's `unpackUnorm2x16` decode
+    /// bit-for-bit, for CPU/OBJ exporters matching the preview.
+    #[cfg(feature = "instance-uv-phase")]
+    pub fn quantized_uv_phase_at(&self, index: usize) -> glam::Vec2 {
+        crate::simd::pack::unpack_uv_phase(self.packed_uv_phase_at(index))
     }
 
-    /// Build a world-space ray from normalized device coordinates `ndc` (Y up) and an extracted [`RenderList`].
-    pub fn from_camera(ndc: Vec2, list: &RenderList) -> Option<Self> {
-        if !ndc.is_finite() || ndc.abs().max_element() > 1.0 {
-            return None;
+    /// Set a per-instance material/array slot override for `index` without splitting batches.
+    /// Pass `None` to inherit `self.mesh.material_id`. Lazily allocates on first call.
+    #[cfg(feature = "instance-materials")]
+    pub fn set_material_id_at(&mut self, index: usize, id: Option<u32>) -> bool {
+        if index >= self.transforms.len() {
+            return false;
         }
-        let inv = list.view_projection().inverse();
-        let start = inv.project_point3(ndc.extend(1.0));
-        let end = inv.project_point3(ndc.extend(0.0));
-        let span = end - start;
-        let len = span.length();
-        if !(len > 1e-9 && len.is_finite()) {
-            return None;
+        let len = self.transforms.len();
+        let ids = self.material_ids.get_or_insert_with(|| vec![u32::MAX; len]);
+        if ids.len() < len {
+            ids.resize(len, u32::MAX);
         }
-        Some(Self {
-            origin: start,
-            direction: span / len,
-            near: 0.0,
-            far: len,
-            layers: u32::MAX,
-        })
+        ids[index] = id.unwrap_or(u32::MAX);
+        true
     }
 
-    /// Configure this raycaster from NDC coordinates, a camera object in a clean `scene`, and viewport `aspect`.
-    pub fn set_from_camera(
-        &mut self,
-        ndc: Vec2,
-        scene: &Scene,
-        camera: Object,
-        aspect: f32,
-    ) -> Result<(), ViewError> {
-        if scene.is_dirty() {
-            return Err(ViewError::DirtyScene);
+    /// Replace all per-instance material slot overrides from `ids` (truncated/padded with `u32::MAX`).
+    #[cfg(feature = "instance-materials")]
+    pub fn set_material_ids(&mut self, ids: &[u32]) {
+        let len = self.transforms.len();
+        let buf = self
+            .material_ids
+            .get_or_insert_with(|| Vec::with_capacity(len));
+        buf.clear();
+        let take = ids.len().min(len);
+        buf.extend_from_slice(&ids[..take]);
+        if take < len {
+            buf.resize(len, u32::MAX);
         }
-        let cam = scene
-            .get::<Camera>(camera)
-            .ok_or(ViewError::MissingCamera)?;
-        let world = scene.world_matrix(camera).ok_or(ViewError::MissingCamera)?;
-        let proj = cam.projection_matrix(aspect)?;
-        let clip = proj * Mat4::from(world.inverse());
-        let inv = clip.inverse();
-        let start = inv.project_point3(ndc.extend(1.0));
-        let end = inv.project_point3(ndc.extend(0.0));
-        let span = end - start;
-        let len = span.length();
-        if !(len > 1e-9 && len.is_finite()) {
-            return Err(ViewError::InvalidCamera);
-        }
-        self.origin = start;
-        self.direction = span / len;
-        self.near = 0.0;
-        self.far = len;
-        self.layers = cam.layers;
-        Ok(())
     }
 
-    /// Intersect against all geometries and sphere clouds in an extracted [`RenderList`], returning the closest hit.
-    pub fn intersect_list(&self, list: &RenderList) -> Option<Hit> {
-        let dir = self.direction.try_normalize()?;
-        let start = self.origin + dir * self.near.max(0.0);
-        let max_dist = (self.far - self.near.max(0.0)).max(0.0);
-        if max_dist <= 0.0 {
-            return None;
-        }
-        let mut best = max_dist;
-        let mut hit = None;
-        for b in list.batches() {
-            let geom = &b.geometry;
-            for idx in b.instances.clone() {
-                let Some(inst) = list.instance_at(idx as usize) else {
-                    continue;
-                };
-                let world = inst.world();
-                let obj = list.objects()[idx as usize];
-                raycast_geometry(
-                    geom,
-                    world,
-                    (obj, idx as usize),
-                    start,
-                    dir,
-                    &mut best,
-                    &mut hit,
-                );
-            }
-        }
-        #[cfg(feature = "clouds")]
-        for b in list.cloud_batches() {
-            let data = &b.cloud.data;
-            for idx in b.instances.clone() {
-                let inst = list.cloud_instances()[idx as usize];
-                let obj = list.cloud_objects()[idx as usize];
-                raycast_cloud_inst(
-                    data,
-                    inst,
-                    (obj, idx as usize),
-                    start,
-                    dir,
-                    &mut best,
-                    &mut hit,
-                );
-            }
-        }
-        hit
+    /// Return the explicit per-instance material slot override for `index`, if set.
+    #[cfg(feature = "instance-materials")]
+    pub fn material_id_at(&self, index: usize) -> Option<u32> {
+        let id = *self.material_ids.as_ref()?.get(index)?;
+        (id != u32::MAX).then_some(id)
     }
 
-    /// Intersect against every visible [`Mesh`], [`InstancedMesh`], and [`SphereCloud`] in a clean [`Scene`],
-    /// returning all hits sorted from nearest to farthest within `[self.near, self.far]`.
-    pub fn intersect_scene(&self, scene: &Scene) -> Vec<Hit> {
-        let Some(dir) = self.direction.try_normalize() else {
-            return Vec::new();
-        };
-        let near = self.near.max(0.0);
-        let max_dist = (self.far - near).max(0.0);
-        if max_dist <= 0.0 {
-            return Vec::new();
-        }
-        let start = self.origin + dir * near;
-        let mut hits: Vec<(f32, Hit)> = Vec::new();
-
-        if let Some(meshes) = scene.components.get::<Mesh>() {
-            for (&id, mesh) in meshes.ids.iter().zip(&meshes.values) {
-                if mesh.layers & self.layers == 0 {
-                    continue;
-                }
-                let Some(&world) = scene.slot_visible_world(id) else {
-                    continue;
-                };
-                if !world.is_finite() || world.matrix3.determinant() == 0.0 {
-                    continue;
-                }
-                let mut best = max_dist;
-                let mut hit = None;
-                raycast_geometry(
-                    mesh.geometry(),
-                    world,
-                    (id, 0),
-                    start,
-                    dir,
-                    &mut best,
-                    &mut hit,
-                );
-                if let Some(h) = hit {
-                    hits.push((best, h));
-                }
-            }
-        }
-        if let Some(instanced) = scene.components.get::<InstancedMesh>() {
-            for (&id, im) in instanced.ids.iter().zip(&instanced.values) {
-                if im.mesh.layers & self.layers == 0 {
-                    continue;
-                }
-                let Some(&parent_world) = scene.slot_visible_world(id) else {
-                    continue;
-                };
-                let geom = im.mesh.geometry();
-                for (inst_idx, &local) in im.transforms.iter().enumerate() {
-                    let world = parent_world * local;
-                    if !world.is_finite() || world.matrix3.determinant() == 0.0 {
-                        continue;
-                    }
-                    let mut best = max_dist;
-                    let mut hit = None;
-                    raycast_geometry(geom, world, (id, inst_idx), start, dir, &mut best, &mut hit);
-                    if let Some(h) = hit {
-                        hits.push((best, h));
-                    }
-                }
-            }
-        }
-        #[cfg(feature = "clouds")]
-        if let Some(clouds) = scene.components.get::<SphereCloud>() {
-            for (&id, c) in clouds.ids.iter().zip(&clouds.values) {
-                if c.layers & self.layers == 0 {
-                    continue;
-                }
-                let Some(&world) = scene.slot_visible_world(id) else {
-                    continue;
-                };
-                if !world.is_finite() || world.matrix3.determinant() == 0.0 {
-                    continue;
-                }
-                let inst = cloud::CloudInstance::from_affine(world);
-                let mut best = max_dist;
-                let mut hit = None;
-                raycast_cloud_inst(&c.data, inst, (id, 0), start, dir, &mut best, &mut hit);
-                if let Some(h) = hit {
-                    hits.push((best, h));
-                }
-            }
-        }
-        hits.sort_by(|a, b| a.0.total_cmp(&b.0));
-        hits.into_iter().map(|(_, h)| h).collect()
-    }
-}
-
-/// Raycast a single world-transformed [`Geometry`] using SIMD cluster AABB + triangle culling.
-pub fn raycast_geometry(
-    geom: &Geometry,
-    world: Affine3A,
-    (object, instance): (Object, usize),
-    start: Vec3,
-    dir: Vec3,
-    best: &mut f32,
-    hit: &mut Option<Hit>,
-) {
-    let inv = world.inverse();
-    let o = inv.transform_point3(start);
-    let d = inv.transform_vector3(dir);
-    let bounds = geom.bounds();
-    let non_zero = d.x != 0.0 && d.y != 0.0 && d.z != 0.0;
-    let inv_d = if non_zero {
-        let r = simd::rcp_nr_x4([d.x, d.y, d.z, 1.0]);
-        [r[0], r[1], r[2]]
-    } else {
-        [0.0; 3]
-    };
-    let box_hit = if non_zero {
-        intersects_inv(o - bounds.center, inv_d, bounds.half_size, *best)
-    } else {
-        intersects(o - bounds.center, d, bounds.half_size, *best)
-    };
-    if !box_hit {
-        return;
-    }
-    let vertices = geom.vertices();
-    let all_tris = geom.indices().as_chunks::<3>().0;
-    let pick_ray = PickRay {
-        local_origin: o,
-        local_dir: d,
-        world_start: start,
-        world_ray: dir,
-        object,
-        instance,
-    };
-    #[cfg(feature = "virtual-geometry")]
-    if let Some(clusters) = geom.clusters() {
-        let boxes = clusters.boxes();
-        let src_map = clusters.source_triangles.as_deref();
-        let n_clusters = clusters.ranges.len().min(boxes.len());
-        let mut ci = 0usize;
-        if non_zero {
-            while ci + 4 <= n_clusters {
-                let mut mask = ray_boxes_x4(o, inv_d, *best, boxes, ci);
-                while mask != 0 {
-                    let lane = mask.trailing_zeros() as usize;
-                    mask &= mask - 1;
-                    let [first_index, index_count] = clusters.ranges[ci + lane];
-                    let tri_start = (first_index / 3) as usize;
-                    let tri_count = (index_count / 3) as usize;
-                    if let Some(slice) = all_tris.get(tri_start..tri_start + tri_count) {
-                        pick_triangles_mapped(
-                            vertices, slice, tri_start, src_map, pick_ray, best, hit,
-                        );
-                    }
-                }
-                ci += 4;
-            }
-        }
-        while ci < n_clusters {
-            let c = Vec3::from(boxes.center(ci));
-            let h = Vec3::from(boxes.half(ci));
-            let hit_box = if non_zero {
-                intersects_inv(o - c, inv_d, h, *best)
-            } else {
-                intersects(o - c, d, h, *best)
-            };
-            if hit_box {
-                let [first_index, index_count] = clusters.ranges[ci];
-                let tri_start = (first_index / 3) as usize;
-                let tri_count = (index_count / 3) as usize;
-                if let Some(slice) = all_tris.get(tri_start..tri_start + tri_count) {
-                    pick_triangles_mapped(vertices, slice, tri_start, src_map, pick_ray, best, hit);
-                }
-            }
-            ci += 1;
-        }
-    } else {
-        pick_triangles_mapped(vertices, all_tris, 0, None, pick_ray, best, hit);
-    }
-    #[cfg(not(feature = "virtual-geometry"))]
-    {
-        let _ = (non_zero, inv_d);
-        pick_triangles_mapped(vertices, all_tris, 0, None, pick_ray, best, hit);
-    }
-}
-
-/// Raycast one [`cloud::CloudInstance`] against an analytical [`cloud::CloudData`].
-#[cfg(feature = "clouds")]
-pub fn raycast_cloud_inst(
-    data: &cloud::CloudData,
-    inst: cloud::CloudInstance,
-    (object, instance): (Object, usize),
-    start: Vec3,
-    dir: Vec3,
-    best: &mut f32,
-    hit: &mut Option<Hit>,
-) {
-    let (o_local, d_local) = inst.inverse_ray(start, dir);
-    let b_center = data.bounds.center;
-    let b_rad = data.radius;
-    if b_rad > 0.0 {
-        let inside = (o_local - b_center).length_squared() <= b_rad * b_rad;
-        if !inside && cloud::intersect_sphere(o_local, d_local, b_center, b_rad, *best).is_none() {
-            return;
-        }
-    }
-    for (idx, s) in data.spheres.iter().enumerate() {
-        let r = s.core_radius();
-        if let Some(t) = cloud::intersect_sphere(o_local, d_local, s.center_vec(), r, *best) {
-            *best = t;
-            let w_center = inst.transform_point(s.center_vec());
-            let w_radius = r * inst.scale().abs();
-            *hit = Some(Hit {
-                object,
-                instance,
-                triangle: idx,
-                raw_triangle: idx,
-                position: start + t * dir,
-                barycentric: Vec3::X,
-                cloud_sphere: Some((w_center, w_radius)),
-            });
-        }
+    /// Return the effective material ID for `index` (override if set, else `self.mesh.material_id`).
+    #[cfg(all(feature = "instance-materials", feature = "pbr"))]
+    pub fn effective_material_id_at(&self, index: usize) -> Option<u32> {
+        self.material_id_at(index).or(self.mesh.material_id)
     }
 }

@@ -419,9 +419,21 @@ impl LitRenderer {
                     self.screen.gtao_height as f32,
                 ],
                 tuning: [
-                    s.gtao.max_screen_fraction,
-                    s.gtao.thickness_fraction,
-                    s.gtao.reject_power,
+                    if s.gtao.max_screen_fraction.is_finite() {
+                        s.gtao.max_screen_fraction.clamp(0.0, 1.0)
+                    } else {
+                        0.085
+                    },
+                    if s.gtao.thickness_fraction.is_finite() {
+                        s.gtao.thickness_fraction.clamp(1e-3, 10.0)
+                    } else {
+                        0.25
+                    },
+                    if s.gtao.reject_power.is_finite() {
+                        s.gtao.reject_power.clamp(1e-3, 16.0)
+                    } else {
+                        2.0
+                    },
                     if cam.orthographic { 1.0 } else { 0.0 },
                 ],
                 counts: [

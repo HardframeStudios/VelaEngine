@@ -1,7 +1,7 @@
 ---
 name: vela
 description: >-
-  Build, modify, and debug Rust 3D/2D apps, games, renderers, shaders,
+  Build, optimize, modify, and debug Rust 3D/2D apps, games, renderers, shaders,
   simulations, and asset pipelines with VelaEngine (Cargo crate `vela-engine`,
   library `vela`), `vela-bake`, and `vela-web`. Use this skill whenever a task
   involves Vela scenes, `App`, `winit`/`wgpu` desktop or wasm32 WebGPU hosts,
@@ -9,7 +9,7 @@ description: >-
   IBL, fog/volumetrics, optics, TAA/AgX post), `GpuSkin`/animation,
   `SpatialWorld` physics/ragdolls, fluids/water/particles, spatial audio,
   `Actions` input, `ui`/HUD/editors, custom GLSL 450 `ShaderContract`/TSL,
-  `.vela`/`.vanim`/`.vaud` baking, Cargo features, or DevTools MCP — even for
+  `.vela`/`.vanim`/`.vaud` baking, Cargo features, performance tuning, or DevTools MCP — even for
   quick API lookups or compile errors. Skip when working on other Rust engines
   (Bevy, Fyrox, Macroquad) or the unrelated `vela` crate on crates.io.
 license: Vela Public License 1.0 (see repository LICENSE)
@@ -39,6 +39,7 @@ Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`, `GreaterEq
   - [app.md](references/app.md) — `App`, `World`, `Resources`, `Schedule`/`FixedStep`, `Stage`, `Hook`, `Plugin`, `vela-bake` CLI install
   - [scene.md](references/scene.md) — `Scene`, `Object`, `Transform`, `Camera`, `RenderList`, picking, `Prefab`, `WorldPos` large worlds
   - [core.md](references/core.md) — `FrameTimes`, `workers` thread pool, `Column<T>`, `simd` dispatch, `TimeScale`, `app.profile`
+  - [performance.md](references/performance.md) — feature pruning, batching/instancing, prewarming, shadow cache, pass reuse, picking/physics/CPU hot loops
   - [desktop.md](references/desktop.md) — `WindowHost`/`run_window_with`, raw `winit` + `Surface`, `FramePacer`, `Preview`, headless helpers
   - [web.md](references/web.md) — `vela-web` wasm32 WebGPU `Host`/`WebApp`, `wasm-bindgen` build, `fetch`, touch/pointer lock, 16-tex cap
 - **Geometry & Assets:**

@@ -5,6 +5,21 @@ use glam::{Affine3A, Vec3};
 
 /// A directional sun light. Its rays travel from the object's world position
 /// toward [`DirectionalLight::target`] (origin by default), matching three.js `DirectionalLight`.
+///
+/// # Visible-light selection order in `gpu::Renderer`
+/// [`crate::gpu::Renderer::render`] selects a single primary sun via
+/// [`DirectionalLight::primary_from_scene`] (and [`crate::view::Light::from_scene`]) for both
+/// direct shading and its single directional shadow pass:
+/// 1. Only **visible** lights (`scene.set_visible(id, true)` and all ancestors visible) are
+///    considered; hidden lights are skipped.
+/// 2. A visible light with `intensity == 0.0` is **still selected** as primary (subsequent visible
+///    lights are ignored, and shadows are skipped because radiance is zero). To switch between
+///    multiple directional lights (e.g. interior vs exterior suns), toggle visibility via
+///    `scene.set_visible` rather than zeroing intensity.
+/// 3. After `scene.update_world()`, the component column sorts small light sets (`< 1024`) by
+///    ascending `Object::slot` (spawn order when no earlier objects were removed; note `Scene::remove`
+///    recycles freed slots LIFO, so keep alternate lights alive and toggle visibility for deterministic
+///    selection).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DirectionalLight {
     pub color: Vec3,
@@ -45,7 +60,9 @@ impl DirectionalLight {
         self.source_radius = source_radius.max(0.0);
         self
     }
-    /// First visible [`DirectionalLight`] in a clean scene along with its world transform.
+    /// First visible [`DirectionalLight`] (in dense component order — ascending `Object::slot`
+    /// after `scene.update_world()`) in a clean scene along with its world transform.
+    /// Hidden lights are skipped; a visible light with `intensity == 0.0` still wins.
     pub fn primary_from_scene(scene: &Scene) -> Option<(Affine3A, Self)> {
         scene
             .iter::<Self>()

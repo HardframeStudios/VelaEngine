@@ -13,6 +13,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let name = contract.name.clone();
             compile(&name, contract)?;
         }
+        #[cfg(feature = "forward-hooks")]
+        {
+            let pre = vela_shader::preprocess_file("src/shaders/scene_pbr.glsl")?;
+            for path in &pre.included_files {
+                println!("cargo::rerun-if-changed={}", path.display());
+            }
+            println!("cargo::rerun-if-changed=src/shaders/scene_pbr.glsl");
+            let out =
+                std::path::Path::new(&std::env::var("OUT_DIR")?).join("forward_pbr_hook.glsl");
+            std::fs::write(out, pre.source)?;
+        }
     }
     Ok(())
 }
@@ -31,23 +42,30 @@ pub fn compile(
             "VELA_MORPHS",
         ),
         (
-            cfg!(feature = "texture-buckets") && name == "scene_pbr",
+            cfg!(feature = "texture-buckets")
+                && matches!(name, "scene_pbr" | "scene_pbr_transmittance"),
             "VELA_BUCKETS",
         ),
         (
-            cfg!(feature = "texture-buckets-4") && name == "scene_pbr",
+            cfg!(feature = "texture-buckets-4")
+                && matches!(name, "scene_pbr" | "scene_pbr_transmittance"),
             "VELA_BUCKETS_4",
         ),
         (
-            cfg!(feature = "pbr-parallax") && name == "scene_pbr",
+            cfg!(feature = "pbr-parallax")
+                && matches!(name, "scene_pbr" | "scene_pbr_transmittance"),
             "VELA_PARALLAX",
         ),
         (
-            cfg!(feature = "pbr-glass") && name == "scene_pbr",
+            cfg!(feature = "pbr-glass") && matches!(name, "scene_pbr" | "scene_pbr_transmittance"),
             "VELA_FORWARD_GLASS",
         ),
         (
-            cfg!(feature = "instance-uv-phase") && name == "scene_pbr",
+            cfg!(feature = "instance-uv-phase")
+                && matches!(
+                    name,
+                    "scene_pbr" | "scene_pbr_transmittance" | "scene_textured"
+                ),
             "VELA_UV_PHASE",
         ),
     ]);

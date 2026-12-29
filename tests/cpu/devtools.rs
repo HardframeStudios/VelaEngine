@@ -782,3 +782,115 @@ fn write_png_rgb_streaming_matches_encode_png_rgb_and_parallel_fill_with() -> Re
     assert_eq!(out, indexed);
     Ok(())
 }
+
+#[cfg(feature = "devtools")]
+#[test]
+fn inspector_wake_hook_fires_on_touch_command_and_media_and_live_bridge_reports_probe_errors()
+-> Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use vela::{
+        devtools::{Action, Command, LiveBridge, LiveWorldTarget},
+        runtime::World,
+        view::{RenderList, ViewError},
+    };
+
+    let mut bridge = LiveBridge::start(8, None, true, std::time::Duration::from_millis(16))?;
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let wakes_cb = wakes.clone();
+    bridge.set_wake_hook(move || {
+        wakes_cb.fetch_add(1, Ordering::SeqCst);
+    });
+
+    // 1. Touching watch wakes the host and marks publication due.
+    assert!(!bridge.publication_due(false));
+    bridge.inspector.hub().watch.touch();
+    assert_eq!(wakes.load(Ordering::SeqCst), 1);
+    assert!(bridge.publication_due(false));
+
+    // 2. Submitting a command wakes the host and tracks pending_commands accurately.
+    let _rx = bridge
+        .inspector
+        .hub()
+        .submit(Command::Control(Action::Pause))?;
+    assert_eq!(wakes.load(Ordering::SeqCst), 2);
+    assert!(bridge.inspector.hub().has_pending_commands());
+    assert!(bridge.inspector.has_active_demand());
+    let req = bridge.inspector.recorder.pending();
+    assert!(req.is_some());
+    assert!(!bridge.inspector.hub().has_pending_commands());
+
+    // 3. Media capture subscription also wakes the host.
+    #[cfg(feature = "devtools-capture")]
+    {
+        let hub = bridge.inspector.hub();
+        let stream = hub.media.subscribe(1, 0)?;
+        assert_eq!(wakes.load(Ordering::SeqCst), 3);
+        assert!(bridge.inspector.has_active_demand());
+        drop(stream);
+    }
+
+    // 4. Exact Corridor-42 repro: watched hub, removed camera, no pending command ->
+    // `try_publish_world` reports Err(ViewError::MissingCamera) instead of discarding it.
+    let mut world = World::default();
+    let cam = world.scene.spawn("cam");
+    world.scene.remove(cam)?;
+    world.scene.update_world();
+    let view = RenderList::default();
+    bridge.inspector.hub().watch.touch();
+    let res = bridge.try_publish_world(
+        LiveWorldTarget {
+            world: &world,
+            camera: cam,
+            view: &view,
+            paused: false,
+            stats: None,
+            systems: Vec::new(),
+        },
+        |_| {},
+    );
+    assert_eq!(res, Err(ViewError::MissingCamera));
+    Ok(())
+}
+
+#[cfg(feature = "devtools-capture")]
+#[test]
+fn write_png_rgba_and_gray_alpha_encode_valid_pngs_with_exact_color_types() -> Result<()> {
+    use vela::devtools::readback;
+
+    let (w, h) = (4u32, 3u32);
+    let rgba: Vec<u8> = (0..(w * h))
+        .flat_map(|i| {
+            [
+                (i * 17) as u8,
+                (i * 29) as u8,
+                (i * 43) as u8,
+                (255 - i * 15) as u8,
+            ]
+        })
+        .collect();
+    let mut rgba_stream = Vec::new();
+    readback::write_png_rgba(&mut rgba_stream, w, h, &rgba)?;
+    assert_eq!(rgba_stream, readback::encode_png_rgba(w, h, &rgba)?);
+    // PNG signature (8B) + IHDR len(4) + "IHDR"(4) + width(4) + height(4) + bit_depth(1) + color_type(1)
+    assert_eq!(&rgba_stream[0..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(rgba_stream[24], 8); // 8-bit
+    assert_eq!(rgba_stream[25], 6); // Truecolor with alpha (RGBA)
+
+    let ga: Vec<u8> = (0..(w * h))
+        .flat_map(|i| [(i * 21) as u8, (i * 19 + 10) as u8])
+        .collect();
+    let mut ga_stream = Vec::new();
+    readback::write_png_gray_alpha(&mut ga_stream, w, h, &ga)?;
+    assert_eq!(ga_stream, readback::encode_png_gray_alpha(w, h, &ga)?);
+    assert_eq!(&ga_stream[0..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(ga_stream[24], 8); // 8-bit
+    assert_eq!(ga_stream[25], 4); // Grayscale with alpha (Blender map_d Alpha socket)
+
+    // Invalid lengths are rejected cleanly.
+    assert!(readback::write_png_rgba(&mut Vec::new(), w, h, &rgba[1..]).is_err());
+    assert!(readback::write_png_gray_alpha(&mut Vec::new(), w, h, &ga[1..]).is_err());
+    Ok(())
+}

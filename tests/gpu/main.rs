@@ -10,6 +10,7 @@ pub mod coverage;
 pub mod dag_residency;
 pub mod environments;
 pub mod fog_gpu_intervals;
+pub mod forward_extensions;
 pub mod glass;
 pub mod gtao;
 pub mod light_grid;

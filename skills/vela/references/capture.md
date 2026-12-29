@@ -32,7 +32,8 @@ pipe.render_with(&queue, &mut scene, camera, &target, |encoder: &mut w::CommandE
 save_image(&device, &queue, &output, "out.png")?; // PNG with `devtools-capture`, PPM otherwise
 // Or via Inspector::readback (&Rgba8|Bgra8 Unorm|Srgb with COPY_SRC):
 // let frame = inspector.readback(&device, &queue, &output)?()?;
-// Streaming PNG from reused RGB buffer: vela::devtools::readback::write_png_rgb(&mut file, width, height, &rgb)?;
+// Streaming PNG writers (`devtools-capture`, zero direct `png` dep; gray+alpha preserves Blender `map_d` alpha socket):
+// vela::devtools::readback::{write_png_rgb, write_png_rgba, write_png_gray_alpha, encode_png_rgba, encode_png_gray_alpha};
 ```
 
 ## Manual Staging Readback (No `devtools-capture`)

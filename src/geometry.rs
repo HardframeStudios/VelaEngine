@@ -6,10 +6,20 @@ use std::{fmt, sync::Arc};
 pub use crate::surface::SurfaceDetail;
 
 pub mod beveled;
+#[cfg(feature = "shell-clip")]
+pub mod clip;
 pub mod grid;
+#[cfg(any(feature = "shell-clip", feature = "asset-volume"))]
+pub mod volume;
 pub use beveled::{BeveledBoxOptions, BoxFace};
+#[cfg(feature = "shell-clip")]
+pub use clip::{
+    ClipPlane, CutCapContext, CutCapMaterial, IndexedSurface, IndexedSurfaceClipper, SurfaceSubmesh,
+};
 #[cfg(feature = "packed-vertices")]
 pub mod packed;
+#[cfg(any(feature = "shell-clip", feature = "asset-volume"))]
+pub use volume::{TetraVolume, orient3d_f64};
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -126,6 +136,9 @@ pub struct VertexAttributes {
     /// Second UV set for light maps, `0..1` as unorm16.
     #[cfg(feature = "asset-light")]
     pub light_uvs: Option<Arc<[[u16; 2]]>>,
+    /// Optional conforming tetrahedral volume sharing mesh vertex positions.
+    #[cfg(any(feature = "shell-clip", feature = "asset-volume"))]
+    pub volume: Option<Arc<volume::TetraVolume>>,
 }
 
 /// Shared payload of a [`Geometry`]. Build it through [`Geometry::new`]: the
@@ -283,6 +296,19 @@ impl Geometry {
     }
     pub fn uvs(&self) -> Option<&[[f32; 2]]> {
         self.0.attributes.uvs.as_deref()
+    }
+    /// Optional conforming tetrahedral volume attached to this geometry.
+    #[cfg(any(feature = "shell-clip", feature = "asset-volume"))]
+    pub fn volume(&self) -> Option<&volume::TetraVolume> {
+        self.0.attributes.volume.as_deref()
+    }
+    /// Validate and attach a conforming tetrahedral [`TetraVolume`] to this geometry.
+    #[cfg(any(feature = "shell-clip", feature = "asset-volume"))]
+    pub fn with_volume(self, volume: volume::TetraVolume) -> Result<Self, GeometryError> {
+        volume.validate(&self.0.vertices)?;
+        let mut attrs = self.0.attributes.clone();
+        attrs.volume = Some(Arc::new(volume));
+        Ok(self.replace_attributes(attrs))
     }
     pub fn colors(&self) -> Option<&[[f32; 4]]> {
         self.0.attributes.colors.as_deref()

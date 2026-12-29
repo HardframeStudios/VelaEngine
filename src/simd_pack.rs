@@ -342,40 +342,94 @@ pub fn pack_uv_pairs_sse2(v: core::arch::x86_64::__m128) -> core::arch::x86_64::
     _mm_packs_epi32(signed, signed)
 }
 
+/// Pack eight UV pairs at a time on ARM64 NEON, retaining the scalar multiply-then-add rounding.
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+pub fn pack_uv_phases_neon(dst: &mut [[u32; 8]], src: &[[glam::Vec2; 8]]) {
+    use core::arch::aarch64::*;
+    // SAFETY: NEON is mandatory on aarch64. `glam::Vec2` is `#[repr(C)] { x: f32, y: f32 }`,
+    // so each 8-element block is 16 contiguous `f32`s and each output block is 16 `u16`s.
+    unsafe {
+        let one = vdupq_n_f32(1.0);
+        let half = vdupq_n_f32(0.5);
+        let scale = vdupq_n_f32(65535.0);
+        for (out, block) in dst.iter_mut().zip(src) {
+            let p = block.as_ptr().cast::<f32>();
+            let v0 = vld1q_f32(p);
+            let v1 = vld1q_f32(p.add(4));
+            let v2 = vld1q_f32(p.add(8));
+            let v3 = vld1q_f32(p.add(12));
+            let f0 = vsubq_f32(v0, vrndmq_f32(v0));
+            let f1 = vsubq_f32(v1, vrndmq_f32(v1));
+            let f2 = vsubq_f32(v2, vrndmq_f32(v2));
+            let f3 = vsubq_f32(v3, vrndmq_f32(v3));
+            // Finite fractions satisfy `frac >= 0.0`. Ordered `< 1.0` rejects both
+            // NaN (`inf - inf` or NaN input) and tiny negatives rounding up to `1.0`.
+            let w0 =
+                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f0), vcltq_f32(f0, one)));
+            let w1 =
+                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f1), vcltq_f32(f1, one)));
+            let w2 =
+                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f2), vcltq_f32(f2, one)));
+            let w3 =
+                vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f3), vcltq_f32(f3, one)));
+            let u0 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w0, scale), half));
+            let u1 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w1, scale), half));
+            let u2 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w2, scale), half));
+            let u3 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w3, scale), half));
+            let q0 = vqmovn_high_u32(vqmovn_u32(u0), u1);
+            let q1 = vqmovn_high_u32(vqmovn_u32(u2), u3);
+            let op = out.as_mut_ptr().cast::<u16>();
+            vst1q_u16(op, q0);
+            vst1q_u16(op.add(8), q1);
+        }
+    }
+}
+
 /// Batch-pack per-instance UV phase translations into `unorm16x2` words using
 /// AVX2, SSE2, NEON or wasm SIMD with bit-exact tail handling.
 pub fn pack_uv_phases_unorm16x2(dst: &mut [u32], src: &[glam::Vec2]) {
     let n = dst.len().min(src.len());
     let mut i = 0usize;
 
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
     {
         use core::arch::aarch64::*;
-        // SAFETY: NEON is mandatory on aarch64; `i + 2 <= n` keeps both Vec2 loads (4 f32s)
-        // and both packed u32 stores (4 u16s) strictly in-bounds.
+        if n >= 8 {
+            let (blocks, _) = dst[..n].as_chunks_mut::<8>();
+            pack_uv_phases_neon(blocks, src[..n].as_chunks::<8>().0);
+            i = blocks.len() * 8;
+        }
+        // SAFETY: NEON is mandatory on aarch64; `i + 4 <= n` and `i + 2 <= n` bound all
+        // contiguous `Vec2` (`#[repr(C)]`) loads and `u16` stores within `dst[..n]`/`src[..n]`.
         unsafe {
-            let zero = vdupq_n_f32(0.0);
             let one = vdupq_n_f32(1.0);
             let half = vdupq_n_f32(0.5);
             let scale = vdupq_n_f32(65535.0);
-            let max_u32 = vdupq_n_u32(65535);
-            while i + 2 <= n {
-                let raw = [
-                    src.get_unchecked(i).x,
-                    src.get_unchecked(i).y,
-                    src.get_unchecked(i + 1).x,
-                    src.get_unchecked(i + 1).y,
-                ];
-                let v = vld1q_f32(raw.as_ptr());
-                let fin = vceqq_f32(vsubq_f32(v, v), zero);
-                let clean = vbslq_f32(fin, v, zero);
-                let frac_raw = vsubq_f32(clean, vrndmq_f32(clean));
-                let in_unit = vandq_u32(vcgeq_f32(frac_raw, zero), vcltq_f32(frac_raw, one));
-                let frac = vbslq_f32(in_unit, frac_raw, zero);
-                let scaled = vfmaq_f32(half, frac, scale);
-                let u32s = vminq_u32(vcvtq_u32_f32(scaled), max_u32);
-                let u16s = vqmovn_u32(u32s);
-                vst1_u16(dst.as_mut_ptr().add(i).cast::<u16>(), u16s);
+            if i + 4 <= n {
+                let p = src.as_ptr().add(i).cast::<f32>();
+                let v0 = vld1q_f32(p);
+                let v1 = vld1q_f32(p.add(4));
+                let f0 = vsubq_f32(v0, vrndmq_f32(v0));
+                let f1 = vsubq_f32(v1, vrndmq_f32(v1));
+                let w0 =
+                    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f0), vcltq_f32(f0, one)));
+                let w1 =
+                    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f1), vcltq_f32(f1, one)));
+                let u0 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w0, scale), half));
+                let u1 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w1, scale), half));
+                vst1q_u16(
+                    dst.as_mut_ptr().add(i).cast::<u16>(),
+                    vqmovn_high_u32(vqmovn_u32(u0), u1),
+                );
+                i += 4;
+            }
+            if i + 2 <= n {
+                let v = vld1q_f32(src.as_ptr().add(i).cast::<f32>());
+                let f = vsubq_f32(v, vrndmq_f32(v));
+                let w =
+                    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f), vcltq_f32(f, one)));
+                let u = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w, scale), half));
+                vst1_u16(dst.as_mut_ptr().add(i).cast::<u16>(), vqmovn_u32(u));
                 i += 2;
             }
         }

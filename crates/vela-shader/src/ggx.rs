@@ -122,3 +122,72 @@ pub fn ggx_interval(center: f32, half_width: f32, alpha: f32) -> f32 {
         (0.5 * (hi / s_hi - lo / s_lo)).clamp(0.0, 1.0)
     }
 }
+
+/// Projected 2D GGX rectangle integral with independently filtered axes `(alpha[0], alpha[1])`,
+/// matching `lighting.glsl::ggx_rect_integral`.
+#[inline]
+pub fn ggx_rect_integral(center: [f32; 2], half_size: [f32; 2], alpha: [f32; 2]) -> f32 {
+    ggx_interval(center[0], half_size[0], alpha[0])
+        * ggx_interval(center[1], half_size[1], alpha[1])
+}
+
+/// Projected 2D GGX rectangle minus an inner/negative rectangle (e.g. sash rail / mullion bar),
+/// matching `lighting.glsl::ggx_rect_subtract`.
+#[inline]
+pub fn ggx_rect_subtract(
+    outer_center: [f32; 2],
+    outer_half: [f32; 2],
+    inner_center: [f32; 2],
+    inner_half: [f32; 2],
+    alpha: [f32; 2],
+) -> f32 {
+    let outer_w = ggx_rect_integral(outer_center, outer_half, alpha);
+    let oh = [outer_half[0].max(0.0), outer_half[1].max(0.0)];
+    let ih = [inner_half[0].max(0.0), inner_half[1].max(0.0)];
+    let i_min = [
+        (outer_center[0] - oh[0]).max(inner_center[0] - ih[0]),
+        (outer_center[1] - oh[1]).max(inner_center[1] - ih[1]),
+    ];
+    let i_max = [
+        (outer_center[0] + oh[0]).min(inner_center[0] + ih[0]),
+        (outer_center[1] + oh[1]).min(inner_center[1] + ih[1]),
+    ];
+    let cut_half = [
+        ((i_max[0] - i_min[0]) * 0.5).max(0.0),
+        ((i_max[1] - i_min[1]) * 0.5).max(0.0),
+    ];
+    if cut_half[0] <= 0.0 || cut_half[1] <= 0.0 {
+        return outer_w;
+    }
+    let cut_center = [(i_min[0] + i_max[0]) * 0.5, (i_min[1] + i_max[1]) * 0.5];
+    (outer_w - ggx_rect_integral(cut_center, cut_half, alpha)).max(0.0)
+}
+
+/// Anti-aliased signed half-plane coverage `[0, 1]`, matching `lighting.glsl::signed_coverage`.
+#[inline]
+pub fn signed_coverage(signed_dist: f32, filter_width: f32) -> f32 {
+    let fw = filter_width.max(1.0e-6);
+    (0.5 + signed_dist / fw).clamp(0.0, 1.0)
+}
+
+/// Exact 1D box-filtered coverage of `[lo_edge, hi_edge]`, matching `lighting.glsl::signed_interval_coverage`.
+#[inline]
+pub fn signed_interval_coverage(
+    signed_dist: f32,
+    lo_edge: f32,
+    hi_edge: f32,
+    filter_width: f32,
+) -> f32 {
+    let fw = filter_width.max(1.0e-6);
+    let half_fw = 0.5 * fw;
+    let lo = lo_edge.max(signed_dist - half_fw);
+    let hi = hi_edge.min(signed_dist + half_fw);
+    (hi - lo).max(0.0) / fw
+}
+
+/// Symmetric subpixel rim/grout coverage, matching `lighting.glsl::signed_rim_coverage`.
+#[inline]
+pub fn signed_rim_coverage(signed_dist: f32, half_width: f32, filter_width: f32) -> f32 {
+    let h = half_width.max(0.0);
+    signed_interval_coverage(signed_dist, -h, h, filter_width)
+}

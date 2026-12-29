@@ -208,9 +208,7 @@ impl LightingMaterials {
             for instance in batch.instances.clone() {
                 let row = (input.rows[instance as usize] & crate::view::lod::ROW_MASK) as usize;
                 let entry = rows
-                    .kind_of(row)
-                    .key
-                    .material_id
+                    .material_id_of(row)
                     .and_then(|i| table.entries.get(i as usize));
                 if entry.is_some_and(|m| m.alpha.blends()) {
                     let center = glam::Vec3::new(rows.cx[row], rows.cy[row], rows.cz[row]);

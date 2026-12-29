@@ -70,11 +70,15 @@ impl PlanePatchCache {
         }
     }
 
-    pub fn clear(&mut self) {
+    pub fn clear_static(&mut self) {
         self.occupied.fill(0);
         self.occupied_count = 0;
         self.blocks.clear();
         self.extras.clear();
+    }
+
+    pub fn clear(&mut self) {
+        self.clear_static();
         self.dynamic_blocks.clear();
     }
 
@@ -94,7 +98,7 @@ impl PlanePatchCache {
             || self.filter_layers != filter.layers
             || self.filter_ignore != filter.ignore
         {
-            self.clear();
+            self.clear_static();
             self.world_epoch = world.epoch;
             self.filter_layers = filter.layers;
             self.filter_ignore = filter.ignore;
@@ -238,7 +242,7 @@ impl PlanePatchCache {
         if self.occupied_count >= self.config.max_voxels.max(16)
             || self.blocks.len() >= self.config.max_cached_blocks.max(64)
         {
-            self.clear();
+            self.clear_static();
         }
         let cell = self.config.cell_size.max(1e-4);
         let pad = self.config.query_pad.max(0.);
@@ -767,6 +771,7 @@ impl PlanePatchCache {
         if n == 0 {
             return 0;
         }
+        self.sync_world(world, filter);
         if !world.dynamic.is_empty() {
             let mut bmin = Vec3A::splat(f32::INFINITY);
             let mut bmax = Vec3A::splat(f32::NEG_INFINITY);
@@ -835,6 +840,7 @@ impl PlanePatchCache {
         if n == 0 {
             return;
         }
+        self.sync_world(world, filter);
         if !world.dynamic.is_empty() && skin > 0. && skin.is_finite() {
             let mut bmin = Vec3A::splat(f32::INFINITY);
             let mut bmax = Vec3A::splat(f32::NEG_INFINITY);

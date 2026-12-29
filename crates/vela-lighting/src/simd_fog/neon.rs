@@ -1,6 +1,6 @@
 //! `aarch64` NEON 4-wide fog transcendentals.
 
-use super::{CODY_WAITE_C1, CODY_WAITE_C2, LOG2_E};
+use super::{CODY_WAITE_C1, CODY_WAITE_C2, EXP_MAX_X, LOG2_E};
 use core::arch::aarch64::{
     float32x4_t, vabsq_f32, vaddq_f32, vaddq_s32, vandq_u32, vbslq_f32, vcgtq_f32, vcltq_f32,
     vcvtq_f32_s32, vcvtq_s32_f32, vdivq_f32, vdupq_n_f32, vdupq_n_s32, vdupq_n_u32, vfmaq_f32,
@@ -44,7 +44,7 @@ pub unsafe fn expq(x: float32x4_t) -> float32x4_t {
     // SAFETY: NEON is mandatory on aarch64; register-only math.
     unsafe {
         let min_x = vdupq_n_f32(-87.336_55);
-        let max_x = vdupq_n_f32(88.722_84);
+        let max_x = vdupq_n_f32(EXP_MAX_X);
         let valid = vcgtq_f32(x, min_x);
         let xc = vminq_f32(vmaxq_f32(x, min_x), max_x);
         let fx = vrndnq_f32(vmulq_f32(xc, vdupq_n_f32(LOG2_E)));

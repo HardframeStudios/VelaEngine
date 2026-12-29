@@ -1012,3 +1012,248 @@ fn dropdown_focuses_and_scrolls_selected_option_once_and_leaves_unmatched_unfocu
         assert_eq!(state.selected, unmatched);
     }
 }
+
+#[test]
+fn scroll_rack_stays_clipped_when_non_scrolling_modal_is_sibling_in_layers() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Msg {
+        Rack,
+        Row(usize),
+        Dismiss,
+        Ok,
+    }
+
+    let mut s = Surface::default();
+    let view = layers((
+        scroll_y(
+            Msg::Rack,
+            0.,
+            80.,
+            each((0..12).map(|i| button("Item", Msg::Row(i)).height(28.))),
+        )
+        .width(200.),
+        dialog(
+            Msg::Dismiss,
+            card((heading("Notice"), primary("OK", Msg::Ok))),
+        ),
+    ));
+    s.build_scaled([0., 0., 640., 400.], 1.0, view);
+    assert!(
+        s.has_scroll,
+        "has_scroll must stay true for background scroll_y rack under non-scrolling modal"
+    );
+
+    let mut painter = ClipImageProbe::default();
+    s.paint(&mut painter);
+    assert!(
+        painter.clips.iter().any(Option::is_some),
+        "paint_with must clip background scroll_y rack even while modal is open"
+    );
+}
+
+#[test]
+fn scrollbar_geometry_and_drag_reducer_match_painter_without_jumping() {
+    let mut state = ScrollState {
+        offset: 0.0,
+        content: 600.0,
+        viewport: 150.0,
+        line_height: 30.0,
+    };
+    let rect = [20.0, 10.0, 200.0, 150.0];
+    let Some(geom) = state.scrollbar(rect) else {
+        panic!("expected scrollbar geometry for overflowing viewport");
+    };
+    assert_eq!(state.thumb_rect(rect), Some(geom.thumb));
+    assert!((geom.thumb[0] - (20.0 + 200.0 - 5.0)).abs() < 1e-4);
+    assert!((geom.thumb[1] - 12.0).abs() < 1e-4);
+
+    // Grabbing inside the thumb must preserve grab anchor without jumping.
+    let mut drag = ScrollbarDrag::default();
+    let grab_y = geom.thumb[1] + 5.0;
+    assert!(!state.reduce_drag(&mut drag, rect, DragPhase::Start, grab_y));
+    assert_eq!(state.offset, 0.0);
+
+    // Dragging halfway down the travel moves offset halfway to max_offset.
+    let mid_y = grab_y + geom.travel * 0.5;
+    assert!(state.reduce_drag(&mut drag, rect, DragPhase::Move, mid_y));
+    assert!((state.offset - geom.max_offset * 0.5).abs() < 1e-2);
+
+    // Dragging past bottom clamps cleanly to max_offset; End clears anchor.
+    assert!(state.reduce_drag(&mut drag, rect, DragPhase::Move, rect[1] + rect[3] + 100.0));
+    assert!((state.offset - geom.max_offset).abs() < 1e-2);
+    assert!(!state.reduce_drag(&mut drag, rect, DragPhase::End, 0.0));
+    assert_eq!(drag.anchor, None);
+
+    // Clicking on the track jumps toward top.
+    assert!(state.reduce_drag(&mut drag, rect, DragPhase::Start, geom.track[1] + 2.0));
+    assert_eq!(state.offset, 0.0);
+}
+
+#[cfg(feature = "editor")]
+#[test]
+fn dropdown_popup_flipping_above_clamps_child_scroll_and_never_overlaps_anchor() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Msg {
+        Trigger,
+        Close,
+        Scroll,
+        Option(usize),
+    }
+
+    let items: [DropdownItem<'static>; 12] = std::array::from_fn(|i| DropdownItem::Option {
+        label: "Facade Preset",
+        value: i,
+        disabled: false,
+    });
+    let mut state = DropdownState::new(0);
+    state.open = true;
+    let mut s = Surface::default();
+    // Exact dormitory repro: 1250x720, right-docked dropdown_popup with 12 options and 384 px limit,
+    // anchored so flipping above has < 384 px available (~340 px above anchor).
+    let view = layers((
+        row((
+            spacer(),
+            column((
+                spacer().height(340.),
+                dropdown_trigger("Facade Preset", true, Msg::Trigger).width(220.),
+                spacer(),
+            ))
+            .width(240.),
+        )),
+        dropdown_popup(
+            Msg::Trigger,
+            Msg::Close,
+            Msg::Scroll,
+            384.0,
+            state,
+            &items,
+            Msg::Option,
+        ),
+    ));
+    s.build_scaled([0., 0., 1250., 720.], 1.0, view);
+
+    let Some(anchor_rect) = s.screen_rect(Msg::Trigger) else {
+        panic!("missing anchor rect");
+    };
+    let Some(popup_node) = s
+        .tree
+        .nodes
+        .iter()
+        .find(|n| matches!(n.role, Role::Popup { .. }))
+    else {
+        panic!("missing popup node");
+    };
+    let Some(scroll_node) = s
+        .tree
+        .nodes
+        .iter()
+        .find(|n| matches!(n.role, Role::ScrollY { .. }))
+    else {
+        panic!("missing child scroll_y node");
+    };
+
+    // Popup flipped above anchor and never overlaps anchor vertically.
+    assert!(
+        popup_node.rect[1] + popup_node.rect[3] <= anchor_rect[1] + 0.01,
+        "popup bottom {} overlapped anchor top {}",
+        popup_node.rect[1] + popup_node.rect[3],
+        anchor_rect[1]
+    );
+    // Child scroll viewport fits strictly inside popup's inner bounds.
+    let popup_inner = inner_rect(popup_node);
+    assert!(
+        scroll_node.rect[1] + scroll_node.rect[3] <= popup_inner[1] + popup_inner[3] + 0.01,
+        "scroll viewport bottom {} exceeded popup inner bottom {}",
+        scroll_node.rect[1] + scroll_node.rect[3],
+        popup_inner[1] + popup_inner[3]
+    );
+    // Every projected option hit rect stays strictly above the anchor.
+    for (id, hit) in &s.ui.buttons {
+        if matches!(id, Msg::Option(_)) && hit[2] > 0.0 && hit[3] > 0.0 {
+            assert!(
+                hit[1] + hit[3] <= anchor_rect[1] + 0.01,
+                "option {:?} hit rect {:?} overlapped anchor {:?}",
+                id,
+                hit,
+                anchor_rect
+            );
+        }
+    }
+    // Paint scissor clip stays strictly inside popup inner bounds (above anchor).
+    let mut painter = ClipImageProbe::default();
+    s.paint(&mut painter);
+    let clips: Vec<Rect> = painter.clips.iter().copied().flatten().collect();
+    assert!(
+        !clips.is_empty(),
+        "expected scissor clips while painting dropdown_popup"
+    );
+    for clip in clips {
+        assert!(
+            clip[1] + clip[3] <= anchor_rect[1] + 0.01,
+            "paint clip {:?} extended over anchor {:?}",
+            clip,
+            anchor_rect
+        );
+    }
+}
+
+#[cfg(feature = "editor")]
+#[test]
+fn color_input_with_supports_multi_column_palette_and_numeric_srgb_readouts() {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Msg {
+        R,
+        G,
+        B,
+        Swatch(usize),
+        Cancel,
+        Apply,
+    }
+    let palette: [[u8; 3]; 10] = [
+        [255, 0, 0],
+        [0, 255, 0],
+        [0, 0, 255],
+        [255, 255, 0],
+        [0, 255, 255],
+        [255, 0, 255],
+        [128, 64, 32],
+        [32, 128, 64],
+        [64, 32, 128],
+        [200, 180, 160],
+    ];
+    let editor = ColorEditor::new([128, 64, 32]);
+    let ids = ColorInputIds {
+        channels: [Msg::R, Msg::G, Msg::B],
+        palette: Msg::Swatch,
+        cancel: Msg::Cancel,
+        apply: Msg::Apply,
+    };
+    let opts = ColorInputOptions::default()
+        .with_palette_columns(4)
+        .with_srgb_readouts(true)
+        .with_hex(true);
+    let mut s = Surface::default();
+    s.build(
+        [0., 0., 400., 500.],
+        color_input_with(editor, &palette, ids, opts),
+    );
+
+    // Verify multi-column grid: swatch 0 and swatch 4 share X but swatch 4 is on a lower row.
+    let Some(r0) = s.screen_rect(Msg::Swatch(0)) else {
+        panic!("missing swatch 0");
+    };
+    let Some(r4) = s.screen_rect(Msg::Swatch(4)) else {
+        panic!("missing swatch 4");
+    };
+    let Some(r8) = s.screen_rect(Msg::Swatch(8)) else {
+        panic!("missing swatch 8");
+    };
+    assert!((r0[0] - r4[0]).abs() < 1e-3 && r4[1] > r0[1] + 4.0);
+    assert!((r0[0] - r8[0]).abs() < 1e-3 && r8[1] > r4[1] + 4.0);
+
+    // Verify numeric sRGB byte readouts & #RRGGBB hex label were mounted with zero allocations.
+    assert!(s.tree.labels.contains("128"));
+    assert!(s.tree.labels.contains("64"));
+    assert!(s.tree.labels.contains("32"));
+    assert!(s.tree.labels.contains("#804020"));
+}

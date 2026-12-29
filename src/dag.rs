@@ -290,8 +290,12 @@ impl ClusterDag {
         let [added_c, added_t] = prefix(if immediate { hi.max(lo) } else { f32::MAX }).generated;
         let [removed_c, removed_t] = prefix(lo).stored;
         (
-            self.leaf_clusters + added_c - removed_c,
-            self.leaf_triangles + added_t - removed_t,
+            self.leaf_clusters
+                .saturating_add(added_c)
+                .saturating_sub(removed_c),
+            self.leaf_triangles
+                .saturating_add(added_t)
+                .saturating_sub(removed_t),
         )
     }
 
@@ -304,8 +308,8 @@ impl ClusterDag {
         }));
         for c in &self.clusters {
             if let Some(event) = self.cut_events.get_mut(c.generating_group as usize) {
-                event.generated[0] += 1;
-                event.generated[1] += u32::from(c.tri_count);
+                event.generated[0] = event.generated[0].saturating_add(1);
+                event.generated[1] = event.generated[1].saturating_add(u32::from(c.tri_count));
             }
         }
         // Pinned terminal pages never exit, regardless of projected scale.
@@ -315,8 +319,8 @@ impl ClusterDag {
         let mut totals = CutEvent::default();
         for event in &mut self.cut_events {
             for i in 0..2 {
-                totals.generated[i] += event.generated[i];
-                totals.stored[i] += event.stored[i];
+                totals.generated[i] = totals.generated[i].saturating_add(event.generated[i]);
+                totals.stored[i] = totals.stored[i].saturating_add(event.stored[i]);
             }
             event.generated = totals.generated;
             event.stored = totals.stored;
@@ -543,7 +547,17 @@ pub fn morton3d_10bit(p: Vec3, min: Vec3, inv_extent: Vec3) -> u32 {
 pub fn radix_sort_morton(items: &mut Vec<(u32, u32)>) {
     let n = items.len();
     if n <= 64 {
-        items.sort_unstable_by_key(|&(k, _)| k);
+        // Stable zero-allocation insertion sort keeps equal-key ordering identical
+        // to the 4-pass stable radix sort across single- and multi-worker buckets.
+        for i in 1..n {
+            let cur = items[i];
+            let mut j = i;
+            while j > 0 && items[j - 1].0 > cur.0 {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = cur;
+        }
         return;
     }
     let mut scratch = vec![(0u32, 0u32); n];

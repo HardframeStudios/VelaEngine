@@ -28,8 +28,10 @@ pub mod mesh;
 pub mod meshopt;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
 pub mod mobile;
-pub mod warning;
 #[cfg(feature = "gltf")]
+#[cfg(feature = "volume")]
+pub mod volume;
+pub mod warning;
 pub mod weld;
 
 pub use warning::{Warning, WarningKind};

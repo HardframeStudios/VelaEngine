@@ -23,12 +23,7 @@ impl Inspector {
     ) -> Option<w::TextureView> {
         let seed_frame_zero = self.recorder.sequence == 0 && !self.occluded_seeded;
         if !seed_frame_zero
-            && !self
-                .recorder
-                .hub
-                .media
-                .active
-                .load(std::sync::atomic::Ordering::Acquire)
+            && !self.recorder.hub.has_active_demand()
             && !self.recorder.hub.watch.watched()
         {
             self.fallback = None;
@@ -572,10 +567,12 @@ pub fn swizzle_bgra_to_rgba(src: &[u8], dst: &mut [u8]) {
     }
 }
 
-/// Stream packed RGB8 bytes as a PNG directly into any `Write` sink without copying `rgb`
-/// or allocating an intermediate PNG buffer.
+/// Stream packed RGB8, RGBA8, or Grayscale+Alpha8 bytes as a PNG directly into any `Write` sink
+/// without copying pixels or allocating an intermediate PNG buffer.
 #[cfg(feature = "devtools-capture")]
-pub use vela_devtools::write_png_rgb;
+pub use vela_devtools::{
+    PngColor, write_png_bytes, write_png_gray_alpha, write_png_rgb, write_png_rgba,
+};
 
 /// Standalone PNG encoder for packed RGB8 bytes without requiring an [`Inspector`].
 /// Encodes directly from the borrowed slice into a preallocated `Vec<u8>` (zero RGB copies).
@@ -583,5 +580,25 @@ pub use vela_devtools::write_png_rgb;
 pub fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity((rgb.len() / 2).max(1024));
     write_png_rgb(&mut out, width, height, rgb)?;
+    Ok(out)
+}
+
+/// Standalone PNG encoder for packed RGBA8 bytes without requiring an [`Inspector`].
+#[cfg(feature = "devtools-capture")]
+pub fn encode_png_rgba(width: u32, height: u32, rgba: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity((rgba.len() / 2).max(1024));
+    write_png_rgba(&mut out, width, height, rgba)?;
+    Ok(out)
+}
+
+/// Standalone PNG encoder for packed 8-bit Grayscale+Alpha (`[gray, alpha]`) bytes.
+#[cfg(feature = "devtools-capture")]
+pub fn encode_png_gray_alpha(
+    width: u32,
+    height: u32,
+    gray_alpha: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity((gray_alpha.len() / 2).max(1024));
+    write_png_gray_alpha(&mut out, width, height, gray_alpha)?;
     Ok(out)
 }

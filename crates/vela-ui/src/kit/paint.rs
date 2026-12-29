@@ -430,25 +430,17 @@ impl<M: Copy + Eq> Surface<M> {
         }
     }
 
-    pub fn paint_scrollbar(
-        &self,
-        p: &mut impl Painter,
-        [x, y, w, h]: Rect,
-        offset: f32,
-        content_h: f32,
-    ) {
-        if content_h <= h + 1. || w < 8. || h < 12. {
+    pub fn paint_scrollbar(&self, p: &mut impl Painter, rect: Rect, offset: f32, content_h: f32) {
+        let style = super::ScrollbarStyle::default();
+        let Some(geom) = super::scrollbar_geometry(rect, offset, content_h, style) else {
             return;
-        }
-        let track_h = (h - 4.).max(4.);
-        let thumb_h = (track_h * (h / content_h)).clamp(16., track_h);
-        let max_scroll = (content_h - h).max(1.);
-        let frac = (offset / max_scroll).clamp(0., 1.);
-        let thumb_y = y + 2. + frac * (track_h - thumb_h);
-        let thumb_x = x + w - 5.;
+        };
         p.panel(
-            [thumb_x, thumb_y, 3.5, thumb_h],
-            Paint::solid(mix(self.palette.line, self.palette.muted, 0.5), 1.75),
+            geom.thumb,
+            Paint::solid(
+                mix(self.palette.line, self.palette.muted, 0.5),
+                style.radius,
+            ),
         );
     }
 }

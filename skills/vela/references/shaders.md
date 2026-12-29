@@ -113,3 +113,5 @@ void main() {
 }
 #endif
 ```
+
+- **Additional `lighting.glsl` / `vela::shader::ggx` helpers:** `ggx_rect_integral(center, half_size, alpha_xy)` (independently filtered 2D axes), `ggx_rect_subtract(outer_c, outer_h, inner_c, inner_h, alpha_xy)` (subtract sash rails/mullions analytically), and stage-safe `signed_coverage(d, fw)` / `signed_interval_coverage(d, lo, hi, fw)` / `signed_rim_coverage(d, half_w, fw)` (exact box-filtered coverage for subpixel rims, drying fronts, and wet grout).

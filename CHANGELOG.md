@@ -79,6 +79,10 @@ same bytes as before, except with `--profile astc`.
   `gpu::Renderer` still builds its own in `new`.
 - `optics::gpu::Renderer` keeps its pipelines in `pipelines`, and so does `CloudRenderer`.
   Custom tone mapping and display transforms of the post chain are `LazyRender`.
+- `ViewStats::spheres_visible` now sums spheres of visible `SphereCloud` instances at any
+  batch size instead of frustum-culling individual spheres on the CPU up to 4096 spheres.
+  Set `RenderList::count_visible_spheres` (or `with_count_visible_spheres(true)`) to opt in
+  to per-sphere CPU frustum counting at any batch size.
 - `--max-texture-size` averages colour in linear light. Capped textures are no
   longer darker than the original: a black and white checker becomes 188, not 128.
 - Base maps of `BLEND` materials weight colour by alpha, and so do those of `MASK`

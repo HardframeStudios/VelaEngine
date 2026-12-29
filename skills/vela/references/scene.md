@@ -21,7 +21,7 @@ Camera { pub projection: Projection, pub near: f32, pub far: f32, pub layers: u3
 
 // RenderList fields: clip: Mat4 (jittered in effects hook), view: Affine3A, projection: Mat4,
 //   near, far, eye: Vec3, parallel: Option<Vec3>, lod_pixels, mesh_fade, lod_rows,
-//   objects, rows, instances, batches, clusters, lod_fade, stats, extract_ms
+//   count_visible_spheres (opt-in CPU per-sphere stats), objects, rows, instances, batches, clusters, lod_fade, stats, extract_ms
 ```
 
 ```rust

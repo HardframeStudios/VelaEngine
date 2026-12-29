@@ -271,6 +271,11 @@ same bytes as before, except with `--profile astc`.
   such as `mix(1.0, 2.0, 0.5)`. The values are computed before `main`, in the order of the source.
   Some are an error that names the line: a choice with `?:`, `++`, an assignment, an `out` argument,
   a constant array with a changing index, and a specialization constant on its own.
+- Bloom of a light of one pixel keeps its strength while it moves through a picture with an odd
+  width or height. It changed up to four times from pixel to pixel.
+- A pixel of NaN or infinity in the linear picture no longer spoils the whole frame through
+  TAA and bloom, nor its neighbors through TAA alone. An infinite one glows like the largest
+  value.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - A GLSL `buffer` block in `std140` whose struct member is not a multiple of 16 bytes is an error:

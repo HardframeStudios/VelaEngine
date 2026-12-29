@@ -501,3 +501,10 @@ fn actions_ui_input_preserves_distinct_wheel_lines_and_pixels() {
     assert_eq!(ui2.scroll_lines, [0.0, 0.0]);
     assert_eq!(ui2.scroll_pixels, [0.0, 0.0]);
 }
+
+#[cfg(feature = "gpu")]
+#[test]
+fn renderer_pass_helpers_remain_public() {
+    use vela::gpu::renderer::{begin_pass, pipeline};
+    let _ = (begin_pass, pipeline);
+}

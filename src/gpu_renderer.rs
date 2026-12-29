@@ -3,12 +3,13 @@
 #[cfg(any(feature = "clouds", feature = "pbr"))]
 use super::begin_load_pass;
 use super::{
-    BufferTooLarge, GpuScene, RenderError, SHADER, ShadowCache, SharedGpuScene, Stream, begin_pass,
+    BufferTooLarge, GpuScene, RenderError, SHADER, ShadowCache, SharedGpuScene, Stream,
     compute_auto_shadow_frustum, depth_attachment, depth_texture, lock_scene,
     scene_depth_pipeline_layout, scene_pipeline, scene_pipeline_layout, wgpu as w,
 };
 #[cfg(feature = "clouds")]
 use super::{CloudEncode, CloudRenderer};
+pub use super::{begin_pass, pipeline};
 use crate::{
     lights::DirectionalLight,
     scene::{Object, Scene},

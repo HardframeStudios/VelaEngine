@@ -398,6 +398,8 @@ same bytes as before, except with `--profile astc`.
   the object, by a mask and by the direction of the eye. `SurfaceDetail::App(id)` picks the
   meshes. Without such a function nothing is compiled, bound or drawn otherwise. Example
   `surface_shader`.
+- DevTools answers while other clients hold connections open in the middle of a request: one that
+  is silent for 200 ms is dropped.
 - Several environments in one scene: `LitRenderer::set_environments` takes up to 16 of one
   size and format, and `Mesh::with_environment` picks the one that lights an object and shows
   in it. They share one texture binding. `Environment::write` replaces one in a running scene,

@@ -79,6 +79,8 @@ pub fn listen_with_fallback(hub: crate::Hub, port: Option<u16>) -> io::Result<Se
 
 /// Reader enforcing a total wall-clock deadline across all `read()` calls on one HTTP request,
 /// preventing slowloris trickle connections from holding worker threads past [`READ_TIMEOUT`].
+/// One that falls silent within a request is given up after [`FIRST_BYTE_TIMEOUT`], like one that
+/// never starts.
 pub struct DeadlineReader<'a> {
     pub stream: &'a mut TcpStream,
     pub deadline: Instant,
@@ -92,7 +94,8 @@ impl Read for DeadlineReader<'_> {
                 "request read deadline exceeded",
             ));
         };
-        let _ = self.stream.set_read_timeout(Some(remaining));
+        let patience = remaining.min(FIRST_BYTE_TIMEOUT);
+        let _ = self.stream.set_read_timeout(Some(patience));
         self.stream.read(buf)
     }
 }

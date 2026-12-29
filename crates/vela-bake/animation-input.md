@@ -42,6 +42,26 @@ The validation clock does not establish accuracy against unobserved motion.
 Inspect `error_reference`, `source_rate`, `key_rate`, `grids`, `full_checks` and
 `warning` in the CLI report or `Baked.frequency` in Rust.
 
+## Surface speed and optional pose reuse
+
+The CLI reports `speed_m_s.observed` over decoded vertices at `sample_hz`.
+`bound` covers the continuous shortest-arc SLERP and linear grid within
+one period. It excludes resets and may be absent, including on RAW or cuts.
+These numbers describe clip seconds before instance scale or playback rate.
+
+Reuse is off by default. For a known schedule, build a `Job` from the supplied
+samples and the matching static asset. Pass that job and its decoded clip to
+`vanim::certify::Verifier::new`. Call `certify(step)` offline for each pair.
+Keep proofs in the application with the same archive and skinning path.
+They are independent of the V5 payload. Regenerate on changes to either.
+
+During playback, call `BoundClip::can_hold` with the exact step and proof
+and an explicit `archive::v5::lod::Reuse`. Supply the active surface ID, current
+view, upper scale, pixel budget and any pose modifiers. Elapsed time runs from
+the last evaluated pose. On a miss, seek, wrap or rate change, sample normally.
+The continuous bound does not certify floating-point roundoff or a different
+GPU deformation path.
+
 ## Python example
 
 Given an array of authored keys `poses` and a matching prepared rig without morph slots, write one external clip.

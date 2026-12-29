@@ -14,6 +14,10 @@ same bytes as before.
 
 ### Changed
 
+- V5 clips now report observed vertex speed and, for continuous grids,
+  a conservative SLERP speed bound. Pose reuse requires an explicit
+  phase proof and stays off by default.
+
 - Enable `vela-animation/streaming` to read V5 clips through a host range
   source. Playback holds the last local pose while the next block loads.
 

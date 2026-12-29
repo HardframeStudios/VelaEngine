@@ -4,6 +4,8 @@ Features: `animation` (`Skeleton`, `Pose`, `PoseSolver`, `AnimationClip`, `Compi
 
 ## Invariants & Formulas
 
+- **V5 pose reuse** stays disabled by default. Generate exact phase pairs offline with `vanim::certify::Verifier`. Call `BoundClip::can_hold` with that proof, the current perspective view and the same surface. Keep sampling on edits, wraps, IK, blends and unverified LOD. Observed speed alone cannot authorize reuse.
+
 - **Streaming V5** with `vela-animation/streaming` uses `archive::v5::stream::Stream::open` with a ready rig and host `RangeSource`. Run `Ticket::load` on a worker, call `plan` and `publish` between frames and `seek` on jumps. Check HTTP headers with `Request::check_http` before reading the bounded body.
   Read `stream.pose` after `try_sample`. Only advance motion on `Ready`. `Pending` keeps rest and `Held` keeps the previous pose.
 

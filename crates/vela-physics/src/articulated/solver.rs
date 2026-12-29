@@ -112,6 +112,7 @@ impl ArticulatedBody {
         self.synced_parent_v.resize(n, SpatialVec::ZERO);
         self.tau_scratch.resize(n, Vec3::ZERO);
         self.push_qd.resize(n, Vec3::ZERO);
+        self.stops.resize(n, Vec3::ZERO);
         self.push_synced_parent_v.resize(n, SpatialVec::ZERO);
         self.push_dirty.resize(n, false);
 
@@ -245,19 +246,18 @@ impl ArticulatedBody {
             self.contacts[c].restitution_bias = self.contact_speed(c);
         }
 
-        // 3. Featherstone ABA forward dynamics (implicit joint damping) -> unconstrained velocity update
-        self.compute_aba_with_dt(dt);
+        // 3. Forces: Featherstone ABA with implicit joint damping. What the turning joints do to the
+        // velocities is in them since the last tick moved the pose.
+        self.join_inertias(dt);
+        self.load_forces(dt);
+        self.respond();
         if !self.fixed_base {
-            // `a_local` is the change as seen from the turning axes of the root. Until the pose
-            // moves, `root_vel` stays in the axes of the start of the tick, so add the turn back.
-            let turn = self.root_vel.ang.cross(self.root_vel.lin);
             self.root_vel = self.root_vel.plus(self.links[0].a_local.scale(dt));
-            self.root_vel.lin += turn * dt;
         }
         for l in self.links.iter_mut().skip(1) {
             l.qd += l.qdd * dt;
         }
-        self.update_kinematics();
+        self.update_velocities();
 
         // 4. Precompute 3×3 Delassus effective inverse masses & initial restitution bias once.
         for c in 0..self.contacts.len() {
@@ -421,15 +421,16 @@ impl ArticulatedBody {
         // 6. Integrate poses (exponential map) combining real velocity + split-impulse push velocity.
         let max_lin = self.config.max_linear_speed.max(1.0);
         let max_ang = self.config.max_angular_speed.max(1.0);
+        if !self.fixed_base && self.root_vel.lin.length_squared() > max_lin * max_lin {
+            self.root_vel.lin = self.root_vel.lin.clamp_length_max(max_lin);
+            self.update_velocities();
+        }
+        // The top speed of a turn limits how far a tick turns a link and not the speed itself:
+        // cut on its own, one joint would change the momentum of the whole body.
+        self.stops.fill(Vec3::ZERO);
+        let from = self.root_pos;
+        let body = self.bends(dt).then(|| self.note_motion());
         if !self.fixed_base {
-            let lin_speed = self.root_vel.lin.length();
-            if lin_speed > max_lin {
-                self.root_vel.lin *= max_lin / lin_speed;
-            }
-            let ang_speed = self.root_vel.ang.length();
-            if ang_speed > max_ang {
-                self.root_vel.ang *= max_ang / ang_speed;
-            }
             let mut pr = self.push_root_vel;
             let pl = pr.lin.length();
             if pl > max_lin {
@@ -439,7 +440,8 @@ impl ArticulatedBody {
             if pa > max_ang {
                 pr.ang *= max_ang / pa;
             }
-            let total_root = self.root_vel.plus(pr);
+            let mut total_root = self.root_vel.plus(pr);
+            total_root.ang = self.root_vel.ang.clamp_length_max(max_ang) + pr.ang;
             let w_mat = Mat3A::from_quat(self.root_rot);
             let v_world_lin = Vec3::from(w_mat * total_root.lin);
             let v_world_ang = Vec3::from(w_mat * total_root.ang);
@@ -462,31 +464,27 @@ impl ArticulatedBody {
             match l.joint {
                 JointKind::Fixed => {}
                 JointKind::Revolute { .. } => {
-                    l.qd.x = l.qd.x.clamp(-max_ang, max_ang);
-                    l.q_angle += (l.qd.x + push_qd.x) * dt;
+                    l.q_angle += (l.qd.x.clamp(-max_ang, max_ang) + push_qd.x) * dt;
                     if let Some(JointLimits::Revolute { min, max }) = l.limits {
                         if l.q_angle < min {
                             l.q_angle = min;
-                            l.qd.x = l.qd.x.max(0.0);
+                            self.stops[i] = Vec3::X;
                         } else if l.q_angle > max {
                             l.q_angle = max;
-                            l.qd.x = l.qd.x.min(0.0);
+                            self.stops[i] = Vec3::NEG_X;
                         }
                     }
                 }
                 JointKind::Spherical => {
-                    let s = l.qd.length();
-                    if s > max_ang {
-                        l.qd *= max_ang / s;
-                    }
                     let ps = push_qd.length();
                     let push_c = if ps > max_ang {
                         push_qd * (max_ang / ps)
                     } else {
                         push_qd
                     };
-                    l.q_quat =
-                        (l.q_quat * Quat::from_scaled_axis((l.qd + push_c) * dt)).normalize();
+                    l.q_quat = (l.q_quat
+                        * Quat::from_scaled_axis((l.qd.clamp_length_max(max_ang) + push_c) * dt))
+                    .normalize();
                     if let Some(JointLimits::Spherical {
                         swing_x,
                         swing_z,
@@ -498,11 +496,11 @@ impl ArticulatedBody {
                         let mut clamped = false;
                         if twist_angle < twist_min {
                             twist_angle = twist_min;
-                            l.qd.y = l.qd.y.max(0.0);
+                            self.stops[i] = Vec3::Y;
                             clamped = true;
                         } else if twist_angle > twist_max {
                             twist_angle = twist_max;
-                            l.qd.y = l.qd.y.min(0.0);
+                            self.stops[i] = Vec3::NEG_Y;
                             clamped = true;
                         }
                         let (s_axis, s_angle) = swing.to_axis_angle();
@@ -524,6 +522,13 @@ impl ArticulatedBody {
             }
         }
         self.update_kinematics();
+        if let Some(body) = body {
+            if self.contacts.is_empty() && !self.fixed_base {
+                self.follow_arc(from, &body, dt);
+            }
+            self.coast(&body);
+        }
+        self.stop_joints();
         for &(i, from) in &self.crossed {
             self.shape_scratch[i] = Some(from);
             self.aabb_scratch[i] = from.bounds();
@@ -566,7 +571,7 @@ impl ArticulatedBody {
             cur = self.links[idx].parent;
         }
         let l0 = &self.links[impulse_link];
-        let rot_inv = Mat3A::from_quat(l0.world_rot.conjugate());
+        let rot_inv = l0.axes.transpose();
         let f_lin = rot_inv * Vec3A::from(dir);
         let r_local = rot_inv * Vec3A::from(world_point - l0.world_pos);
         let mut dp = SpatialVec::new(r_local.cross(f_lin), f_lin).scale(-1.0);
@@ -633,7 +638,7 @@ impl ArticulatedBody {
                 }
             };
         }
-        let w_mat = Mat3A::from_quat(self.links[query_link].world_rot);
+        let w_mat = self.links[query_link].axes;
         let dv_world_lin = w_mat * dv.lin;
         let dv_world_ang = w_mat * dv.ang;
         let r_w = Vec3A::from(world_point - self.links[query_link].world_pos);
@@ -652,7 +657,7 @@ impl ArticulatedBody {
     #[inline]
     pub fn point_push_velocity(&self, link: usize, world_point: Vec3) -> Vec3 {
         let l = &self.links[link];
-        let w_mat = Mat3A::from_quat(l.world_rot);
+        let w_mat = l.axes;
         let v_lin = w_mat * l.push_vel.lin;
         let v_ang = w_mat * l.push_vel.ang;
         let r = Vec3A::from(world_point - l.world_pos);
@@ -725,7 +730,7 @@ impl ArticulatedBody {
             cur = self.links[idx].parent;
         }
         let l0 = &self.links[link];
-        let rot_inv = Mat3A::from_quat(l0.world_rot.conjugate());
+        let rot_inv = l0.axes.transpose();
         let f_lin = rot_inv * Vec3A::from(impulse);
         let r_local = rot_inv * Vec3A::from(world_point - l0.world_pos);
         let mut dp = SpatialVec::new(r_local.cross(f_lin), f_lin).scale(-1.0);

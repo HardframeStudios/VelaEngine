@@ -10,6 +10,9 @@
 //! Enable `glsl` for `#version 450` GLSL preprocessing, atomic upgrading, multi-entry IR linking,
 //! and Naga validation; enable `wgpu` for direct `BindGroupLayout` and fast pipeline helpers.
 
+/// Shared GLSL header bundled with `vela-shader` (`shaders/fog.glsl`): binding-free height-fog and Gaussian haze helpers.
+#[cfg(feature = "glsl")]
+pub const FOG_GLSL: &str = include_str!("../shaders/fog.glsl");
 /// Shared GLSL header bundled with `vela-shader` (`shaders/lighting.glsl`): tone mapping and BRDF fits.
 #[cfg(feature = "glsl")]
 pub const LIGHTING_GLSL: &str = include_str!("../shaders/lighting.glsl");

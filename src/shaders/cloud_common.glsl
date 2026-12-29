@@ -3,6 +3,9 @@
 // Shared QAVR v3 structures, transforms, quantization, PBR shading, and GTO orbitals.
 
 #include "lighting.glsl"
+#ifdef CLOUD_FOG
+#include "fog.glsl"
+#endif
 
 layout(std140, set = 0, binding = 0) uniform CloudFrame {
     mat4 view;
@@ -10,7 +13,7 @@ layout(std140, set = 0, binding = 0) uniform CloudFrame {
     vec4 proj_params;   // fx, fy, proj_z, proj_w
     vec4 viewport;      // width, height, near, far
     vec4 sun_view;
-    vec4 radiance;
+    vec4 radiance;      // rgb = sun radiance, w = world sun direction y
     vec4 sky;
     vec4 ground;
     uvec4 config;       // width_u, height_u, max_tiles, max_macro
@@ -19,6 +22,11 @@ layout(std140, set = 0, binding = 0) uniform CloudFrame {
     vec4 tuning;        // split_px, lod_density, time_seconds, ortho_flag
     uvec4 extra_u;      // max_orbital, linear_output, ndc_shift.x bits, ndc_shift.y bits
     uvec4 tile_u;       // tile_start, tile_end, 0, 0
+    vec4 fog_layer0;    // density, height, falloff, curve_mode_f
+    vec4 fog_layer1;    // density, height, falloff, sky_dissolve
+    vec4 fog_inscatter; // inscatter_rgb, min_transmittance
+    vec4 fog_distance;  // start_distance, cutoff_distance, max_observer_height, gaussian_density
+    uvec4 fog_flags;    // active vol_flags, 0, 0, 0
 } frame;
 
 struct Sphere {
@@ -51,6 +59,43 @@ vec2 cloud_ndc_shift() {
 vec3 cloud_output(vec3 radiance) {
     return cloud_linear_output() ? clamp(radiance, vec3(0.0), vec3(65504.0)) : tonemap(radiance);
 }
+
+#ifdef CLOUD_FOG
+float cloud_sun_transmission(float world_y) {
+    return fog_sun_transmission_layers(
+        frame.fog_flags.x,
+        world_y,
+        frame.radiance.w,
+        frame.fog_layer0.xyz,
+        frame.fog_layer1.xyz
+    );
+}
+
+vec4 cloud_eval_fog_ray(float eye_y, float ray_dir_y, float cam_dist) {
+    return eval_surface_fog(
+        frame.fog_flags.x,
+        frame.fog_distance.w,
+        eye_y,
+        ray_dir_y,
+        cam_dist,
+        frame.fog_layer0,
+        frame.fog_layer1,
+        frame.fog_inscatter,
+        frame.fog_distance.xyz,
+        frame.sky.rgb,
+        frame.ground.rgb
+    );
+}
+
+vec4 cloud_eval_fog(vec3 world_p, float cam_dist, bool is_ortho) {
+    float eye_y = frame.inv_view[3].y;
+    float ray_dir_y = is_ortho
+        ? (-frame.inv_view[2].y)
+        : ((world_p.y - eye_y) / max(cam_dist, 1.0e-5));
+    float obs_eye_y = is_ortho ? (world_p.y - ray_dir_y * cam_dist) : eye_y;
+    return cloud_eval_fog_ray(obs_eye_y, ray_dir_y, cam_dist);
+}
+#endif
 
 // Mirror-aware similarity transform matching `CloudInstance::transform_point`.
 vec3 transform_cloud_point(CloudInstance inst, vec3 local_p) {
@@ -138,7 +183,7 @@ float unpack_micro_depth(uint mv) {
     return clamp(uintBitsToFloat((mv >> 15u) << 13u), 0.0, 1.0);
 }
 
-vec3 shade_pbr(
+vec3 shade_pbr_linear(
     vec3 sun_view,
     vec3 radiance,
     vec3 sky,
@@ -178,7 +223,25 @@ vec3 shade_pbr(
     float rim = pow(1.0 - nv, 3.0);
     float ao = 0.55 + 0.45 * nv;
     vec3 ambient = (hemi * albedo * (vec3(1.0) - f0) + env_spec * (f0 * env_brdf.x + vec3(env_brdf.y))) * ao;
-    return cloud_output(emission + ambient + direct + (base * 0.20 + emission * 0.45) * rim);
+    return emission + ambient + direct + (base * 0.20 + emission * 0.45) * rim;
+}
+
+vec3 shade_pbr(
+    vec3 sun_view,
+    vec3 radiance,
+    vec3 sky,
+    vec3 ground,
+    mat4 inv_view,
+    vec3 base,
+    float rough,
+    vec3 emission,
+    float metal,
+    vec3 n_view,
+    vec3 v_view
+) {
+    return cloud_output(shade_pbr_linear(
+        sun_view, radiance, sky, ground, inv_view, base, rough, emission, metal, n_view, v_view
+    ));
 }
 
 // Trig-free Cartesian real spherical harmonic matching `Orbital::harmonic`.

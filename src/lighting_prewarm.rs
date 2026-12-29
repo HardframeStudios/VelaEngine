@@ -225,7 +225,16 @@ impl LightingPipeline {
                 self.renderer.surface_format
             };
             let device = &self.renderer.device;
-            set.append(self.deferred.clouds(device, format, linear).all());
+            let clouds = self.deferred.clouds(device, format, linear);
+            let fog_active = (needs.settings.stages
+                & (vela_lighting::STAGE_HEIGHT_FOG | vela_lighting::STAGE_FROXEL_FOG))
+                != 0
+                || needs.settings.fog_density > 0.0;
+            set.append(if fog_active {
+                clouds.all_with_fog()
+            } else {
+                clouds.all()
+            });
         }
         set
     }

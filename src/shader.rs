@@ -26,9 +26,9 @@ pub use vela_shader::{
 };
 #[cfg(feature = "glsl")]
 pub use vela_shader::{
-    LIGHTING_GLSL, LOD_GLSL, MATERIAL_MAPS_GLSL, PARALLAX_GLSL, ShaderNeeds, compile_glsl_file,
-    compile_glsl_str, compile_preprocessed, compile_with_needs, glsl, ir_atomic, ir_calls, ir_link,
-    ir_remap, preprocess_file, preprocess_file_with_includes, preprocess_str,
+    FOG_GLSL, LIGHTING_GLSL, LOD_GLSL, MATERIAL_MAPS_GLSL, PARALLAX_GLSL, ShaderNeeds,
+    compile_glsl_file, compile_glsl_str, compile_preprocessed, compile_with_needs, glsl, ir_atomic,
+    ir_calls, ir_link, ir_remap, preprocess_file, preprocess_file_with_includes, preprocess_str,
     preprocess_str_with_includes, shared_include_dir,
 };
 

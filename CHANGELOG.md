@@ -470,6 +470,11 @@ same bytes as before.
 - With more sources than places in the command queue, those an `AudioScene` had not sent yet
   fell silent for some frames after `Scene::rebase_origin`. `AudioCommand::Shift` moves them all
   at once. Voices without an `AudioSource` are the application's to move, with `Shift` or `Spatial`.
+- GPU `SphereCloud` rendering now applies height-fog optical depth, sun transmittance,
+  and aerial perspective using the shared `vela-shader/shaders/fog.glsl` helpers and
+  the validated `GpuFogUniform` from `LightingPipeline` (preserving world-altitude origin
+  rebasing and `fog_bounds`). Fog-free scenes use dedicated fog-free cloud entry points
+  with unchanged output and zero overhead.
 - `CloudRenderer` slices templates larger than `max_tiles` / `max_compute_workgroups_per_dimension`
   128-sphere tiles (8,388,480 spheres at 65,535 workgroups) across multiple tile dispatches instead
   of failing the frame with a work-tile byte error; oversized clouds now render whenever the

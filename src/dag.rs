@@ -287,16 +287,44 @@ impl ClusterDag {
                 .partition_point(|event| event.error <= limit);
             self.cut_events[..end].last().copied().unwrap_or_default()
         };
-        let [added_c, added_t] = prefix(if immediate { hi.max(lo) } else { f32::MAX }).generated;
+        let upper = if immediate { hi.max(lo) } else { f32::MAX };
+        let [added_c, added_t] = prefix(upper).generated;
         let [removed_c, removed_t] = prefix(lo).stored;
-        (
-            self.leaf_clusters
-                .saturating_add(added_c)
-                .saturating_sub(removed_c),
+        let clusters = self.leaf_clusters.saturating_add(added_c);
+        // Keep the saturated bound for malformed counts outside the cluster index space.
+        let triangles = if self.leaf_clusters.checked_add(added_c).is_none() {
             self.leaf_triangles
                 .saturating_add(added_t)
-                .saturating_sub(removed_t),
-        )
+                .saturating_sub(removed_t)
+        } else {
+            // A valid cut can fit even when leaves + generated exceeds u32. Only
+            // revisit the source counts if the compact prefix itself saturated.
+            let added = if added_t == u32::MAX && !self.clusters.is_empty() {
+                self.clusters
+                    .iter()
+                    .filter(|c| {
+                        self.groups
+                            .get(c.generating_group as usize)
+                            .is_some_and(|g| g.error != f32::MAX && g.error <= upper)
+                    })
+                    .map(|c| u64::from(c.tri_count))
+                    .sum()
+            } else {
+                u64::from(added_t)
+            };
+            let removed = if removed_t == u32::MAX && !self.groups.is_empty() {
+                self.groups
+                    .iter()
+                    .filter(|g| g.error != f32::MAX && g.error <= lo)
+                    .map(|g| u64::from(g.tri_count))
+                    .sum()
+            } else {
+                u64::from(removed_t)
+            };
+            let count = (u64::from(self.leaf_triangles) + added).saturating_sub(removed);
+            count.min(u64::from(u32::MAX)) as u32
+        };
+        (clusters.saturating_sub(removed_c), triangles)
     }
 
     pub fn build_cut_events(&mut self) {

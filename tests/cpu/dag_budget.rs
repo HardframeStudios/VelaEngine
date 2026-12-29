@@ -111,3 +111,44 @@ fn orthographic_cut_bound_saturates_malformed_cut_events() {
         (u32::MAX - 100, u32::MAX - 500)
     );
 }
+
+#[test]
+fn cut_subtracts_retired_triangles_before_clamping() {
+    use vela::dag::{ClusterDag, CutEvent};
+
+    let dag = ClusterDag {
+        leaf_clusters: 40_000_000,
+        leaf_triangles: 3_000_000_000,
+        cut_events: vec![CutEvent {
+            error: 1.,
+            stored: [30_000_000, 2_500_000_000],
+            generated: [18_000_000, 1_500_000_000],
+        }],
+        ..ClusterDag::default()
+    };
+    assert_eq!(dag.orthographic_cut_bound(1., 1., true).1, 2_000_000_000);
+}
+
+#[test]
+fn cut_recovers_a_saturated_storage_prefix() {
+    use vela::dag::{ClusterDag, CutEvent, DagGroup};
+
+    let dag = ClusterDag {
+        leaf_triangles: 3_000_000_000,
+        groups: vec![
+            DagGroup {
+                error: 1.,
+                tri_count: 2_250_000_000,
+                ..Default::default()
+            };
+            2
+        ],
+        cut_events: vec![CutEvent {
+            error: 1.,
+            stored: [0, u32::MAX],
+            generated: [0, 2_000_000_000],
+        }],
+        ..ClusterDag::default()
+    };
+    assert_eq!(dag.orthographic_cut_bound(1., 1., true).1, 500_000_000);
+}

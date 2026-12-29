@@ -112,6 +112,13 @@ same bytes as before, except with `--profile astc`.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
+- GLSL that compiled and computed something else is an error with the file, the line and what to
+  write instead:
+  - `d[k++] += 3`: the side effect in the index ran twice. Write `uint i = k++; d[i] += 3;`.
+  - `a && f()` and `a || f()` where `f` changes data: `f` ran always. Write `a ? f() : false` and
+    `a ? true : f()`. `if (a && ray(p, t)) { … }` stays if only that block reads `t`.
+  - `continue` in `do … while` skipped the condition. Put the rest of the body into an `if`.
+  - `float a[2][3]` was three arrays of two, in buffers as well. Write `float[3] a[2]`.
 
 ### Fixed
 

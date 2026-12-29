@@ -124,6 +124,8 @@ same bytes as before, except with `--profile astc`.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - `KHR_texture_transform` rotates textures in the right direction.
+- A cloud whose frame was refused with `BufferTooLarge` while the frame size changed draws whole
+  again in the frames after it. Its small spheres were missing or in the wrong places.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - Maps that need a second UV mapping are left out with a warning instead of

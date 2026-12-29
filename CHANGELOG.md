@@ -38,6 +38,11 @@ same bytes as before.
   moves: `view::InstanceTable` and `lighting::motion::MotionHistory` update only the rows of
   the objects and instances that moved or were edited. Adding, removing or resizing a mesh
   still rebuilds the table.
+- `gpu::Renderer::with_trusted_shader_and_scene` is now `unsafe fn`, matching
+  `create_trusted_shader_module` and `CompiledShader::create_shader_module_fast`:
+  it skips `wgpu` bounds and loop checks, so callers must guarantee bounded
+  buffer/texture accesses and terminating loops (prefer `with_shader_and_scene`
+  or `with_compiled_shader` for custom shaders).
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,

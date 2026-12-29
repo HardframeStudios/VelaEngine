@@ -132,6 +132,20 @@ impl ShadowCache {
     }
 }
 
+/// Scale the depth bias for a perspective light, including a fixed light VP.
+/// In clip space z = a + b*w. A rigid view preserves the ratio of the two
+/// spatial rows, so subtract b*w at the origin to recover a after translation.
+pub fn shadow_bias_scale(projection: Mat4, texel_per_w: f32) -> f32 {
+    let w = projection.row(3).truncate();
+    let norm = w.length_squared();
+    if norm == 0.0 {
+        return 1.0;
+    }
+    let b = projection.row(2).truncate().dot(w) / norm;
+    let a = projection.w_axis.z - b * projection.w_axis.w;
+    a * texel_per_w / crate::view::SHADOW_BIAS
+}
+
 impl AutoShadowFrustum {
     pub fn fixed(vp: Mat4, shadow_size: u32) -> Self {
         // The view is already included. Rotation preserves the projection row lengths.

@@ -2,12 +2,10 @@
 
 use core::arch::aarch64::{
     float32x4x3_t, vaddq_f32, vaddq_u32, vbslq_f32, vbslq_u32, vcgtq_f32, vcltq_f32, vdupq_n_f32,
-    vdupq_n_u32, vld1q_u32, vld3q_f32, vmaxnmq_f32, vmaxnmvq_f32, vmaxvq_u32, vmulq_f32, vst1q_f32,
-    vst1q_u32, vsubq_f32,
+    vdupq_n_u32, vld1q_u32, vld3q_f32, vmaxnmq_f32, vmaxnmvq_f32, vmulq_f32, vst1q_f32, vst1q_u32,
+    vsubq_f32,
 };
 use glam::Vec3;
-
-use crate::simd::rcp_nr_f32;
 
 /// Blocks per L1-resident tile (`512 * 4 = 2048` points = `24 KiB`).
 pub const EPOS_TILE_BLOCKS: usize = 512;
@@ -220,54 +218,6 @@ pub fn epos14_extremals_neon(points: &[[f32; 3]]) -> [usize; 14] {
         out[a * 2 + 1] = out_max[a];
     }
     out
-}
-
-/// NEON Ritter sphere refinement pass using direct `vld3q_f32` deinterleaving loads.
-/// Returns the number of points processed (a multiple of 4).
-pub fn ritter_refine_neon(
-    points: &[[f32; 3]],
-    center: &mut Vec3,
-    radius: &mut f32,
-    radius_sq: &mut f32,
-) -> usize {
-    let (blocks, _) = points.as_chunks::<4>();
-    // SAFETY: NEON is mandatory on aarch64; each `block` is 12 contiguous f32s.
-    unsafe {
-        let mut vcx = vdupq_n_f32(center.x);
-        let mut vcy = vdupq_n_f32(center.y);
-        let mut vcz = vdupq_n_f32(center.z);
-        let mut vr2 = vdupq_n_f32(*radius_sq);
-        for block in blocks {
-            let float32x4x3_t(vx, vy, vz) = vld3q_f32(block.as_ptr().cast());
-            let dx = vsubq_f32(vx, vcx);
-            let dy = vsubq_f32(vy, vcy);
-            let dz = vsubq_f32(vz, vcz);
-            let d2 = vaddq_f32(
-                vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy)),
-                vmulq_f32(dz, dz),
-            );
-            if vmaxvq_u32(vcgtq_f32(d2, vr2)) != 0 {
-                for &p_arr in block {
-                    let p = Vec3::from(p_arr);
-                    let delta = p - *center;
-                    let dist_sq = delta.length_squared();
-                    if dist_sq > *radius_sq {
-                        let dist = dist_sq.sqrt();
-                        let new_r = (*radius + dist) * 0.5;
-                        let step = (new_r - *radius) * rcp_nr_f32(dist);
-                        *center += delta * step;
-                        *radius = new_r;
-                        *radius_sq = new_r * new_r;
-                    }
-                }
-                vcx = vdupq_n_f32(center.x);
-                vcy = vdupq_n_f32(center.y);
-                vcz = vdupq_n_f32(center.z);
-                vr2 = vdupq_n_f32(*radius_sq);
-            }
-        }
-    }
-    blocks.len() * 4
 }
 
 /// Maximum squared distance from `center` over `points` using ARM64 NEON `vld3q_f32`.

@@ -3122,3 +3122,83 @@ fn preview_headless_benchmark_retains_cold_first_draw_ms_with_same_draw_count() 
     );
     Ok(())
 }
+
+#[test]
+fn with_trusted_shader_and_scene_matches_checked_renderer() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let shared = gpu::GpuScene::shared(&device);
+    let mut checked =
+        gpu::Renderer::with_shader_and_scene(&device, format, 64, gpu::SHADER, shared.clone());
+    // SAFETY: `gpu::SHADER` is Vela's build-time validated `scene.glsl` with bounded accesses
+    // and no unbounded loops. Keeping this `unsafe` block also catches an accidental return
+    // to a safe signature via `unused_unsafe`.
+    let mut trusted = unsafe {
+        gpu::Renderer::with_trusted_shader_and_scene(&device, format, 64, gpu::SHADER, shared)
+    };
+    let mut scene = Scene::new();
+    scene
+        .add("sun")
+        .at(2., 4., 3.)
+        .with(DirectionalLight::new(Vec3::ONE, 2.5));
+    scene
+        .add("cube")
+        .at(0., 0., -4.)
+        .with(Mesh::new(Geometry::box_geometry(1.5, 1.5, 1.5)?, 0x4488cc));
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(50., 0.1, 50.))
+        .id();
+    let tex_a = support::target(&device, format, [64, 64]);
+    let tex_b = support::target(&device, format, [64, 64]);
+    checked.render(
+        &queue,
+        &mut scene,
+        camera,
+        &tex_a.create_view(&Default::default()),
+    )?;
+    trusted.render(
+        &queue,
+        &mut scene,
+        camera,
+        &tex_b.create_view(&Default::default()),
+    )?;
+    assert_eq!(
+        read_pixels(&device, &queue, &tex_a)?,
+        read_pixels(&device, &queue, &tex_b)?,
+        "trusted and checked scene shaders must render identically"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "clouds")]
+#[test]
+#[deny(unused_unsafe)]
+fn cloud_shader_factories_require_trusted_sources() -> Result<()> {
+    use gpu::{
+        cloud::{CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER, create_cloud_pipelines},
+        cloud_layouts::cloud_pipelines,
+    };
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, _, _) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    // SAFETY: Both built-in shaders are validated at build time and use bounded
+    // accesses and loops with the cloud layouts. Check each unsafe boundary separately.
+    unsafe { create_cloud_pipelines(&device, format, CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER) };
+    // SAFETY: Same built-in shaders and layouts, with the optional motion target.
+    unsafe {
+        cloud_pipelines(
+            &device,
+            format,
+            CLOUD_COMPUTE_SHADER,
+            CLOUD_RENDER_SHADER,
+            true,
+        )
+    };
+    Ok(())
+}

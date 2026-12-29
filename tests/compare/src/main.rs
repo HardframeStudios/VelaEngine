@@ -9,9 +9,16 @@
 //! - `--seconds`: the time for the runs of one example, without the builds. Default: 90.
 //! - `--frames`: frames per run. Shorter runs measure how a GPU raises its clock.
 //! - `--features`: default `all`.
-//! - `example`: default `garden`. It has to print a `gpu` time when headless.
+//! - `--metric NAME`: judge this time in place of the `gpu` one, such as `ai_ms` of `swarm`: a
+//!   field of the JSON record an example prints, or a `NAME 1.23ms` in its text.
+//! - `--args "LIST"`: more arguments for the example. Some print times only with `--benchmark`.
+//! - `--build-only`: build both and stop, so that the runs can wait for a quiet machine.
+//! - `example`: default `garden`. Without a `gpu` time the time of its whole frames decides,
+//!   which holds the CPU and every wait too: it says nothing of the GPU alone.
 //!
+//! Everything is built before the first run: the base of every example, then every new build.
 //! Builds of a commit are kept in `target/compare`. The exit code is 1 when something is slower.
+mod times;
 mod verdict;
 
 use std::{
@@ -23,6 +30,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+use times::{FRAMES, GPU, Times};
 use verdict::{MIN_PAIRS, Verdict};
 
 const LOOKS: u32 = 3;
@@ -37,6 +45,9 @@ struct Options {
     frames: u32,
     jobs: u32,
     features: String,
+    metric: Option<String>,
+    args: Vec<String>,
+    build_only: bool,
     examples: Vec<String>,
 }
 
@@ -49,6 +60,9 @@ impl Default for Options {
             frames: 400,
             jobs: 6,
             features: "all".into(),
+            metric: None,
+            args: Vec::with_capacity(4),
+            build_only: false,
             examples: Vec::with_capacity(4),
         }
     }
@@ -66,6 +80,11 @@ impl Options {
                 "--frames" => options.frames = value()?.parse()?,
                 "--jobs" => options.jobs = value()?.parse()?,
                 "--features" => options.features = value()?,
+                "--metric" => options.metric = Some(value()?),
+                "--args" => options
+                    .args
+                    .extend(value()?.split_whitespace().map(Into::into)),
+                "--build-only" => options.build_only = true,
                 name if !name.starts_with('-') => options.examples.push(arg),
                 _ => return Err(format!("unknown option {arg}").into()),
             }
@@ -106,14 +125,26 @@ fn compare() -> Outcome<bool> {
         None => Some(commit(&root, "HEAD")?),
     };
     let store = Store::open(&root, &options)?;
+    // All of one side, then all of the other. The commits share one source tree, and each switch
+    // between them builds again what they change.
+    let examples = &options.examples;
+    let old = examples
+        .iter()
+        .map(|example| store.build(&base, example))
+        .collect::<Outcome<Vec<_>>>()?;
+    let fresh = examples
+        .iter()
+        .map(|example| match &new {
+            Some(new) => store.build(new, example),
+            None => store.build_working_copy(example),
+        })
+        .collect::<Outcome<Vec<_>>>()?;
+    if options.build_only {
+        return Ok(false);
+    }
     let mut slower = false;
-    for example in &options.examples {
-        let old = store.build(&base, example)?;
-        let fresh = match &new {
-            Some(new) => store.build(new, example)?,
-            None => store.build_working_copy(example)?,
-        };
-        slower |= judge(example, &old, &fresh, &options)?;
+    for ((example, old), fresh) in examples.iter().zip(&old).zip(&fresh) {
+        slower |= judge(example, old, fresh, &options)?;
     }
     Ok(slower)
 }
@@ -123,40 +154,53 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
     let busy = foreign_load();
     let (start, limit) = (Instant::now(), Duration::from_secs(options.seconds));
     let expected = usize::try_from(options.seconds)?.max(MIN_PAIRS);
-    let mut gpu = Vec::with_capacity(expected);
+    let mut judged = Vec::with_capacity(expected);
     let mut cpu = Vec::with_capacity(expected);
-    // The first run of a build pays for its pipelines and is not counted.
+    // The first run of a build pays for its pipelines and is not counted. Either both draw the
+    // panel or neither, or its cost would look like a difference.
     let quiet = accepts_no_hud(old)? && accepts_no_hud(new)?;
-    run(old, options.frames, quiet)?;
-    run(new, options.frames, quiet)?;
+    let first = run(old, options, quiet)?;
+    let second = run(new, options, quiet)?;
+    let judge = Judge::of(options, first, second)
+        .ok_or_else(|| nothing_to_judge(example, options, [(old, first), (new, second)]))?;
     loop {
         // The order alternates, or the second place itself would look like a difference.
-        let (a, b) = if gpu.len() % 2 == 0 {
-            let a = run(old, options.frames, quiet)?;
-            (a, run(new, options.frames, quiet)?)
+        let (a, b) = if judged.len() % 2 == 0 {
+            let a = run(old, options, quiet)?;
+            (a, run(new, options, quiet)?)
         } else {
-            let b = run(new, options.frames, quiet)?;
-            (run(old, options.frames, quiet)?, b)
+            let b = run(new, options, quiet)?;
+            (run(old, options, quiet)?, b)
         };
-        gpu.push((a.gpu, b.gpu));
-        cpu.extend(a.cpu.zip(b.cpu));
-        let settled = Verdict::of(&gpu).is_some_and(|verdict| verdict.settled());
-        if settled || (gpu.len() >= MIN_PAIRS && start.elapsed() >= limit) {
+        let pair = judge.time(a).zip(judge.time(b));
+        judged.push(pair.ok_or_else(|| nothing_to_judge(example, options, [(old, a), (new, b)]))?);
+        // The medians only if both print them: a last frame is not compared with a median.
+        let medians = a.cpu_median.zip(b.cpu_median);
+        cpu.extend(medians.or_else(|| a.cpu.zip(b.cpu)));
+        let settled = Verdict::of(&judged).is_some_and(|verdict| verdict.settled());
+        if settled || (judged.len() >= MIN_PAIRS && start.elapsed() >= limit) {
             break;
         }
     }
     println!(
         "== {example}: {} pairs in {:.0} s",
-        gpu.len(),
+        judged.len(),
         start.elapsed().as_secs_f32()
     );
     let mut slower = false;
-    for (name, pairs) in [("gpu", &gpu), ("cpu", &cpu)] {
+    let judged_name = judge.name(options);
+    if let Judge::Frame(_) = judge {
+        println!("no gpu time in both: judged by whole frames, with the CPU and every wait");
+    }
+    if judged_name == "cpu" {
+        cpu.clear();
+    }
+    for (name, pairs) in [(judged_name, &judged), ("cpu", &cpu)] {
         if let Some(verdict) = Verdict::of(pairs) {
             println!("{name}: {verdict}");
-            // The frame's CPU time is a fraction of a millisecond: shown, but the GPU decides
-            // unless the difference is one a frame can feel.
-            slower |= verdict.slower() && (name == "gpu" || verdict.difference > 0.1);
+            // The frame's CPU time is a fraction of a millisecond: shown, but the judged one
+            // decides unless the difference is one a frame can feel.
+            slower |= verdict.slower() && (name == judged_name || verdict.difference > 0.1);
         }
     }
     if let Some(load) = busy {
@@ -169,46 +213,76 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
     Ok(slower)
 }
 
+/// Which time decides: the one asked for, else the GPU's, else that of whole frames. The number
+/// is the place of its name in [`GPU`] or [`FRAMES`].
 #[derive(Clone, Copy)]
-struct Times {
-    /// Not every example prints it.
-    cpu: Option<f64>,
-    gpu: f64,
+enum Judge {
+    Named,
+    Gpu(usize),
+    Frame(usize),
 }
 
-fn run(program: &Path, frames: u32, no_hud: bool) -> Outcome<Times> {
-    let frames = frames.to_string();
+impl Judge {
+    /// The first one that both builds print.
+    fn of(options: &Options, old: Times, new: Times) -> Option<Self> {
+        let printed = |judge: &Self| judge.time(old).and(judge.time(new)).is_some();
+        if options.metric.is_some() {
+            return Some(Self::Named).filter(printed);
+        }
+        let gpu = (0..GPU.len()).map(Self::Gpu);
+        gpu.chain((0..FRAMES.len()).map(Self::Frame)).find(printed)
+    }
+
+    fn time(self, times: Times) -> Option<f64> {
+        match self {
+            Self::Named => times.named,
+            Self::Gpu(name) => times.gpu[name],
+            Self::Frame(name) => times.frame[name],
+        }
+    }
+
+    fn name(self, options: &Options) -> &str {
+        match self {
+            Self::Named => options.metric.as_deref().unwrap_or_default(),
+            Self::Gpu(name) => GPU[name],
+            Self::Frame(name) => FRAMES[name],
+        }
+    }
+}
+
+fn nothing_to_judge(example: &str, options: &Options, runs: [(&Path, Times); 2]) -> String {
+    let wanted = options.metric.as_ref().map_or_else(
+        || "gpu time and no frame time".into(),
+        |name| format!("`{name}` time"),
+    );
+    let has = |times: &Times| match options.metric {
+        Some(_) => times.named.is_some(),
+        None => times.gpu.iter().chain(&times.frame).any(Option::is_some),
+    };
+    let silent = runs.iter().find(|(_, times)| !has(times));
+    let Some((program, _)) = silent else {
+        return format!("{example}: the two builds print different times; `--metric` names one");
+    };
+    let who = program.to_string_lossy();
+    format!("{who} prints no {wanted}; `--metric` names another, `--args` may ask for one")
+}
+
+fn run(program: &Path, options: &Options, no_hud: bool) -> Outcome<Times> {
+    let frames = options.frames.to_string();
     let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
     let mut command = Command::new(program);
     command.args(["--headless", "--frames", &frames, "--output", null]);
     if no_hud {
         command.arg("--no-hud");
     }
+    command.args(&options.args);
     let output = command.output()?;
     let said = String::from_utf8_lossy(&output.stdout) + String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
         let tail = said.lines().rev().take(5).collect::<Vec<_>>();
         return Err(format!("{} failed: {}", program.display(), tail.join(" | ")).into());
     }
-    let last = |name| said.lines().rev().find_map(|line| milliseconds(line, name));
-    let gpu = last("gpu ").or_else(|| last("lighting_chain="));
-    let gpu = gpu.ok_or_else(|| format!("{} prints no gpu time", program.display()))?;
-    Ok(Times {
-        cpu: last("cpu "),
-        gpu,
-    })
-}
-
-/// The number in `name 1.23ms`.
-fn milliseconds(line: &str, name: &str) -> Option<f64> {
-    line.match_indices(name).find_map(|(at, _)| {
-        let rest = line[at + name.len()..].trim_start();
-        let end = rest.find(|c: char| !c.is_ascii_digit() && c != '.')?;
-        rest[end..]
-            .trim_start()
-            .starts_with("ms")
-            .then(|| rest[..end].parse().ok())?
-    })
+    Ok(Times::of(&said, options.metric.as_deref()))
 }
 
 fn accepts_no_hud(program: &Path) -> Outcome<bool> {
@@ -216,7 +290,10 @@ fn accepts_no_hud(program: &Path) -> Outcome<bool> {
     let output = Command::new(program)
         .args(["--headless", "--no-hud", "--frames", "1", "--output", null])
         .output()?;
-    Ok(!String::from_utf8_lossy(&output.stderr).contains("unknown option"))
+    let said = String::from_utf8_lossy(&output.stderr);
+    Ok(!["unknown option", "unknown argument"]
+        .iter()
+        .any(|refusal| said.contains(refusal)))
 }
 
 /// What others do on the GPU, in percent, where the system tells. The counters still show the
@@ -328,7 +405,9 @@ impl<'a> Store<'a> {
         let tree = self.folder.join("tree");
         let path = tree.to_string_lossy();
         if tree.join(".git").exists() {
-            git(&tree, &["checkout", "-q", "--force", "--detach", sha])?;
+            if git(&tree, &["rev-parse", "HEAD"]).ok().as_deref() != Some(sha) {
+                git(&tree, &["checkout", "-q", "--force", "--detach", sha])?;
+            }
         } else {
             git(self.root, &["worktree", "prune"])?;
             git(

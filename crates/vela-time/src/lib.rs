@@ -16,6 +16,8 @@ pub struct Clock {
     pub running: bool,
     pub start_time: Option<Instant>,
     pub last_time: Option<Instant>,
+    /// Seconds from the start to `last_time`. An `f32` moves in steps of 4 ms after 9 hours and
+    /// of 16 ms after 37: for a program that runs for days take the exact time since `start_time`.
     pub elapsed: f32,
 }
 
@@ -54,7 +56,8 @@ impl Clock {
         self.auto_start = false;
     }
 
-    /// Seconds since the previous call to [`Clock::get_delta`] (or [`Clock::start`]).
+    /// Seconds since the previous call to [`Clock::get_delta`], [`Clock::get_elapsed_time`] or
+    /// [`Clock::start`].
     pub fn get_delta(&mut self) -> f32 {
         if self.auto_start && !self.running {
             self.start();
@@ -74,7 +77,7 @@ impl Clock {
         dt
     }
 
-    /// Total elapsed seconds while the clock has been running.
+    /// Seconds since [`Clock::start`], as exact as [`Clock::elapsed`]. The next delta counts from here.
     pub fn get_elapsed_time(&mut self) -> f32 {
         let _ = self.get_delta();
         self.elapsed

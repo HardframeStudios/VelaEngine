@@ -63,9 +63,7 @@ impl Lod {
             return Err(GeometryError::Empty);
         };
         let mut mesh = Mesh::new(base, material);
-        for (geom, err) in iter {
-            mesh.add_level(geom, err.max(1e-6))?;
-        }
+        mesh.add_levels(iter.map(|(geom, err)| (geom, err.max(1e-6))))?;
         Ok(mesh)
     }
 }

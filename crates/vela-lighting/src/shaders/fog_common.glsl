@@ -7,10 +7,12 @@
 // - Closed-form analytical Local Fog Volumes (Quilez quadratic sphere, Gaussian erf, OBB height)
 // - Scale-invariant 2x2 Joint Bilateral Upsampling (JBU) & 3D froxel sampling
 
-const uint STAGE_HEIGHT_FOG = 128u;
+#include "fog.glsl"
+
+const uint STAGE_HEIGHT_FOG = FOG_STAGE_HEIGHT;
 const uint STAGE_LOCAL_FOG = 256u;
 const uint STAGE_GOD_RAYS = 512u;
-const uint STAGE_FROXEL_FOG = 1024u;
+const uint STAGE_FROXEL_FOG = FOG_STAGE_FROXEL;
 const uint STAGE_VOLUMETRICS = 1920u;
 
 const uint DEBUG_FOG_TRANSMITTANCE = 10u;
@@ -41,8 +43,7 @@ layout(std140, set = 0, binding = 13)
 uniform FogUniform {
     vec4 layer0;
     vec4 layer1;
-    vec4 layer0_albedo;
-    vec4 layer1_albedo;
+    vec4 curve_and_sky_dissolve;
     vec4 inscatter_params;
     vec4 distance_params;
     vec4 sun_phase_a;
@@ -68,45 +69,25 @@ float axial_rate(vec3 forward, vec3 ray_dir) {
     return clamp(dot(forward, ray_dir), 1e-5, 1.0);
 }
 
-float phi1_neg(float u) {
-    if (abs(u) < 1e-2) {
-        return 1.0 + u * (-0.5 + u * (0.16666667 - u * 0.041666668));
-    }
-    return (1.0 - exp(clamp(-u, -85.0, 40.0))) / u;
-}
-
 #if defined(STAGE_FRAGMENT) || defined(ENTRY_god_rays_cs) || defined(ENTRY_froxel_scatter_cs)
 vec2 height_density(float y) {
-    vec2 base = vec2(fog_u.layer0.x, fog_u.layer1.x);
-    vec2 heights = vec2(fog_u.layer0.y, fog_u.layer1.y);
-    vec2 falloff = vec2(fog_u.layer0.z, fog_u.layer1.z);
-    return base * exp(clamp(-falloff * (y - heights), vec2(-85.0), vec2(40.0)));
+    return height_density_layers(y, fog_u.layer0.xyz, fog_u.layer1.xyz);
 }
 
-// Integrate from the denser endpoint so even long downward rays avoid 0 * inf.
 vec2 height_depths(float eye_y, float dy, float a, float b) {
-    float dt = max(b - a, 0.0);
-    vec2 sigma = height_density(eye_y + dy * ((dy < 0.0) ? b : a));
-    float dh = abs(dy) * dt;
-    return sigma * dt * vec2(phi1_neg(fog_u.layer0.z * dh), phi1_neg(fog_u.layer1.z * dh));
+    return height_depths_layers(eye_y, dy, a, b, fog_u.layer0.xyz, fog_u.layer1.xyz);
 }
 
 float height_tau(float eye_y, float dy, float a, float b) {
-    vec2 depths = height_depths(eye_y, dy, a, b);
-    return depths.x + depths.y;
-}
-
-// A nonempty layer with a nondecaying sun path has infinite optical
-// depth. A disabled layer contributes nothing, including at the horizon.
-float layer_sun_depth(float sigma, float rate) {
-    if (sigma <= 0.0) { return 0.0; }
-    if (rate <= 0.0) { return 1e30; }
-    return sigma / rate;
+    return height_tau_layers(eye_y, dy, a, b, fog_u.layer0.xyz, fog_u.layer1.xyz);
 }
 
 float sun_optical_depth(vec2 sigma, float sun_y) {
-    return layer_sun_depth(sigma.x, fog_u.layer0.z * sun_y)
-         + layer_sun_depth(sigma.y, fog_u.layer1.z * sun_y);
+    return sun_optical_depth_layers(sigma, sun_y, vec2(fog_u.layer0.z, fog_u.layer1.z));
+}
+
+float fog_sun_transmission(vec3 p, float sun_y) {
+    return fog_sun_transmission_layers(fog_u.vol_flags.x, p.y, sun_y, fog_u.layer0.xyz, fog_u.layer1.xyz);
 }
 
 float froxel_handoff(float z_rate) {

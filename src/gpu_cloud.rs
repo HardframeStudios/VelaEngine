@@ -32,7 +32,42 @@ pub const DEFAULT_MAX_TILES: u32 = 65_536;
 pub const DEFAULT_MAX_MACRO: u32 = 262_144;
 pub const DEFAULT_MAX_ORBITAL: u32 = 32_768;
 
-/// Uniform block shared by `cloud_compute.glsl` and `cloud_render.glsl` (304 bytes).
+/// Analytic height-fog and Gaussian distance-fog parameters for [`CloudRenderer`].
+#[derive(Clone, Copy, Debug)]
+pub struct CloudFog {
+    /// `(density, height, falloff, curve_mode as f32)` for height-fog layer 0.
+    pub layer0: [f32; 4],
+    /// `(density, height, falloff, sky_dissolve)` for height-fog layer 1.
+    pub layer1: [f32; 4],
+    /// `(inscatter_rgb, min_transmittance = 1 - max_opacity)`.
+    pub inscatter: [f32; 4],
+    /// `(start_distance, cutoff_distance, max_observer_height, gaussian_density)`.
+    pub distance: [f32; 4],
+    /// Active fog stage flags (`STAGE_HEIGHT_FOG = 128`, `STAGE_FROXEL_FOG = 1024`).
+    pub vol_flags: u32,
+}
+
+impl CloudFog {
+    /// True when height fog, froxel fog, or Gaussian fallback fog is enabled.
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        (self.vol_flags & (128 | 1024)) != 0 || self.distance[3] > 0.0
+    }
+}
+
+impl Default for CloudFog {
+    fn default() -> Self {
+        Self {
+            layer0: [0.0; 4],
+            layer1: [0.0; 4],
+            inscatter: [0.0, 0.0, 0.0, 1.0],
+            distance: [0.0, 0.0, 1.0e30, 0.0],
+            vol_flags: 0,
+        }
+    }
+}
+
+/// Uniform block shared by `cloud_compute.glsl` and `cloud_render.glsl` (400 bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CloudFrame {
@@ -49,7 +84,15 @@ pub struct CloudFrame {
     pub batch_bounds: [f32; 4],
     pub tuning: [f32; 4],
     pub extra_u: [u32; 4],
+    pub tile_u: [u32; 4],
+    pub fog_layer0: [f32; 4],
+    pub fog_layer1: [f32; 4],
+    pub fog_inscatter: [f32; 4],
+    pub fog_distance: [f32; 4],
+    pub fog_flags: [u32; 4],
 }
+
+const _: () = assert!(size_of::<CloudFrame>() == 400);
 
 /// Per-frame parameters for encoding QAVR v3 compute passes.
 pub struct CloudEncode<'a> {
@@ -82,10 +125,11 @@ pub struct CloudBuffers {
     pub owner: Weak<CloudData>,
 }
 
-/// Part of an instance batch that fits the work buffer even at full detail.
+/// Part of an instance batch (and tile range for huge templates) that fits the work buffer.
 pub struct CloudDispatch {
     pub batch: usize,
     pub instances: Range<u32>,
+    pub tiles: Range<u32>,
 }
 
 /// Instanced QAVR v3 analytical sphere-cloud renderer.
@@ -122,6 +166,10 @@ pub struct CloudRenderer {
     pub time_seconds: f32,
     /// Write linear HDR radiance instead of ACES-tonemapped output.
     pub linear_output: bool,
+    /// Optional height-fog and Gaussian distance-fog parameters (disabled by default).
+    pub fog: CloudFog,
+    /// Whether the most recently encoded cloud frame enabled the fog shader variants.
+    pub active_fog: bool,
     pub active_batches: u32,
     pub stat_staging: w::Buffer,
     pub stat_tx: SyncSender<bool>,
@@ -148,13 +196,17 @@ impl CloudRenderer {
         format: w::TextureFormat,
         linear_output: bool,
     ) -> CloudPipelines {
-        crate::gpu::cloud_layouts::cloud_pipelines(
-            device,
-            format,
-            CLOUD_COMPUTE_SHADER,
-            CLOUD_RENDER_SHADER,
-            linear_output,
-        )
+        // SAFETY: The built-in cloud shaders are validated at build time. Their
+        // bounded accesses and loops rely on the matching cloud buffer layouts.
+        unsafe {
+            crate::gpu::cloud_layouts::cloud_pipelines(
+                device,
+                format,
+                CLOUD_COMPUTE_SHADER,
+                CLOUD_RENDER_SHADER,
+                linear_output,
+            )
+        }
     }
 
     /// `linear_output` must be what the pipelines were created for.
@@ -228,6 +280,8 @@ impl CloudRenderer {
             split_px: 7.0,
             time_seconds: 0.0,
             linear_output,
+            fog: CloudFog::default(),
+            active_fog: false,
             active_batches: 0,
             stat_staging,
             stat_tx,
@@ -492,23 +546,44 @@ impl CloudRenderer {
             .max_tiles
             .max(1)
             .min(self.device.limits().max_compute_workgroups_per_dimension);
+        let limits = self.device.limits();
+        let buf_limit = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
         for (batch, b) in batches.iter().enumerate() {
-            let tiles = b.cloud.spheres().len().div_ceil(128).max(1);
-            if tiles > limit as usize {
+            let spheres = b.cloud.spheres().len();
+            let tiles_usize = spheres.div_ceil(128).max(1);
+            let Ok(tiles) = u32::try_from(tiles_usize) else {
                 return Err(BufferTooLarge {
-                    required: tiles as u64 * 16,
-                    limit: u64::from(limit) * 16,
+                    required: (spheres as u64).saturating_mul(size_of::<Sphere>() as u64),
+                    limit: buf_limit,
                 });
-            }
-            let chunk = limit / tiles as u32;
-            let mut start = b.instances.start;
-            while start < b.instances.end {
-                let end = start.saturating_add(chunk).min(b.instances.end);
-                self.dispatches.push(CloudDispatch {
-                    batch,
-                    instances: start..end,
-                });
-                start = end;
+            };
+            if tiles <= limit {
+                let chunk = limit / tiles;
+                let mut start = b.instances.start;
+                while start < b.instances.end {
+                    let end = start.saturating_add(chunk).min(b.instances.end);
+                    self.dispatches.push(CloudDispatch {
+                        batch,
+                        instances: start..end,
+                        tiles: 0..tiles,
+                    });
+                    start = end;
+                }
+            } else {
+                for inst in b.instances.start..b.instances.end {
+                    let mut tile = 0u32;
+                    while tile < tiles {
+                        let end = tile.saturating_add(limit).min(tiles);
+                        self.dispatches.push(CloudDispatch {
+                            batch,
+                            instances: inst..inst + 1,
+                            tiles: tile..end,
+                        });
+                        tile = end;
+                    }
+                }
             }
         }
         Ok(limit)
@@ -625,7 +700,7 @@ impl CloudRenderer {
                     sun_view.z,
                     f32::from(instances.len() == 1),
                 ],
-                radiance: pass.light.radiance.extend(0.0).to_array(),
+                radiance: pass.light.radiance.extend(sun_dir.y).to_array(),
                 sky: pass.light.sky.extend(0.0).to_array(),
                 ground: pass.light.ground.extend(0.0).to_array(),
                 config: [self.width, self.height, tile_limit, self.allocated_macro],
@@ -653,6 +728,12 @@ impl CloudRenderer {
                     ndc_shift[0].to_bits(),
                     ndc_shift[1].to_bits(),
                 ],
+                tile_u: [dispatch.tiles.start, dispatch.tiles.end, 0, 0],
+                fog_layer0: self.fog.layer0,
+                fog_layer1: self.fog.layer1,
+                fog_inscatter: self.fog.inscatter,
+                fog_distance: self.fog.distance,
+                fog_flags: [self.fog.vol_flags, 0, 0, 0],
             };
             let byte_off = u64::from(bi as u32) * u64::from(self.uniform_stride);
             queue.write_buffer(&self.uniform, byte_off, bytemuck::bytes_of(&ubo));
@@ -660,6 +741,12 @@ impl CloudRenderer {
 
         // Native fill avoids a screen-sized compute dispatch (and its 1D limit).
         encoder.clear_buffer(&self.micro_vis, 0, None);
+        let fog_active = self.fog.is_active();
+        let expand_pipe = if fog_active {
+            &self.pipelines.expand_fog_pipe
+        } else {
+            &self.pipelines.expand_pipe
+        };
         let total_dispatches = self.dispatches.len();
         for (bi, dispatch) in self.dispatches.iter().enumerate() {
             let key = batches[dispatch.batch].cloud.key();
@@ -700,10 +787,11 @@ impl CloudRenderer {
                     timestamp_writes: ts,
                 });
                 cp.set_bind_group(0, bg, &[dyn_off]);
-                cp.set_pipeline(&self.pipelines.expand_pipe);
+                cp.set_pipeline(expand_pipe);
                 cp.dispatch_workgroups_indirect(&self.work_indirect, 0);
             }
         }
+        self.active_fog = fog_active;
         self.active_batches = batches.len() as u32;
         Ok(())
     }
@@ -718,12 +806,21 @@ impl CloudRenderer {
             return;
         };
         pass.set_bind_group(0, rend_bg, &[]);
-        pass.set_pipeline(&self.pipelines.macro_pipe);
-        pass.draw_indirect(&self.state, 0);
-        pass.set_pipeline(&self.pipelines.micro_pipe);
-        pass.draw_indirect(&self.state, 16);
-        pass.set_pipeline(&self.pipelines.orbital_pipe);
-        pass.draw_indirect(&self.state, 80);
+        if self.active_fog {
+            pass.set_pipeline(&self.pipelines.macro_fog_pipe);
+            pass.draw_indirect(&self.state, 0);
+            pass.set_pipeline(&self.pipelines.micro_fog_pipe);
+            pass.draw_indirect(&self.state, 16);
+            pass.set_pipeline(&self.pipelines.orbital_fog_pipe);
+            pass.draw_indirect(&self.state, 80);
+        } else {
+            pass.set_pipeline(&self.pipelines.macro_pipe);
+            pass.draw_indirect(&self.state, 0);
+            pass.set_pipeline(&self.pipelines.micro_pipe);
+            pass.draw_indirect(&self.state, 16);
+            pass.set_pipeline(&self.pipelines.orbital_pipe);
+            pass.draw_indirect(&self.state, 80);
+        }
     }
 
     /// Composite over an existing reverse-Z target. Supply the visibility

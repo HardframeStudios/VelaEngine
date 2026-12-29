@@ -109,6 +109,12 @@ pub struct LightingPipeline {
     pub static_idle_frames: [u8; csm::MAX_CASCADES],
     /// Draws of the main, static, movable and combined streams, resolved against the pool.
     pub draws: [Vec<gpu::IndexedDraw>; 13],
+    /// Reusable scratch buffer for masked whole-mesh shadow draws while splitting by coverage.
+    #[cfg(feature = "csm")]
+    pub shadow_cutout_draws: Vec<gpu::IndexedDraw>,
+    /// [`shadows::slot_layout`] of the pool the shadow draws were resolved against.
+    #[cfg(feature = "csm")]
+    pub shadow_slot_layout: [u64; 3],
     /// Reusable scratch batches for whole-instance batched GPU Hi-Z occlusion.
     pub whole_batches: material_runs::WholeBatches,
     /// State of [`LightingPipeline::render`]: its retained view and extractor,
@@ -139,6 +145,9 @@ pub struct LightingPipeline {
     pub deferred: prewarm::Deferred,
     /// View-projection of the view of the last `prepare`.
     pub frame_clip: glam::Mat4,
+    /// Geometries skipped because [`crate::gpu::GeometryPool`] hit a device buffer limit.
+    pub refused_meshes: crate::gpu::PoolRefusals,
+    pub prepared: moved_slots::Prepared,
 }
 
 #[cfg(feature = "gpu")]
@@ -234,6 +243,10 @@ impl LightingPipeline {
             #[cfg(feature = "csm")]
             static_idle_frames: [0; csm::MAX_CASCADES],
             draws: Default::default(),
+            #[cfg(feature = "csm")]
+            shadow_cutout_draws: Vec::with_capacity(16),
+            #[cfg(feature = "csm")]
+            shadow_slot_layout: [0; 3],
             whole_batches: material_runs::WholeBatches::with_capacity(64),
             list: RenderList {
                 lod_fade: crate::view::lod::DEFAULT_FADE,
@@ -260,6 +273,8 @@ impl LightingPipeline {
             optics: optics::SceneOptics::default(),
             deferred: prewarm::Deferred::default(),
             frame_clip: glam::Mat4::IDENTITY,
+            refused_meshes: crate::gpu::PoolRefusals::default(),
+            prepared: Default::default(),
         }
     }
 
@@ -267,6 +282,7 @@ impl LightingPipeline {
     pub fn share_gpu_scene(&mut self, scene_gpu: SharedGpuScene) {
         self.scene_gpu = scene_gpu;
         self.bound_instances = u64::MAX;
+        self.prepared.instances = None;
     }
 
     /// True when the GPU device supports GPU-driven cluster culling and whole-instance occlusion.
@@ -342,6 +358,7 @@ impl LightingPipeline {
     /// Encode custom work before opaque geometry and again after transparent
     /// draws, before post. The effects hook sees the jittered render list and
     /// current sized depth/HDR views (use linear HDR with post enabled).
+    /// What the first hook encodes is submitted even if the frame then fails.
     pub fn render_captured_with_effects(
         &mut self,
         queue: &w::Queue,
@@ -387,77 +404,34 @@ impl LightingPipeline {
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
         gpu.pool.release_dead();
+        self.refresh_refused_in_pool(&gpu.pool, extracted);
         // Without room for light in the pages the frame goes on: `pages_full` keeps the error.
         #[cfg(feature = "baked-light")]
         let _ = (self.baked).prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked);
         gpu.pool.tick_streaming(&device, queue);
+        // Release our own prior frame lease before uploading so single-camera frames stay in-place.
+        self.prepared.instances = None;
         gpu.instances
             .upload_scattered(&device, queue, &view.table)?;
+        self.prepared.instances = Some(gpu.instances.pin());
         self.uploaded_bytes = gpu.instances.uploaded_bytes;
         if self.bound_instances != gpu.instances.generation {
             self.instances_group = instances_group(&device, &self.renderer, &gpu.instances);
             self.bound_instances = gpu.instances.generation;
         }
-        self.color
-            .upload(&device, queue, view.into(), &mut gpu.pool)?;
+        self.color.upload_tolerant(
+            &device,
+            queue,
+            view.into(),
+            &mut gpu.pool,
+            &mut self.refused_meshes,
+        )?;
 
         #[cfg(feature = "csm")]
         let csm_state =
             self.upload_csm_streams(&device, queue, &mut gpu.pool, extracted, &settings)?;
         #[cfg(feature = "local-shadows")]
-        {
-            self.renderer.prepare_local_shadows(
-                extracted.local_shadows.allocated_budget,
-                settings.local_shadows.resolution,
-            );
-            self.renderer
-                .local_shadows
-                .upload_uniform(queue, &extracted.local_shadows.uniform);
-            let mut view_mask = extracted.local_shadows.dirty_mask;
-            while view_mask != 0 {
-                let slot = view_mask.trailing_zeros() as usize;
-                view_mask &= view_mask - 1;
-                self.renderer.local_shadows.upload_view(
-                    queue,
-                    slot,
-                    &extracted.local_shadows.views[slot],
-                );
-            }
-            let mut smask = extracted.local_shadows.static_dirty_mask;
-            while smask != 0 {
-                let slot = smask.trailing_zeros() as usize;
-                smask &= smask - 1;
-                let list = &extracted.local_shadows.static_lists[slot];
-                self.local_shadow_streams[slot].upload(
-                    &device,
-                    queue,
-                    crate::gpu::StreamInput {
-                        rows: list.draw_rows(),
-                        batches: &list.batches,
-                        clusters: &[],
-                        boxes: &[],
-                    },
-                    &mut gpu.pool,
-                )?;
-            }
-            let mut mmask = extracted.local_shadows.movable_dirty_mask;
-            while mmask != 0 {
-                let slot = mmask.trailing_zeros() as usize;
-                mmask &= mmask - 1;
-                let list = &extracted.local_shadows.movable_lists[slot];
-                self.local_movable_streams[slot].upload(
-                    &device,
-                    queue,
-                    crate::gpu::StreamInput {
-                        rows: list.draw_rows(),
-                        batches: &list.batches,
-                        clusters: &[],
-                        boxes: &[],
-                    },
-                    &mut gpu.pool,
-                )?;
-            }
-        }
+        self.upload_local_shadow_streams(&device, queue, &mut gpu.pool, extracted, &settings)?;
 
         #[cfg(feature = "shadow-cache")]
         let hit_mask = extracted.cache_plan.hit_mask;
@@ -465,9 +439,15 @@ impl LightingPipeline {
         let hit_mask = 0u8;
 
         #[cfg(feature = "advanced-lighting")]
-        let settings = self
-            .materials
-            .prepare(&self.renderer, queue, &mut gpu, view, settings)?;
+        let settings = self.materials.prepare_tolerant(
+            &self.renderer,
+            queue,
+            &mut gpu,
+            view,
+            settings,
+            &mut self.refused_meshes,
+        )?;
+        self.refused_meshes.finish_frame(&gpu.pool);
         let mut settings = settings;
         self.settle_split(&mut settings);
         let proj = view.projection_matrix();
@@ -503,18 +483,27 @@ impl LightingPipeline {
             .resolve_clusters_with_camera(&device, queue, &gpu.pool, ds, Some(main_hint));
         let coverage = self.split_coverage(view, &settings, lod_fade);
         #[cfg(feature = "csm")]
-        if let Some(cascades) = &extracted.cascades {
-            self.resolve_csm_clusters(
-                ShadowResolveCtx {
-                    split_cutouts: settings.split_shadow_cutouts,
-                    device: &device,
-                    queue,
-                    pool: &gpu.pool,
-                    view,
-                    cascades,
-                    sun,
-                },
-                &csm_state,
+        {
+            if let Some(cascades) = &extracted.cascades {
+                self.resolve_csm_clusters(
+                    ShadowResolveCtx {
+                        split_cutouts: settings.split_shadow_cutouts,
+                        device: &device,
+                        queue,
+                        pool: &gpu.pool,
+                        view,
+                        cascades,
+                        sun,
+                    },
+                    &csm_state,
+                );
+            }
+            self.resolve_prepared_shadow_draws(
+                extracted,
+                &gpu.pool,
+                view,
+                settings.split_shadow_cutouts,
+                csm_state.caching,
             );
         }
 
@@ -583,6 +572,13 @@ impl LightingPipeline {
         let hdr_on = cfg!(feature = "hdr") && (self.renderer.active_stages & STAGE_HDR) != 0;
         let occ_active =
             hdr_on && self.renderer.supports_gpu_cull && self.renderer.occlusion.is_some();
+        let pinned_instances = self.prepared.instances.take();
+        self.prepared = moved_slots::Prepared {
+            layout: gpu.pool.slot_layout(),
+            queue: Some(queue.clone()),
+            hiz: occ_active,
+            instances: pinned_instances,
+        };
         let frame_cam = gpu::CullCamera {
             scissor: None,
             clip: self.frame_clip,
@@ -609,23 +605,7 @@ impl LightingPipeline {
             (65_536, 2_097_152)
         };
         if self.renderer.supports_gpu_cull {
-            let pool_ref = gpu::GpuClusterPoolRef {
-                vertices: &gpu.pool.vertices,
-                cluster_meta: &gpu.pool.clusters,
-                cluster_verts: &gpu.pool.cluster_verts,
-                cluster_tris: &gpu.pool.cluster_tris,
-                dag_hierarchy: &gpu.pool.dag_hierarchy,
-                group_residency: &gpu.pool.group_residency,
-                pool_generation: gpu.pool.generation,
-                instances: &gpu.instances.buffer,
-                instances_generation: gpu.instances.generation,
-                frame_stamp: if immediate {
-                    0
-                } else {
-                    gpu.pool.streamer.frame_stamp
-                },
-                frame_counter: gpu.pool.streamer.frame_counter as u32,
-            };
+            let pool_ref = moved_slots::cluster_pool(&gpu);
             let pyr_ref = if occ_active {
                 self.renderer.occlusion.as_ref().map(|o| &o.pyramid)
             } else {
@@ -749,9 +729,10 @@ impl LightingPipeline {
         extracted: &mut SceneLightingExtractor,
         clear: Vec3,
     ) {
-        self.encode_opaque(encoder, target, extracted, clear);
+        self.encode_opaque_into(encoder, Some(target), extracted, clear);
         #[cfg(feature = "hdr-transparency")]
-        self.draw_transparent(encoder, target);
+        self.draw_transparent_into(encoder, Some(target));
+        self.prepared.instances = None;
     }
 
     pub fn encode_opaque(
@@ -762,6 +743,13 @@ impl LightingPipeline {
         clear: Vec3,
     ) {
         self.encode_opaque_into(encoder, Some(target), extracted, clear);
+        #[cfg(feature = "hdr-transparency")]
+        let done = self.materials.blended.is_empty();
+        #[cfg(not(feature = "hdr-transparency"))]
+        let done = true;
+        if done {
+            self.prepared.instances = None;
+        }
     }
 
     pub fn encode_opaque_into(
@@ -773,11 +761,13 @@ impl LightingPipeline {
     ) {
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
-        #[cfg(not(feature = "csm"))]
-        let _ = extracted;
-        gpu.instances.flush_scatter(encoder);
+        self.follow_moved_geometry(&gpu, extracted);
+        gpu.instances
+            .flush_scatter_for(encoder, self.bound_instances);
         {
             let pool = &gpu.pool;
+            #[cfg(feature = "csm")]
+            self.follow_moved_slots(pool);
             #[cfg(feature = "advanced-lighting")]
             let Some(group) = &self.materials.group else {
                 return;
@@ -816,7 +806,6 @@ impl LightingPipeline {
                 let (caching_active, rebuild_static_mask, composite_clean_mask, hit_mask) =
                     (false, 0x0Fu8, 0u8, 0u8);
 
-                self.resolve_cascade_draws(extracted, pool, masked, shadow_draws);
                 gpu::ShadowPassInputs {
                     cascade_count,
                     caching_active,
@@ -848,31 +837,10 @@ impl LightingPipeline {
             if extracted.local_shadows.dirty_mask != 0 {
                 use vela_lighting::gpu_local_shadows::LocalShadowPassInput as PassIn;
                 const MAX_LOCAL_PASSES: usize = vela_lighting::MAX_LOCAL_SHADOWS * 2;
-                let mut static_draws = std::mem::take(&mut self.local_shadow_draws);
-                let mut movable_draws = std::mem::take(&mut self.local_movable_draws);
                 let mut buf =
                     [const { std::mem::MaybeUninit::<PassIn<'_>>::uninit() }; MAX_LOCAL_PASSES];
                 let mut count = 0usize;
                 let ls = &extracted.local_shadows;
-                let resolve_mask = |mut m: u32, s: &[_], l: &[_], d: &mut [_]| {
-                    while m != 0 {
-                        let slot = m.trailing_zeros() as usize;
-                        m &= m - 1;
-                        resolve_shadow_draws(&s[slot], &l[slot], pool, masked, &mut d[slot]);
-                    }
-                };
-                resolve_mask(
-                    ls.static_dirty_mask,
-                    &self.local_shadow_streams,
-                    &ls.static_lists,
-                    &mut static_draws,
-                );
-                resolve_mask(
-                    ls.movable_dirty_mask,
-                    &self.local_movable_streams,
-                    &ls.movable_lists,
-                    &mut movable_draws,
-                );
                 // Static passes run first so subsequent movable overlays can copy fresh static depth.
                 let mut smask = ls.static_dirty_mask;
                 while smask != 0 && count < MAX_LOCAL_PASSES {
@@ -881,7 +849,7 @@ impl LightingPipeline {
                     let stream = stream_ref(
                         buffers,
                         &self.local_shadow_streams[slot],
-                        &static_draws[slot],
+                        &self.local_shadow_draws[slot],
                         !masked && ls.static_lists[slot].fading == 0,
                     );
                     buf[count].write(PassIn {
@@ -901,7 +869,7 @@ impl LightingPipeline {
                     let stream = stream_ref(
                         buffers,
                         &self.local_movable_streams[slot],
-                        &movable_draws[slot],
+                        &self.local_movable_draws[slot],
                         !masked && ls.movable_lists[slot].fading == 0,
                     );
                     buf[count].write(PassIn {
@@ -920,8 +888,6 @@ impl LightingPipeline {
                 let passes =
                     unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<PassIn<'_>>(), count) };
                 self.renderer.encode_local_shadows(encoder, passes);
-                self.local_shadow_draws = static_draws;
-                self.local_movable_draws = movable_draws;
             }
             self.renderer
                 .encode_opaque_into(encoder, target, &main_ref, &shadow_inputs, clear);
@@ -969,6 +935,9 @@ impl LightingPipeline {
     }
 }
 
+#[cfg(feature = "gpu")]
+#[path = "lighting_moved_slots.rs"]
+pub mod moved_slots;
 #[cfg(feature = "gpu")]
 #[path = "lighting_prewarm.rs"]
 pub mod prewarm;

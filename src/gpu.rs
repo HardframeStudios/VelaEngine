@@ -29,9 +29,9 @@ use wgpu as w;
 
 /// Browser GPU handles are thread-affine, unlike native wgpu resources.
 #[cfg(target_arch = "wasm32")]
-pub use std::rc::Rc as GpuRef;
+pub use std::rc::{Rc as GpuRef, Weak as GpuWeak};
 #[cfg(not(target_arch = "wasm32"))]
-pub use std::sync::Arc as GpuRef;
+pub use std::sync::{Arc as GpuRef, Weak as GpuWeak};
 
 /// Synchronously drive a future to completion on the current thread using `std::task::Wake`
 /// and `std::thread::park`, avoiding external async-executor dependencies such as `pollster`.
@@ -261,6 +261,8 @@ pub struct Stream {
     /// Whether one multi-draw replaces a draw call per cluster run: needs
     /// [`w::Features::INDIRECT_FIRST_INSTANCE`].
     pub multi_draw: bool,
+    /// [`GeometryPool::slot_layout`] that the runs and jobs were resolved against.
+    pub layout: [u64; 3],
 }
 impl Stream {
     /// Upload `rows` (grouped by `batches`) and pool every batch geometry. Call
@@ -272,12 +274,37 @@ impl Stream {
         input: StreamInput<'_>,
         pool: &mut GeometryPool,
     ) -> Result<(), BufferTooLarge> {
-        self.upload_with_culling(device, queue, input, pool, true)
+        self.upload_stream(device, queue, input, pool, true, None)
+    }
+
+    /// Like [`Stream::upload`], skipping geometries that hit a device buffer limit and
+    /// recording them in `refused` so the rest of the frame still draws.
+    pub fn upload_tolerant(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        input: StreamInput<'_>,
+        pool: &mut GeometryPool,
+        refused: &mut PoolRefusals,
+    ) -> Result<(), BufferTooLarge> {
+        self.upload_stream(device, queue, input, pool, true, Some(refused))
     }
 
     /// Disable GPU cluster jobs for renderers which only issue indexed draws,
     /// even if the input list was extracted for a GPU-culling renderer.
     pub fn upload_with_culling(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        input: StreamInput<'_>,
+        pool: &mut GeometryPool,
+        gpu_culling: bool,
+    ) -> Result<(), BufferTooLarge> {
+        self.upload_stream(device, queue, input, pool, gpu_culling, None)
+    }
+
+    /// Core upload path shared by strict and refusal-tolerant callers.
+    pub fn upload_stream(
         &mut self,
         device: &w::Device,
         queue: &w::Queue,
@@ -289,6 +316,7 @@ impl Stream {
         }: StreamInput<'_>,
         pool: &mut GeometryPool,
         gpu_culling: bool,
+        mut refused: Option<&mut PoolRefusals>,
     ) -> Result<(), BufferTooLarge> {
         self.draws.clear();
         self.draw_bounds.clear();
@@ -356,10 +384,16 @@ impl Stream {
             }
             // Some instances of one geometry can disable clustering while others
             // use the DAG. CPU cluster runs also read the indexed representation.
-            if !whole.is_empty() || (batch.clustered > 0 && !clusters.is_empty()) {
+            let need_base = !whole.is_empty() || (batch.clustered > 0 && !clusters.is_empty());
+            let base_ok = if !need_base {
+                true
+            } else if let Some(refused) = refused.as_deref_mut() {
+                refused.ensure_base(device, queue, pool, &batch.geometry)
+            } else {
                 pool.ensure_base(device, queue, &batch.geometry)?;
-            }
-            if !whole.is_empty() {
+                true
+            };
+            if base_ok && !whole.is_empty() {
                 self.draws.push(Draw {
                     key,
                     instances: whole.clone(),
@@ -367,12 +401,19 @@ impl Stream {
                 self.draw_bounds.push(local_bounds);
             }
             if gpu_tail && gpu_culling {
-                pool.ensure(device, queue, &batch.geometry)?;
-                let tail = whole.end..batch.instances.end;
-                self.clustered_instances.reserve(tail.len());
-                for idx in tail {
-                    if let Some(&row) = rows.get(idx as usize) {
-                        self.clustered_instances.push((key, row));
+                let pages_ok = if let Some(refused) = refused.as_deref_mut() {
+                    refused.ensure_pages(device, queue, pool, &batch.geometry)
+                } else {
+                    pool.ensure(device, queue, &batch.geometry)?;
+                    true
+                };
+                if pages_ok {
+                    let tail = whole.end..batch.instances.end;
+                    self.clustered_instances.reserve(tail.len());
+                    for idx in tail {
+                        if let Some(&row) = rows.get(idx as usize) {
+                            self.clustered_instances.push((key, row));
+                        }
                     }
                 }
             }
@@ -414,6 +455,7 @@ impl Stream {
     ) {
         #[cfg(not(feature = "virtual-geometry"))]
         let _ = (double_sided, cam);
+        self.layout = pool.slot_layout();
         self.args.clear();
         self.cluster_jobs.clear();
         self.total_gpu_clusters = 0;
@@ -556,23 +598,8 @@ impl Stream {
                 }
             }
         }
-        for c in &self.clusters {
-            let Some(slot) = self
-                .keys
-                .get(c.batch as usize)
-                .and_then(|&key| pool.slot(key))
-            else {
-                // An empty draw keeps the arguments aligned with the boxes.
-                self.args.push([0; 5]);
-                continue;
-            };
-            self.args.push([
-                c.index_count,
-                1,
-                slot.first_index + c.first_index,
-                slot.base_vertex,
-                c.instance,
-            ]);
+        for run in &self.clusters {
+            self.args.push(self.run_args(run, pool));
         }
         if self.args.is_empty() || !self.multi_draw {
             return;
@@ -643,7 +670,17 @@ impl Stream {
                 d.instances.clone(),
             );
         }
-        if let Some((buffer, count)) = self.multi_draw() {
+        if self.layout != pool.slot_layout() {
+            // Another renderer has pooled a mesh since: the arguments may point elsewhere.
+            for run in &self.clusters {
+                let [count, instances, first, base, instance] = self.run_args(run, pool);
+                pass.draw_indexed(
+                    first..first + count,
+                    base as i32,
+                    instance..instance + instances,
+                );
+            }
+        } else if let Some((buffer, count)) = self.multi_draw() {
             pass.multi_draw_indexed_indirect(buffer, 0, count);
         } else {
             for &[count, instances, first, base, instance] in &self.args {
@@ -687,9 +724,24 @@ pub mod mips;
 #[cfg(feature = "texture-render-target")]
 pub use mips::{LayerMipGenerator, MipFilter};
 
+#[path = "gpu_refused.rs"]
+pub mod refused;
+pub use refused::*;
+
+#[path = "gpu_moved_slots.rs"]
+pub mod moved_slots;
+
 #[path = "gpu_renderer.rs"]
 pub mod renderer;
 pub use renderer::*;
+
+#[path = "gpu_adapter.rs"]
+pub mod adapter;
+pub use adapter::{AdapterLack, check_adapter, warn_adapter};
+
+#[path = "gpu_fit.rs"]
+pub mod fit;
+pub use fit::{NoAdapter, UnfitAdapter, check_fit, request_adapter};
 
 #[path = "gpu_pool.rs"]
 pub mod pool;
@@ -707,7 +759,7 @@ pub mod cloud;
 pub mod cloud_layouts;
 #[cfg(feature = "clouds")]
 pub use cloud::{
-    CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER, CloudBuffers, CloudEncode, CloudFrame,
+    CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER, CloudBuffers, CloudEncode, CloudFog, CloudFrame,
     CloudRenderer, CloudStats,
 };
 

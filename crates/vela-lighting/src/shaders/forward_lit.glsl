@@ -64,6 +64,7 @@ layout(std140, set = 0, binding = 0) uniform LitFrame {
     uvec4 lens_count;
     mat4 casters[16];
 #endif
+    vec4 origin; // xyz = what to add to a position for patterns that lie in the world
 } frame;
 struct GpuLocalLight {
     vec4 world_pos_radius;
@@ -254,11 +255,7 @@ vec4 sample_froxel_volume(vec2 screen_uv, float view_depth) {
 #include "volume_shadow.glsl"
 
 float sun_transmission(vec3 p) {
-    float beam = 1.0;
-    if ((fog_u.vol_flags.x & (STAGE_HEIGHT_FOG | STAGE_FROXEL_FOG)) != 0u) {
-        beam = exp(-sun_optical_depth(height_density(p.y), frame.sun.y));
-    }
-    return beam;
+    return fog_sun_transmission(p, frame.sun.y);
 }
 
 float fog_sun(vec3 p, float depth) {
@@ -302,7 +299,7 @@ vec4 evaluate_volumetric_stack(
     bool height_on = (vmask & STAGE_HEIGHT_FOG) != 0u;
     float start = height_on ? max(fog_u.distance_params.x, handoff) : handoff;
     float cutoff = fog_u.distance_params.y;
-    uint curve = uint(fog_u.layer0_albedo.w + 0.5);
+    uint curve = uint(fog_u.curve_and_sky_dissolve.x + 0.5);
     float obs_y = min(eye.y, fog_u.clear_and_observer.w);
     vec3 acc_inscatter = vec3(0.0);
     float acc_trans = 1.0;
@@ -352,7 +349,7 @@ vec4 evaluate_volumetric_stack(
                 float ph = eval_phase_fn(fog_u.vol_flags.y, fog_u.sun_phase_a, fog_u.sun_phase_b, dot(ray_dir, frame.sun.xyz));
                 acc_inscatter += frame.radiance.rgb * (fog_u.sun_phase_a.x * ph * weight * beam);
             }
-            float dissolve = clamp(fog_f * fog_f * fog_u.layer1_albedo.w, 0.0, 1.0);
+            float dissolve = clamp(fog_f * fog_f * fog_u.curve_and_sky_dissolve.y, 0.0, 1.0);
             vec3 horizon = mix(frame.ground.rgb, frame.sky.rgb, clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0));
             vec3 base = mix(fog_u.inscatter_params.rgb, horizon, dissolve);
             acc_inscatter = base * fog_f + acc_inscatter * (fog_f / max(physical_opacity, 1e-7));
@@ -459,7 +456,8 @@ float shadow_disk(ShadowPlane plane, float receiver_z, float texel_z, float texe
     if (limit <= 0.0) {
         return shadow_compare(plane, vec2(0.0));
     }
-    vec2 blockers = shadow_blocker(plane, vec2(0.0));
+    vec2 center_b = shadow_blocker(plane, vec2(0.0));
+    vec2 blockers = center_b;
     // One close pair and one wide pair, orthogonal in light space. Each
     // reaches across both axis-aligned edges. Keep the centre for contact.
     vec2 inner = vec2(0.707107, 0.707107) * min(2.0, limit * 0.5);
@@ -472,16 +470,30 @@ float shadow_disk(ShadowPlane plane, float receiver_z, float texel_z, float texe
     if (radius <= 0.0) {
         return shadow_compare(plane, vec2(0.0));
     }
-    // Rotate the same eight taps in light space for large footprints.
-    // Sharing the comparison instructions keeps contact shadows cheap.
-    vec2 v = vec2(radius, 0.0);
+    // Wide penumbras sample the two outer equal-area rings (8 taps) first,
+    // keeping light-space texel rotation so the pattern stays anchored on
+    // surfaces in motion. Uniform umbra/lit pixels matching the centre
+    // blocker exit early, reserving the inner 8 taps for true penumbra.
     if (radius > 4.0) {
-        float angle = 1.5707963 * fract(52.982 * fract(dot(floor(plane.center),vec2(0.06711,0.005837))));
-        v = vec2(cos(angle),sin(angle))*radius;
+        float angle = 1.5707963 * fract(52.982 * fract(dot(floor(plane.center), vec2(0.06711, 0.005837))));
+        vec2 v = vec2(cos(angle), sin(angle)) * radius;
+        vec2 w = vec2(-v.y, v.x);
+        float outer_sum = shadow_ring(plane, 0.4392 * v + 0.6573 * w)
+                        + shadow_ring(plane, 0.1825 * v + 0.9174 * w);
+        if (outer_sum <= 0.0 && center_b.y > 0.0) {
+            return 0.0;
+        }
+        if (outer_sum >= 8.0 && center_b.y <= 0.0) {
+            return 1.0;
+        }
+        return (outer_sum
+              + shadow_ring(plane, 0.3468 * v + 0.0690 * w)
+              + shadow_ring(plane, 0.5092 * v + 0.3402 * w)) * 0.0625;
     }
-    vec2 w = vec2(-v.y,v.x);
-    return (shadow_ring(plane, 0.483*v + 0.129*w)
-          + shadow_ring(plane, 0.433*v + 0.750*w)) * 0.125;
+    vec2 v = vec2(radius, 0.0);
+    vec2 w = vec2(0.0, radius);
+    return (shadow_ring(plane, 0.483 * v + 0.129 * w)
+          + shadow_ring(plane, 0.433 * v + 0.750 * w)) * 0.125;
 }
 
 float shadow_layer(vec3 p, vec3 n, float cam_dist, uint c, bool pinned, bool thin) {
@@ -594,6 +606,40 @@ float grain_noise(vec3 p) {
     vec4 l = mix(
         vec4(grain_hash(cell), grain_hash(cell + dy), grain_hash(cell + dz), grain_hash(cell + dy + dz)),
         vec4(grain_hash(cell + dx), grain_hash(cell + dx + dy), grain_hash(cell + dx + dz), grain_hash(cell + dx + dy + dz)),
+        u.x
+    );
+    vec2 m = mix(l.xz, l.yw, u.y);
+    return mix(m.x, m.y, u.z);
+}
+
+float grain_hash_a(vec3 a) {
+    vec3 b = a + dot(a, a.yzx + vec3(33.33));
+    return fract((b.x + b.y) * b.z);
+}
+
+// Periodic lattice noise centred on [-period/2, period/2): matches grain_noise bit-for-bit
+// inside the central span and tiles seamlessly across PATTERN_SPAN origin wraps.
+float grain_noise_tiled(vec3 p, float period) {
+    vec3 cell = floor(p);
+    vec3 u = smoothstep(vec3(0.0), vec3(1.0), fract(p));
+    vec3 c0 = cell - floor(cell * (1.0 / period) + 0.5) * period;
+    vec3 c1 = c0 + 1.0 - step(0.5 * period, c0 + 1.0) * period;
+    const vec3 k = vec3(0.1031, 0.1030, 0.0973);
+    vec3 a0 = fract(c0 * k);
+    vec3 a1 = fract(c1 * k);
+    vec4 l = mix(
+        vec4(
+            grain_hash_a(a0),
+            grain_hash_a(vec3(a0.x, a1.y, a0.z)),
+            grain_hash_a(vec3(a0.x, a0.y, a1.z)),
+            grain_hash_a(vec3(a0.x, a1.y, a1.z))
+        ),
+        vec4(
+            grain_hash_a(vec3(a1.x, a0.y, a0.z)),
+            grain_hash_a(vec3(a1.x, a1.y, a0.z)),
+            grain_hash_a(vec3(a1.x, a0.y, a1.z)),
+            grain_hash_a(a1)
+        ),
         u.x
     );
     vec2 m = mix(l.xz, l.yw, u.y);
@@ -807,7 +853,7 @@ vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
         float fog_dist = sky ? end : (fade ? min(dist, end) : dist);
         vol_result = evaluate_volumetric_stack(pixel, screen_uv, ray_dir, fog_dist, tile_lfv_count);
 #ifdef VELA_AERIAL
-        if ((fog_u.vol_flags.x & STAGE_HEIGHT_FOG) != 0u && fog_u.layer0_albedo.w == 3.0) {
+        if ((fog_u.vol_flags.x & STAGE_HEIGHT_FOG) != 0u && fog_u.curve_and_sky_dissolve.x == 3.0) {
             // Retain T of surface luminance but only T² of its chroma.
             float luma = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
             hdr = mix(vec3(luma), hdr, vol_result.a);

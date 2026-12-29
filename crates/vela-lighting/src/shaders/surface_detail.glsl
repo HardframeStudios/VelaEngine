@@ -20,7 +20,7 @@ vec3 surface_color(Surface i, vec3 n, float rough, float dist, vec3 base) {
         float variation = grain_noise(i.object_p * 6.0);
         return base * mix(1.0, (0.32 + 0.68 * tip) * (0.63 + 0.82 * variation), weight);
     }
-    vec3 p = (kind == SOIL || kind == WEATHERED_STONE) ? i.p : i.object_p;
+    vec3 p = i.object_p;
     if (kind == BARK) {
         vec3 q = p * vec3(1.0, 0.18, 1.0);
         float warp = grain_noise(q * 7.0);
@@ -34,9 +34,10 @@ vec3 surface_color(Surface i, vec3 n, float rough, float dist, vec3 base) {
         return mix(base, mix(wood, vec3(0.31, 0.34, 0.19), lichen), weight);
     }
     if (kind == WEATHERED_STONE || kind == SOIL) {
-        float broad = grain_noise(p * 2.4);
-        float chips = grain_noise(p * 17.0 + vec3(broad));
-        float grit = grain_noise(p * 108.0);
+        p = i.p + frame.origin.xyz;
+        float broad = grain_noise_tiled(p * 2.4, 3072.0);
+        float chips = grain_noise_tiled(p * 17.0 + vec3(broad), 21760.0);
+        float grit = grain_noise_tiled(p * 108.0, 138240.0);
         float patch = broad * 0.52 + chips * 0.32 + grit * 0.16;
         vec3 color = base * (0.14 + 0.72 * chips + 0.89 * grit);
         if (kind == WEATHERED_STONE) {

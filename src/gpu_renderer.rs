@@ -59,7 +59,9 @@ pub struct Renderer {
     /// Dimension of the square light depth texture in texels.
     pub shadow_size: u32,
     /// Reverse-Z depth offset, packed into `frame.sun.w`. Zero is a valid bias:
-    /// shadows are switched by `frame.radiance.w`, not by this value.
+    /// shadows are switched by `frame.radiance.w`, not by this value. A light with
+    /// perspective takes it in texels, where the default is half a texel, and the
+    /// shader divides by the clip `w`.
     pub shadow_bias: f32,
     /// Application-controlled shader input, packed into `frame.eye.w`.
     pub time_seconds: f32,
@@ -96,13 +98,17 @@ impl Renderer {
     /// Use an sRGB render target. `shadow_size` is the dimension of the square
     /// light depth texture; set to 1 for a minimal placeholder without shadows.
     pub fn new(device: &w::Device, format: w::TextureFormat, shadow_size: u32) -> Self {
-        Self::with_trusted_shader_and_scene(
-            device,
-            format,
-            shadow_size,
-            SHADER,
-            GpuScene::shared(device),
-        )
+        // SAFETY: `SHADER` is built from `scene.glsl` against `scene_contract()`, accesses only
+        // in-bounds instance/vertex indices, and has no unbounded loops.
+        unsafe {
+            Self::with_trusted_shader_and_scene(
+                device,
+                format,
+                shadow_size,
+                SHADER,
+                GpuScene::shared(device),
+            )
+        }
     }
     /// Construct a renderer sharing an existing [`SharedGpuScene`] with another renderer.
     pub fn with_gpu_scene(
@@ -111,7 +117,11 @@ impl Renderer {
         shadow_size: u32,
         scene_gpu: SharedGpuScene,
     ) -> Self {
-        Self::with_trusted_shader_and_scene(device, format, shadow_size, SHADER, scene_gpu)
+        // SAFETY: `SHADER` is built from `scene.glsl` against `scene_contract()`, accesses only
+        // in-bounds instance/vertex indices, and has no unbounded loops.
+        unsafe {
+            Self::with_trusted_shader_and_scene(device, format, shadow_size, SHADER, scene_gpu)
+        }
     }
     /// Supply a compiled WGSL shader matching [`scene_contract`] (runs with safe bounds checks).
     /// The text is not validated first, so a mistake in it panics inside `wgpu`;
@@ -193,15 +203,25 @@ impl Renderer {
         let shader = create_checked_shader_module(device, Some("vela scene"), source);
         Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
     }
-    /// Build a renderer from the build-time validated default `scene.glsl` shader (unchecked fast path).
-    pub fn with_trusted_shader_and_scene(
+    /// Build a renderer from a pre-validated WGSL shader without `wgpu` runtime bounds or
+    /// loop checks (`ShaderRuntimeChecks::unchecked()`).
+    ///
+    /// Prefer [`Self::with_shader_and_scene`] or [`Self::with_compiled_shader`] for custom shaders.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `source`:
+    /// 1. Is valid WGSL matching [`crate::shader::scene_contract`] (for example, compiled at
+    ///    build time via `vela-shader`).
+    /// 2. Keeps every buffer, storage, and texture index within the bounds of the bound resources.
+    /// 3. Terminates in every loop so no out-of-bounds GPU access or infinite loop can occur.
+    pub unsafe fn with_trusted_shader_and_scene(
         device: &w::Device,
         format: w::TextureFormat,
         shadow_size: u32,
         source: &str,
         scene_gpu: SharedGpuScene,
     ) -> Self {
-        // SAFETY: Build-time Naga-validated `scene.glsl` shader matching `scene_contract()`.
+        // SAFETY: Caller upholds all `create_trusted_shader_module` invariants documented above.
         let shader = unsafe { create_trusted_shader_module(device, Some("vela scene"), source) };
         Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
     }
@@ -298,7 +318,7 @@ impl Renderer {
             depth: None,
             shadows: false,
             shadow_size,
-            shadow_bias: 0.0008,
+            shadow_bias: crate::view::SHADOW_BIAS,
             time_seconds: 0.,
             shadow_cache: None,
             #[cfg(feature = "forward-ao")]
@@ -813,6 +833,12 @@ impl Renderer {
             .radiance
             .extend(if self.shadows { 1. } else { 0. })
             .to_array();
+        let projection = if cached_shadow.is_some() {
+            shadow_vp
+        } else {
+            shadow.map_or(Mat4::IDENTITY, RenderList::projection_matrix)
+        };
+        data[10][3] *= super::shadow_bias_scale(projection, shadow_texel_per_w);
         data[12] = light.sky.extend(shadow_texel_per_w).to_array();
         data[13] = light.ground.extend(0.).to_array();
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&data));

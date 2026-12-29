@@ -1,4 +1,8 @@
 #version 450
+#ifdef ENTRY_expand_cull_and_splat_fog
+#define ENTRY_expand_cull_and_splat
+#define CLOUD_FOG
+#endif
 
 // QAVR v3 Compute Stage:
 // 1. Instance-level frustum culling & area-conserving stochastic prefix LOD -> 128-particle WorkTiles
@@ -125,6 +129,9 @@ void main() {
     if (local_id >= inst_count) {
         return;
     }
+    uint tile_start = frame.tile_u.x;
+    uint tile_end = frame.tile_u.y;
+    bool first_slice = tile_start == 0u;
     uint inst_idx = frame.batch_u.x + local_id;
     CloudInstance inst = instances[inst_idx];
     float abs_scale = abs(inst.pos_scale.w);
@@ -136,17 +143,19 @@ void main() {
     float far_z = frame.viewport.w;
 
     if (r_world <= 0.0 || cz + r_world <= near_z || cz - r_world >= far_z) {
-        atomicAdd(state[STAT_INST_CULLED], 1u);
+        if (first_slice) {
+            atomicAdd(state[STAT_INST_CULLED], 1u);
+        }
         return;
     }
 
     bool is_ortho = frame.tuning.w > 0.5;
-    vec2 bx = is_ortho
+    vec2 bx = ordered(is_ortho
         ? (vec2(c_view.x - r_world, c_view.x + r_world) * frame.proj_params.x)
-        : (axis_bounds(c_view.x, cz, r_world, near_z) * frame.proj_params.x);
-    vec2 by = is_ortho
+        : (axis_bounds(c_view.x, cz, r_world, near_z) * frame.proj_params.x));
+    vec2 by = ordered(is_ortho
         ? (vec2(c_view.y - r_world, c_view.y + r_world) * frame.proj_params.y)
-        : (axis_bounds(c_view.y, cz, r_world, near_z) * frame.proj_params.y);
+        : (axis_bounds(c_view.y, cz, r_world, near_z) * frame.proj_params.y));
     float w = frame.viewport.x;
     float h = frame.viewport.y;
     vec2 shift = cloud_ndc_shift();
@@ -155,13 +164,15 @@ void main() {
     float py0 = (0.5 - (by.y + shift.y) * 0.5) * h;
     float py1 = (0.5 - (by.x + shift.y) * 0.5) * h;
     if (px1 < 0.0 || px0 >= w || py1 < 0.0 || py0 >= h) {
-        atomicAdd(state[STAT_INST_CULLED], 1u);
+        if (first_slice) {
+            atomicAdd(state[STAT_INST_CULLED], 1u);
+        }
         return;
     }
 
     float diam_px = is_ortho
-        ? (r_world * frame.proj_params.y * h)
-        : (r_world * frame.proj_params.y * h / max(cz, near_z));
+        ? (r_world * abs(frame.proj_params.y) * h)
+        : (r_world * abs(frame.proj_params.y) * h / max(cz, near_z));
 
     uint total = frame.batch_u.z;
     uint pin_total = min(frame.batch_u.w, total);
@@ -196,14 +207,23 @@ void main() {
     // Pack both spans into 128-lane work tiles matching modern GPU wavefront occupancy.
     uint count = pin_n + shell_n;
     uint num_tiles = (count + 127u) / 128u;
-    uint base = atomicAdd(state[BATCH_TILES], num_tiles);
-    atomicAdd(state[STAT_INST_VIS], 1u);
-    atomicAdd(state[STAT_PARTICLES], count);
-    atomicAdd(state[STAT_WORK_TILES], num_tiles);
-    for (uint t = 0u; t < num_tiles; t++) {
-        uint dst = base + t;
+    if (first_slice) {
+        atomicAdd(state[STAT_INST_VIS], 1u);
+    }
+    uint slice_end = min(num_tiles, tile_end);
+    if (tile_start >= slice_end) {
+        return;
+    }
+    uint slice_tiles = slice_end - tile_start;
+    uint p_start = tile_start * 128u;
+    uint p_end = min(count, slice_end * 128u);
+    uint base = atomicAdd(state[BATCH_TILES], slice_tiles);
+    atomicAdd(state[STAT_PARTICLES], p_end - p_start);
+    atomicAdd(state[STAT_WORK_TILES], slice_tiles);
+    for (uint i = 0u; i < slice_tiles; i++) {
+        uint dst = base + i;
         if (dst < frame.config.z) {
-            uint start = t * 128u;
+            uint start = (tile_start + i) * 128u;
             uint n = min(128u, count - start);
             uint pins = min(128u, max(pin_n, start) - start);
             uint first = (pins > 0u) ? start : (start + (pin_total - pin_n));
@@ -273,8 +293,8 @@ void main() {
                 float ratio = 1.0 + float(s_local.orbital & 0xFFu) * (1.0 / 16.0);
                 float r_outer = ((raw_r >= 0.0) ? (raw_r * ratio) : abs(raw_r)) * abs_scale * boost;
                 if (r_outer > 0.0 && cz + r_outer > near_z && cz - r_outer < far_z) {
-                    vec2 obx = axis_bounds(c_view.x, cz, r_outer, near_z) * frame.proj_params.x;
-                    vec2 oby = axis_bounds(c_view.y, cz, r_outer, near_z) * frame.proj_params.y;
+                    vec2 obx = ordered(axis_bounds(c_view.x, cz, r_outer, near_z) * frame.proj_params.x);
+                    vec2 oby = ordered(axis_bounds(c_view.y, cz, r_outer, near_z) * frame.proj_params.y);
                     float opx0 = ((obx.x + shift.x) * 0.5 + 0.5) * w;
                     float opx1 = ((obx.y + shift.x) * 0.5 + 0.5) * w;
                     float opy0 = (0.5 - (oby.y + shift.y) * 0.5) * h;
@@ -298,12 +318,12 @@ void main() {
             }
 
             if (r_core > 0.0 && cz + r_core > near_z && cz - r_core < far_z) {
-                vec2 bx = is_ortho
+                vec2 bx = ordered(is_ortho
                     ? (vec2(c_view.x - r_core, c_view.x + r_core) * frame.proj_params.x)
-                    : (axis_bounds(c_view.x, cz, r_core, near_z) * frame.proj_params.x);
-                vec2 by = is_ortho
+                    : (axis_bounds(c_view.x, cz, r_core, near_z) * frame.proj_params.x));
+                vec2 by = ordered(is_ortho
                     ? (vec2(c_view.y - r_core, c_view.y + r_core) * frame.proj_params.y)
-                    : (axis_bounds(c_view.y, cz, r_core, near_z) * frame.proj_params.y);
+                    : (axis_bounds(c_view.y, cz, r_core, near_z) * frame.proj_params.y));
                 float px0 = ((bx.x + shift.x) * 0.5 + 0.5) * w;
                 float px1 = ((bx.y + shift.x) * 0.5 + 0.5) * w;
                 float py0 = (0.5 - (by.y + shift.y) * 0.5) * h;
@@ -334,6 +354,28 @@ void main() {
                                     vec2 ebm = unpackHalf2x16(s_local.emission_b_metallic);
                                     vec3 v_view = is_ortho ? vec3(0.0, 0.0, 1.0) : normalize(-c_view);
                                     vec3 n_view = normalize(v_view + frame.sun_view.xyz * 0.25);
+#ifdef CLOUD_FOG
+                                    vec3 lit_rad = frame.radiance.rgb * cloud_sun_transmission(w_pos.y);
+                                    vec3 lin = shade_pbr_linear(
+                                        frame.sun_view.xyz,
+                                        lit_rad,
+                                        frame.sky.rgb,
+                                        frame.ground.rgb,
+                                        frame.inv_view,
+                                        ar.rgb,
+                                        max(ar.w, 0.08),
+                                        vec3(erg.x, erg.y, ebm.x),
+                                        clamp(ebm.y, 0.0, 1.0),
+                                        n_view,
+                                        v_view
+                                    );
+                                    if (!cloud_linear_output()) {
+                                        float cam_dist = is_ortho ? z_front : length(c_view);
+                                        vec4 fog = cloud_eval_fog(w_pos, cam_dist, is_ortho);
+                                        lin = lin * fog.a + fog.rgb;
+                                    }
+                                    vec3 rgb = cloud_output(lin);
+#else
                                     vec3 rgb = shade_pbr(
                                         frame.sun_view.xyz,
                                         frame.radiance.rgb,
@@ -347,6 +389,7 @@ void main() {
                                         n_view,
                                         v_view
                                     );
+#endif
                                     uint cand = (z17 << 15u) | pack_rgb555(rgb);
                                     if (cand > micro_vis[pidx]) {
                                         atomicMax(micro_vis[pidx], cand);
@@ -362,6 +405,15 @@ void main() {
                             float rough = max(ar.w, 0.08);
                             vec3 emission = vec3(erg.x, erg.y, ebm.x);
                             float metal = clamp(ebm.y, 0.0, 1.0);
+#ifdef CLOUD_FOG
+                            bool ldr_haze = !cloud_linear_output();
+                            vec3 lit_rad = frame.radiance.rgb * cloud_sun_transmission(w_pos.y);
+                            vec4 sphere_fog = vec4(0.0, 0.0, 0.0, 1.0);
+                            if (ldr_haze) {
+                                float cam_dist = is_ortho ? max(cz - r_core, near_z) : length(c_view);
+                                sphere_fog = cloud_eval_fog(w_pos, cam_dist, is_ortho);
+                            }
+#endif
 
                             int x0 = int(floor(clamp(px0, 0.0, w - 1.0)));
                             int x1 = int(floor(clamp(px1, 0.0, w - 1.0)));
@@ -400,6 +452,25 @@ void main() {
                                                 uint z17 = pack_depth_z17(rev_z);
                                                 uint pidx = uint(py * wi + px);
                                                 if (((z17 << 15u) | 0x7FFFu) > micro_vis[pidx]) {
+#ifdef CLOUD_FOG
+                                                    vec3 lin = shade_pbr_linear(
+                                                        frame.sun_view.xyz,
+                                                        lit_rad,
+                                                        frame.sky.rgb,
+                                                        frame.ground.rgb,
+                                                        frame.inv_view,
+                                                        base,
+                                                        rough,
+                                                        emission,
+                                                        metal,
+                                                        n_view,
+                                                        vec3(0.0, 0.0, 1.0)
+                                                    );
+                                                    if (ldr_haze) {
+                                                        lin = lin * sphere_fog.a + sphere_fog.rgb;
+                                                    }
+                                                    vec3 rgb = cloud_output(lin);
+#else
                                                     vec3 rgb = shade_pbr(
                                                         frame.sun_view.xyz,
                                                         frame.radiance.rgb,
@@ -413,6 +484,7 @@ void main() {
                                                         n_view,
                                                         vec3(0.0, 0.0, 1.0)
                                                     );
+#endif
                                                     uint cand = (z17 << 15u) | pack_rgb555(rgb);
                                                     if (cand > micro_vis[pidx]) {
                                                         atomicMax(micro_vis[pidx], cand);
@@ -451,6 +523,25 @@ void main() {
                                                 if (((z17 << 15u) | 0x7FFFu) > micro_vis[pidx]) {
                                                     vec3 n_raw = inside ? (c_view - p_view) : (p_view - c_view);
                                                     vec3 n_view = (dot(n_raw, n_raw) > 1e-10) ? normalize(n_raw) : (-d);
+#ifdef CLOUD_FOG
+                                                    vec3 lin = shade_pbr_linear(
+                                                        frame.sun_view.xyz,
+                                                        lit_rad,
+                                                        frame.sky.rgb,
+                                                        frame.ground.rgb,
+                                                        frame.inv_view,
+                                                        base,
+                                                        rough,
+                                                        emission,
+                                                        metal,
+                                                        n_view,
+                                                        -d
+                                                    );
+                                                    if (ldr_haze) {
+                                                        lin = lin * sphere_fog.a + sphere_fog.rgb;
+                                                    }
+                                                    vec3 rgb = cloud_output(lin);
+#else
                                                     vec3 rgb = shade_pbr(
                                                         frame.sun_view.xyz,
                                                         frame.radiance.rgb,
@@ -464,6 +555,7 @@ void main() {
                                                         n_view,
                                                         -d
                                                     );
+#endif
                                                     uint cand = (z17 << 15u) | pack_rgb555(rgb);
                                                     if (cand > micro_vis[pidx]) {
                                                         atomicMax(micro_vis[pidx], cand);

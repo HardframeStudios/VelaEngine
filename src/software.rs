@@ -161,7 +161,7 @@ impl ShadowMap {
         Ok(Self {
             clip: Mat4::IDENTITY,
             depth: Depth::new(size, size)?,
-            bias: 0.0008,
+            bias: crate::view::SHADOW_BIAS,
             texel_per_w: 2.0 / size.max(1) as f32,
         })
     }
@@ -171,6 +171,17 @@ impl ShadowMap {
         let scale = proj.x_axis.x.abs().min(proj.y_axis.y.abs()).max(1e-6);
         self.texel_per_w = 2.0 / (scale * self.depth.width.max(1) as f32);
         self.depth.draw(light_view, |_, _, _, _| {});
+    }
+    /// [`Self::bias`] in the depth of the map at clip position `q`. Depth is `a / w + b` under a
+    /// light with perspective, so a fixed step of it would grow with the square of the distance:
+    /// there the default bias is one texel.
+    pub fn depth_bias(&self, q: Vec4) -> f32 {
+        let toward = self.clip.row(3).truncate();
+        if toward == Vec3::ZERO {
+            return self.bias;
+        }
+        let b = self.clip.row(2).truncate().dot(toward) / toward.length_squared();
+        (q.z / q.w - b) * self.texel_per_w * (self.bias / crate::view::SHADOW_BIAS)
     }
     /// Fraction of a 3×3 neighbourhood that is lit at a world position using
     /// tangential normal offset and per-texel receiver-plane depth.
@@ -212,10 +223,11 @@ impl ShadowMap {
         } else {
             Vec2::ZERO
         };
+        let bias = self.depth_bias(q) * 0.5;
         let mut lit = 0;
         for j in y - 1..=y + 1 {
             let row = j.clamp(0, size - 1);
-            let reference = ndc.z + self.bias * 0.5 + slope.y * (row as f32 + 0.5 - center.y);
+            let reference = ndc.z + bias + slope.y * (row as f32 + 0.5 - center.y);
             for i in x - 1..=x + 1 {
                 let col = i.clamp(0, size - 1);
                 let idx = row as usize * size as usize + col as usize;
@@ -227,14 +239,15 @@ impl ShadowMap {
     }
     /// Fraction of a 3×3 neighbourhood that is lit at a world position.
     pub fn visibility(&self, position: Vec3, cosine: f32) -> f32 {
-        let ndc = self.clip.project_point3(position);
+        let q = self.clip * position.extend(1.);
+        let ndc = q.truncate() / q.w;
         if ndc.x.abs() > 1. || ndc.y.abs() > 1. || !(0. ..=1.).contains(&ndc.z) {
             return 1.;
         }
         let size = self.depth.width as i32;
         let x = ((ndc.x * 0.5 + 0.5) * size as f32) as i32;
         let y = ((0.5 - ndc.y * 0.5) * size as f32) as i32;
-        let reference = ndc.z + self.bias * (2. - cosine.clamp(0., 1.));
+        let reference = ndc.z + self.depth_bias(q) * (2. - cosine.clamp(0., 1.));
         let mut lit = 0;
         for j in y - 1..=y + 1 {
             for i in x - 1..=x + 1 {

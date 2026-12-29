@@ -46,5 +46,5 @@ pipe.render_captured(&queue, &mut scene, camera, &target, |_| {})?;
 ```
 
 - **`InstanceStream` (`range-streaming`):** `let mut stream = InstanceStream::new(&device, source, page_bytes /* % 4 == 0 */, cap)?;` → `stream.request(offset, prio)?;` → `manager.stream_instances(&mut stream, allowance)?;` before `update`.
-- **Standalone DAG budget:** `gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` (coarse cut pinned first, `ADMISSION_FRAMES = 8`). Per-vertex baked light counts in `max_resident_bytes` and loads/evicts with its `BakedGroup`.
+- **Standalone DAG budget:** `gpu::lock_scene(&pipe.scene_gpu).pool.policy = StreamingPolicy::Budgeted { upload_bytes_per_frame, max_resident_bytes }` (coarse cut pinned first, `ADMISSION_FRAMES = 8`). Camera demand goes before shadow-only demand (`CAMERA_PRIORITY_BAND`); shadows get one readback after `SHADOW_WAITS` without a page and never evict what the camera sees, so give `max_resident_bytes` room for both. Per-vertex baked light counts in `max_resident_bytes` and loads/evicts with its `BakedGroup`.
 - **Diagnostics:** `stats` (`ResourceStats`), `gpu.pool.streaming_stats()`, `pipe.supports_gpu_cull()`.

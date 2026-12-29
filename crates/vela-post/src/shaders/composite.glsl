@@ -152,7 +152,7 @@ vec3 underwater(vec3 color, vec2 uv, float t) {
         vec3 world = h.xyz / max(h.w,1e-7);
         dist = f.optics.w == 0.0 ? abs((f.optics.z-z)/f.optics.y) : length(world-f.eye.xyz);
         if (f.eye.w > 0.0 && dist < 36.0) {
-            vec2 x = world.xz + world.y*vec2(0.33,0.18);
+            vec2 x = world.xz + world.y*vec2(0.33,0.18) + vec2(f.water_absorption.w,f.grain_params.w);
             vec2 ripple = sin(x.yx*1.7 + t*vec2(0.62,-0.48));
             vec2 phase = x*vec2(3.9,4.3)+ripple*1.3+t*vec2(0.75,0.49);
             vec2 fold = sin(phase)+0.45*sin(phase.yx*1.7-t);

@@ -106,6 +106,18 @@ impl DeformationHistory {
         stream: &Stream,
         active: bool,
     ) -> Option<&w::TextureView> {
+        self.encode_with_instances(renderer, encoder, shared, stream, None, active)
+    }
+
+    pub fn encode_with_instances(
+        &mut self,
+        renderer: &LitRenderer,
+        encoder: &mut w::CommandEncoder,
+        shared: &SharedGpuScene,
+        stream: &Stream,
+        pinned_instances: Option<&w::Buffer>,
+        active: bool,
+    ) -> Option<&w::TextureView> {
         let next = NEXT_DISPATCH.load(Ordering::Relaxed);
         let first = std::mem::replace(&mut self.next, next);
         if !active || next == first {
@@ -124,6 +136,7 @@ impl DeformationHistory {
                     draw,
                     slot,
                     &positions.buffer,
+                    positions.offset,
                 ))
             })
             .peekable();
@@ -133,7 +146,7 @@ impl DeformationHistory {
         let reprojection = self
             .pipeline
             .get_or_init(|| DeformationPipeline::new(device));
-        let instances = &gpu.instances.buffer;
+        let instances = pinned_instances.unwrap_or(&gpu.instances.buffer);
         if self
             .resources
             .as_ref()
@@ -191,10 +204,10 @@ impl DeformationHistory {
         pass.set_bind_group(0, &resources.group, &[]);
         pass.set_vertex_buffer(2, rows.slice(..));
         pass.set_index_buffer(pool.indices.slice(..), w::IndexFormat::Uint32);
-        for (draw, slot, previous) in draws {
+        for (draw, slot, previous, previous_offset) in draws {
             // Only the current stream is pooled; both use mesh-local indices.
             pass.set_vertex_buffer(0, pool.vertices.slice(u64::from(slot.base_vertex) * 24..));
-            pass.set_vertex_buffer(1, previous.slice(..));
+            pass.set_vertex_buffer(1, previous.slice(previous_offset..));
             pass.draw_indexed(
                 slot.first_index..slot.first_index + slot.index_count,
                 0,

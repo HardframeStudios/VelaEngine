@@ -1,7 +1,7 @@
 // Fixed 32x32 stratified meter and solar disc test in one workgroup. Histogram
 // weights and sub-bin moments are integers, independent of atomic ordering.
 layout(local_size_x=16,local_size_y=16,local_size_z=1) in;
-layout(rgba16f,set=1,binding=0) uniform writeonly image2D meter_out;
+layout(rgba32f,set=1,binding=0) uniform writeonly image2D meter_out;
 shared uint weights[64];
 shared uint moments[64];
 shared uint visible;
@@ -34,8 +34,7 @@ void main() {
     }
     barrier();
     if (id == 0u) {
-        vec3 old = texelFetch(meter_tex,ivec2(0),0).rgb;
-        old.x += old.z;
+        vec2 old = texelFetch(meter_tex,ivec2(0),0).rg;
         float gain = 1.0;
         if (f.meter.x > 0.0) {
             // Mean squared odd coordinate = (32^2-1)/3 = 341. Total weight
@@ -62,9 +61,6 @@ void main() {
             }
         }
         float visibility = mix(float(visible)/208.0,old.y,max(0.0,f.rates.w-1.0)*exp(-f.rates.z*f.clock.y));
-        // Carry the rounding residual across frames. Otherwise a small
-        // adaptation step can disappear every frame in the half-float target.
-        float rounded = unpackHalf2x16(packHalf2x16(vec2(gain,0.0))).x;
-        imageStore(meter_out,ivec2(0),vec4(rounded,visibility,gain-rounded,1.0));
+        imageStore(meter_out,ivec2(0),vec4(gain,visibility,0.0,1.0));
     }
 }

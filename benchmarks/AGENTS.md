@@ -6,7 +6,7 @@
 
 - **No commit makes the engine slower.** Before committing engine code or shaders, run:
   `cargo run -p vela-compare -- <example>` (defaults to `garden`, `--features all`, `--seconds 90`, `--base` = `HEAD` if dirty / `HEAD~1` if clean; pass touched examples).
-- Builds base and working copy, runs them in turns (≤90 s/example by default; `--base REV`, `--seconds N`), and answers `no difference`, `no difference above X %`, `faster`, `SLOWER` (exit 1), or `too noisy to tell`.
+- Builds base and working copy, runs them in turns (≤90 s/example by default; `--base REV`, `--seconds N`, `--metric NAME`, `--args "LIST"`, `--build-only`), and answers `no difference`, `no difference above X %`, `faster`, `SLOWER` (exit 1), or `too noisy to tell`. Examples without a GPU timer are judged by whole-frame time.
 
 ## Recording Benchmarks (`--benchmark --save`)
 

@@ -88,6 +88,9 @@ pub struct Colony {
     pub is_head: Vec<u8>,
     pub field: Field,
     pub grid: SphereGrid,
+    /// The middle of the arena floor in world space: zero until [`Colony::shift_origin`] moves it.
+    /// `field` and `grid` work relative to this point, all other positions are in world space.
+    pub arena: Vec3A,
     pub time: f32,
     pub target: Vec3A,
     pub manual: Option<Vec3A>,
@@ -181,6 +184,7 @@ impl Colony {
                 .collect(),
             field,
             grid: SphereGrid::new(bounds, radius, count * POINTS)?,
+            arena: Vec3A::ZERO,
             time: -(settings.settle_ticks as f32) / HZ,
             target: Vec3A::ZERO,
             manual: None,
@@ -226,10 +230,16 @@ impl Colony {
             chain::scatter_chain(points, velocity, &state, origin, speed, &cfg);
         }
     }
-    /// Translate every world-space position inside the colony by `delta` for sliding-origin arenas.
+    /// Move the whole colony by `delta` for a world with a sliding origin: the worms, their goal
+    /// and blasts, `blocks`, and the floor, walls and ceiling. The next [`Self::step`] goes on as
+    /// if nothing had moved, up to the rounding of positions that far from zero.
     pub fn shift_origin(&mut self, delta: Vec3A) {
         if !delta.is_finite() || delta == Vec3A::ZERO {
             return;
+        }
+        self.arena += delta;
+        for b in &mut self.blocks {
+            *b = b.shifted(delta);
         }
         for p in &mut self.points {
             *p += delta;
@@ -275,6 +285,22 @@ impl Colony {
         }
         self.time += 1. / HZ;
         self.target = self.manual.unwrap_or(goal);
+        // The tick runs relative to the arena, where `f32` is finest: far from zero only the final
+        // poses are rounded.
+        let origin = self.arena;
+        let moved = origin != Vec3A::ZERO;
+        let mut near = [Block::new([0.; 2], [0.; 2], 0.); Field::MAX_BLOCKS];
+        let mut blocks = self.blocks.as_slice();
+        if moved {
+            for (local, b) in near.iter_mut().zip(blocks) {
+                *local = b.shifted(-origin);
+            }
+            blocks = &near[..blocks.len().min(Field::MAX_BLOCKS)];
+            for p in &mut self.points {
+                *p -= origin;
+            }
+        }
+        let target = self.target - origin;
         let cfg = self.settings;
         let (sin_step, cos_step) = cfg.wave_spacing.sin_cos();
         let turn = 1. - (-cfg.turn_rate / HZ).exp();
@@ -293,8 +319,8 @@ impl Colony {
             let phase = self.time * worm.frequency + worm.phase;
             let (mut s, mut c) = phase.sin_cos();
             let scout = worm.tint.powi(5);
-            let delta = (self.target - points[0]).with_y(0.)
-                + worm.axis * (0.28 + scout * (1.05 + 0.34 * c));
+            let delta =
+                (target - points[0]).with_y(0.) + worm.axis * (0.28 + scout * (1.05 + 0.34 * c));
             let desired = delta / (0.24 + delta.length_squared()).sqrt();
             worm.heading = worm.heading.lerp(desired, turn);
             let drive = worm.heading * (cfg.speed * ready * (1. - 0.32 * scout));
@@ -307,7 +333,7 @@ impl Colony {
                     *rest = cfg.link * (1. - cfg.contraction * (0.5 + 0.5 * c));
                 }
                 let mut speed = v - Vec3A::Y * (cfg.gravity / HZ);
-                if let Some((normal, rise)) = self.field.support(*p, &self.blocks) {
+                if let Some((normal, rise)) = self.field.support(*p, blocks) {
                     // Move the pad backwards against the surface. Redirect
                     // only the part pushing into a vertical face up the wall.
                     let front = 1. - i as f32 / (POINTS - 1) as f32;
@@ -396,11 +422,11 @@ impl Colony {
             .zip(&self.worms)
         {
             for p in &mut *points {
-                self.field.project(p, &self.blocks);
+                self.field.project(p, blocks);
             }
             Self::links(points, &worm.rest);
             for p in points {
-                self.field.project(p, &self.blocks);
+                self.field.project(p, blocks);
                 sum += *p;
             }
         }
@@ -413,6 +439,12 @@ impl Colony {
             *v = ((*p - *old) * HZ).clamp_length_max(cfg.link * HZ * 2.);
         }
         self.center = sum / self.points.len() as f32;
+        if moved {
+            for p in self.points.iter_mut().chain(&mut self.previous) {
+                *p += origin;
+            }
+            self.center += origin;
+        }
     }
     /// Solve disjoint bonds together before alternating parity. No adjacent
     /// dependencies inside each batch, so the CPU overlaps their square roots.

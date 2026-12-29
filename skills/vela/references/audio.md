@@ -32,12 +32,13 @@ scene.add("src").at(3., 1., -4.).with(AudioSource::new(h));
 audio.sync(&scene)?; // or audio.sync_occluded(&scene, &space)?
 ```
 
-- **Streaming:** `let (track, worker) = Decoder::open(path)?.stream(rate, cap)?; mixer.music.push(track);` (retain `worker`). `qoa::QoaStream::open(reader)` + `spawn_music(output_rate, capacity, looping)` (`audio-stream`) requires `R: Read + Seek + Send + 'static`.
+- **Streaming:** `let (track, worker) = Decoder::open(path)?.stream(rate, cap)?; mixer.music.push(track);` (retain `worker`). `qoa::QoaStream::open(reader)` + `spawn_music(output_rate, capacity, looping)` (`audio-stream`) requires `R: Read + Seek + Send + 'static`. `mixer.music[i].paused = true` fades out over 128 frames and keeps the queue; `false` fades back in.
 - **DSP & EFX (note `Option` constructors):**
   - `efx::BiquadFilter::new(kind: efx::BiquadKind, sample_rate, freq_hz, q)` and `efx::SoftLimiter` (`Output::play_limited(limiter: SoftLimiter, render, on_err)`).
   - `Reverb::new(rate, ReverbSettings::default()) -> Option<Self>` → `rv.process(&mut blk)` (`rv.reset()` on teleport).
   - `Bank::try_measured(rate, &sinc) -> Option<Arc<Self>>` → `Binaural::new(bank)` or `AudioRenderer::with_hrtf(bank)`.
   - `Room::new(w, h, dx, c) -> Option<Self>` (`dt = 0.7 * dx / c`, call `prepare()` after `walls` edits).
+- **Shift of the origin (`audio-scene`):** after `scene.rebase_origin` the next `AudioScene::sync` moves the listener and anchored sources with one `AudioCommand::Shift`; move voices without an `AudioSource` yourself (`AudioShift::insert(handle.slot)`).
 - **Voice stealing (`audio-voices`):** `VoiceBudget::tie_breaker` (`prelude::TieBreaker`) selects `SlotIndex` (default) or `NewestOnset` (evicts the oldest equal-priority voice via `Voice::onset`).
 - **Cached occlusion (`audio-scene, audio-occlusion`):** `occlusion_cache.enabled` defaults to **`false`** — enable `audio.occlusion_cache.enabled = true` for caching and attenuation culling (`OcclusionCacheConfig::{cull_gain_threshold, max_source_gain}`, clamps `reference_distance >= 0.001`). Call `audio.bump_obstruction_epoch()` when doors/moving colliders move. `ray_budget` caps rays per call (`0` = none); a source with `Occlusion::radius > 0` needs 5 rays and spreads them over calls when fewer are left. Waiting sources (`occlusion_stats.deferred`) keep their last gain; before the first full check it is that of the rays cast so far, `1.0` without any.
 - **Sync & Doppler:** `AudioScene::sync`/`sync_occluded` prioritizes uncached one-shots over stale loops, preserves `occlusion_stats` on `QueueFull`, and computes smoothed Doppler velocities when `AudioScene::doppler_dt > 0.0` (`doppler_smoothing` defaults `0.25`).

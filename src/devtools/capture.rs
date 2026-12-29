@@ -166,7 +166,10 @@ impl Probe {
         }
 
         let mut nodes = Vec::with_capacity(scene.len());
-        let mut warnings = Vec::new();
+        let mut warnings = crate::gpu::adapter::ADAPTER_WARNINGS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         for (slot, raw) in scene.graph.nodes.iter().enumerate() {
             if !raw.live {
                 cache.slots[slot] = None;

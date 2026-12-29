@@ -3,14 +3,14 @@ use anyhow::{Result, ensure};
 use vela::asset::Profile;
 pub type Block = [[u8; 4]; 16];
 
-pub fn encode(profile: Profile, rgba: &[u8], w: usize, h: usize, out: &mut [u8]) -> Result<()> {
-    let encode: fn(&Block) -> [u8; 16] = match profile {
-        #[cfg(feature = "profile-astc")]
-        Profile::Astc => astc,
-        #[cfg(feature = "profile-etc2")]
-        Profile::Etc2 => etc2,
-        _ => anyhow::bail!("disabled mobile profile"),
-    };
+#[inline]
+pub fn encode_blocks(
+    rgba: &[u8],
+    w: usize,
+    h: usize,
+    out: &mut [u8],
+    mut f: impl FnMut(&Block) -> [u8; 16],
+) -> Result<()> {
     let cols = w.div_ceil(4);
     ensure!(
         w > 0
@@ -25,9 +25,20 @@ pub fn encode(profile: Profile, rgba: &[u8], w: usize, h: usize, out: &mut [u8])
         let y = i / cols * 4;
         let block =
             std::array::from_fn(|k| pixels[(y + k / 4).min(h - 1) * w + (x + k % 4).min(w - 1)]);
-        *dst = encode(&block);
+        *dst = f(&block);
     }
     Ok(())
+}
+
+#[inline]
+pub fn encode(profile: Profile, rgba: &[u8], w: usize, h: usize, out: &mut [u8]) -> Result<()> {
+    match profile {
+        #[cfg(feature = "profile-astc")]
+        Profile::Astc => encode_blocks(rgba, w, h, out, astc),
+        #[cfg(feature = "profile-etc2")]
+        Profile::Etc2 => encode_blocks(rgba, w, h, out, etc2),
+        _ => anyhow::bail!("disabled mobile profile"),
+    }
 }
 
 /// ASTC LDR 4×4, one partition, direct RGBA (CEM 12), 16 QUANT_4 weights. Blocks
@@ -161,6 +172,7 @@ pub fn astc_rgb(block: &[[f32; 3]; 16]) -> [u8; 16] {
 
 /// ETC2 individual mode with a per-subblock modifier search and EAC alpha.
 #[cfg(feature = "profile-etc2")]
+#[inline]
 pub fn etc2(block: &Block) -> [u8; 16] {
     const TABLE: [[i32; 2]; 8] = [
         [2, 8],

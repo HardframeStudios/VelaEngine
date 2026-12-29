@@ -20,6 +20,7 @@ pub mod archive;
     feature = "wav"
 ))]
 pub mod decode;
+pub mod downmix;
 #[cfg(feature = "efx")]
 pub mod efx;
 pub mod fade;
@@ -123,6 +124,9 @@ pub struct Ramps {
     pub step_from: f64,
     pub gain_left: u32,
     pub step_left: u32,
+    /// Whether the channels go to one, and their share when the gain ramp began.
+    pub mono: bool,
+    pub mono_from: f32,
 }
 impl Ramps {
     pub const FRAMES: u32 = 128;
@@ -154,7 +158,7 @@ impl Ramps {
         let n = dst.len().min(src.len()).min(self.gain_left as usize);
         for (d, &s) in dst[..n].iter_mut().zip(src) {
             self.gain_left -= 1;
-            let frame = if spatial { [s[0].midpoint(s[1]); 2] } else { s };
+            let frame = self.downmix(s, s[0].midpoint(s[1]));
             simd::add_frame(d, frame, self.gain(target));
         }
         if spatial {
@@ -203,6 +207,8 @@ impl Ramps {
 pub struct MixParams {
     pub target: Frame,
     pub ticks: f64,
+    /// Only the ramp down of a voice that is paused, see [`Voice::pause`].
+    pub paused: bool,
     #[cfg(feature = "hrtf")]
     pub direction: Option<glam::Vec3>,
 }
@@ -235,6 +241,8 @@ pub struct Voice {
     pub fade_out_start: f32,
     pub looping: bool,
     pub playing: bool,
+    /// Played in the last block, so that a pause has something to ramp down.
+    pub sounding: bool,
     /// Last target gain and source frames per second (pitch and Doppler).
     pub previous: Option<(Frame, f64)>,
     pub ramps: Ramps,
@@ -268,6 +276,7 @@ impl Voice {
             fade_out_start: 1.,
             looping: false,
             playing: true,
+            sounding: false,
             previous: None,
             ramps: Ramps::default(),
             #[cfg(feature = "spatial")]
@@ -331,8 +340,11 @@ impl Voice {
     /// stopping ends here instead, because nothing would advance its fade to the end.
     #[inline]
     pub fn prepare(&mut self, bus: &Bus) -> Option<MixParams> {
-        if !self.playing || bus.rate == 0 {
+        if !(self.playing || self.sounding) || bus.rate == 0 {
             return None;
+        }
+        if !self.playing {
+            return self.pause();
         }
         let params = self.resolve(bus);
         if params.is_none() && self.fade_out_left > 0 {
@@ -403,18 +415,25 @@ impl Voice {
         } else if self.obstruction.rate != 0 {
             self.obstruction = Default::default();
         }
+        let mono = self.joins_channels();
         if let Some(previous) = self.previous.replace((target, ticks)) {
-            self.ramps.retarget(previous, target, ticks);
+            self.ramps.retarget_mono(previous, target, ticks, mono);
+        } else {
+            self.ramps.mono = mono;
         }
+        self.sounding = true;
         Some(MixParams {
             target,
             ticks,
+            paused: false,
             #[cfg(feature = "hrtf")]
             direction: field.filter(|_| binaural).map(|f| f.direction),
         })
     }
     #[inline]
     pub fn mix_prepared(&mut self, output: &mut [Frame], bus: &Bus, params: MixParams) {
+        let len = self.audible_len(output.len(), &params);
+        let output = &mut output[..len];
         if self.fade_out_left == 0 {
             self.mix_prepared_raw(output, bus, params);
         } else {
@@ -505,6 +524,11 @@ impl Voice {
                         #[cfg(not(feature = "hrtf"))]
                         let frame = [mono; 2];
                         self.ramps.gain_left = self.ramps.gain_left.saturating_sub(1);
+                        let frame = if binaural {
+                            frame
+                        } else {
+                            self.ramps.downmix([l, r], frame[0])
+                        };
                         simd::add_frame(d, frame, self.ramps.gain(target));
                     }
                 }
@@ -606,6 +630,8 @@ impl Voice {
                 [0.; 2]
             };
             #[cfg(feature = "spatial")]
+            let stereo = frame;
+            #[cfg(feature = "spatial")]
             let frame = if self.emitter.is_some() {
                 [frame[0].midpoint(frame[1]); 2]
             } else {
@@ -617,6 +643,13 @@ impl Voice {
             #[cfg(feature = "occlusion")]
             let frame = if self.obstruction.active() {
                 [self.obstruction.process(frame[0], active); 2]
+            } else {
+                frame
+            };
+            #[cfg(feature = "spatial")]
+            let frame = if self.ramps.gain_left > 0 {
+                let point = frame[0].midpoint(frame[1]);
+                self.ramps.downmix(stereo, point)
             } else {
                 frame
             };
@@ -908,7 +941,7 @@ impl Mixer {
                 continue;
             };
             let mut off = 0usize;
-            while off < len && voice.playing {
+            while off < len {
                 let n = (len - off).min(scratch.len());
                 let sub = &mut scratch[..n];
                 sub.fill([0.; 2]);
@@ -918,6 +951,9 @@ impl Mixer {
                 }
                 if rev_g != 0. {
                     simd::add(&mut rev[off..off + n], sub, [rev_g; 2]);
+                }
+                if !voice.playing {
+                    break;
                 }
                 off += n;
             }
@@ -943,11 +979,12 @@ impl Mixer {
 
     /// Render voices into separate `dry` and `reverb_send` buses according to each voice's
     /// [`SendGain`] with zero heap allocations, allowing dry close-mic SFX/UI to bypass reverb.
+    /// Overwrites both. Past the end of the shorter one the other is silent.
     pub fn render_with_sends(&mut self, dry: &mut [Frame], reverb_send: &mut [Frame]) {
+        dry.fill([0.; 2]);
+        reverb_send.fill([0.; 2]);
         let len = dry.len().min(reverb_send.len());
         let (dry, rev) = (&mut dry[..len], &mut reverb_send[..len]);
-        dry.fill([0.; 2]);
-        rev.fill([0.; 2]);
         if self.bus.rate == 0 || len == 0 {
             return;
         }

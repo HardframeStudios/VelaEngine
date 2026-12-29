@@ -4,6 +4,7 @@
 // O(1) findMSB mip selection, and compact Pass-1 reject queues.
 
 #include "common.glsl"
+#include "dispatch.glsl"
 
 layout(std140, set = 0, binding = 0) uniform ClusterCullParams {
     mat4 clip;
@@ -227,7 +228,8 @@ bool is_backface_cone(
     vec3 cy = cross(inst.c.xyz, inst.a.xyz);
     vec3 cz = cross(inst.a.xyz, inst.b.xyz);
     float det = dot(cx, inst.a.xyz);
-    if (det <= 1e-12) {
+    float abs_det = abs(det);
+    if (abs_det <= 1e-12) {
         return false;
     }
     if (params.hiz_near_ortho.w > 0.5) {
@@ -237,12 +239,18 @@ bool is_backface_cone(
             return false;
         }
         float proj = dot(adj_d, axis_l);
+        if (det < 0.0) {
+            proj = -proj;
+        }
         return proj > 0.0 && (proj * proj) >= (cutoff * cutoff) * d2;
     }
     vec3 v_w = world_center - params.eye_lod.xyz;
     vec3 adj_v = cx * v_w.x + cy * v_w.y + cz * v_w.z;
-    float r_scaled = local_radius * det;
-    float proj = dot(adj_v, axis_l) - r_scaled;
+    float p = dot(adj_v, axis_l);
+    if (det < 0.0) {
+        p = -p;
+    }
+    float proj = p - local_radius * abs_det;
     if (proj <= 0.0) {
         return false;
     }
@@ -298,7 +306,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
+    uint idx = row_thread(gl_GlobalInvocationID);
     if (idx >= params.state.x) {
         return;
     }
@@ -316,8 +324,8 @@ void main() {
     if (!cluster_in_frustum_local(inst, cmeta.center_radius.xyz, half_ext)) {
         return;
     }
-    // A mirrored instance keeps its clusters here: the cone test is for `det > 0` alone.
-    if ((job.y & 0x80000000u) != 0u) {
+    // Single-sided instances (bit 31 normal, bit 28 mirrored) cull back-facing cones.
+    if ((job.y & 0x90000000u) != 0u) {
         vec4 c4 = vec4(cmeta.center_radius.xyz, 1.0);
         vec3 wc = vec3(dot(inst.a, c4), dot(inst.b, c4), dot(inst.c, c4));
         if (is_backface_cone(inst, wc, cmeta.center_radius.w, cmeta.cone)) {
@@ -365,7 +373,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = row_thread(gl_GlobalInvocationID);
     uint rcount = min(ctrl[15], params.state.w);
     if (r >= rcount) {
         return;
@@ -414,15 +422,16 @@ void main() {
 
     uint rcount = min(ctrl[15], params.state.w);
     ctrl[15] = rcount;
-    ctrl[4] = (rcount + 63u) / 64u;
-    ctrl[5] = 1u;
-    ctrl[6] = 1u;
+    uvec3 late_rows = dispatch_rows((rcount + 63u) / 64u);
+    ctrl[4] = late_rows.x;
+    ctrl[5] = late_rows.y;
+    ctrl[6] = late_rows.z;
     dispatch_args[0] = dx;
     dispatch_args[1] = dy;
     dispatch_args[2] = 1u;
-    dispatch_args[4] = ctrl[4];
-    dispatch_args[5] = 1u;
-    dispatch_args[6] = 1u;
+    dispatch_args[4] = late_rows.x;
+    dispatch_args[5] = late_rows.y;
+    dispatch_args[6] = late_rows.z;
 }
 #endif
 

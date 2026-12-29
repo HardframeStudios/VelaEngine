@@ -604,14 +604,13 @@ pub fn fmt_ms(v: Option<f64>) -> String {
 }
 
 pub fn run_headless(opts: Options) -> Result<()> {
-    let adapter = pollster::block_on(
-        w::Instance::new(vela::gpu::instance_descriptor()).request_adapter(
-            &w::RequestAdapterOptions {
-                power_preference: w::PowerPreference::HighPerformance,
-                ..Default::default()
-            },
-        ),
-    )?;
+    let adapter = pollster::block_on(vela::gpu::request_adapter(
+        &w::Instance::new(vela::gpu::instance_descriptor()),
+        &w::RequestAdapterOptions {
+            power_preference: w::PowerPreference::HighPerformance,
+            ..Default::default()
+        },
+    ))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let mut demo = TerrainDemo::new(opts.clone(), &adapter, format, (WIDTH, HEIGHT))?;
     let texture = demo.device.create_texture(&w::TextureDescriptor {
@@ -633,11 +632,14 @@ pub fn run_headless(opts: Options) -> Result<()> {
     if opts.benchmark || opts.micro {
         bench::run(&mut demo, &adapter.get_info(), &view)?;
     } else {
+        let mut cpu = Vec::with_capacity(frames as usize);
         for _ in 0..frames {
-            demo.draw(&view, WIDTH, HEIGHT)?;
+            cpu.push(demo.draw(&view, WIDTH, HEIGHT)?);
             let _ = demo.device.poll(w::PollType::Poll);
         }
         println!("{}", demo.status);
+        // `vela-compare` judges by it: the status shows the last frame only.
+        println!("cpu_median={}", fmt_ms(bench::median_opt(&mut cpu)));
     }
     if let Some(path) = &opts.output {
         demo.draw(&view, WIDTH, HEIGHT)?;

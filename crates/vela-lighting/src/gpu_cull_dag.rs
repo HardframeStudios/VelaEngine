@@ -11,6 +11,7 @@ use crate::{
             DAG_STATS_OFFSET, DagCullParams, GpuClusterPoolRef, GpuDagJobsRef, INST_CTRL_BYTES,
             buf_entry, compute_uniform, ro_storage, rw_storage,
         },
+        prepare::dispatch_threads,
     },
     gpu_pyramid::DepthPyramid,
 };
@@ -171,7 +172,7 @@ impl DagCullPipelines {
             pass.dispatch_workgroups(1, 1, 1);
         }
         pass.set_pipeline(&self.cull_tiles);
-        pass.dispatch_workgroups(slot.active_dag_tiles.div_ceil(64), 1, 1);
+        dispatch_threads(pass, slot.active_dag_tiles);
         pass.set_bind_group(0, &slot.prepare.dag[0], &[]);
         pass.set_pipeline(&self.prepare_groups);
         pass.dispatch_workgroups(1, 1, 1);
@@ -294,8 +295,11 @@ pub fn prepare_dag_slot(
         |p| (p.clip, p.view, p.proj_info, p.near_ortho),
     );
     let eye_lod = [cam.eye.x, cam.eye.y, cam.eye.z, cam.lod_scale];
-    let early_flags =
-        (u32::from(test_hiz) << 1) | (u32::from(record_stats) << 2) | (u32::from(prev_valid) << 3);
+    let camera_band = u32::from(slot.has_late) << 4;
+    let early_flags = (u32::from(test_hiz) << 1)
+        | (u32::from(record_stats) << 2)
+        | (u32::from(prev_valid) << 3)
+        | camera_band;
     let stream_info = [
         if pool.frame_stamp == 0 {
             0
@@ -357,7 +361,8 @@ pub fn prepare_dag_slot(
     );
 
     if slot.has_late {
-        let late_flags = 1u32 | (u32::from(test_hiz) << 1) | (u32::from(record_stats) << 2) | 8u32;
+        let late_flags =
+            1u32 | (u32::from(test_hiz) << 1) | (u32::from(record_stats) << 2) | 8u32 | camera_band;
         let late_params = DagCullParams {
             clip: cam.clip.to_cols_array_2d(),
             hiz_clip: cam.clip.to_cols_array_2d(),

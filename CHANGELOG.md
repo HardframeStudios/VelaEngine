@@ -290,6 +290,8 @@ same bytes as before, except with `--profile astc`.
 - Node matrices with a zero axis are imported.
 - On Mesa's software Vulkan driver (llvmpipe) occlusion culling no longer drops objects that show
   through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
+- `geometry::grid::push_grid_indices_simd` wrote past the end of its list when `u * v * 6` did not
+  fit into `usize`. It panics now, as `Vec` does when its capacity overflows.
 
 ### Added
 

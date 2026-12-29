@@ -1,7 +1,7 @@
 //! GLSL that the front end takes and would compute in another way than the language says.
 //!
 //! `naga` 30 runs both sides of `&&` and `||`, jumps past the condition of `do … while` at a
-//! `continue`, runs the index of `d[k++] += 3` twice and reads `float a[2][3]` as three arrays of
+//! `continue`, runs the index of `d[k++] += 3` and of `atomicAdd(d[k++], 3)` twice and reads `float a[2][3]` as three arrays of
 //! two. Each is an error here that says what to write instead. The front end makes the expressions
 //! of a function in the order in which they run, so that order tells what belongs to a side of `&&`
 //! or to an index, also behind a macro.
@@ -15,6 +15,8 @@ use naga::{
 use std::{collections::HashSet, ops::Range, path::PathBuf};
 
 pub const TWICE: &str = "the side effect in this index would run twice; put the index into a variable first, as in `uint i = k++; d[i] += 3u;`";
+pub const TWICE_ARGUMENT: &str = "the side effect in the index of this `out`, `inout` or atomic argument would run twice; put the index into a variable first, as in `uint i = k++; atomicAdd(d[i], 3u);`";
+pub const CHANGED_LATER: &str = "a later argument changes the index of this `out`, `inout` or atomic argument before it is used; put the index into a variable first, as in `uint i = k; f(d[i], k++);`";
 pub const ALWAYS_AND: &str = "the right side of this `&&` changes data and would run even if the left side is false; write `if (a) { if (f()) { … } }` or `a ? f() : false`";
 pub const ALWAYS_OR: &str = "the right side of this `||` changes data and would run even if the left side is true; write `a ? true : f()`";
 pub const PAST_CONDITION: &str = "`continue` in `do … while` would skip the condition of the loop; put the rest of the body into an `if` instead, as in `do { if (!skip) { … } } while (c);`";
@@ -40,6 +42,7 @@ pub fn reject_misread_glsl(
         if !effects.is_empty() {
             effects.sort_by_key(|effect| effect.made);
             find_repeated_indices(function, &function.body, &effects, &mut found);
+            find_repeated_arguments(module, function, &effects, &mut found);
             find_eager_sides(
                 module,
                 function,
@@ -77,25 +80,30 @@ pub fn misread(meta: Span, advice: impl Into<std::borrow::Cow<'static, str>>) ->
 pub fn each_statement<'a>(block: &'a Block, visit: &mut dyn FnMut(&'a Statement, Span)) {
     for (statement, &span) in block.span_iter() {
         visit(statement, span);
-        match statement {
-            Statement::Block(block) => each_statement(block, visit),
-            Statement::If { accept, reject, .. } => {
-                each_statement(accept, visit);
-                each_statement(reject, visit);
-            }
-            Statement::Switch { cases, .. } => {
-                for case in cases {
-                    each_statement(&case.body, visit);
-                }
-            }
-            Statement::Loop {
-                body, continuing, ..
-            } => {
-                each_statement(body, visit);
-                each_statement(continuing, visit);
-            }
-            _ => {}
+        each_inner_block(statement, &mut |block| each_statement(block, visit));
+    }
+}
+
+/// Call `visit` for the blocks that stand in a statement itself.
+pub fn each_inner_block<'a>(statement: &'a Statement, visit: &mut dyn FnMut(&'a Block)) {
+    match statement {
+        Statement::Block(block) => visit(block),
+        Statement::If { accept, reject, .. } => {
+            visit(accept);
+            visit(reject);
         }
+        Statement::Switch { cases, .. } => {
+            for case in cases {
+                visit(&case.body);
+            }
+        }
+        Statement::Loop {
+            body, continuing, ..
+        } => {
+            visit(body);
+            visit(continuing);
+        }
+        _ => {}
     }
 }
 
@@ -201,6 +209,31 @@ pub struct Effect {
     /// How many expressions there were when it ran: those with a lower index ran before.
     pub made: usize,
     pub span: Span,
+    /// The place and the value of an assignment.
+    pub assigned: Option<(Handle<Expression>, Handle<Expression>)>,
+}
+
+impl Effect {
+    /// Whether it does something else the second time, unlike `k = 0u`.
+    pub fn adds_up(&self, function: &Function) -> bool {
+        self.assigned.is_none_or(|(_, value)| {
+            !matches!(
+                function.expressions[value],
+                Expression::Literal(_)
+                    | Expression::Constant(_)
+                    | Expression::Override(_)
+                    | Expression::FunctionArgument(_)
+            )
+        })
+    }
+
+    /// Whether it is the `++` or `--` of a `k++` with this value.
+    pub fn follows(&self, function: &Function, value: Handle<Expression>) -> bool {
+        self.assigned.is_some_and(|(_, assigned)| {
+            matches!(function.expressions[assigned], Expression::Binary { left, .. } if left == value)
+                && matches!(function.expressions[value], Expression::Load { .. })
+        })
+    }
 }
 
 pub fn collect_effects(
@@ -211,26 +244,33 @@ pub fn collect_effects(
 ) {
     let mut emitted = 0;
     each_statement(block, &mut |statement, span| {
-        let made = match statement {
-            Statement::Emit(range) => {
+        let (made, assigned) = match *statement {
+            Statement::Emit(ref range) => {
                 emitted = range.index_range().end as usize;
-                None
+                return;
             }
             Statement::Store { pointer, value } => {
                 // A variable without a name is the front end's own, such as the value of `?:`.
-                let own = matches!(
-                    place_root(function, *pointer),
-                    Expression::LocalVariable(v) if function.local_variables[*v].name.is_none()
-                );
-                // The value may be a constant or a parameter, which is older.
-                (!own).then(|| emitted.max(value.index() + 1))
+                if let Expression::LocalVariable(variable) = *place_root(function, pointer)
+                    && function.local_variables[variable].name.is_none()
+                {
+                    return;
+                }
+                // A constant or a parameter is older than what ran before.
+                (emitted.max(value.index() + 1), Some((pointer, value)))
             }
             Statement::Call {
-                function, result, ..
-            } if writing.contains(function) => result.map(|result| result.index() + 1),
-            _ => None,
+                function,
+                result: Some(result),
+                ..
+            } if writing.contains(&function) => (result.index() + 1, None),
+            _ => return,
         };
-        out.extend(made.map(|made| Effect { made, span }));
+        out.push(Effect {
+            made,
+            span,
+            assigned,
+        });
     });
 }
 
@@ -275,13 +315,137 @@ pub fn find_repeated_indices(
                 ) && expressions.get_span(*handle) == written
             });
         if let Some((again, _)) = again
-            && effects
-                .iter()
-                .any(|effect| (place.index() + 1..=again.index()).contains(&effect.made))
+            && effects.iter().any(|effect| {
+                effect.adds_up(function)
+                    && (place.index() + 1..=again.index()).contains(&effect.made)
+            })
         {
             found.push(misread(written, TWICE));
         }
     });
+}
+
+/// `atomicAdd(d[k++], 3)`: the front end makes all arguments as values, and then the places among
+/// them once more, each just before the call.
+pub fn find_repeated_arguments(
+    module: &Module,
+    function: &Function,
+    effects: &[Effect],
+    found: &mut Vec<Error>,
+) {
+    let expressions = &function.expressions;
+    let is_place = |handle| {
+        matches!(
+            expressions[handle],
+            Expression::Access { .. } | Expression::AccessIndex { .. }
+        )
+    };
+    let mut check = |block: &[Statement]| {
+        for (index, statement) in block.iter().enumerate() {
+            let Statement::Call {
+                function: callee,
+                arguments,
+                ..
+            } = statement
+            else {
+                continue;
+            };
+            // Where the places are made anew: after all values.
+            let mut start = 0;
+            let mut places = Vec::with_capacity(arguments.len());
+            for (&argument, parameter) in arguments.iter().zip(&module.functions[*callee].arguments)
+            {
+                if !matches!(module.types[parameter.ty].inner, TypeInner::Pointer { .. }) {
+                    let value = without_conversion(function, argument);
+                    let step = effects
+                        .iter()
+                        .find(|effect| effect.follows(function, value));
+                    start = start.max(step.map_or(value.index() + 1, |step| step.made));
+                    continue;
+                }
+                let mut place = written_back(function, argument, &block[index + 1..]);
+                // The parts of a swizzle have no span.
+                while !expressions.get_span(place).is_defined()
+                    && let Expression::AccessIndex { base, .. } = expressions[place]
+                {
+                    place = base;
+                }
+                let span = expressions.get_span(place);
+                let mut before = expressions.iter().take(place.index()).rev();
+                let value = before
+                    .find(|(handle, _)| is_place(*handle) && expressions.get_span(*handle) == span);
+                if let Some((value, _)) = value.filter(|_| is_place(place)) {
+                    start = start.max(value.index() + 1);
+                    places.push((value.index(), place));
+                }
+            }
+            for (value, place) in places {
+                let made_anew = start + 1..=place.index();
+                let repeated = effects
+                    .iter()
+                    .any(|effect| effect.adds_up(function) && made_anew.contains(&effect.made));
+                let reads = |variable: Handle<Expression>| {
+                    let mut anew = expressions.iter().take(place.index()).skip(start);
+                    anew.any(|(_, expression)| matches!(*expression, Expression::Load { pointer } if pointer == variable))
+                };
+                let changed = || {
+                    effects
+                        .iter()
+                        .filter(|effect| (value + 2..=start).contains(&effect.made))
+                        .any(|effect| effect.assigned.is_some_and(|(place, _)| reads(place)))
+                };
+                if repeated {
+                    found.push(misread(expressions.get_span(place), TWICE_ARGUMENT));
+                } else if changed() {
+                    found.push(misread(expressions.get_span(place), CHANGED_LATER));
+                }
+                start = start.max(place.index());
+            }
+        }
+    };
+    check(&function.body);
+    each_statement(&function.body, &mut |statement, _| {
+        each_inner_block(statement, &mut |block| check(block));
+    });
+}
+
+/// An argument before it was converted to the type of the parameter.
+pub fn without_conversion(
+    function: &Function,
+    mut value: Handle<Expression>,
+) -> Handle<Expression> {
+    while let Expression::As { expr, .. } = function.expressions[value] {
+        value = expr;
+    }
+    value
+}
+
+/// The place behind an `out` argument. What a pointer cannot be passed for goes through a variable
+/// of the front end, and what follows the call copies that to the place.
+pub fn written_back(
+    function: &Function,
+    argument: Handle<Expression>,
+    after_call: &[Statement],
+) -> Handle<Expression> {
+    let Expression::LocalVariable(passed) = function.expressions[argument] else {
+        return argument;
+    };
+    after_call
+        .iter()
+        .take_while(|statement| matches!(statement, Statement::Emit(_) | Statement::Store { .. }))
+        .find_map(|statement| {
+            let Statement::Store { pointer, value } = *statement else {
+                return None;
+            };
+            let value = without_conversion(function, value);
+            let Expression::Load { pointer: from } = function.expressions[value] else {
+                return None;
+            };
+            let copied = matches!(*place_root(function, from), Expression::LocalVariable(variable)
+                if variable == passed && function.local_variables[passed].name.is_none());
+            copied.then_some(pointer)
+        })
+        .unwrap_or(argument)
 }
 
 /// The value of a constant condition.

@@ -7,7 +7,7 @@ use crate::{
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_atomic_parts::split_atomic_accesses,
     ir_calls::lower_partial_pointer_arguments,
-    ir_interface::reject_repeated_names,
+    ir_interface::{reject_hidden_names, reject_repeated_names},
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
     ir_std140::reject_misplaced_std140,
 };
@@ -519,7 +519,9 @@ pub fn compile_preprocessed(
 
         module = crate::ir_globals::store_initial_values(module).map_err(refused)?;
         module.entry_points[0].name = ep_spec.name.to_string();
-        module = reject_repeated_names(module).map_err(refused)?;
+        module = reject_repeated_names(module)
+            .and_then(reject_hidden_names)
+            .map_err(refused)?;
         if let Stage::Compute(wg) = ep_spec.stage {
             let parsed_wg = module.entry_points[0].workgroup_size;
             if parsed_wg != wg {

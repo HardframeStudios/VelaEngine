@@ -351,6 +351,12 @@ same bytes as before.
   normal of a pick in DevTools point outwards too.
 - A pool of small `Liquid` parcels no longer blows up when a clamp stacks parcels in a corner of
   its box, as 0.05 m ones did at 60 Hz. A step too long for the depth squeezes the water.
+- The seams of a flat floor of triangles no longer push the links of an `ArticulatedBody`. The
+  neighbour of the triangle under a link pushed it aside from their common edge: on cells of up
+  to 0.25 m a capsule laid down at rest moved by up to 33 mm in two seconds, and a smooth ball
+  at 2 m/s lost up to 0.3 m/s at 60 Hz and most of its speed at 30 Hz.
+  `ArticulatedBody::flatten_seams` turns such contacts into contacts with the face under the
+  link. Seams between boxes still push.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Local fog volumes behind the camera no longer take the place of visible ones in a scene of more
   than 256. `LightingTelemetry::lost_fog_volumes` tells how many in view were left out.

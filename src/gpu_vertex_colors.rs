@@ -41,6 +41,7 @@ pub struct ColorStream {
     pub buffer: w::Buffer,
     pub vertices: w::Buffer,
     pub vertex_moves: Option<u64>,
+    // Repack restores every live slot, so a reused base cannot match a stale owner and offset.
     pub owners: HashMap<usize, (Weak<Data>, u32)>,
 }
 
@@ -100,36 +101,78 @@ impl ColorStream {
     }
 }
 
-/// The built-in variants share the ordinary frame and texture groups, including
-/// group replacements made when the instance or map ID buffer grows.
-pub struct ColorPass {
+/// Shader and pipeline state are independent of the current pool and material buffers.
+pub struct ColorProgram {
     pub shader: w::ShaderModule,
     pub layout: w::PipelineLayout,
     pub pipeline: Option<w::RenderPipeline>,
     #[cfg(feature = "instance-uv-phase")]
     pub phase: Option<w::RenderPipeline>,
-    pub stream: ColorStream,
 }
 
-impl ColorPass {
-    pub fn new(renderer: &Renderer, pool: &GeometryPool) -> Self {
-        let device = &renderer.device;
-        let textured = renderer.textures.is_some();
-        let source = if textured { TEXTURED_SHADER } else { SHADER };
-        let frame = renderer.main.get_bind_group_layout(0);
-        let maps = textured.then(|| renderer.main.get_bind_group_layout(1));
-        let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
-            label: Some("vela vertex colors"),
-            bind_group_layouts: &[Some(&frame), maps.as_ref()][..1 + usize::from(textured)],
-            immediate_size: 0,
-        });
+#[cfg(feature = "pbr")]
+pub const PBR_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene_pbr_vc.wgsl"));
+#[cfg(feature = "forward-transmittance")]
+pub const PROJECTOR_SHADER: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/scene_pbr_transmittance_vc.wgsl"));
+
+#[derive(Clone, Copy)]
+pub enum ColorVariant {
+    Plain,
+    Textured,
+    #[cfg(feature = "pbr")]
+    Pbr,
+    #[cfg(feature = "forward-transmittance")]
+    Projector,
+}
+
+impl ColorVariant {
+    pub fn textured(self) -> bool {
+        !matches!(self, Self::Plain)
+    }
+
+    pub fn source(self) -> &'static str {
+        match self {
+            Self::Plain => SHADER,
+            Self::Textured => TEXTURED_SHADER,
+            #[cfg(feature = "pbr")]
+            Self::Pbr => PBR_SHADER,
+            #[cfg(feature = "forward-transmittance")]
+            Self::Projector => PROJECTOR_SHADER,
+        }
+    }
+}
+
+impl ColorProgram {
+    pub fn new(device: &w::Device, variant: ColorVariant, layout: w::PipelineLayout) -> Self {
         Self {
-            shader: create_checked_shader_module(device, Some("vela vertex colors"), source),
+            shader: create_checked_shader_module(
+                device,
+                Some("vela vertex colors"),
+                variant.source(),
+            ),
             layout,
             pipeline: None,
             #[cfg(feature = "instance-uv-phase")]
             phase: None,
-            stream: ColorStream::new(device, pool),
+        }
+    }
+}
+
+pub struct ColorPass {
+    pub stream: ColorStream,
+    pub regular: Option<ColorProgram>,
+    #[cfg(feature = "forward-transmittance")]
+    pub projector: Option<ColorProgram>,
+}
+
+impl ColorPass {
+    pub fn new(renderer: &Renderer, pool: &GeometryPool) -> Self {
+        Self {
+            stream: ColorStream::new(&renderer.device, pool),
+            regular: None,
+            #[cfg(feature = "forward-transmittance")]
+            projector: None,
         }
     }
 }
@@ -140,23 +183,97 @@ impl Renderer {
         self
     }
 
+    pub fn color_variant(&self) -> Option<ColorVariant> {
+        #[cfg(any(feature = "forward-hooks", feature = "forward-transmittance"))]
+        if let Some(ext) = self.pbr.as_deref().and_then(|p| p.forward_ext.as_ref()) {
+            #[cfg(feature = "forward-transmittance")]
+            if ext.builtin_projector {
+                return Some(ColorVariant::Projector);
+            }
+            // A custom module owns its vertex inputs and fragment interface.
+            let _ = ext;
+            return None;
+        }
+        #[cfg(feature = "pbr")]
+        if self.pbr.is_some() {
+            return Some(ColorVariant::Pbr);
+        }
+        Some(if self.textures.is_some() {
+            ColorVariant::Textured
+        } else {
+            ColorVariant::Plain
+        })
+    }
+
+    #[cfg(feature = "instance-uv-phase")]
+    pub fn color_uv_phase(&self) -> bool {
+        #[cfg(feature = "pbr")]
+        if let Some(pbr) = &self.pbr {
+            return pbr.has_uv_phases;
+        }
+        self.textures.as_ref().is_some_and(|t| t.has_uv_phases)
+    }
+
     pub fn prepare_colors(&mut self, queue: &w::Queue, gpu: &GpuScene) {
         if !self.color.has_vertex_colors {
             return;
         }
+        let Some(variant) = self.color_variant() else {
+            return;
+        };
+        #[cfg(feature = "instance-uv-phase")]
+        let phase = self.color_uv_phase();
         if self.vertex_colors.is_none() {
             self.vertex_colors = Some(Box::new(ColorPass::new(self, &gpu.pool)));
         }
         let Some(pass) = &mut self.vertex_colors else {
             return;
         };
-        let spec = ScenePipelineSpec::opaque(Some(self.surface_format), self.textures.is_some())
-            .with_layout(&pass.layout);
-        let pipeline = &mut pass.pipeline;
+        let program = match variant {
+            #[cfg(feature = "forward-transmittance")]
+            ColorVariant::Projector => {
+                let Some(ext) = self.pbr.as_deref().and_then(|p| p.forward_ext.as_ref()) else {
+                    return;
+                };
+                pass.projector.get_or_insert_with(|| {
+                    ColorProgram::new(&self.device, variant, ext.layout.clone())
+                })
+            }
+            _ => pass.regular.get_or_insert_with(|| {
+                #[cfg(feature = "pbr")]
+                if let Some(pbr) = &self.pbr {
+                    return ColorProgram::new(&self.device, variant, pbr.layout.clone());
+                }
+                let frame = self.main.get_bind_group_layout(0);
+                let maps = variant
+                    .textured()
+                    .then(|| self.main.get_bind_group_layout(1));
+                let layout = self
+                    .device
+                    .create_pipeline_layout(&w::PipelineLayoutDescriptor {
+                        label: Some("vela vertex colors"),
+                        bind_group_layouts: &[Some(&frame), maps.as_ref()]
+                            [..1 + usize::from(variant.textured())],
+                        immediate_size: 0,
+                    });
+                ColorProgram::new(&self.device, variant, layout)
+            }),
+        };
+        let spec = ScenePipelineSpec::opaque(Some(self.surface_format), variant.textured())
+            .with_layout(&program.layout);
+        #[cfg(feature = "pbr")]
+        let spec = match self.pbr.as_deref() {
+            Some(pbr) => ScenePipelineSpec {
+                fragment_options: pbr.options(),
+                ..spec
+            },
+            None => spec,
+        };
+        let pipeline = &mut program.pipeline;
         #[cfg(feature = "instance-uv-phase")]
-        let (pipeline, spec) = if self.textures.as_ref().is_some_and(|t| t.has_uv_phases) {
+        let (pipeline, spec) = if phase {
             (
-                &mut pass.phase,
+                &mut program.phase,
                 ScenePipelineSpec {
                     vertex_options: super::textures::TEXTURED_UV_PHASE_VERTEX_OPTIONS,
                     ..spec
@@ -167,7 +284,7 @@ impl Renderer {
         };
         pipeline.get_or_insert_with(|| {
             self.color_pipeline_builds += 1;
-            scene_pipeline_streams::<true>(&self.device, &pass.shader, spec)
+            scene_pipeline_streams::<true>(&self.device, &program.shader, spec)
         });
         if pass.stream.vertices != gpu.pool.vertices {
             pass.stream = ColorStream::new(&self.device, &gpu.pool);
@@ -180,13 +297,20 @@ impl Renderer {
         if !self.color.has_vertex_colors || !self.builtin_colors {
             return false;
         }
-        let Some(colors) = &self.vertex_colors else {
+        let (Some(colors), Some(variant)) = (&self.vertex_colors, self.color_variant()) else {
             return false;
         };
-        let pipeline = &colors.pipeline;
+        let Some(program) = (match variant {
+            #[cfg(feature = "forward-transmittance")]
+            ColorVariant::Projector => &colors.projector,
+            _ => &colors.regular,
+        }) else {
+            return false;
+        };
+        let pipeline = &program.pipeline;
         #[cfg(feature = "instance-uv-phase")]
-        let pipeline = if self.textures.as_ref().is_some_and(|t| t.has_uv_phases) {
-            &colors.phase
+        let pipeline = if self.color_uv_phase() {
+            &program.phase
         } else {
             pipeline
         };
@@ -195,7 +319,7 @@ impl Renderer {
         };
         pass.set_pipeline(pipeline);
         pass.set_vertex_buffer(
-            2 + u32::from(self.textures.is_some()),
+            2 + u32::from(variant.textured()),
             colors.stream.buffer.slice(..),
         );
         true

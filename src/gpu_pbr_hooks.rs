@@ -35,6 +35,8 @@ pub const FORWARD_EXT_GROUP: u32 = 2;
 /// Installed Group 2 forward PBR pipeline set inside [`PbrBindings`].
 pub struct ForwardExtension {
     pub group2: w::BindGroup,
+    #[cfg(all(feature = "vertex-colors", feature = "forward-transmittance"))]
+    pub builtin_projector: bool,
     pub shader: w::ShaderModule,
     pub layout: w::PipelineLayout,
     pub wraps: bool,
@@ -66,6 +68,8 @@ impl ForwardExtension {
         );
         Self {
             group2,
+            #[cfg(all(feature = "vertex-colors", feature = "forward-transmittance"))]
+            builtin_projector: false,
             shader,
             layout,
             wraps,
@@ -484,6 +488,10 @@ impl Renderer {
             layout,
             proj.bind_group.clone(),
         );
+        #[cfg(feature = "vertex-colors")]
+        if let Some(ext) = &mut pbr.forward_ext {
+            ext.builtin_projector = true;
+        }
         true
     }
 

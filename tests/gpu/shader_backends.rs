@@ -433,8 +433,9 @@ pub fn switches_in(source: &str) -> HashSet<&str> {
 pub type ShaderSet = (&'static str, Vec<ShaderContract>, &'static [Switch]);
 
 pub fn shader_sets() -> Vec<ShaderSet> {
+    let root = vela::shader_contracts::root_contracts_with_variants().collect();
     vec![
-        ("src/shaders", shader::all_root_contracts(), ROOT_SWITCHES),
+        ("src/shaders", root, ROOT_SWITCHES),
         #[cfg(feature = "gpu-particles")]
         (
             "crates/vela-particles/src/shaders",
@@ -514,6 +515,10 @@ pub fn variant(contract: &str) -> (&str, &'static str) {
         "\n#define VELA_VERTEX_COLORS 1"
     };
     match contract {
+        "scene_pbr_vc" => ("scene_pbr", "\n#define VELA_VERTEX_COLORS 1"),
+        "scene_pbr_transmittance_vc" => {
+            ("scene_pbr_transmittance", "\n#define VELA_VERTEX_COLORS 1")
+        }
         "prepass_vc" => ("prepass", COLORS),
         "forward_lit_vc" => ("forward_lit", COLORS),
         "prepass_baked" => ("prepass", "\n#define VELA_BAKED 1"),

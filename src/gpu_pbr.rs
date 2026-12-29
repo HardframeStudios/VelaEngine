@@ -356,6 +356,10 @@ impl Renderer {
         let (main, shadow, bindings) =
             PbrBindings::from_pipelines(device, format, table, pipelines)?;
         let mut renderer = Self::from_pipelines(device, format, shadow_size, main, shadow, scene);
+        #[cfg(feature = "vertex-colors")]
+        {
+            renderer.builtin_colors = true;
+        }
         renderer.pbr = Some(Box::new(bindings));
         Ok(renderer)
     }
@@ -389,6 +393,18 @@ impl Renderer {
             self.textures = None;
         }
         self.invalidate_shadow_cache();
+        #[cfg(feature = "vertex-colors")]
+        {
+            self.builtin_colors = true;
+            // Slot IDs and table contents do not change the PBR shader or layout.
+            if self
+                .pbr
+                .as_ref()
+                .is_none_or(|old| old.wraps != bindings.wraps)
+            {
+                self.vertex_colors = None;
+            }
+        }
         self.pbr = Some(Box::new(bindings));
         Ok(())
     }

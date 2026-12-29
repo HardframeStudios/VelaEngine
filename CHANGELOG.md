@@ -64,11 +64,13 @@ same bytes as before.
   clears outstanding command demand when the receiver closes.
 - ARM64 fog and UV packing use NEON. Small Morton sorts preserve ties.
   Invalid LOD references now report errors during instantiation.
-- Enable `vertex-colors` to multiply opaque base RGB by `COLOR_0` in the
-  built-in plain and textured forward passes and in `LightingPipeline`
-  (direct and HDR, including flat clusters). Cluster DAGs use white and warn
-  once. Color pipelines stay cached across visibility changes and buffer
-  growth. Active baked lighting, forward PBR and blending omit the tint.
+- Enable `vertex-colors` to multiply base RGB by `COLOR_0` in the built-in
+  plain, textured and PBR forward passes and in `LightingPipeline` (direct
+  and HDR, including flat clusters). Forward PBR tints opaque and masked
+  surfaces before shading. Cluster DAGs use white and warn once. Color
+  pipelines stay cached across visibility changes and buffer growth.
+  Active baked lighting, custom forward hooks and blending omit the tint.
+  Vertex alpha does not affect coverage or shadows.
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,

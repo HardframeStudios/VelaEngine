@@ -38,6 +38,10 @@ same bytes as before.
   moves: `view::InstanceTable` and `lighting::motion::MotionHistory` update only the rows of
   the objects and instances that moved or were edited. Adding, removing or resizing a mesh
   still rebuilds the table.
+- Mark `gpu::cloud_layouts::{create_cloud_pipelines, cloud_pipelines}` unsafe.
+  Both factories disable runtime checks on caller-supplied WGSL. The built-in
+  `CloudRenderer::pipelines` remains safe.
+
 - `gpu::Renderer::with_trusted_shader_and_scene` is now `unsafe fn`, matching
   `create_trusted_shader_module` and `CompiledShader::create_shader_module_fast`:
   it skips `wgpu` bounds and loop checks, so callers must guarantee bounded

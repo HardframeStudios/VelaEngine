@@ -3173,3 +3173,32 @@ fn with_trusted_shader_and_scene_matches_checked_renderer() -> Result<()> {
     );
     Ok(())
 }
+
+#[cfg(feature = "clouds")]
+#[test]
+#[deny(unused_unsafe)]
+fn cloud_shader_factories_require_trusted_sources() -> Result<()> {
+    use gpu::{
+        cloud::{CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER, create_cloud_pipelines},
+        cloud_layouts::cloud_pipelines,
+    };
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, _, _) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    // SAFETY: Both built-in shaders are validated at build time and use bounded
+    // accesses and loops with the cloud layouts. Check each unsafe boundary separately.
+    unsafe { create_cloud_pipelines(&device, format, CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER) };
+    // SAFETY: Same built-in shaders and layouts, with the optional motion target.
+    unsafe {
+        cloud_pipelines(
+            &device,
+            format,
+            CLOUD_COMPUTE_SHADER,
+            CLOUD_RENDER_SHADER,
+            true,
+        )
+    };
+    Ok(())
+}

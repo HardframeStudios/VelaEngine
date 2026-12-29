@@ -104,6 +104,7 @@ pub fn norm2(v: Vec4) -> f32 {
     (v.x * v.x + v.z * v.z) + (v.y * v.y + v.w * v.w)
 }
 impl Descriptor {
+    #[inline]
     pub fn restore(self, mut a: Vec4, at: Location) -> Result<Vec4> {
         if self.target.channel == Channel::Rotation {
             let n = norm2(a);
@@ -122,6 +123,15 @@ impl Descriptor {
     }
 }
 pub fn decode_track(r: &mut Bits<'_>, t: Descriptor, q: &mut [[i32; 4]]) -> Result<()> {
+    if decode_codes(r, t, q)? {
+        let (first, rest) = q.split_first_mut().ok_or(r.at().error("empty block"))?;
+        rest.fill(*first);
+    }
+    Ok(())
+}
+/// For a constant track only the first tuple is meaningful. This lets Page restore
+/// and validate its quaternion once, including for blocks sharing an endpoint.
+pub fn decode_codes(r: &mut Bits<'_>, t: Descriptor, q: &mut [[i32; 4]]) -> Result<bool> {
     let at = r.at();
     t.check(at)?;
     let constant = r.read(1)? != 0;
@@ -131,9 +141,6 @@ pub fn decode_track(r: &mut Bits<'_>, t: Descriptor, q: &mut [[i32; 4]]) -> Resu
         let base = r.signed(literal)?;
         first[l] = base;
         if constant {
-            for v in rest.iter_mut() {
-                v[l] = base
-            }
             continue;
         }
         let c = Coding::read(r, literal)?;
@@ -157,7 +164,7 @@ pub fn decode_track(r: &mut Bits<'_>, t: Descriptor, q: &mut [[i32; 4]]) -> Resu
             p = x;
         }
     }
-    Ok(())
+    Ok(constant)
 }
 pub struct Page {
     pub clip: Arc<Clip>,
@@ -221,17 +228,26 @@ impl Page {
         for (j, &t) in g.tracks.iter().enumerate() {
             let loc = reader.at();
             t.target.check(&rig.skeleton, loc)?;
-            decode_track(&mut reader, t, &mut codes)?;
+            let constant = decode_codes(&mut reader, t, &mut codes)?;
             let scale = (1 << t.shift) as f32 / (1 << t.exponent) as f32;
-            for (f, v) in codes.iter().enumerate() {
-                let a = Vec4::new(
-                    v[0] as f32,
-                    v[1] as f32,
-                    if t.lanes() == 1 { 0. } else { v[2] as f32 },
-                    if t.lanes() == 4 { v[3] as f32 } else { 0. },
-                ) * scale;
-                let a = if t.lanes() == 1 { Vec4::X * a.x } else { a };
-                keys[f * width + j] = t.restore(a, loc)?;
+            let lanes = t.lanes();
+            let restore = |v: &[i32; 4]| {
+                let a = match lanes {
+                    1 => Vec4::X * v[0] as f32,
+                    3 => Vec4::new(v[0] as f32, v[1] as f32, v[2] as f32, 0.),
+                    _ => Vec4::from_array(v.map(|x| x as f32)),
+                };
+                t.restore(a * scale, loc)
+            };
+            if constant {
+                let value = restore(&codes[0])?;
+                for frame in keys.chunks_exact_mut(width) {
+                    frame[j] = value;
+                }
+            } else {
+                for (frame, code) in keys.chunks_exact_mut(width).zip(&codes) {
+                    frame[j] = restore(code)?;
+                }
             }
             if t.target.channel == Channel::Rotation {
                 rotations += 1

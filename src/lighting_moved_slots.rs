@@ -10,10 +10,20 @@ pub struct Prepared {
     pub queue: Option<w::Queue>,
     /// The main view was culled against the depth pyramid.
     pub hiz: bool,
+    /// Instance buffer pinned during `prepare` so another camera cannot overwrite its rows.
+    pub instances: Option<(w::Buffer, u64, crate::gpu::GpuRef<()>)>,
 }
 
 /// What the GPU culling of clusters reads of the shared scene.
 pub fn cluster_pool(gpu: &GpuScene) -> gpu::GpuClusterPoolRef<'_> {
+    cluster_pool_with(gpu, (&gpu.instances.buffer, gpu.instances.generation))
+}
+
+/// Like [`cluster_pool`], binding an explicit instance buffer and generation.
+pub fn cluster_pool_with<'a>(
+    gpu: &'a GpuScene,
+    (instances, instances_generation): (&'a w::Buffer, u64),
+) -> gpu::GpuClusterPoolRef<'a> {
     let pool = &gpu.pool;
     gpu::GpuClusterPoolRef {
         vertices: &pool.vertices,
@@ -23,8 +33,8 @@ pub fn cluster_pool(gpu: &GpuScene) -> gpu::GpuClusterPoolRef<'_> {
         dag_hierarchy: &pool.dag_hierarchy,
         group_residency: &pool.group_residency,
         pool_generation: pool.generation,
-        instances: &gpu.instances.buffer,
-        instances_generation: gpu.instances.generation,
+        instances,
+        instances_generation,
         frame_stamp: match pool.policy {
             crate::streaming::StreamingPolicy::Immediate => 0,
             _ => pool.streamer.frame_stamp,
@@ -62,16 +72,23 @@ impl LightingPipeline {
         let _ = extracted;
         let layout = gpu.pool.slot_layout();
         let moved = std::mem::replace(&mut self.prepared.layout, layout) != layout;
-        if !moved && self.bound_instances == gpu.instances.generation {
+        // Keep the instance buffer pinned by our own `prepare`; do not follow another camera's
+        // newly uploaded table into `gpu.instances`.
+        let (inst_buf, inst_gen) = match &self.prepared.instances {
+            Some((buf, generation, _)) => (buf.clone(), *generation),
+            None => (gpu.instances.buffer.clone(), gpu.instances.generation),
+        };
+        if !moved && self.bound_instances == inst_gen {
             return;
         }
-        if self.bound_instances != gpu.instances.generation {
+        if self.bound_instances != inst_gen {
             let device = &self.renderer.device;
-            self.instances_group = instances_group(device, &self.renderer, &gpu.instances);
-            self.bound_instances = gpu.instances.generation;
+            self.instances_group = instances_group_for(device, &self.renderer, &inst_buf);
+            self.bound_instances = inst_gen;
         }
         #[cfg(feature = "advanced-lighting")]
-        self.materials.bind_buffers(&self.renderer, gpu);
+        self.materials
+            .bind_buffers_with(&self.renderer, &inst_buf, &gpu.pool);
         self.color.follow_moved_slots(&queue, &gpu.pool);
         #[cfg(feature = "csm")]
         for stream in (self.static_streams.iter_mut())
@@ -81,15 +98,20 @@ impl LightingPipeline {
             stream.follow_moved_slots(&queue, &gpu.pool);
         }
         if self.renderer.supports_gpu_cull {
-            self.cull_moved_geometry(&queue, gpu);
+            self.cull_moved_geometry(&queue, gpu, (&inst_buf, inst_gen));
         }
     }
 
     /// Give the culling slots of the frame the new places of their geometry.
-    pub fn cull_moved_geometry(&mut self, queue: &w::Queue, gpu: &GpuScene) {
+    pub fn cull_moved_geometry(
+        &mut self,
+        queue: &w::Queue,
+        gpu: &GpuScene,
+        instances: (&w::Buffer, u64),
+    ) {
         let device = &self.renderer.device;
         let culler = &mut self.renderer.culler;
-        let pool = cluster_pool(gpu);
+        let pool = cluster_pool_with(gpu, instances);
         let occlusion = self.renderer.occlusion.as_ref();
         let pyramid = occlusion.map(|o| &o.pyramid).filter(|_| self.prepared.hiz);
         let parts = gpu::SlotParts {

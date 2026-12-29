@@ -171,9 +171,18 @@ impl LightingMaterials {
 
     /// Bind the buffers that the shared scene has now.
     pub fn bind_buffers(&mut self, renderer: &LitRenderer, gpu: &GpuScene) {
-        let instances = &gpu.instances.buffer;
+        self.bind_buffers_with(renderer, &gpu.instances.buffer, &gpu.pool);
+    }
+
+    /// Bind an explicit instance buffer together with `pool`'s current UV buffer.
+    pub fn bind_buffers_with(
+        &mut self,
+        renderer: &LitRenderer,
+        instances: &w::Buffer,
+        pool: &GeometryPool,
+    ) {
         // All-zero material IDs skip vertex UV fetches when no table is installed.
-        let uvs = gpu.pool.uvs.as_ref().unwrap_or(&self.records);
+        let uvs = pool.uvs.as_ref().unwrap_or(&self.records);
         let bound = self.bound.as_ref();
         if bound.is_none_or(|(a, b)| a != instances || b != uvs) {
             self.group = Some(self.bind(renderer, instances, uvs));
@@ -275,6 +284,7 @@ impl LightingPipeline {
     #[cfg(feature = "hdr-transparency")]
     pub fn draw_transparent(&mut self, encoder: &mut w::CommandEncoder, target: &w::TextureView) {
         self.draw_transparent_into(encoder, Some(target));
+        self.prepared.instances = None;
     }
 
     #[cfg(feature = "hdr-transparency")]

@@ -446,11 +446,12 @@ impl super::LightingPipeline {
                 None
             };
         #[cfg(feature = "gpu-skinning")]
-        let deformation = self.motion.deformation.encode(
+        let deformation = self.motion.deformation.encode_with_instances(
             &self.renderer,
             encoder,
             &self.scene_gpu,
             &self.color,
+            self.prepared.instances.as_ref().map(|(buf, _, _)| buf),
             motion.is_some() && post.previous.is_some(),
         );
         #[cfg(not(feature = "gpu-skinning"))]

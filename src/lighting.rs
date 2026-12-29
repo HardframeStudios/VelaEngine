@@ -269,6 +269,7 @@ impl LightingPipeline {
     pub fn share_gpu_scene(&mut self, scene_gpu: SharedGpuScene) {
         self.scene_gpu = scene_gpu;
         self.bound_instances = u64::MAX;
+        self.prepared.instances = None;
     }
 
     /// True when the GPU device supports GPU-driven cluster culling and whole-instance occlusion.
@@ -393,8 +394,11 @@ impl LightingPipeline {
         self.baked
             .prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked)?;
         gpu.pool.tick_streaming(&device, queue);
+        // Release our own prior frame lease before uploading so single-camera frames stay in-place.
+        self.prepared.instances = None;
         gpu.instances
             .upload_scattered(&device, queue, &view.table)?;
+        self.prepared.instances = Some(gpu.instances.pin());
         self.uploaded_bytes = gpu.instances.uploaded_bytes;
         if self.bound_instances != gpu.instances.generation {
             self.instances_group = instances_group(&device, &self.renderer, &gpu.instances);
@@ -585,10 +589,12 @@ impl LightingPipeline {
         let hdr_on = cfg!(feature = "hdr") && (self.renderer.active_stages & STAGE_HDR) != 0;
         let occ_active =
             hdr_on && self.renderer.supports_gpu_cull && self.renderer.occlusion.is_some();
+        let pinned_instances = self.prepared.instances.take();
         self.prepared = moved_slots::Prepared {
             layout: gpu.pool.slot_layout(),
             queue: Some(queue.clone()),
             hiz: occ_active,
+            instances: pinned_instances,
         };
         let frame_cam = gpu::CullCamera {
             scissor: None,
@@ -740,9 +746,10 @@ impl LightingPipeline {
         extracted: &mut SceneLightingExtractor,
         clear: Vec3,
     ) {
-        self.encode_opaque(encoder, target, extracted, clear);
+        self.encode_opaque_into(encoder, Some(target), extracted, clear);
         #[cfg(feature = "hdr-transparency")]
-        self.draw_transparent(encoder, target);
+        self.draw_transparent_into(encoder, Some(target));
+        self.prepared.instances = None;
     }
 
     pub fn encode_opaque(
@@ -753,6 +760,13 @@ impl LightingPipeline {
         clear: Vec3,
     ) {
         self.encode_opaque_into(encoder, Some(target), extracted, clear);
+        #[cfg(feature = "hdr-transparency")]
+        let done = self.materials.blended.is_empty();
+        #[cfg(not(feature = "hdr-transparency"))]
+        let done = true;
+        if done {
+            self.prepared.instances = None;
+        }
     }
 
     pub fn encode_opaque_into(
@@ -765,7 +779,8 @@ impl LightingPipeline {
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
         self.follow_moved_geometry(&gpu, extracted);
-        gpu.instances.flush_scatter(encoder);
+        gpu.instances
+            .flush_scatter_for(encoder, self.bound_instances);
         {
             let pool = &gpu.pool;
             #[cfg(feature = "advanced-lighting")]

@@ -7,12 +7,22 @@ pub fn instances_group(
     renderer: &gpu::LitRenderer,
     instances: &InstanceBuffer,
 ) -> w::BindGroup {
+    instances_group_for(device, renderer, &instances.buffer)
+}
+
+/// Group 1 of the mesh pipelines over an explicit instance storage buffer.
+#[cfg(feature = "gpu")]
+pub fn instances_group_for(
+    device: &w::Device,
+    renderer: &gpu::LitRenderer,
+    buffer: &w::Buffer,
+) -> w::BindGroup {
     device.create_bind_group(&w::BindGroupDescriptor {
         label: Some("vela-lighting instances"),
         layout: &renderer.instances_bgl,
         entries: &[w::BindGroupEntry {
             binding: 0,
-            resource: instances.buffer.as_entire_binding(),
+            resource: buffer.as_entire_binding(),
         }],
     })
 }

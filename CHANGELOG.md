@@ -129,6 +129,9 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- BC7 encoded while loading moved blocks of one colour by up to 1 of 255 and could make them
+  slightly see-through. They are now exact in all four channels, and nearly flat blocks keep
+  their mean closer.
 
 ### Added
 

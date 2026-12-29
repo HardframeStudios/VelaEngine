@@ -118,7 +118,7 @@ vec3 lit_apply_fog(vec3 hdr, vec3 p, float cam_dist) {
         vec3 ray_dir = (p - frame.eye.xyz) / max(cam_dist, 1.0e-5);
         float start = fog_u.distance_params.x;
         float cutoff = fog_u.distance_params.y;
-        uint curve = uint(fog_u.layer0_albedo.w + 0.5);
+        uint curve = uint(fog_u.curve_and_sky_dissolve.x + 0.5);
         float obs_y = min(frame.eye.y, fog_u.clear_and_observer.w);
         if (cam_dist > start && (cutoff <= 0.0 || curve == 2u || cam_dist <= cutoff)) {
             float tau = height_tau(obs_y, ray_dir.y, start, cam_dist);
@@ -130,7 +130,7 @@ vec3 lit_apply_fog(vec3 hdr, vec3 p, float cam_dist) {
             }
             trans = clamp(max(trans, fog_u.inscatter_params.w), 0.0, 1.0);
             float fog_f = 1.0 - trans;
-            float dissolve = clamp(fog_f * fog_f * fog_u.layer1_albedo.w, 0.0, 1.0);
+            float dissolve = clamp(fog_f * fog_f * fog_u.curve_and_sky_dissolve.y, 0.0, 1.0);
             vec3 horizon = mix(frame.ground.rgb, frame.sky.rgb, clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0));
             vec3 base = mix(fog_u.inscatter_params.rgb, horizon, dissolve);
             return hdr * trans + base * fog_f;

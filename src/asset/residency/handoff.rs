@@ -1,8 +1,74 @@
 //! Reconcile the ranked working set with actual transfers. A requested mip is
 //! not a reason to discard an incumbent until its first block can be written.
-use super::{ResidencyManager, Resident, Tail, Texture, TextureError, Upload};
+use super::{ResidencyManager, Resident, ResourceStats, Tail, Texture, TextureError, Upload};
+use crate::{gpu::GeometryPool, streaming::StreamingPolicy};
 
 impl ResidencyManager {
+    /// Fast path when every tracked entry is already resident at its target tail, nothing is
+    /// pending or failed, total resident bytes fit in budget, and no visible entry requests a
+    /// finer mip. Inspects live public fields directly so in-place mutations take effect at once.
+    pub fn try_idle_update(&mut self, pool: &mut GeometryPool) -> Option<ResourceStats> {
+        let cap = self.budget.texture_bytes - self.display_bytes;
+        let limit = self.device.limits().max_texture_dimension_2d;
+        let frame = self.frame;
+        let detail_side = self.detail_side;
+        let mut active_bytes = 0u64;
+        let mut cache_hits = 0usize;
+        for e in self.entries.values() {
+            if e.error.is_some() || e.pending.is_some() || e.preview || e.atomic_swap {
+                return None;
+            }
+            let active = e.active.as_ref()?;
+            if e.target != Some(active.tail) {
+                return None;
+            }
+            active_bytes += active.tail.bytes;
+            if active_bytes > cap {
+                return None;
+            }
+            if e.last_seen == frame {
+                cache_hits += 1;
+                if !e.speculative && active.tail.first > 0 {
+                    let max_dim = e.source.header.width.max(e.source.header.height);
+                    let cur_dim = max_dim.checked_shr(active.tail.first).unwrap_or(0);
+                    if cur_dim == 0
+                        || cur_dim > limit
+                        || e.source.levels.len() <= active.tail.first as usize
+                    {
+                        return None;
+                    }
+                    let wants_more = match detail_side {
+                        Some(detail) => e.side >= detail && cur_dim < detail,
+                        None => {
+                            e.side > cur_dim
+                                && max_dim
+                                    .checked_shr(active.tail.first - 1)
+                                    .unwrap_or(u32::MAX)
+                                    <= limit
+                        }
+                    };
+                    if wants_more {
+                        return None;
+                    }
+                }
+            }
+        }
+        self.victims.clear();
+        self.stats.texture_bytes = self.display_bytes + active_bytes;
+        self.stats.cache_hits += cache_hits;
+        self.stats.resident += self.entries.len();
+        let remaining = self.remaining_upload();
+        pool.policy = StreamingPolicy::Budgeted {
+            upload_bytes_per_frame: remaining,
+            max_resident_bytes: self
+                .budget
+                .geometry_bytes
+                .saturating_sub(self.flat_bytes)
+                .max(1),
+        };
+        Some(self.stats)
+    }
+
     pub fn evict_resident(&mut self, key: usize) {
         if let Some(e) = self.entries.get_mut(&key)
             && let Some(old) = e.active.take()
@@ -177,13 +243,13 @@ impl ResidencyManager {
         }
         self.stats.created += 1;
         self.stats.texture_bytes += tail.bytes;
-        e.pending = Some(Upload {
+        e.pending = Some(Box::new(Upload {
             allocation: Resident { texture, tail },
             layout,
             end_mip,
             mip: end_mip - tail.first - 1,
             offset: 0,
-        });
+        }));
         Ok(true)
     }
 }

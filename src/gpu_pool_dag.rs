@@ -369,19 +369,10 @@ impl GeometryPool {
         if let StreamingPolicy::Budgeted {
             max_resident_bytes, ..
         } = self.policy
+            && max_resident_bytes > 0
+            && self.streamer.resident_bytes > max_resident_bytes
         {
-            while max_resident_bytes > 0 && self.streamer.resident_bytes > max_resident_bytes {
-                let Some((ai, gid)) = self.find_lru_leaf_victim(
-                    self.streamer.assets.len(),
-                    0,
-                    &[],
-                    self.streamer.frame_counter,
-                ) else {
-                    break;
-                };
-                self.evict_leaf(queue, ai, gid);
-                evicted += 1;
-            }
+            evicted += self.trim_resident_bytes(queue, max_resident_bytes);
         }
         self.refresh_streaming_stats(
             stats.uploaded_bytes_frame,
@@ -644,39 +635,164 @@ impl GeometryPool {
     /// Trim all assets in one LRU pass. A parent enters the heap only when
     /// its final resident child leaves, preserving DAG dependencies and the
     /// same (oldest, finest, asset, group) order as single-page eviction.
-    pub fn trim_resident_bytes(&mut self, queue: &w::Queue, limit: u64) {
+    /// Batches free-list coalescing and coalesces contiguous `group_residency`
+    /// zero writes so trimming thousands of groups avoids O(N) GPU writes.
+    pub fn trim_resident_bytes(&mut self, queue: &w::Queue, limit: u64) -> u32 {
         use std::{cmp::Reverse, collections::BinaryHeap};
         if self.streamer.resident_bytes <= limit {
-            return;
+            return 0;
         }
-        let count = self.streamer.assets.iter().map(|a| a.groups.len()).sum();
-        let mut leaves = BinaryHeap::with_capacity(count);
+        let count: usize = self.streamer.assets.iter().map(|a| a.groups.len()).sum();
+        let mut evicted = 0u32;
+        // Over by less than a usual group, as when pages arrive one at a time: one look at the
+        // groups is cheaper than the tables below.
+        let over = self.streamer.resident_bytes - limit;
+        if over.saturating_mul(count as u64) <= self.streamer.resident_bytes {
+            let (all, now) = (self.streamer.assets.len(), self.streamer.frame_counter);
+            let Some((ai, gid)) = self.find_lru_leaf_victim(all, 0, &[], now) else {
+                return 0;
+            };
+            self.evict_leaf(queue, ai, gid);
+            evicted = 1;
+            if self.streamer.resident_bytes <= limit {
+                return evicted;
+            }
+        }
         let key = |asset: &StreamedAsset, ai: usize, gid: usize| {
             let g = &asset.groups[gid];
             (g.resident && g.active_child_refs == 0 && gid >= asset.dag.pinned_group_count())
                 .then(|| Reverse((g.last_used_frame, asset.dag.groups[gid].lod_level, ai, gid)))
         };
+        let mut initial = Vec::with_capacity(count);
         for (ai, asset) in self.streamer.assets.iter().enumerate() {
-            leaves.extend(
+            initial.extend(
                 (asset.dag.pinned_group_count()..asset.groups.len())
                     .filter_map(|gid| key(asset, ai, gid)),
             );
         }
+        let mut leaves = BinaryHeap::from(initial);
+        let mut evicted_words: Vec<u32> = Vec::with_capacity(count);
+        let mut freed_clusters: Vec<[u64; 2]> = Vec::with_capacity(count);
+        let mut freed_verts: Vec<[u64; 2]> = Vec::with_capacity(count);
+        let mut freed_tris: Vec<[u64; 2]> = Vec::with_capacity(count);
         while self.streamer.resident_bytes > limit {
             let Some(Reverse((_, _, ai, gid))) = leaves.pop() else {
                 break;
             };
-            self.evict_leaf(queue, ai, gid);
-            let asset = &self.streamer.assets[ai];
+            let frame = self.streamer.frame_counter;
+            let asset = &mut self.streamer.assets[ai];
+            let alloc = &mut asset.groups[gid];
+            if !alloc.resident
+                || alloc.active_child_refs != 0
+                || gid < asset.dag.pinned_group_count()
+            {
+                continue;
+            }
+            let res_word = asset.residency_offset + gid as u32;
+            let freed_bytes = alloc.payload_bytes;
+            let c_span = [
+                u64::from(alloc.cluster_offset),
+                u64::from(alloc.cluster_count),
+            ];
+            let v_span = [u64::from(alloc.vert_offset), u64::from(alloc.vert_count)];
+            let t_span = [u64::from(alloc.tri_offset), u64::from(alloc.tri_count)];
+            alloc.resident = false;
+            let asset_key = asset.key;
             let g = &asset.dag.groups[gid];
-            for &parent in &g.parents[..g.parent_count as usize] {
-                if parent != INVALID_GROUP
-                    && let Some(rank) = key(asset, ai, parent as usize)
-                {
-                    leaves.push(rank);
+            let parents = g.parents;
+            let pcnt = g.parent_count as usize;
+            asset.record_change(frame, gid, false);
+            for &p in &parents[..pcnt] {
+                if p != INVALID_GROUP {
+                    let pr = &mut asset.groups[p as usize];
+                    pr.active_child_refs = pr.active_child_refs.saturating_sub(1);
+                    if let Some(rank) = key(asset, ai, p as usize) {
+                        leaves.push(rank);
+                    }
                 }
             }
+            self.streamer.light.changed(asset_key, gid);
+            self.streamer.resident_bytes = self.streamer.resident_bytes.saturating_sub(freed_bytes);
+            evicted_words.push(res_word);
+            if c_span[1] != 0 {
+                freed_clusters.push(c_span);
+            }
+            if v_span[1] != 0 {
+                freed_verts.push(v_span);
+            }
+            if t_span[1] != 0 {
+                freed_tris.push(t_span);
+            }
+            evicted += 1;
         }
+        if evicted_words.is_empty() {
+            return evicted;
+        }
+        self.free_clusters.free_batch(&freed_clusters);
+        self.free_clusters.trim_tail(&mut self.cluster_len);
+        self.free_cluster_verts.free_batch(&freed_verts);
+        self.free_cluster_verts
+            .trim_tail(&mut self.cluster_vert_len);
+        self.free_cluster_tris.free_batch(&freed_tris);
+        self.free_cluster_tris.trim_tail(&mut self.cluster_tri_len);
+
+        // Coalesce contiguous evicted residency words into minimal queue.write_buffer runs.
+        // Because the persistent residency prefix (0..residency_len) is strictly CPU-written
+        // (GPU atomicMax writes to the separate feedback half), many scattered runs across
+        // assets collapse into a single contiguous write_buffer covering [min..=max].
+        evicted_words.sort_unstable();
+        let min_word = evicted_words[0] as usize;
+        let max_word = evicted_words[evicted_words.len() - 1] as usize;
+        let span = max_word - min_word + 1;
+        let mut max_run = 1usize;
+        let mut runs: Vec<(u32, usize)> = Vec::with_capacity(evicted_words.len().min(16));
+        let mut run_start = evicted_words[0];
+        let mut run_len = 1usize;
+        for &word in &evicted_words[1..] {
+            if word == run_start + run_len as u32 {
+                run_len += 1;
+            } else {
+                max_run = max_run.max(run_len);
+                runs.push((run_start, run_len));
+                run_start = word;
+                run_len = 1;
+            }
+        }
+        max_run = max_run.max(run_len);
+        runs.push((run_start, run_len));
+        if runs.len() > 4 && span <= self.residency_len as usize {
+            let mut table = vec![0u32; span];
+            for asset in &self.streamer.assets {
+                let base = asset.residency_offset as usize;
+                let end = base + asset.groups.len();
+                if end <= min_word || base > max_word {
+                    continue;
+                }
+                let lo = min_word.saturating_sub(base);
+                let hi = (max_word + 1 - base).min(asset.groups.len());
+                for (gid, alloc) in asset.groups[lo..hi].iter().enumerate() {
+                    if alloc.resident {
+                        table[base + lo + gid - min_word] =
+                            crate::dag::RESIDENT_GROUP_FLAG | (alloc.cluster_offset << 1);
+                    }
+                }
+            }
+            queue.write_buffer(
+                &self.group_residency,
+                (min_word as u64) * 4,
+                bytemuck::cast_slice(&table),
+            );
+        } else {
+            let zeros = vec![0u32; max_run];
+            for (start, len) in runs {
+                queue.write_buffer(
+                    &self.group_residency,
+                    u64::from(start) * 4,
+                    bytemuck::cast_slice(&zeros[..len]),
+                );
+            }
+        }
+        evicted
     }
 
     pub fn find_lru_leaf_victim(

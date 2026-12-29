@@ -272,12 +272,37 @@ impl Stream {
         input: StreamInput<'_>,
         pool: &mut GeometryPool,
     ) -> Result<(), BufferTooLarge> {
-        self.upload_with_culling(device, queue, input, pool, true)
+        self.upload_stream(device, queue, input, pool, true, None)
+    }
+
+    /// Like [`Stream::upload`], skipping geometries that hit a device buffer limit and
+    /// recording them in `refused` so the rest of the frame still draws.
+    pub fn upload_tolerant(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        input: StreamInput<'_>,
+        pool: &mut GeometryPool,
+        refused: &mut PoolRefusals,
+    ) -> Result<(), BufferTooLarge> {
+        self.upload_stream(device, queue, input, pool, true, Some(refused))
     }
 
     /// Disable GPU cluster jobs for renderers which only issue indexed draws,
     /// even if the input list was extracted for a GPU-culling renderer.
     pub fn upload_with_culling(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        input: StreamInput<'_>,
+        pool: &mut GeometryPool,
+        gpu_culling: bool,
+    ) -> Result<(), BufferTooLarge> {
+        self.upload_stream(device, queue, input, pool, gpu_culling, None)
+    }
+
+    /// Core upload path shared by strict and refusal-tolerant callers.
+    pub fn upload_stream(
         &mut self,
         device: &w::Device,
         queue: &w::Queue,
@@ -289,6 +314,7 @@ impl Stream {
         }: StreamInput<'_>,
         pool: &mut GeometryPool,
         gpu_culling: bool,
+        mut refused: Option<&mut PoolRefusals>,
     ) -> Result<(), BufferTooLarge> {
         self.draws.clear();
         self.draw_bounds.clear();
@@ -356,10 +382,16 @@ impl Stream {
             }
             // Some instances of one geometry can disable clustering while others
             // use the DAG. CPU cluster runs also read the indexed representation.
-            if !whole.is_empty() || (batch.clustered > 0 && !clusters.is_empty()) {
+            let need_base = !whole.is_empty() || (batch.clustered > 0 && !clusters.is_empty());
+            let base_ok = if !need_base {
+                true
+            } else if let Some(refused) = refused.as_deref_mut() {
+                refused.ensure_base(device, queue, pool, &batch.geometry)
+            } else {
                 pool.ensure_base(device, queue, &batch.geometry)?;
-            }
-            if !whole.is_empty() {
+                true
+            };
+            if base_ok && !whole.is_empty() {
                 self.draws.push(Draw {
                     key,
                     instances: whole.clone(),
@@ -367,12 +399,19 @@ impl Stream {
                 self.draw_bounds.push(local_bounds);
             }
             if gpu_tail && gpu_culling {
-                pool.ensure(device, queue, &batch.geometry)?;
-                let tail = whole.end..batch.instances.end;
-                self.clustered_instances.reserve(tail.len());
-                for idx in tail {
-                    if let Some(&row) = rows.get(idx as usize) {
-                        self.clustered_instances.push((key, row));
+                let pages_ok = if let Some(refused) = refused.as_deref_mut() {
+                    refused.ensure_pages(device, queue, pool, &batch.geometry)
+                } else {
+                    pool.ensure(device, queue, &batch.geometry)?;
+                    true
+                };
+                if pages_ok {
+                    let tail = whole.end..batch.instances.end;
+                    self.clustered_instances.reserve(tail.len());
+                    for idx in tail {
+                        if let Some(&row) = rows.get(idx as usize) {
+                            self.clustered_instances.push((key, row));
+                        }
                     }
                 }
             }
@@ -561,6 +600,7 @@ impl Stream {
                 .keys
                 .get(c.batch as usize)
                 .and_then(|&key| pool.slot(key))
+                .filter(|slot| slot.index_count > 0)
             else {
                 // An empty draw keeps the arguments aligned with the boxes.
                 self.args.push([0; 5]);
@@ -664,6 +704,10 @@ pub mod textures;
 #[cfg(feature = "pbr")]
 #[path = "gpu_pbr.rs"]
 pub mod pbr;
+
+#[path = "gpu_refused.rs"]
+pub mod refused;
+pub use refused::*;
 
 #[path = "gpu_renderer.rs"]
 pub mod renderer;

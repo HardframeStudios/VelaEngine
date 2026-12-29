@@ -119,7 +119,7 @@ impl LightingPipeline {
             if caching {
                 if (rebuild_mask & bit) != 0 {
                     let list = &extracted.static_lists[i];
-                    self.static_streams[i].upload(
+                    self.static_streams[i].upload_tolerant(
                         device,
                         queue,
                         crate::gpu::StreamInput {
@@ -129,6 +129,7 @@ impl LightingPipeline {
                             boxes: &[],
                         },
                         pool,
+                        &mut self.refused_meshes,
                     )?;
                 }
                 let next = MovableLayer {
@@ -161,7 +162,7 @@ impl LightingPipeline {
                     self.movable_layers[i] = next;
                     movable_update_mask |= bit;
                     let list = &extracted.movable_lists[i];
-                    self.movable_streams[i].upload(
+                    self.movable_streams[i].upload_tolerant(
                         device,
                         queue,
                         crate::gpu::StreamInput {
@@ -171,6 +172,7 @@ impl LightingPipeline {
                             boxes: &[],
                         },
                         pool,
+                        &mut self.refused_meshes,
                     )?;
                     let nonempty = (extracted.movable_cascade_mask & bit) != 0;
                     self.movable_layer_nonempty[i] = nonempty;
@@ -183,7 +185,7 @@ impl LightingPipeline {
             } else {
                 movable_update_mask |= bit;
                 let list = &extracted.combined_lists[i];
-                self.combined_streams[i].upload(
+                self.combined_streams[i].upload_tolerant(
                     device,
                     queue,
                     crate::gpu::StreamInput {
@@ -193,6 +195,7 @@ impl LightingPipeline {
                         boxes: &[],
                     },
                     pool,
+                    &mut self.refused_meshes,
                 )?;
             }
         }

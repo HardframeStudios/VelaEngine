@@ -120,6 +120,21 @@ impl PlanePool {
         if self.commit_in_place(queue) {
             return Ok(());
         }
+        // Check capacity before draining `self.held`, so a refused commit keeps the pool intact.
+        let limit = GeometryPool::storage_limit(device) / 4;
+        let held_words: u64 = self.held.values().map(|held| held.plane.words()).sum();
+        let missing_words: u64 = self
+            .missing
+            .chunk_by(|a, b| a.key() == b.key())
+            .map(|same| same[0].words())
+            .sum();
+        let required_words = held_words + missing_words;
+        if required_words > limit {
+            return Err(BufferTooLarge {
+                required: required_words * 4,
+                limit: limit * 4,
+            });
+        }
         let missing = std::mem::take(&mut self.missing);
         let mut all = Vec::with_capacity(self.held.len() + missing.len());
         all.extend(self.held.drain().map(|(_, held)| held));
@@ -140,13 +155,6 @@ impl PlanePool {
         }
         self.free.clear();
         self.len = 0;
-        let limit = GeometryPool::storage_limit(device) / 4;
-        if total > limit {
-            return Err(BufferTooLarge {
-                required: total * 4,
-                limit: limit * 4,
-            });
-        }
         let spare = light.div_ceil(places.max(1)) * u64::from(options.spare_layers);
         if total + spare > self.capacity || self.buffer.is_none() {
             let grown = self.capacity + self.capacity / 2;

@@ -64,6 +64,11 @@ same bytes as before, except with `--profile astc`.
   `pipe.baked.pages_full`, and shows the baked light once there is room.
 - `SphereCloud` is drawn on the GPU under an orthographic camera with a flipped axis, as the
   software renderer does. Small spheres were missing altogether, large ones lost up to a pixel.
+- A mesh, transparent draw, shadow caster, or baked-light buffer that exceeds the device's storage
+  buffer limit no longer fails the entire `LightingPipeline` frame. Skipped meshes are cached in
+  `pipe.refused_meshes` until pool room changes, and overflowed vertex-light planes or baked-light
+  records fall back to live light per whole object (`pipe.baked.planes_full`,
+  `pipe.baked.records_full`); objects and their baked light return automatically once room appears.
 - `asset::Surface::double_sided` is a `u16`: the upper half of its word is now `wrap`. Files
   baked before read as they did. An older engine refuses a file with a mirrored or clamped
   material. In `material_maps.glsl` the `*_sample` functions take the mode after the layer,

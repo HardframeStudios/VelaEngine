@@ -60,6 +60,9 @@ same bytes as before, except with `--profile astc`.
   time (80 ms a map on one core).
 - A view draws more than 524,280 groups of virtual geometry. One more, and the device
   skipped the whole pass without an error: nothing of the virtual geometry was drawn.
+- More than 4,194,240 hidden clusters of virtual geometry are drawn in the frame that
+  uncovers them. Before, the device skipped the pass that tests them again, and they were
+  missing for that frame.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - A header in `FogVolumeTileCuller::packed_tiles` is `(offset << 9) | count`, before
   `(offset << 16) | count`: a shader of the application that reads the tiles has to follow.

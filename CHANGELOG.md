@@ -22,6 +22,11 @@ same bytes as before, except with `--profile astc`.
   clears outstanding command demand when the receiver closes.
 - ARM64 bounds, fog and UV packing use NEON. Small Morton sorts preserve ties.
   Invalid LOD references now report errors during instantiation.
+- Enable `vertex-colors` to multiply the built-in opaque forward material by
+  `COLOR_0`, including textured meshes. Cluster DAGs use white and warn once.
+  Only this feature changes `Renderer::depth` to `Option<TextureView>`. Read
+  the extent from `view.texture().size()` instead of the cached tuple.
+
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,

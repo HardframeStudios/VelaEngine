@@ -12,6 +12,51 @@ impl Voice {
     pub fn finish(&mut self) {
         self.clear_fade();
         self.playing = false;
+        self.sounding = false;
+    }
+
+    /// A resident clip that does not loop has no samples left.
+    pub fn is_over(&self) -> bool {
+        !self.looping && self.cursor >= self.clip.frame_count() as f64
+    }
+
+    /// Frames of a block of `frames` in which the voice plays: a paused one ends with its ramp.
+    #[inline]
+    pub fn audible_len(&self, frames: usize, params: &MixParams) -> usize {
+        if params.paused {
+            frames.min(self.ramps.gain_left as usize)
+        } else {
+            frames
+        }
+    }
+
+    /// Ramp down a voice whose `playing` was cleared, from the gain it had last. `None` once
+    /// it is silent. It plays on for these [`Ramps::FRAMES`](crate::Ramps::FRAMES), and ramps up
+    /// from there when it continues. A voice that ended, or was moved, has nothing to ramp down.
+    #[cold]
+    #[inline(never)]
+    pub fn pause(&mut self) -> Option<MixParams> {
+        let (gain, ticks) = self.previous?;
+        let moved = self.cursor != self.rendered_cursor;
+        if moved || self.is_over() || self.clip.frame_count() == 0 {
+            self.sounding = false;
+            return None;
+        }
+        if gain != [0.; 2] {
+            self.ramps.retarget((gain, ticks), [0.; 2], ticks);
+            self.previous = Some(([0.; 2], ticks));
+        }
+        if self.ramps.gain_left == 0 {
+            self.sounding = false;
+            return None;
+        }
+        Some(MixParams {
+            target: [0.; 2],
+            ticks,
+            paused: true,
+            #[cfg(feature = "hrtf")]
+            direction: self.binaural.as_ref().and_then(|f| f.direction),
+        })
     }
 
     /// Start or shorten a linear fade over `frames` output samples. A second stop
@@ -42,7 +87,7 @@ impl Voice {
             return;
         }
         self.fade_out_left = self.fade_out_left.saturating_sub(frames);
-        if self.fade_out_left == 0 || !self.playing {
+        if self.fade_out_left == 0 || (!self.playing && self.is_over()) {
             self.finish();
         }
     }

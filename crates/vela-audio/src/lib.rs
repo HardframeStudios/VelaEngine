@@ -207,6 +207,8 @@ impl Ramps {
 pub struct MixParams {
     pub target: Frame,
     pub ticks: f64,
+    /// Only the ramp down of a voice that is paused, see [`Voice::pause`].
+    pub paused: bool,
     #[cfg(feature = "hrtf")]
     pub direction: Option<glam::Vec3>,
 }
@@ -239,6 +241,8 @@ pub struct Voice {
     pub fade_out_start: f32,
     pub looping: bool,
     pub playing: bool,
+    /// Played in the last block, so that a pause has something to ramp down.
+    pub sounding: bool,
     /// Last target gain and source frames per second (pitch and Doppler).
     pub previous: Option<(Frame, f64)>,
     pub ramps: Ramps,
@@ -272,6 +276,7 @@ impl Voice {
             fade_out_start: 1.,
             looping: false,
             playing: true,
+            sounding: false,
             previous: None,
             ramps: Ramps::default(),
             #[cfg(feature = "spatial")]
@@ -335,8 +340,11 @@ impl Voice {
     /// stopping ends here instead, because nothing would advance its fade to the end.
     #[inline]
     pub fn prepare(&mut self, bus: &Bus) -> Option<MixParams> {
-        if !self.playing || bus.rate == 0 {
+        if !(self.playing || self.sounding) || bus.rate == 0 {
             return None;
+        }
+        if !self.playing {
+            return self.pause();
         }
         let params = self.resolve(bus);
         if params.is_none() && self.fade_out_left > 0 {
@@ -413,15 +421,19 @@ impl Voice {
         } else {
             self.ramps.mono = mono;
         }
+        self.sounding = true;
         Some(MixParams {
             target,
             ticks,
+            paused: false,
             #[cfg(feature = "hrtf")]
             direction: field.filter(|_| binaural).map(|f| f.direction),
         })
     }
     #[inline]
     pub fn mix_prepared(&mut self, output: &mut [Frame], bus: &Bus, params: MixParams) {
+        let len = self.audible_len(output.len(), &params);
+        let output = &mut output[..len];
         if self.fade_out_left == 0 {
             self.mix_prepared_raw(output, bus, params);
         } else {
@@ -929,7 +941,7 @@ impl Mixer {
                 continue;
             };
             let mut off = 0usize;
-            while off < len && voice.playing {
+            while off < len {
                 let n = (len - off).min(scratch.len());
                 let sub = &mut scratch[..n];
                 sub.fill([0.; 2]);
@@ -939,6 +951,9 @@ impl Mixer {
                 }
                 if rev_g != 0. {
                     simd::add(&mut rev[off..off + n], sub, [rev_g; 2]);
+                }
+                if !voice.playing {
+                    break;
                 }
                 off += n;
             }

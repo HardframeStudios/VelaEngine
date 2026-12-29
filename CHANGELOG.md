@@ -281,6 +281,9 @@ same bytes as before, except with `--profile astc`.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Local fog volumes behind the camera no longer take the place of visible ones in a scene of more
   than 256. `LightingTelemetry::lost_fog_volumes` tells how many in view were left out.
+- A voice paused by `Voice::playing` plays on for the 128 frames of the gain ramp and comes
+  back with it. Both ends were a click. `MixParams` has a field `paused`, `Voice` has
+  `sounding`.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
 - `gl_ClipDistance`, `gl_CullDistance` and `early_fragment_tests` in GLSL are an error. The first

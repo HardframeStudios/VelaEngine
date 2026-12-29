@@ -154,6 +154,10 @@ same bytes as before, except with `--profile astc`.
 - `textureLod` of a shadow sampler with a level other than the constant 0 is an error, and so is
   `textureGrad` with gradients other than constant zeros: WGSL compares depth at level 0 only, and
   the level was dropped.
+- `ViewStats::spheres_visible` now sums spheres of visible `SphereCloud` instances at any
+  batch size instead of frustum-culling individual spheres on the CPU up to 4096 spheres.
+  Set `RenderList::count_visible_spheres` (or `with_count_visible_spheres(true)`) to opt in
+  to per-sphere CPU frustum counting at any batch size.
 - `--max-texture-size` averages colour in linear light. Capped textures are no
   longer darker than the original: a black and white checker becomes 188, not 128.
 - A call of a GLSL function that has a prototype and no body is an error. It did nothing, without

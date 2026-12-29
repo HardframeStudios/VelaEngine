@@ -296,7 +296,7 @@ fn sphere_cloud_packing_culling_and_picking() -> anyhow::Result<()> {
         Sphere::new(Vec3::new(0., 0., 5.), 0.5, Vec3::ONE),
     ]);
     let obj = scene.add("atoms").with(cloud).id();
-    let mut list = RenderList::new();
+    let mut list = RenderList::new().with_count_visible_spheres(true);
     list.capture(&mut scene, camera, 320, 240)?;
     assert_eq!(list.stats().spheres_considered, 4);
     assert_eq!(list.stats().spheres_visible, 2);

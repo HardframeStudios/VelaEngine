@@ -24,6 +24,8 @@ pub mod texture_rotation;
 pub mod texture_wrap;
 #[cfg(feature = "basis")]
 pub mod textures;
+#[cfg(feature = "vanim")]
+pub mod vanim;
 #[cfg(feature = "gltf")]
 pub mod vertices;
 #[cfg(feature = "volume")]

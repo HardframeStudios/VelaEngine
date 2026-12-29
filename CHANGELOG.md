@@ -173,6 +173,9 @@ same bytes as before, except with `--profile astc`.
   pointer lock and fingers arrive as events for `Actions`; a lost device is replaced and
   the scene handed to the new one.
   `examples/web` uses it, `cargo run -p vela-web-tests -- serve` shows it.
+- `vela_web::Options::frames_on_the_way` (default `None`) limits how many submitted frames
+  may wait on the graphics card once the oldest unfinished frame lags behind, skipping extra
+  draws while accumulating `Frame::delta` and still probing a silent or lost device.
 - `CachedAsset::{upload_materials, upload_environment}` and `SharedImage::image`: an asset
   that owns its bytes uploads its textures at once, like a borrowed `Asset`.
 - `vela_time::Instant` (`vela::time::Instant`): `std::time::Instant`, or

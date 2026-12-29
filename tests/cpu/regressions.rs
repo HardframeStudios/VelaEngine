@@ -508,3 +508,39 @@ fn renderer_pass_helpers_remain_public() {
     use vela::gpu::renderer::{begin_pass, pipeline};
     let _ = (begin_pass, pipeline);
 }
+
+#[test]
+fn triangle_filter_keeps_grazing_edge_hits() {
+    use vela::view::pick::{PickRay, TriPacket4, filter_triangles_x4, pick_triangle_scalar};
+
+    let o = Vec3::new(-38.26171, 3.2513547, 40.409386);
+    let d = Vec3::new(0.71861374, -0.065100186, -0.6923556);
+    let a = Vec3::new(-2.4, -0.00036024034, 5.8);
+    let b = Vec3::new(-2.3500001, -0.0059101935, 5.8);
+    let c = Vec3::new(-2.3500001, 0.00010504783, 5.85);
+    let vertices = [a, b, c].map(|p| vela::geometry::Vertex::new(p, Vec3::Y));
+    let ray = PickRay {
+        local_origin: o,
+        local_dir: d,
+        world_start: o,
+        world_ray: d,
+        object: Scene::new().spawn("mesh"),
+        instance: 0,
+    };
+    let mut hit = None;
+    let mut best = 1e4;
+    pick_triangle_scalar(&vertices, [0, 1, 2], 0, None, ray, &mut best, &mut hit);
+    assert!(hit.is_some());
+    let packet = TriPacket4 {
+        ax: [a.x; 4],
+        ay: [a.y; 4],
+        az: [a.z; 4],
+        e1x: [b.x - a.x; 4],
+        e1y: [b.y - a.y; 4],
+        e1z: [b.z - a.z; 4],
+        e2x: [c.x - a.x; 4],
+        e2y: [c.y - a.y; 4],
+        e2z: [c.z - a.z; 4],
+    };
+    assert_eq!(filter_triangles_x4(o, d, 1e4, &packet), 15);
+}

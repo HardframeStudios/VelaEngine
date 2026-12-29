@@ -330,8 +330,8 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
         unsafe {
             use core::arch::aarch64::{
                 vaddq_f32, vaddvq_u32, vandq_u32, vcgeq_f32, vcgtq_f32, vcleq_f32, vdupq_n_f32,
-                vdupq_n_u32, veorq_u32, vfmaq_f32, vfmsq_f32, vld1q_f32, vld1q_u32, vmaxvq_u32,
-                vmulq_f32, vnegq_f32, vreinterpretq_f32_u32, vreinterpretq_u32_f32, vsubq_f32,
+                vdupq_n_u32, veorq_u32, vfmaq_f32, vld1q_f32, vld1q_u32, vmaxvq_u32, vmulq_f32,
+                vnegq_f32, vreinterpretq_f32_u32, vreinterpretq_u32_f32, vsubq_f32,
             };
             const BITS: [u32; 4] = [1, 2, 4, 8];
             let (ox, oy, oz) = (vdupq_n_f32(o.x), vdupq_n_f32(o.y), vdupq_n_f32(o.z));
@@ -344,11 +344,19 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
             let e2y = vld1q_f32(p.e2y.as_ptr());
             let e2z = vld1q_f32(p.e2z.as_ptr());
 
-            let hx = vfmsq_f32(vmulq_f32(dy, e2z), dz, e2y);
-            let hy = vfmsq_f32(vmulq_f32(dz, e2x), dx, e2z);
-            let hz = vfmsq_f32(vmulq_f32(dx, e2y), dy, e2x);
+            // Match Vec3::cross and Vec3::dot exactly. Fusing products before
+            // cancellation can shift an edge hit by much more than the guard.
+            let dot = |ax, bx, ay, by, az, bz| {
+                vaddq_f32(
+                    vaddq_f32(vmulq_f32(ax, bx), vmulq_f32(ay, by)),
+                    vmulq_f32(az, bz),
+                )
+            };
+            let hx = vsubq_f32(vmulq_f32(dy, e2z), vmulq_f32(dz, e2y));
+            let hy = vsubq_f32(vmulq_f32(dz, e2x), vmulq_f32(dx, e2z));
+            let hz = vsubq_f32(vmulq_f32(dx, e2y), vmulq_f32(dy, e2x));
 
-            let det = vfmaq_f32(vfmaq_f32(vmulq_f32(e1x, hx), e1y, hy), e1z, hz);
+            let det = dot(e1x, hx, e1y, hy, e1z, hz);
             let sign = vandq_u32(vreinterpretq_u32_f32(det), vdupq_n_u32(0x8000_0000));
             let abs_det = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(det), sign));
             let eps = vmulq_f32(abs_det, vdupq_n_f32(1e-5));
@@ -357,7 +365,7 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
             let sx = vsubq_f32(ox, vld1q_f32(p.ax.as_ptr()));
             let sy = vsubq_f32(oy, vld1q_f32(p.ay.as_ptr()));
             let sz = vsubq_f32(oz, vld1q_f32(p.az.as_ptr()));
-            let u_raw = vfmaq_f32(vfmaq_f32(vmulq_f32(sx, hx), sy, hy), sz, hz);
+            let u_raw = dot(sx, hx, sy, hy, sz, hz);
             let su = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(u_raw), sign));
 
             let ok_det = vcgtq_f32(abs_det, vdupq_n_f32(0.0));
@@ -370,13 +378,13 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
                 return 0;
             }
 
-            let qx = vfmsq_f32(vmulq_f32(sy, e1z), sz, e1y);
-            let qy = vfmsq_f32(vmulq_f32(sz, e1x), sx, e1z);
-            let qz = vfmsq_f32(vmulq_f32(sx, e1y), sy, e1x);
+            let qx = vsubq_f32(vmulq_f32(sy, e1z), vmulq_f32(sz, e1y));
+            let qy = vsubq_f32(vmulq_f32(sz, e1x), vmulq_f32(sx, e1z));
+            let qz = vsubq_f32(vmulq_f32(sx, e1y), vmulq_f32(sy, e1x));
 
-            let v_raw = vfmaq_f32(vfmaq_f32(vmulq_f32(dx, qx), dy, qy), dz, qz);
+            let v_raw = dot(dx, qx, dy, qy, dz, qz);
             let sv = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v_raw), sign));
-            let t_raw = vfmaq_f32(vfmaq_f32(vmulq_f32(e2x, qx), e2y, qy), e2z, qz);
+            let t_raw = dot(e2x, qx, e2y, qy, e2z, qz);
             let st = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(t_raw), sign));
 
             let ok_v = vandq_u32(

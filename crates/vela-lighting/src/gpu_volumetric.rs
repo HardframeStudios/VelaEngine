@@ -127,13 +127,15 @@ pub struct FroxelHistoryKey {
     pub stages: u32,
     pub sun: crate::SunLight,
     pub volume_count: usize,
+    /// What the heights of the fog may be off by after a shift of the origin, else zero.
+    pub height_slack: f32,
 }
 
 impl FroxelHistoryKey {
     pub fn compatible(&self, next: &Self) -> bool {
         self.stages == next.stages
             && self.grid == next.grid
-            && self.fog == next.fog
+            && self.same_fog(&next.fog)
             && self.volume_count == next.volume_count
             && self.sun.direction == next.sun.direction
             && self.sun.radiance == next.sun.radiance
@@ -837,6 +839,7 @@ impl LitRenderer {
                 stages: self.active_stages,
                 sun: inputs.sun,
                 volume_count: inputs.fog_volumes.len(),
+                height_slack: 0.,
             };
             let hist_flag = u32::from(
                 self.volumetric.history_valid

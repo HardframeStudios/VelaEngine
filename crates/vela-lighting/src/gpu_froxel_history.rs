@@ -1,8 +1,24 @@
 //! The froxel history of a scene whose origin moves.
 
-use crate::gpu_volumetric::VolumetricGpuState;
+use crate::{
+    gpu_volumetric::{FroxelHistoryKey, VolumetricGpuState},
+    volumetric::FogSettings,
+};
 use glam::{Mat4, Vec3};
 use std::num::NonZeroU32;
+
+impl FroxelHistoryKey {
+    /// Whether the history holds the same fog as `next`.
+    pub fn same_fog(&self, next: &FogSettings) -> bool {
+        let mut fog = self.fog;
+        for (old, new) in fog.layers.iter_mut().zip(&next.layers) {
+            if (old.height - new.height).abs() <= self.height_slack {
+                old.height = new.height;
+            }
+        }
+        fog == *next
+    }
+}
 
 impl VolumetricGpuState {
     /// Take the froxel history along when the origin of `scene` has moved since the last frame.
@@ -21,6 +37,12 @@ impl VolumetricGpuState {
         self.prev_clip *= Mat4::from_translation(shift);
         if let Some(key) = &mut self.history_key {
             key.camera.eye -= shift;
+            for layer in &mut key.fog.layers {
+                let old = layer.height;
+                layer.height -= shift.y;
+                let rounding = 4. * f32::EPSILON * old.abs().max(layer.height.abs());
+                key.height_slack = key.height_slack.max(rounding);
+            }
         }
     }
 }

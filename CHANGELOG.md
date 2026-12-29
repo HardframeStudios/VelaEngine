@@ -334,6 +334,9 @@ same bytes as before, except with `--profile astc`.
   it read other bytes than GLSL says. Declare it `std430`, or pad the struct.
 - A stereo clip goes to one channel and back over 128 frames when its voice gets or loses an
   emitter. That was a click.
+- `HeightFogLayer::height` is an altitude of the world: the fog stays in place when
+  `Scene::rebase_origin` shifts the scene up or down. It rode along with the origin. An application
+  that moved the height itself stops doing so.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - An atomic function in GLSL makes atomic only the member it is applied to, not the whole

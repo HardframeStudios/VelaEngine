@@ -208,6 +208,8 @@ impl ArticulatedBody {
         if let Some(lb) = ct.link_b {
             self.ensure_velocity_fresh(lb);
             v_rel -= self.point_velocity(lb, ct.point);
+        } else {
+            v_rel -= ct.floor_velocity;
         }
         v_rel
     }

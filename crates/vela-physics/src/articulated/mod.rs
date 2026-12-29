@@ -289,6 +289,8 @@ pub struct ArticulatedContact {
     pub inv_mass_t2: f32,
     pub t1: Vec3,
     pub t2: Vec3,
+    /// Surface velocity used for contact work. Zero for self contacts and a one-off lift.
+    pub floor_velocity: Vec3,
 }
 
 /// Tree-structured multi-body articulated character driven by Featherstone's ABA.
@@ -319,6 +321,11 @@ pub struct ArticulatedBody {
     /// floor that moves takes the way along.
     pub floors: Vec<(u32, [Vec3; 3])>,
     pub last_floors: Vec<(u32, [Vec3; 3])>,
+    /// Motion history for contacts and nearby surfaces, including boxes.
+    pub floor_moves: Vec<FloorMove>,
+    pub last_floor_moves: Vec<FloorMove>,
+    /// Whether the last search covered all nearby surfaces.
+    pub looked: bool,
     /// [`crate::SpatialWorld::epoch`] of the last step.
     pub last_epoch: u64,
     /// Where the last step left the root.
@@ -388,6 +395,9 @@ impl ArticulatedBody {
             crossed: Vec::with_capacity(n),
             floors: Vec::with_capacity(n * 4),
             last_floors: Vec::with_capacity(n * 4),
+            floor_moves: Vec::with_capacity(n * 4 + NEAR),
+            last_floor_moves: Vec::with_capacity(n * 4 + NEAR),
+            looked: false,
             last_epoch: 0,
             last_root: None,
             contacts: Vec::with_capacity(n * 4),

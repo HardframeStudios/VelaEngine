@@ -129,6 +129,9 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- Cross-link impulses in `ArticulatedBody` no longer truncate chains past 64 links:
+  `ArticulatedBody::q_chain_scratch` replaces the fixed stack array with zero per-step
+  allocations and bitwise identical results on shorter chains.
 
 ### Added
 

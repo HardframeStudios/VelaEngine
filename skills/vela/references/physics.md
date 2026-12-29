@@ -21,6 +21,7 @@ Features: `collision`, `spatial`, `character`, `dynamics`, `voxel-cache` (`Plane
 - **Contact precision:** gaps compare against input rounding (`contact_rounding(a, b, extent)` = `4 * ε * max(|a|, |b|, extent)`), not zero or a fixed epsilon (1 `f32` ULP is 15 µm at 200 m, 1 mm at 10 km).
 - **`Aabb::move_and_slide(&obstacles, delta)`:** crosses flush box seams, rests on faces (`rest_on`), and rejects far boxes (`visit_swept`). No skin or step height: tops differing by more than rounding act as ledges (place tiles from one height `top - half.y`, don't accumulate `+=`; use `Character` for `skin` + `step_height`). In custom `sweep_face` loops, snap the hit axis with `rest_on(obstacle, axis, sign)` so `center += delta * fraction` does not creep inward by rounding error.
 - **`Character::step(space, motion_xz, jump, dt)`:** `motion` is **XZ displacement** (Y ignored); does not continuously sweep rotating obstacles. **`Dynamics`:** swept spheres + `Distance` links only (no rotation, no body-body).
+- **Articulated cross-link impulses:** `ArticulatedBody::{unit_impulse_cross_velocity, cross_inv_mass_3x3}` support arbitrary chain depth with zero per-step allocations via `q_chain_scratch` (preallocated by `ArticulatedBody::new`).
 
 ## Public API Cheat-Sheet
 

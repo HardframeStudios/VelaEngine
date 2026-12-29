@@ -77,3 +77,51 @@ pub fn a_replaced_edge_contact_does_not_roll_a_capsule() {
     let drift = (body.root_pos.z - start.z).abs();
     assert!(drift < 0.0001, "drift {drift}");
 }
+
+#[test]
+pub fn gravity_only_works_over_the_clipped_swing() {
+    let link = |parent, offset| {
+        let mut inertia = SpatialInertia::sphere(1.0, 0.1);
+        inertia.com = (Vec3::X * 0.25).into();
+        Link::new(
+            parent,
+            offset,
+            JointKind::Spherical,
+            inertia,
+            LinkShape::None,
+        )
+    };
+    let mut body = ArticulatedBody::new(
+        vec![
+            link(None, Vec3::ZERO),
+            link(Some(0), Vec3::ZERO),
+            link(Some(1), Vec3::X * 0.5),
+        ],
+        Vec3::ZERO,
+        Quat::IDENTITY,
+    );
+    body.fixed_base = true;
+    body.config.linear_damping = 0.0;
+    body.config.angular_damping_rate = 0.0;
+    body.config.max_angular_speed = 1.0;
+    body.links[1].qd = -Vec3::Z * 4.0;
+    body.update_kinematics();
+    let energy = |body: &ArticulatedBody| {
+        body.links[1..]
+            .iter()
+            .map(|l| {
+                let at = l.world_pos + l.world_rot * Vec3::from(l.inertia.com);
+                let spin = l.v_local.ang;
+                0.5 * (l.velocity_at(at).length_squared() + spin.dot(l.inertia.inertia * spin))
+                    + 9.81 * at.y
+            })
+            .sum::<f32>()
+    };
+    let initial = energy(&body);
+    let dt = 1.0 / 240.0;
+    body.step_world(&SpatialWorld::new(Vec::new()), Filter::default(), dt);
+    assert!((body.links[1].q_quat.to_scaled_axis().length() - dt).abs() < 1e-6);
+    assert!(body.links[1].qd.length() > 3.9);
+    let gain = energy(&body) - initial;
+    assert!(gain.abs() < 0.001, "gain {gain}");
+}

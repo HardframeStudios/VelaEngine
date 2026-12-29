@@ -400,6 +400,16 @@ pub fn prepass_contract() -> ShaderContract {
     surface_contract(contract, false)
 }
 
+#[cfg(feature = "vertex-colors")]
+pub fn colored(mut contract: ShaderContract) -> ShaderContract {
+    #[cfg(all(feature = "hdr", not(feature = "materials")))]
+    if contract.name == "forward_lit" {
+        contract = contract.texture_2d(3, 1, "tint_tex", StageMask::FRAGMENT, false);
+    }
+    contract.name = format!("{}_vc", contract.name).into();
+    contract.storage_ro(3, 0, "vertex_colors", StageMask::VERTEX, Some(4))
+}
+
 /// Contract for `src/shaders/tonemap.glsl` (Stage 3 HDR ACES tonemap & diagnostic visualizers).
 pub fn tonemap_contract() -> ShaderContract {
     ShaderContract::new("tonemap")

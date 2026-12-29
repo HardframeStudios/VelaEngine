@@ -20,6 +20,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let all = contracts::all_lighting_contracts();
         let mut needs = vela_shader::ShaderNeeds::default();
         compile(&mut needs, "forward_lit", &all, BASE)?;
+        #[cfg(feature = "vertex-colors")]
+        {
+            let flags = [
+                (true, "VELA_VERTEX_COLORS"),
+                (
+                    cfg!(all(feature = "hdr", not(feature = "materials"))),
+                    "VELA_TINT_TARGET",
+                ),
+            ];
+            compile_as(
+                &mut needs,
+                "forward_lit",
+                contracts::colored(contracts::forward_lit_contract()),
+                &flags,
+                &["vertex-colors"],
+            )?;
+            #[cfg(feature = "hdr")]
+            compile_as(
+                &mut needs,
+                "prepass",
+                contracts::colored(contracts::prepass_contract()),
+                &flags,
+                &["vertex-colors"],
+            )?;
+        }
         #[cfg(feature = "mip-blur")]
         compile(&mut needs, "mip_blur", &all, &[])?;
         #[cfg(feature = "crawlers")]

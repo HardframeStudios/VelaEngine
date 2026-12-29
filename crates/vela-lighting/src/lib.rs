@@ -86,6 +86,8 @@ pub mod software;
 
 #[cfg(feature = "gpu")]
 pub mod gpu;
+#[cfg(all(feature = "gpu", feature = "vertex-colors"))]
+pub mod gpu_vertex_colors;
 
 #[cfg(feature = "baked-light")]
 pub mod gpu_baked;

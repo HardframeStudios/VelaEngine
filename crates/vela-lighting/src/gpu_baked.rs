@@ -156,6 +156,8 @@ impl BakedState {
                 clusters: clusters.is_some(),
                 baked: true,
                 cutout: false,
+                #[cfg(all(feature = "vertex-colors", not(feature = "materials")))]
+                tint: false,
             };
             PrepassPipelines::new(device, &layout, &prepass_mod, &renderer.map_wraps, kind)
         };

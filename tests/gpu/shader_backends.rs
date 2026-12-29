@@ -31,10 +31,10 @@ pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 /// A preprocessor symbol, whether the build script sets it now, and the symbol it depends on.
 pub type Switch = (&'static str, bool, Option<&'static str>);
 
-/// Switches of `build.rs`. The first three are never set by it: `scene_textured.glsl` and
-/// `scene_pbr.glsl` define two of them, and the third belongs to the lighting crate.
+/// The scene wrappers set the first three switches. The fourth belongs to lighting.
 pub const ROOT_SWITCHES: &[Switch] = &[
     ("VELA_TEXTURES", false, None),
+    ("VELA_VERTEX_COLORS", false, None),
     ("VELA_PBR", false, None),
     ("VELA_MATERIALS", false, None),
     ("VELA_BUCKETS", cfg!(feature = "texture-buckets"), None),
@@ -57,6 +57,8 @@ pub const ROOT_SWITCHES: &[Switch] = &[
 pub const LIGHTING_SWITCHES: &[Switch] = &[
     // Set for whole contracts, see `variant`.
     ("VELA_BAKED", false, None),
+    ("VELA_VERTEX_COLORS", false, None),
+    ("VELA_TINT_TARGET", false, None),
     ("VELA_APP_SURFACE", false, None),
     ("VELA_MIP_BLUR", cfg!(feature = "mip-blur"), None),
     (
@@ -145,7 +147,7 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 20] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 23] = [
     ("cloud_compute", cfg!(feature = "clouds")),
     ("cloud_render", cfg!(feature = "clouds")),
     ("hud", cfg!(feature = "hud")),
@@ -158,6 +160,12 @@ pub const OPTIONAL_SHADERS: [(&str, bool); 20] = [
     ("photons", cfg!(feature = "caustics")),
     ("scene_textured", cfg!(feature = "textures")),
     ("scene_pbr", cfg!(feature = "pbr")),
+    (
+        "scene_pbr_transmittance",
+        cfg!(feature = "forward-transmittance"),
+    ),
+    ("forward_ao", cfg!(feature = "forward-ao")),
+    ("mip_gen", cfg!(feature = "texture-render-target")),
     ("skinning", cfg!(feature = "gpu-skinning")),
     ("skinning_batch", cfg!(feature = "gpu-skinning")),
     (
@@ -457,6 +465,15 @@ pub fn shader_sets() -> Vec<ShaderSet> {
             "crates/vela-lighting/src/shaders",
             [
                 vela::lighting::contracts::all_lighting_contracts(),
+                #[cfg(feature = "vertex-colors")]
+                {
+                    use vela::lighting::contracts;
+                    vec![
+                        contracts::colored(contracts::forward_lit_contract()),
+                        #[cfg(feature = "hdr")]
+                        contracts::colored(contracts::prepass_contract()),
+                    ]
+                },
                 #[cfg(feature = "baked-light")]
                 vec![
                     vela::lighting::baked_contracts::prepass_baked_contract(),
@@ -491,7 +508,14 @@ pub const APP_SURFACE_BAKED: &str = "\n#define VELA_BAKED 1\n#define VELA_APP_SU
 
 /// The file of a contract, and the switch it always sets.
 pub fn variant(contract: &str) -> (&str, &'static str) {
+    const COLORS: &str = if cfg!(all(feature = "hdr", not(feature = "advanced-lighting"))) {
+        "\n#define VELA_VERTEX_COLORS 1\n#define VELA_TINT_TARGET 1"
+    } else {
+        "\n#define VELA_VERTEX_COLORS 1"
+    };
     match contract {
+        "prepass_vc" => ("prepass", COLORS),
+        "forward_lit_vc" => ("forward_lit", COLORS),
         "prepass_baked" => ("prepass", "\n#define VELA_BAKED 1"),
         "vis_resolve_baked" | "blend_baked" => ("forward_lit", "\n#define VELA_BAKED 1"),
         "surface_resolve" => ("forward_lit", APP_SURFACE),

@@ -223,6 +223,7 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
         + usize::from(cfg!(feature = "gpu-liquid"))
         + usize::from(cfg!(feature = "textures"))
         + usize::from(cfg!(feature = "texture-render-target"))
+        + 2 * usize::from(cfg!(feature = "vertex-colors"))
         + usize::from(cfg!(feature = "pbr"))
         + usize::from(cfg!(feature = "forward-transmittance"))
         + usize::from(cfg!(feature = "forward-ao"))
@@ -236,6 +237,10 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
     for contract in root {
         let wgsl: Cow<'static, str> = match contract.name.as_ref() {
             "scene" => Cow::Borrowed(gpu::SHADER),
+            #[cfg(feature = "vertex-colors")]
+            "scene_vc" => Cow::Borrowed(gpu::vertex_colors::SHADER),
+            #[cfg(feature = "vertex-colors")]
+            "scene_textured_vc" => Cow::Borrowed(gpu::vertex_colors::TEXTURED_SHADER),
             #[cfg(feature = "debug-draw")]
             "debug_lines" => Cow::Borrowed(vela::debug_draw::DEBUG_LINES_SHADER),
             #[cfg(feature = "hud-images")]
@@ -931,5 +936,114 @@ void main() {
         check_all_backends("material_preview", &mat_compiled.wgsl)?;
     }
 
+    Ok(())
+}
+
+#[cfg(all(feature = "vertex-colors", feature = "texture-rgba8"))]
+#[test]
+fn vertex_colors_modulate_textures_and_leave_plain_meshes_white() -> TestResult {
+    use vela::texture::{Texture, TextureLayout};
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let maps = Texture::upload(
+        &device,
+        &queue,
+        TextureLayout {
+            size: w::Extent3d::default(),
+            format,
+            mip_count: 1,
+        },
+        &[&[255, 255, 0, 255]],
+    )?;
+    let mut scene = Scene::new();
+    let plane = Geometry::plane_geometry(1., 1.)?;
+    let left = scene
+        .add("left")
+        .at(-0.5, 0., 0.)
+        .with(Mesh::new(plane.clone(), 0xffffff).with_base_map(0))
+        .id();
+    scene
+        .add("right")
+        .at(0.5, 0., 0.)
+        .with(Mesh::new(plane.clone(), 0xffffff));
+    scene
+        .add("sky")
+        .with(HemisphereLight::new(Vec3::ONE, Vec3::ONE, 1.));
+    let camera = scene
+        .add("camera")
+        .at(0., 0., 5.)
+        .with(Camera::orthographic(2., 0.1, 10.))
+        .id();
+    let mut renderer = gpu::Renderer::with_textures(&device, format, 1, maps);
+    let plain = render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?;
+    assert!(renderer.vertex_colors.is_none());
+    let tinted = plane.with_colors(vec![[0., 1., 1., 1.]; 4])?;
+    scene
+        .get_mut::<Mesh>(left)
+        .ok_or("left")?
+        .set_geometry(tinted.clone());
+    let image = render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?;
+    {
+        let mut gpu = gpu::lock_scene(&renderer.scene_gpu);
+        let capacity = gpu.pool.vertex_capacity;
+        assert!(gpu.pool.grow_base_buffers(&device, &queue, capacity, 0));
+    }
+    for _ in 0..1025 {
+        scene
+            .add("offscreen")
+            .at(50., 0., 0.)
+            .with(Mesh::new(plane.clone(), 0xffffff));
+    }
+    for _ in 0..20 {
+        scene.transform_mut(left)?.position.x = -12.;
+        render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?;
+        assert!(!renderer.color.has_vertex_colors);
+        scene.transform_mut(left)?.position.x = -0.5;
+        assert_eq!(
+            render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?,
+            image
+        );
+    }
+    assert!(gpu::lock_scene(&renderer.scene_gpu).instances.capacity > 1024);
+    assert!(
+        renderer
+            .textures
+            .as_ref()
+            .is_some_and(|t| t.ids.size() > 1024)
+    );
+    assert_eq!(renderer.color_pipeline_builds, 1);
+    let p = (32 * 64 + 16) * 4;
+    let rgb = &image[p..p + 3];
+    assert!(rgb[0] < 100 && rgb[1] > 140 && rgb[2] < 100, "{rgb:?}");
+    let q = p + 32 * 4;
+    assert_eq!(&image[q..q + 4], &plain[q..q + 4]);
+    let mut solid = gpu::Renderer::with_gpu_scene(&device, format, 1, renderer.scene_gpu.clone());
+    let cyan = render_scene_64(&device, &queue, &mut solid, &mut scene, camera)?;
+    assert!(cyan[p] < 100 && cyan[p + 1] > 140 && cyan[p + 2] > 140);
+    #[cfg(feature = "virtual-geometry")]
+    {
+        let dag = tinted.virtualized(16)?;
+        assert!(dag.dag().is_some());
+        scene.get_mut::<Mesh>(left).ok_or("left")?.set_geometry(dag);
+        for _ in 0..2 {
+            assert_eq!(
+                render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?,
+                plain
+            );
+        }
+    }
+    scene
+        .get_mut::<Mesh>(left)
+        .ok_or("left")?
+        .set_geometry(plane);
+    assert_eq!(
+        render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?,
+        plain
+    );
+    assert!(!renderer.color.has_vertex_colors);
+    assert_eq!(renderer.color_pipeline_builds, 1);
     Ok(())
 }

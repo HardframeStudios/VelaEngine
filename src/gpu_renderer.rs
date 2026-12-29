@@ -28,6 +28,12 @@ pub struct Renderer {
     /// The `Frame` uniform of `scene.glsl`: 14 `vec4f`.
     pub uniform: w::Buffer,
     pub main: w::RenderPipeline,
+    #[cfg(feature = "vertex-colors")]
+    pub builtin_colors: bool,
+    #[cfg(feature = "vertex-colors")]
+    pub color_pipeline_builds: u32,
+    #[cfg(feature = "vertex-colors")]
+    pub vertex_colors: Option<Box<super::vertex_colors::ColorPass>>,
     #[cfg(feature = "textures")]
     pub textures: Option<super::textures::TextureBindings>,
     #[cfg(feature = "pbr")]
@@ -98,17 +104,7 @@ impl Renderer {
     /// Use an sRGB render target. `shadow_size` is the dimension of the square
     /// light depth texture; set to 1 for a minimal placeholder without shadows.
     pub fn new(device: &w::Device, format: w::TextureFormat, shadow_size: u32) -> Self {
-        // SAFETY: `SHADER` is built from `scene.glsl` against `scene_contract()`, accesses only
-        // in-bounds instance/vertex indices, and has no unbounded loops.
-        unsafe {
-            Self::with_trusted_shader_and_scene(
-                device,
-                format,
-                shadow_size,
-                SHADER,
-                GpuScene::shared(device),
-            )
-        }
+        Self::with_gpu_scene(device, format, shadow_size, GpuScene::shared(device))
     }
     /// Construct a renderer sharing an existing [`SharedGpuScene`] with another renderer.
     pub fn with_gpu_scene(
@@ -119,9 +115,12 @@ impl Renderer {
     ) -> Self {
         // SAFETY: `SHADER` is built from `scene.glsl` against `scene_contract()`, accesses only
         // in-bounds instance/vertex indices, and has no unbounded loops.
-        unsafe {
+        let renderer = unsafe {
             Self::with_trusted_shader_and_scene(device, format, shadow_size, SHADER, scene_gpu)
-        }
+        };
+        #[cfg(feature = "vertex-colors")]
+        let renderer = renderer.with_builtin_colors();
+        renderer
     }
     /// Supply a compiled WGSL shader matching [`scene_contract`] (runs with safe bounds checks).
     /// The text is not validated first, so a mistake in it panics inside `wgpu`;
@@ -297,6 +296,12 @@ impl Renderer {
             surface_format: format,
             #[cfg(feature = "textures")]
             textures: None,
+            #[cfg(feature = "vertex-colors")]
+            builtin_colors: false,
+            #[cfg(feature = "vertex-colors")]
+            color_pipeline_builds: 0,
+            #[cfg(feature = "vertex-colors")]
+            vertex_colors: None,
             #[cfg(feature = "pbr")]
             pbr: None,
             uniform,
@@ -793,6 +798,10 @@ impl Renderer {
             pbr.partition(view, &mut self.color);
         }
         self.color.resolve_clusters(&self.device, queue, &gpu.pool);
+        #[cfg(feature = "vertex-colors")]
+        if self.builtin_colors {
+            self.prepare_colors(queue, &gpu);
+        }
         drop(gpu);
         #[cfg(feature = "pbr")]
         if let Some(pbr) = &mut self.pbr
@@ -912,7 +921,13 @@ impl Renderer {
                     .map(|ext| ext.active_main(has_phases))
             })
             .unwrap_or(main_pipe);
-        pass.set_pipeline(main_pipe);
+        #[cfg(feature = "vertex-colors")]
+        let tinted = self.bind_colors(pass);
+        #[cfg(not(feature = "vertex-colors"))]
+        let tinted = false;
+        if !tinted {
+            pass.set_pipeline(main_pipe);
+        }
         pass.set_bind_group(0, &self.group, &[]);
         let gpu = lock_scene(&self.scene_gpu);
         #[cfg(feature = "textures")]

@@ -32,6 +32,7 @@ layout(std430, set = 1, binding = 0) readonly buffer InstancesBuf {
 };
 
 #include "material.glsl"
+#include "vertex_colors.glsl"
 #include "baked_light.glsl"
 
 #ifdef ENTRY_prepass_vs
@@ -45,6 +46,9 @@ layout(location = 2) flat out uint v_vis_meta;
 layout(location = 3) flat out uint v_lod;
 
 void main() {
+#ifdef VELA_VERTEX_COLORS
+    v_tint = vertex_tint(uint(gl_VertexIndex));
+#endif
 #ifdef VELA_MATERIALS
     v_map = map_ids[instance_row(in_row)];
     v_uv = vec2(0.0);
@@ -122,6 +126,12 @@ void main() {
         vn = vec3(v_pool_verts[gv + 3u], v_pool_verts[gv + 4u], v_pool_verts[gv + 5u]);
     }
 #include "virtual_uv.glsl"
+#ifdef VELA_VERTEX_COLORS
+    v_tint = vec3(1.0);
+    if ((vis.y & 0xC0000000u) == 0u) {
+        v_tint = vertex_tint(v_cluster_verts[vis.y + local_v]);
+    }
+#endif
     Instance inst = instances[instance_row(vis.x)];
     vec4 p4 = vec4(vp, 1.0);
     vec3 world = vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
@@ -153,6 +163,9 @@ layout(location = 2) flat in uint v_vis_meta;
 layout(location = 3) flat in uint v_lod;
 
 layout(location = 0) out uvec2 o_vis;
+#ifdef VELA_TINT_TARGET
+layout(location = 1) out vec4 o_tint;
+#endif
 #ifdef VELA_MATERIALS
 layout(location = 1) out uvec4 o_surface;
 #endif
@@ -173,6 +186,9 @@ void main() {
     bool flip_n = (dot(ng, ng) > 1e-20) ? (dot(front, ng) < 0.0) : (dot(front, v) < 0.0);
 #ifdef VELA_MATERIALS
     Factors m = read_maps(front, v_p, v);
+#ifdef VELA_VERTEX_COLORS
+    m.color.rgb *= v_tint;
+#endif
     // Preserve dark sRGB tints and HDR emissive textures in linear FP16.
     o_surface = uvec4(packUnorm4x8(vec4(m.orm, 1.0)), packHalf2x16(m.color.rg),
                       packHalf2x16(vec2(m.color.b, m.emission.r)), packHalf2x16(m.emission.gb));
@@ -193,6 +209,9 @@ void main() {
     shading = (shading & 0xfff0fff0u) | ((face >> 24u) & 15u) | ((face >> 12u) & 0xf0000u);
 #endif
     o_vis = uvec2(v_vis_meta, shading);
+#ifdef VELA_TINT_TARGET
+    o_tint = vec4(v_tint, 1.0);
+#endif
 #ifdef VELA_BAKED
     o_baked = baked_word(v_baked);
 #endif

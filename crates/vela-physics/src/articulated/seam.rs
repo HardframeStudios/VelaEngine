@@ -21,8 +21,9 @@ pub enum TouchedShape {
 #[derive(Clone, Copy, Debug)]
 pub struct TouchedSurface {
     pub link: usize,
-    /// Index of the contact in [`ArticulatedBody::contacts`].
-    pub contact: usize,
+    /// Index of the contact in [`ArticulatedBody::contacts`], or `None` when subsumed as an
+    /// interior resting contact on the same plane.
+    pub contact: Option<usize>,
     /// Normal of the contact.
     pub normal: Vec3,
     pub shape: TouchedShape,
@@ -59,7 +60,7 @@ impl TouchedSurface {
     #[inline]
     pub fn from_shape(
         link: usize,
-        contact: usize,
+        contact: Option<usize>,
         normal: Vec3,
         shape: Shape,
         before: Option<usize>,
@@ -279,8 +280,16 @@ impl ArticulatedBody {
         /// How far apart two contacts with a face are the same, as a share of the radius.
         const SAME: f32 = 1e-3;
         let mut repeats = false;
-        for edge in self.touched.iter().filter(|touched| !touched.is_flat()) {
-            let contact = self.contacts[edge.contact];
+        for (edge_idx, edge) in self
+            .touched
+            .iter()
+            .enumerate()
+            .filter(|(_, touched)| !touched.is_flat())
+        {
+            let Some(edge_slot) = edge.contact else {
+                continue;
+            };
+            let contact = self.contacts[edge_slot];
             let core = self.shape_scratch[edge.link].and_then(core_ball);
             // An axis that went through the obstacle has no nearest point.
             let Some((middle, radius)) = core.filter(|&(_, radius)| radius > contact.depth) else {
@@ -295,25 +304,85 @@ impl ArticulatedBody {
             };
             let mut others =
                 successors(self.last_touched[edge.link], |&at| self.touched[at].before)
-                    .map(|at| &self.touched[at])
-                    .filter(|under| under.contact != edge.contact);
-            let Some((hold, under)) = others.find_map(|under| Some((under.hold(&ball)?, under)))
-            else {
+                    .filter(|&at| at != edge_idx)
+                    .map(|at| &self.touched[at]);
+            let Some(hold) = others.find_map(|under| under.hold(&ball)) else {
                 continue;
             };
-            let known = self.contacts[under.contact];
-            let apart = known.point.distance_squared(hold.point);
-            let repeat = known.depth > 0.0
-                && known.normal.dot(hold.normal) > 1.0 - SAME
-                && apart <= (SAME * radius).powi(2);
+            let mut plane_pair: [Option<Vec3>; 2] = [None, None];
+            let mut repeat = false;
+            for (i, known) in self.contacts.iter().enumerate() {
+                if i == edge_slot
+                    || known.link_a != edge.link
+                    || known.link_b.is_some()
+                    || known.normal == Vec3::ZERO
+                {
+                    continue;
+                }
+                let align = known.normal.dot(hold.normal);
+                if align > 1.0 - SAME
+                    && known.point.distance_squared(hold.point) <= (SAME * radius).powi(2)
+                {
+                    repeat = true;
+                    break;
+                }
+                if align > 0.999_99 && (known.point - hold.point).dot(hold.normal).abs() < 1e-4 {
+                    if plane_pair[0].is_none() {
+                        plane_pair[0] = Some(known.point);
+                    } else if plane_pair[1].is_none() {
+                        plane_pair[1] = Some(known.point);
+                    }
+                }
+            }
+            if !repeat
+                && let [Some(p1), Some(p2)] = plane_pair
+                && hold
+                    .point
+                    .distance_squared(p1)
+                    .max(hold.point.distance_squared(p2))
+                    <= p1.distance_squared(p2)
+            {
+                repeat = true;
+            }
             repeats |= repeat;
-            let contact = &mut self.contacts[edge.contact];
-            contact.depth = if repeat { 0.0 } else { hold.depth };
-            (contact.point, contact.normal) = (hold.point, hold.normal);
-            (contact.t1, contact.t2) = super::orthonormal_basis(hold.normal);
+            let contact = &mut self.contacts[edge_slot];
+            if repeat {
+                contact.normal = Vec3::ZERO;
+            } else {
+                contact.depth = hold.depth;
+                (contact.point, contact.normal) = (hold.point, hold.normal);
+                (contact.t1, contact.t2) = super::orthonormal_basis(hold.normal);
+            }
         }
         if repeats {
-            self.contacts.retain(|contact| contact.depth > 0.0);
+            self.contacts.retain(|contact| contact.normal != Vec3::ZERO);
+        }
+    }
+
+    /// Drop speculative (`depth <= 0`) resting ends from adjacent tiles when no contact on that
+    /// link touches the same plane (`depth > 0`), matching a single continuous face.
+    pub fn prune_unsupported_resting(&mut self) {
+        let mut drop_any = false;
+        for i in 0..self.contacts.len() {
+            let ct = self.contacts[i];
+            if ct.depth > 0.0 || ct.link_b.is_some() {
+                continue;
+            }
+            let supported = self.contacts.iter().any(|other| {
+                other.link_a == ct.link_a
+                    && other.link_b.is_none()
+                    && other.surface == ct.surface
+                    && other.depth > 0.0
+                    && other.normal.dot(ct.normal) > 0.999_99
+                    && (other.point - ct.point).dot(ct.normal).abs() < 1e-4
+            });
+            if !supported {
+                self.contacts[i].normal = Vec3::ZERO;
+                drop_any = true;
+            }
+        }
+        if drop_any {
+            self.contacts.retain(|ct| ct.normal != Vec3::ZERO);
         }
     }
 }

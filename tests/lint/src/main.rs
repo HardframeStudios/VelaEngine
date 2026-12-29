@@ -120,7 +120,13 @@ fn sets(sets: impl IntoIterator<Item = (&'static str, String)>) -> Result<(), St
     let mut failed = String::new();
     for (package, features) in sets {
         let start = Instant::now();
-        let library = ["-p", package, "--lib", "--no-default-features"];
+        // The volume integration tests import the public module without glTF.
+        let target = if package == "vela-bake" && features == "volume" {
+            "--tests"
+        } else {
+            "--lib"
+        };
+        let library = ["-p", package, target, "--no-default-features"];
         let outcome = clippy(&[&library[..], &["--features", &features]].concat());
         let took = start.elapsed().as_secs_f32();
         let said = if outcome.is_ok() { "ok" } else { "FAILED" };

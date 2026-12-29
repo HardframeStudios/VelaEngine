@@ -36,6 +36,8 @@ pub mod ir_calls;
 #[cfg(feature = "glsl")]
 pub mod ir_link;
 #[cfg(feature = "glsl")]
+pub mod ir_misread;
+#[cfg(feature = "glsl")]
 pub mod ir_remap;
 pub mod material;
 #[cfg(feature = "wgpu")]

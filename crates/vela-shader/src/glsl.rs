@@ -472,6 +472,7 @@ pub fn compile_preprocessed(
                 )));
             }
         }
+        crate::ir_misread::reject_misread_glsl(&module, &source, &pp, &ep_spec.name)?;
 
         lower_glsl_atomic_stubs(&mut module)?;
         upgrade_glsl_atomics(&mut module, &contract)?;

@@ -345,14 +345,20 @@ impl FloorMove {
         }
     }
 
+    /// Displacement of a point on the floor, from the last pose to the current one.
+    #[inline]
+    pub fn displacement(&self, point: Vec3) -> Vec3 {
+        floor_step(self.last, self.now, point)
+    }
+
     /// How far it goes in this tick at a point, and which share of that it went in the last tick
     /// too: 1 for a floor that travels, 0 for one that jumps.
     pub fn stride(&self, at: Vec3) -> (Vec3, f32) {
         if !self.moved() {
             return (Vec3::ZERO, 1.0);
         }
-        let shift = carried_point(self.last, self.now, at).map_or(Vec3::ZERO, |to| to - at);
-        let before = carried_point(self.last, self.before, at).map_or(Vec3::ZERO, |from| at - from);
+        let shift = self.displacement(at);
+        let before = -floor_step(self.last, self.before, at);
         let share = before.dot(shift) / shift.length_squared().max(f32::MIN_POSITIVE);
         (shift, share.clamp(0.0, 1.0))
     }
@@ -656,6 +662,18 @@ pub fn last_place(floors: &[(u32, [Vec3; 3])], id: u32, triangle: [Vec3; 3]) -> 
         }
     }
     nearest.1
+}
+
+/// A translation needs no basis change. Subtracting two reconstructed positions
+/// would turn their rounding error into a small extra surface velocity.
+#[inline]
+pub fn floor_step(last: [Vec3; 3], now: [Vec3; 3], at: Vec3) -> Vec3 {
+    let delta = now[0] - last[0];
+    if now[1] - last[1] == delta && now[2] - last[2] == delta {
+        delta
+    } else {
+        carried_point(last, now, at).map_or(Vec3::ZERO, |to| to - at)
+    }
 }
 
 /// Where a point goes with a triangle that moves: it keeps its place over the edges and its height.

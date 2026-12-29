@@ -30,6 +30,7 @@ impl super::Link {
 impl ArticulatedContact {
     /// A contact of the links `pair`, or of one with the world, before it is solved. `rub` is the
     /// friction and the restitution.
+    #[inline]
     pub fn new(
         (link_a, link_b): (usize, Option<usize>),
         contact: crate::Contact,
@@ -64,6 +65,7 @@ impl ArticulatedContact {
 
 /// Add a point where a link lies on a flat face. Of the points on one plane only the outermost two
 /// stay: a floor of many triangles then holds a link as one face does.
+#[inline]
 pub fn add_resting(contacts: &mut Vec<ArticulatedContact>, new: ArticulatedContact) {
     /// Farthest a point may be off the plane, and smallest cosine between the normals.
     const PLANE: (f32, f32) = (1e-4, 0.999_99);
@@ -87,6 +89,114 @@ pub fn add_resting(contacts: &mut Vec<ArticulatedContact>, new: ArticulatedConta
 }
 
 impl ArticulatedBody {
+    /// One batched query. In a still world no link needs a transformation into floor axes.
+    pub fn gather_contacts<const MOVING: bool>(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        dt: f32,
+    ) {
+        let contacts = &mut self.contacts;
+        let shapes = &self.shape_scratch;
+        let links = &self.links;
+        let from_shapes = &self.from_shapes;
+        let crossed = &mut self.crossed;
+        let triangles = &mut self.floors;
+        let floors = &mut self.floor_moves;
+        let last_floors = &self.last_floor_moves;
+        let sure = self.looked;
+        let mut way: (usize, Option<LinkWay>) = (usize::MAX, None);
+        world.query_batch(&self.sweep_scratch, filter, |li, col, _leaf_bounds| {
+            let Some(link_shape) = shapes[li] else {
+                return;
+            };
+            let triangle = match col.shape {
+                Shape::Triangle(triangle) => Some(triangle),
+                _ => None,
+            };
+            if triangle.is_some() && way.0 != li {
+                let from = from_shapes[li].unwrap_or(link_shape);
+                way = (li, LinkWay::new(from, link_shape));
+            }
+            let way = triangle.and(way.1);
+            let floor = if MOVING {
+                (floor_corners(col.shape))
+                    .and_then(|now| floor_move(last_floors, sure, col.id, now))
+                    .filter(|floor| floor.restless())
+            } else {
+                None
+            };
+            let ride = if let Some(floor) = floor {
+                floor.ride(col.shape, link_shape, links[li].world_pos, way)
+            } else {
+                Ride {
+                    taken: Vec3::ZERO,
+                    share: 0.0,
+                    touch: LinkTouch::find(col.shape, link_shape, way),
+                }
+            };
+            let taken = ride.taken;
+            let Some(LinkTouch {
+                contact: ct,
+                point: pt,
+                core,
+                through,
+            }) = ride.touch
+            else {
+                return;
+            };
+            if let Some(from) = through {
+                let from = Shape::OrientedCapsule(OrientedCapsule {
+                    a: from.a - taken,
+                    b: from.b - taken,
+                    ..from
+                });
+                match crossed.iter_mut().find(|(link, _)| *link == li) {
+                    Some(link) => link.1 = from,
+                    None => crossed.push((li, from)),
+                }
+            }
+            if ct.depth <= 0.0 {
+                return;
+            }
+            let index = world.colliders.element_offset(col);
+            if let Some(corners) = triangle {
+                triangles.push((col.id, corners));
+            }
+            remember(floors, (col, index), true, floor, ride.share);
+            let rub = (links[li].friction, links[li].restitution);
+            // The ends of a link on a rotating floor can see different velocities.
+            let velocity = |pt| {
+                floor.map_or(Vec3::ZERO, |floor| {
+                    floor.displacement(pt) * (ride.share / dt)
+                })
+            };
+            let touch = |(ct, pt)| ArticulatedContact {
+                floor_velocity: velocity(pt),
+                ..ArticulatedContact::new((li, None), ct, pt, rub, col.surface)
+            };
+            // An end that is still over the floor counts if it gets there within this tick. Held
+            // only once it is in the floor, the link would rock from one end to the other for ever.
+            let arrives = |&(ct, pt): &(crate::Contact, Vec3)| {
+                ct.depth > 0.0 || {
+                    let speed = links[li].velocity_at(pt) - velocity(pt);
+                    ct.depth > speed.dot(ct.normal) * dt
+                }
+            };
+            let ends = (core.filter(|core| core.a != core.b))
+                .map_or([None; 2], |core| {
+                    core.resting_ends(col.shape, (ct, pt + taken))
+                })
+                .map(|end| end.map(|(ct, pt)| (ct, pt - taken)).filter(arrives));
+            if ends.iter().all(Option::is_none) {
+                contacts.push(touch((ct, pt)));
+            }
+            for end in ends.into_iter().flatten() {
+                add_resting(contacts, touch(end));
+            }
+        });
+    }
+
     /// Step this articulated body by `dt` seconds against a [`SpatialWorld`] using:
     /// 1. Single batched SIMD BVH query (`SpatialWorld::query_batch`) across all link AABBs.
     /// 2. Optional self-collision pairs.
@@ -175,107 +285,11 @@ impl ArticulatedBody {
 
         // 2. Single batched SIMD BVH query for all links + self-collisions
         self.contacts.clear();
-        let contacts = &mut self.contacts;
-        let shapes = &self.shape_scratch;
-        let links = &self.links;
-        let from_shapes = &self.from_shapes;
-        let crossed = &mut self.crossed;
-        let triangles = &mut self.floors;
-        let floors = &mut self.floor_moves;
-        let last_floors = &self.last_floor_moves;
-        let sure = self.looked;
-        let mut way: (usize, Option<LinkWay>) = (usize::MAX, None);
-        world.query_batch(&self.sweep_scratch, filter, |li, col, _leaf_bounds| {
-            let Some(link_shape) = shapes[li] else {
-                return;
-            };
-            let triangle = match col.shape {
-                Shape::Triangle(triangle) => Some(triangle),
-                _ => None,
-            };
-            if triangle.is_some() && way.0 != li {
-                let from = from_shapes[li].unwrap_or(link_shape);
-                way = (li, LinkWay::new(from, link_shape));
-            }
-            let way = way.1;
-            let floor = if moving {
-                (floor_corners(col.shape))
-                    .and_then(|now| floor_move(last_floors, sure, col.id, now))
-                    .filter(|floor| floor.restless())
-            } else {
-                None
-            };
-            let ride = if let Some(floor) = floor {
-                floor.ride(col.shape, link_shape, links[li].world_pos, way)
-            } else {
-                let touch = LinkTouch::find(col.shape, link_shape, way);
-                let apart = |it: LinkTouch| it.contact.depth <= 0.0 && it.through.is_none();
-                if touch.is_none_or(apart) {
-                    return;
-                }
-                Ride {
-                    taken: Vec3::ZERO,
-                    share: 0.0,
-                    touch,
-                }
-            };
-            let taken = ride.taken;
-            let touched = ride.touch.is_some_and(|touch| touch.contact.depth > 0.0);
-            if touched {
-                if let Some(corners) = triangle {
-                    triangles.push((col.id, corners));
-                }
-                let index = world.colliders.element_offset(col);
-                remember(floors, (col, index), true, floor, ride.share);
-            }
-            let Some(LinkTouch {
-                contact: ct,
-                point: pt,
-                core,
-                through,
-            }) = ride.touch
-            else {
-                return;
-            };
-            if let Some(from) = through {
-                let from = Shape::OrientedCapsule(OrientedCapsule {
-                    a: from.a - taken,
-                    b: from.b - taken,
-                    ..from
-                });
-                match crossed.iter_mut().find(|(link, _)| *link == li) {
-                    Some(link) => link.1 = from,
-                    None => crossed.push((li, from)),
-                }
-            }
-            if ct.depth <= 0.0 {
-                return;
-            }
-            let rub = (links[li].friction, links[li].restitution);
-            let touch = |(ct, pt)| ArticulatedContact {
-                floor_velocity: taken / dt,
-                ..ArticulatedContact::new((li, None), ct, pt, rub, col.surface)
-            };
-            // An end that is still over the floor counts if it gets there within this tick. Held
-            // only once it is in the floor, the link would rock from one end to the other for ever.
-            let arrives = |&(ct, pt): &(crate::Contact, Vec3)| {
-                ct.depth > 0.0 || {
-                    let speed = links[li].velocity_at(pt) * dt - taken;
-                    ct.depth > speed.dot(ct.normal)
-                }
-            };
-            let ends = (core.filter(|core| core.a != core.b))
-                .map_or([None; 2], |core| {
-                    core.resting_ends(col.shape, (ct, pt + taken))
-                })
-                .map(|end| end.map(|(ct, pt)| (ct, pt - taken)).filter(arrives));
-            if ends.iter().all(Option::is_none) {
-                contacts.push(touch((ct, pt)));
-            }
-            for end in ends.into_iter().flatten() {
-                add_resting(contacts, touch(end));
-            }
-        });
+        if moving {
+            self.gather_contacts::<true>(world, filter, dt);
+        } else {
+            self.gather_contacts::<false>(world, filter, dt);
+        }
 
         // Near floors tell how they move before a link touches them, in a world where they may.
         let ahead = if changes {
@@ -287,8 +301,8 @@ impl ArticulatedBody {
             None
         };
         let known = (self.root_pos, &self.last_floor_moves[..], self.looked);
-        self.looked =
-            ahead.is_some_and(|ahead| note_near(world, filter, ahead, known, &mut self.floor_moves));
+        self.looked = ahead
+            .is_some_and(|ahead| note_near(world, filter, ahead, known, &mut self.floor_moves));
 
         // A body that hopped off a moving floor meets it again.
         if self.contacts.is_empty() && self.floor_moves.is_empty() {

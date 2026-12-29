@@ -157,8 +157,6 @@ impl LightingMaterials {
         }
         #[cfg(feature = "hdr-transparency")]
         let settings = self.sort_blends(device, queue, &mut gpu.pool, view, settings)?;
-        let instances = &gpu.instances.buffer;
-        // All-zero material IDs skip vertex UV fetches when no table is installed.
         let uvs = gpu.pool.uvs.as_ref().unwrap_or(&self.records);
         let limit = device.limits().max_storage_buffer_binding_size;
         if uvs.size() > limit {
@@ -167,15 +165,20 @@ impl LightingMaterials {
                 limit,
             });
         }
-        if self
-            .bound
-            .as_ref()
-            .is_none_or(|(a, b)| a != instances || b != uvs)
-        {
+        self.bind_buffers(renderer, gpu);
+        Ok(settings)
+    }
+
+    /// Bind the buffers that the shared scene has now.
+    pub fn bind_buffers(&mut self, renderer: &LitRenderer, gpu: &GpuScene) {
+        let instances = &gpu.instances.buffer;
+        // All-zero material IDs skip vertex UV fetches when no table is installed.
+        let uvs = gpu.pool.uvs.as_ref().unwrap_or(&self.records);
+        let bound = self.bound.as_ref();
+        if bound.is_none_or(|(a, b)| a != instances || b != uvs) {
             self.group = Some(self.bind(renderer, instances, uvs));
             self.bound = Some((instances.clone(), uvs.clone()));
         }
-        Ok(settings)
     }
 
     /// Keep transparent surfaces out of Hi-Z and shadow depth. Use the original

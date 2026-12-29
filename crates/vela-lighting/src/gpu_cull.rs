@@ -5,6 +5,9 @@
 #[path = "gpu_cull_buffers.rs"]
 pub mod buffers;
 pub use buffers::*;
+#[path = "gpu_cull_again.rs"]
+pub mod again;
+pub use again::*;
 #[path = "gpu_cull_dag.rs"]
 pub mod dag;
 #[path = "gpu_cull_prepare.rs"]
@@ -460,6 +463,13 @@ impl GpuClusterCuller {
             record_stats: flat.record_stats,
         };
         slot.coverage = flat.coverage;
+        slot.view = Some(SlotView {
+            cam: flat.cam,
+            record_stats: flat.record_stats,
+            lod_fade: jobs.lod_fade,
+            max_cut_clusters: jobs.max_cut_clusters,
+            max_cut_tris: jobs.max_cut_tris,
+        });
         Self::prepare_cluster_slot(slot, device, queue, flat);
         prepare_dag_slot(slot, device, queue, dag);
     }

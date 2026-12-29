@@ -249,6 +249,8 @@ pub struct Stream {
     /// Whether one multi-draw replaces a draw call per cluster run: needs
     /// [`w::Features::INDIRECT_FIRST_INSTANCE`].
     pub multi_draw: bool,
+    /// [`GeometryPool::slot_layout`] that the runs and jobs were resolved against.
+    pub layout: [u64; 3],
 }
 impl Stream {
     /// Upload `rows` (grouped by `batches`) and pool every batch geometry. Call
@@ -401,6 +403,7 @@ impl Stream {
     ) {
         #[cfg(not(feature = "virtual-geometry"))]
         let _ = (double_sided, cam);
+        self.layout = pool.slot_layout();
         self.args.clear();
         self.cluster_jobs.clear();
         self.total_gpu_clusters = 0;
@@ -545,23 +548,8 @@ impl Stream {
                 }
             }
         }
-        for c in &self.clusters {
-            let Some(slot) = self
-                .keys
-                .get(c.batch as usize)
-                .and_then(|&key| pool.slot(key))
-            else {
-                // An empty draw keeps the arguments aligned with the boxes.
-                self.args.push([0; 5]);
-                continue;
-            };
-            self.args.push([
-                c.index_count,
-                1,
-                slot.first_index + c.first_index,
-                slot.base_vertex,
-                c.instance,
-            ]);
+        for run in &self.clusters {
+            self.args.push(self.run_args(run, pool));
         }
         if self.args.is_empty() || !self.multi_draw {
             return;
@@ -632,7 +620,17 @@ impl Stream {
                 d.instances.clone(),
             );
         }
-        if let Some((buffer, count)) = self.multi_draw() {
+        if self.layout != pool.slot_layout() {
+            // Another renderer has pooled a mesh since: the arguments may point elsewhere.
+            for run in &self.clusters {
+                let [count, instances, first, base, instance] = self.run_args(run, pool);
+                pass.draw_indexed(
+                    first..first + count,
+                    base as i32,
+                    instance..instance + instances,
+                );
+            }
+        } else if let Some((buffer, count)) = self.multi_draw() {
             pass.multi_draw_indexed_indirect(buffer, 0, count);
         } else {
             for &[count, instances, first, base, instance] in &self.args {
@@ -653,6 +651,9 @@ pub mod textures;
 #[cfg(feature = "pbr")]
 #[path = "gpu_pbr.rs"]
 pub mod pbr;
+
+#[path = "gpu_moved_slots.rs"]
+pub mod moved_slots;
 
 #[path = "gpu_renderer.rs"]
 pub mod renderer;

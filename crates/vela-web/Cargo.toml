@@ -29,7 +29,7 @@ wasm-bindgen-futures = "0.4"
 version = "0.3"
 features = [
     "AbortController", "AbortSignal", "console", "CssStyleDeclaration", "Document", "DomRectReadOnly", "Element",
-    "DomRect", "Event", "EventTarget", "FocusOptions", "Headers", "HtmlCanvasElement", "HtmlElement", "KeyboardEvent", "MouseEvent", "Node", "Performance", "PointerEvent",
+    "DomRect", "Event", "EventTarget", "FocusOptions", "Headers", "HtmlCanvasElement", "HtmlElement", "KeyboardEvent", "MediaQueryList", "MouseEvent", "Node", "Performance", "PointerEvent",
     "ReadableStream", "ReadableStreamDefaultReader", "RequestInit", "ResizeObserver",
     "ResizeObserverBoxOptions", "ResizeObserverEntry", "ResizeObserverOptions", "ResizeObserverSize",
     "Response", "VisibilityState", "WheelEvent", "Window",

@@ -173,11 +173,11 @@ impl Particles {
         count: u32,
         emitter: Emitter,
     ) -> Option<Self> {
-        if count == 0
-            || count > 1 << 24
-            || count.div_ceil(64) > device.limits().max_compute_workgroups_per_dimension
-            || u64::from(count) * 32 > device.limits().max_storage_buffer_binding_size
-        {
+        let limits = device.limits();
+        let max_bytes = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        if count == 0 || count > 1 << 24 || u64::from(count) * 32 > max_bytes {
             return None;
         }
         let buffer = |size, usage| {
@@ -259,7 +259,7 @@ impl Particles {
         queue.write_buffer(&self.frame, 0, bytemuck::cast_slice(&frame));
         pass.set_pipeline(&pipeline.compute);
         pass.set_bind_group(0, &self.update_group, &[]);
-        pass.dispatch_workgroups(self.count.div_ceil(64), 1, 1);
+        vela_shader::dispatch::dispatch_threads(pass, self.count);
     }
     pub fn draw(&self, pipeline: &Pipeline, pass: &mut w::RenderPass<'_>) {
         pass.set_pipeline(&pipeline.draw);

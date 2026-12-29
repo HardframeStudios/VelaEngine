@@ -149,6 +149,9 @@ same bytes as before, except with `--profile astc`.
     `from_shapes`, `from_bounds`, `sweep_scratch`, `crossed`, `floors`, `last_floors` (empty
     vectors will do), `last_root` (`None`) and `last_epoch` (0). `new` makes 17 allocations for
     a doll of 5 links, not 11; a step makes none, as before.
+- Froxel fog takes its history along when `Scene::rebase_origin` shifts the scene, instead of
+  reading it at the old place or, after a long shift, starting anew. With a renderer of your own
+  call `VolumetricGpuState::follow_origin` before `upload_volumetrics`.
 - The same goes for the post chain, glass, water, liquid, decals, crawlers, clouds,
   particles, HUD, debug lines, skinning and sparse instance updates. In a browser their
   constructors build no pipeline; `LightingPipeline::frame_pipelines` includes the post

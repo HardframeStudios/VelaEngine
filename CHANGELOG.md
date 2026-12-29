@@ -321,6 +321,8 @@ same bytes as before, except with `--profile astc`.
 - `SurfaceDetail::Soil` and `WeatheredStone` keep their pattern in place when
   `Scene::rebase_origin` shifts the scene; it starts anew once in 8192 m. A renderer of your own
   sets `LitRenderer::origin`. `LitFrame` in `lit_group0.glsl` ends with a new `origin`.
+- `Underwater::caustics` keep their place too when the origin shifts. With a `PostProcessor` of
+  your own set `PostProcessor::origin`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Bloom of a light of one pixel keeps its strength while it moves through a picture with an odd
   width or height. It changed up to four times from pixel to pixel.

@@ -227,6 +227,13 @@ same bytes as before, except with `--profile astc`.
   - `gl_CullDistance`: move the vertices of the primitive out of view;
   - `early_fragment_tests`: leave it out if the shader has no side effects, or write WGSL with
     `@early_depth_test(force)` for a device with that feature.
+- Joints of light links swing at the right period: a spherical joint with a link of 20 g took
+  0.89 s in place of 0.35. `SpatialMat::point_inverse_mass_3x3` answers for light links too.
+- A light link between heavy ones keeps its own inertia on a spherical joint, where rounding of
+  the heavy ones used to drown it: of 40 000 chains with links of 1 to 100 g between links of 1
+  to 100 kg, 32 218 had a joint acceleration off by more than 10 %, now none. On `Revolute`
+  joints with parallel axes 5046 are left of 12 192: a link about a million times easier to turn
+  than its neighbours turns too slowly.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - A global name that one GLSL entry point declares twice is an error that names the line: inputs,

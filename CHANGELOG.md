@@ -42,6 +42,16 @@ same bytes as before, except with `--profile astc`.
     20 J/kg on average, 470 before.
   - A doll at rest at 30 Hz lies up to 7 mm deeper in the floor.
   - `ArticulatedContact` has a new field, `push_bias`; `ArticulatedBody::contact_speed` is new.
+- Capsule links of `ArticulatedBody` resting on flat box or triangle faces now place up to two
+  outermost contacts on each plane (`OrientedCapsule::resting_ends`, `add_resting`), counting
+  ends whose motion under gravity reaches the plane within `dt`. At 30 Hz a resting capsule on
+  a box or tiled floor drifts under 0.4 mm over 2 s instead of rocking 65–72 mm; sliding over
+  0.1 m and 1 m box or triangle tiles keeps full speed with 0 mm hop.
+  - `ArticulatedBody` reuses a factored 6×6 root inertia (`RootSolve`) and cached `Link::axes`
+    across contacts with early PGS exit, matching or beating baseline step time even with
+    dual-end support.
+  - `TouchedSurface::contact` is now `Option<usize>`; `ArticulatedBody::prune_unsupported_resting`
+    and `Link::velocity_at` are new.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding

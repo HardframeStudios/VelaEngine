@@ -11,6 +11,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- A scene with `InstancedMesh` no longer rewrites and uploads every instance when something
+  moves: `view::InstanceTable` and `lighting::motion::MotionHistory` update only the rows of
+  the objects and instances that moved or were edited. Adding, removing or resizing a mesh
+  still rebuilds the table.
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,

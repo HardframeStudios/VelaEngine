@@ -343,6 +343,16 @@ same bytes as before.
   receive spurious border penalty planes during `ClusterDag` construction.
   Meshes with rings up to 32 wedges bake bit-for-bit the same.
   `collect_wedge_ring` is gone, walk a ring with `wedge_ring_iter`.
+- Renderers sharing a `gpu::GpuScene` no longer draw a frame of other geometry with HDR and
+  occlusion culling when one of them pools a mesh between `LightingPipeline::prepare` and
+  `encode` of another. Clusters, baked light and `gpu::Renderer` follow moved geometry too.
+- Renderers sharing a `gpu::GpuScene` no longer overwrite each other's instance-table rows when
+  the scene is edited between `prepare` and `encode` of two `LightingPipeline` cameras, including
+  when one camera encodes before submit, when an unsubmitted encoder is dropped, or when a
+  direct-upload renderer draws the same scene. Command encoders targeting a shared `GpuScene` must
+  be submitted in `encode` order. Single-camera and same-scene multi-camera frames keep updating
+  one shared `InstanceBuffer` in place, and orphaned or idle spare and staging buffers are
+  released automatically.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

@@ -106,6 +106,18 @@ impl DeformationHistory {
         stream: &Stream,
         active: bool,
     ) -> Option<&w::TextureView> {
+        self.encode_with_instances(renderer, encoder, shared, stream, None, active)
+    }
+
+    pub fn encode_with_instances(
+        &mut self,
+        renderer: &LitRenderer,
+        encoder: &mut w::CommandEncoder,
+        shared: &SharedGpuScene,
+        stream: &Stream,
+        pinned_instances: Option<&w::Buffer>,
+        active: bool,
+    ) -> Option<&w::TextureView> {
         let next = NEXT_DISPATCH.load(Ordering::Relaxed);
         let first = std::mem::replace(&mut self.next, next);
         if !active || next == first {
@@ -134,7 +146,7 @@ impl DeformationHistory {
         let reprojection = self
             .pipeline
             .get_or_init(|| DeformationPipeline::new(device));
-        let instances = &gpu.instances.buffer;
+        let instances = pinned_instances.unwrap_or(&gpu.instances.buffer);
         if self
             .resources
             .as_ref()

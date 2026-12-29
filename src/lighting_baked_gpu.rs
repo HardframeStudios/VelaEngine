@@ -267,12 +267,7 @@ impl BakedLighting {
         };
         let shown = (scene.weights_version, self.maps_version, settings.baked);
         if self.built != Some(built) || !self.follow_pages(queue, pool, scene) {
-            self.built = None;
-            self.build(&renderer.device, queue, pool, scene, view.table.len())?;
-            self.show(scene, &settings.baked, built.rows)?;
-            self.upload(&renderer.device, queue)?;
-            self.rebuilds += 1;
-            (self.built, self.shown) = (Some(built), Some(shown));
+            self.rebuild(&renderer.device, queue, pool, scene, (built, shown))?;
         } else if self.shown != Some(shown) {
             self.show(scene, &settings.baked, built.rows)?;
             if let Some(inputs) = &self.inputs {
@@ -296,6 +291,52 @@ impl BakedLighting {
         self.visible = self.inputs.is_some() && (has_lit || !renderer.draws_unbaked());
         renderer.set_baked_frame(self.inputs.as_ref().filter(|_| self.visible));
         Ok(())
+    }
+
+    /// Write all records.
+    pub fn rebuild(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        pool: &GeometryPool,
+        scene: &BakedScene,
+        (built, shown): (BuiltFrom, (u64, u64, BakedLightSettings)),
+    ) -> Result<(), RenderError> {
+        self.built = None;
+        self.build(device, queue, pool, scene, built.rows)?;
+        self.show(scene, &shown.2, built.rows)?;
+        self.upload(device, queue)?;
+        self.rebuilds += 1;
+        (self.built, self.shown) = (Some(built), Some(shown));
+        Ok(())
+    }
+
+    /// The pool may have changed after [`Self::prepare`]: have the records of the frame follow.
+    /// Without room for them the frame is drawn without baked light, and the next one reports it.
+    pub fn follow_pool(
+        &mut self,
+        renderer: &mut LitRenderer,
+        queue: &w::Queue,
+        pool: &GeometryPool,
+        scene: &BakedScene,
+    ) {
+        let (true, Some(was), Some(shown)) = (self.visible, self.built, self.shown) else {
+            return;
+        };
+        let built = BuiltFrom {
+            vertices: pool.vertex_moves,
+            pages: pool.streamer.light.moves,
+            ..was
+        };
+        if was.scene != scene.version || (was == built && self.follow_pages(queue, pool, scene)) {
+            return;
+        }
+        let done = self.rebuild(&renderer.device, queue, pool, scene, (built, shown));
+        self.visible = done.is_ok();
+        if let Some(inputs) = &mut self.inputs {
+            inputs.maps = self.maps.as_ref().map(|maps| maps.texture.view.clone());
+        }
+        renderer.set_baked_frame(self.inputs.as_ref().filter(|_| self.visible));
     }
 
     /// Lay out all words but those of [`Self::show`].

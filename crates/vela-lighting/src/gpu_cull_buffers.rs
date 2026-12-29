@@ -287,6 +287,8 @@ pub struct ClusterSlotBuffers {
     pub active_clusters: u32,
     pub active_flat_tris: u32,
     pub coverage: Coverage,
+    /// How the slot was last prepared.
+    pub view: Option<super::SlotView>,
     pub active_dag_tiles: u32,
     pub active_dag_jobs: u32,
     pub dag_jobs_digest: u64,
@@ -427,6 +429,7 @@ impl ClusterSlotBuffers {
             dag_jobs_digest: 0,
             dag_jobs_uploaded_words: u32::MAX,
             has_late: with_late,
+            view: None,
         }
     }
 

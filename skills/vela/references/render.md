@@ -3,7 +3,7 @@
 Features: `software` (`Canvas`), `gpu` (`gpu::Renderer`), `gpu`+(`csm|hdr`) (`lighting::LightingPipeline`), `pipeline-cache` (`gpu::PipelineLibrary`).
 `RenderError`: `View(ViewError) | Buffer(BufferTooLarge) | #[cfg(feature="gpu-skinning")] Animation(AnimationError) | #[cfg(feature="baked-light")] BakedLight(BakedLightError)`.
 
-**Invariants:** Headless ≠ software (`App::step` never renders). Retain one renderer per view; share geometry with `let s = gpu::GpuScene::shared(&device); pipe.share_gpu_scene(s);` (keep `gpu::lock_scene` short). `LightingPipeline::set_materials` is **per-pipeline**. Do not mutate transforms between `capture_view` and `render_captured`. `gpu::GpuRef<T>` aliases `Arc<T>` on native and `Rc<T>` on wasm32.
+**Invariants:** Headless ≠ software (`App::step` never renders). Retain one renderer per view; share geometry with `let s = gpu::GpuScene::shared(&device); pipe.share_gpu_scene(s);` (keep `gpu::lock_scene` short; editing a shared scene between `prepare` and `encode` of two `LightingPipeline` cameras pins each camera's instance buffer automatically without overwriting the other; submit command encoders of a shared `GpuScene` in `encode` order). `LightingPipeline::set_materials` is **per-pipeline**. Do not mutate transforms between `capture_view` and `render_captured`. `gpu::GpuRef<T>` / `GpuWeak<T>` alias `Arc<T>` / `Weak<T>` on native and `Rc<T>` / `Weak<T>` on wasm32.
 
 | Need | Backend | Notes |
 | --- | --- | --- |

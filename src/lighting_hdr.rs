@@ -592,6 +592,7 @@ impl LightingPipeline {
             // one, dispatches every pose once.
             queue.submit([encoder.finish()]);
         }
+        self.prepared.instances = None;
         #[cfg(feature = "post")]
         if let Some(frame) = post_frame {
             list.projection = frame.projection;

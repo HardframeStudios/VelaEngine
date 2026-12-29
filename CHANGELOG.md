@@ -329,6 +329,8 @@ same bytes as before, except with `--profile astc`.
 - A pixel of NaN or infinity in the linear picture no longer spoils the whole frame through
   TAA and bloom, nor its neighbors through TAA alone. An infinite one glows like the largest
   value.
+- `Scene::rebase_origin` no longer costs TAA its history: edges flickered on the frame of the
+  shift and settled over the next twenty. Motion blur and exported motion go on as well.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - A GLSL `buffer` block in `std140` whose struct member is not a multiple of 16 bytes is an error:

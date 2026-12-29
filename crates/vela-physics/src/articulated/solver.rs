@@ -335,7 +335,19 @@ impl ArticulatedBody {
             if let Some(coast) = &body
                 && needs_push
             {
-                drift += Vec3::from(self.push_momentum() / coast.mass);
+                // Lift the centre of mass only for contacts that actually press or carry the
+                // body; passive separating overlaps still push the link's pose without injecting
+                // free potential energy into the centre of mass.
+                let mut lift = Vec3::ZERO;
+                for (i, ct) in self.contacts.iter().enumerate() {
+                    if ct.link_b.is_none()
+                        && ct.push_impulse > 0.0
+                        && (ct.normal_impulse > 0.0 || self.contact_speed(i) <= 0.0)
+                    {
+                        lift += ct.normal * ct.push_impulse;
+                    }
+                }
+                drift += lift / coast.mass;
             }
             let mut pr = self.push_root_vel;
             let pl = pr.lin.length();
@@ -386,9 +398,21 @@ impl ArticulatedBody {
                     } else {
                         push_qd
                     };
-                    l.q_quat = (l.q_quat
-                        * Quat::from_scaled_axis((rate.clamp_length_max(max_ang) + push_c) * dt))
-                    .normalize();
+                    // Clamp axial spin and transverse swing independently for capsules so high
+                    // spin about the symmetry axis does not stall the link's swing out of a floor.
+                    let clamped_rate = if rate.length_squared() <= max_ang * max_ang {
+                        rate
+                    } else if let super::LinkShape::Capsule { a, b, .. } = l.shape
+                        && let Some(axis) = (b - a).try_normalize()
+                    {
+                        let axial = axis * rate.dot(axis);
+                        let swing = rate - axial;
+                        swing.clamp_length_max(max_ang) + axial.clamp_length_max(max_ang)
+                    } else {
+                        rate.clamp_length_max(max_ang)
+                    };
+                    l.q_quat = (l.q_quat * Quat::from_scaled_axis((clamped_rate + push_c) * dt))
+                        .normalize();
                     if let Some(JointLimits::Spherical {
                         swing_x,
                         swing_z,

@@ -403,9 +403,6 @@ same bytes as before.
   outputs, constants, variables, buffers and members of a block without an instance name. The later
   declaration hid the earlier one, so a shader could read an output that nothing had written. Entry
   points and stages may still use one name for different things.
-- `SurfaceDetail::Soil` and `WeatheredStone` keep their pattern in place when
-  `Scene::rebase_origin` shifts the scene; it starts anew once in 8192 m. A renderer of your own
-  sets `LitRenderer::origin`. `LitFrame` in `lit_group0.glsl` ends with a new `origin`.
 - `Underwater::caustics` keep their place too when the origin shifts. With a `PostProcessor` of
   your own set `PostProcessor::origin`.
 - `SurfaceDetail::Soil` and `WeatheredStone` keep their pattern in place seamlessly when
@@ -492,6 +489,9 @@ same bytes as before.
   features. External half-float `velocity.z` values below `2^-18` fall back to
   float32 camera-reprojected depth so distant static surfaces keep TAA history
   without widening the motion texture.
+- BC7 encoded while loading moved blocks of one colour by up to 1 of 255 and could make them
+  slightly see-through. They are now exact in all four channels, and nearly flat blocks keep
+  their mean closer.
 
 ### Added
 

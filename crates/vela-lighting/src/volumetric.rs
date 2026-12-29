@@ -261,7 +261,8 @@ pub fn erf_scalar(x: f32) -> f32 {
 pub struct HeightFogLayer {
     /// Base extinction coefficient at `height` (in inverse world units). Zero disables the layer.
     pub density: f32,
-    /// Reference altitude `y_0` where `sigma(y_0) == density`.
+    /// Reference altitude `y_0` where `sigma(y_0) == density`. In `LightingPipeline` an altitude
+    /// of the world: the fog stays in place when `Scene::rebase_origin` shifts the scene.
     pub height: f32,
     /// Exponential decay rate `b >= 0` (`1 / scale_height`). Zero yields homogeneous fog.
     pub falloff: f32,

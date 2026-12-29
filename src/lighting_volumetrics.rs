@@ -103,6 +103,10 @@ impl VolumetricExtractState {
             self.effective_fog = fog;
             self.effective_god_ray_intensity = god;
         }
+        // The heights of the fog are altitudes of the world, not of the moving origin.
+        for layer in &mut self.effective_fog.layers {
+            layer.height = (f64::from(layer.height) - scene.origin[1]) as f32;
+        }
 
         // 2. Extract LocalFogVolumes, sort back-to-front via 64-bit key, and run SIMD tile culler.
         if (active_vol & STAGE_LOCAL_FOG) != 0

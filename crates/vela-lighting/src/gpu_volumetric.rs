@@ -17,6 +17,7 @@ use crate::{
     },
 };
 use glam::Mat4;
+use std::num::NonZeroU32;
 #[cfg(feature = "volumetric-fog")]
 use vela_shader::LazyCompute;
 use wgpu as w;
@@ -144,15 +145,19 @@ pub struct FroxelHistoryKey {
     pub stages: u32,
     pub sun: crate::SunLight,
     pub volume_count: usize,
+    /// What the heights of the fog may be off by after a shift of the origin, else zero.
+    pub height_slack: f32,
+    /// How far the sun may be off after a shift of the origin, in radians, else zero.
+    pub sun_slack: f32,
 }
 
 impl FroxelHistoryKey {
     pub fn compatible(&self, next: &Self) -> bool {
         self.stages == next.stages
             && self.grid == next.grid
-            && self.fog == next.fog
+            && self.same_fog(&next.fog)
             && self.volume_count == next.volume_count
-            && self.sun.direction == next.sun.direction
+            && self.same_sun(next.sun.direction)
             && self.sun.radiance == next.sun.radiance
             && self.sun.sky == next.sun.sky
             && self.sun.ground == next.sun.ground
@@ -195,6 +200,8 @@ pub struct VolumetricGpuState {
     pub vol_pyramid_full_view: Option<w::TextureView>,
     pub prev_clip: Mat4,
     pub history_valid: bool,
+    /// Scene id and origin whose coordinates `prev_clip` and `history_key` are in.
+    pub history_origin: Option<(NonZeroU32, [f64; 3])>,
     pub god_rays_bgl: w::BindGroupLayout,
     pub froxel_scatter_bgl: w::BindGroupLayout,
     pub froxel_integrate_bgl: w::BindGroupLayout,
@@ -350,6 +357,7 @@ impl VolumetricGpuState {
             vol_pyramid_full_view: None,
             prev_clip: Mat4::IDENTITY,
             history_valid: false,
+            history_origin: None,
             god_rays_bgl,
             froxel_scatter_bgl,
             froxel_integrate_bgl,
@@ -805,6 +813,8 @@ impl LitRenderer {
                 stages: self.active_stages,
                 sun: inputs.sun,
                 volume_count: inputs.fog_volumes.len(),
+                height_slack: 0.,
+                sun_slack: 0.,
             };
             let hist_flag = u32::from(
                 self.volumetric.history_valid

@@ -390,6 +390,9 @@ impl LightingPipeline {
         #[cfg(feature = "transmission")]
         let settings = self.prepare_optics(scene, settings, light);
         self.sync_shadow_cache(&mut extractor);
+        self.renderer
+            .volumetric
+            .follow_origin(scene.id, scene.origin);
         #[cfg(feature = "post")]
         let mut list = list;
         let prepared = (|| -> Result<Light, RenderError> {

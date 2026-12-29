@@ -247,6 +247,26 @@ impl ScreenTargets {
         true
     }
 
+    /// Resize only `gtao_raw_texture` for `downsample` (`1` or `2`), keeping depth,
+    /// visibility, HDR, filtered GTAO, and contact targets intact.
+    #[cfg(feature = "gtao")]
+    pub fn set_gtao_downsample(&mut self, device: &w::Device, downsample: u32) -> bool {
+        let ds = downsample.clamp(1, 2);
+        let gw = self.width.div_ceil(ds).max(1);
+        let gh = self.height.div_ceil(ds).max(1);
+        if self.gtao_width == gw && self.gtao_height == gh {
+            return false;
+        }
+        let usage = w::TextureUsages::STORAGE_BINDING | w::TextureUsages::TEXTURE_BINDING;
+        let raw = create_2d(device, "vela-lighting gtao raw", gw, gh, AO_FORMAT, usage);
+        let raw_v = raw.create_view(&Default::default());
+        self.gtao_width = gw;
+        self.gtao_height = gh;
+        self.gtao_raw_texture = raw;
+        self.gtao_raw_view = raw_v;
+        true
+    }
+
     /// Lazily allocate/resize `hdr_snapshot` to match `hdr_texture` and copy mip 0 into it.
     #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
     pub fn snapshot_hdr(&mut self, device: &w::Device, encoder: &mut w::CommandEncoder) -> u64 {

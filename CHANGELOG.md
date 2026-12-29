@@ -29,6 +29,8 @@ same bytes as before, except with `--profile astc`.
   batches so repeated pose sampling skips per-track interval searches without caching mutable
   state inside `AnimationClip`. `slerp4_raw` normalizes and interpolates four quaternion
   pairs with exact IEEE-754 operations across x86 and aarch64.
+- Offline ETC2 encoding and runtime BC1/BC4/BC5/BC7 block encoders inline their per-block
+  loops with identical output bytes (6–7 % faster ETC2, 3–13 % faster BC1/BC4/BC5/BC7).
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,

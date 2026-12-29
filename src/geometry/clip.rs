@@ -597,8 +597,10 @@ impl IndexedSurfaceClipper {
         }
         // 1. Clip original surface sequentially by all planes (seam- & submesh-preserving).
         let mut cur = self.clip_surface_only(surface, planes[0]);
-        for &plane in &planes[1..] {
-            cur = self.clip_surface_only(&cur, plane);
+        for (i, &plane) in planes.iter().enumerate().skip(1) {
+            if !planes[..i].contains(&plane) {
+                cur = self.clip_surface_only(&cur, plane);
+            }
         }
 
         // 2. For each plane k, extract cross-section cap triangles from the original conforming
@@ -615,8 +617,15 @@ impl IndexedSurfaceClipper {
             self.positions.extend_from_slice(&vol.extra_positions);
             self.distances.resize(total_pos, 0.0);
             self.sides.resize(total_pos, 0);
-
+            let scratch = if planes.len() == 1 { 0 } else { 8 };
+            let mut clipped_poly = Vec::with_capacity(scratch);
+            let mut next_poly = Vec::with_capacity(scratch);
+            let mut others = Vec::with_capacity(planes.len() - 1);
+            let mut raw_tris = Vec::with_capacity(self.crossed_tets.len() * 2);
             for (plane_index, &plane) in planes.iter().enumerate() {
+                if planes[..plane_index].contains(&plane) {
+                    continue;
+                }
                 eval_plane_and_side(
                     &self.positions,
                     plane.normal.to_array(),
@@ -629,8 +638,8 @@ impl IndexedSurfaceClipper {
                     continue;
                 }
                 let cap_normal = -plane.normal;
-                let mut raw_tris: Vec<([Vec3; 3], usize)> =
-                    Vec::with_capacity(self.crossed_tets.len() * 2);
+                raw_tris.clear();
+                raw_tris.reserve(self.crossed_tets.len() * 2);
                 for &tet_idx in &self.crossed_tets {
                     let tet = vol.tetrahedra[tet_idx as usize];
                     extract_tet_cap_tris(
@@ -643,10 +652,18 @@ impl IndexedSurfaceClipper {
                     );
                 }
                 // Clip cap triangles against all other planes j != plane_index (polygon clip in 3D).
-                let mut clipped_poly: Vec<Vec3> = Vec::with_capacity(8);
-                let mut next_poly: Vec<Vec3> = Vec::with_capacity(8);
-                for (tri, tet_idx) in raw_tris {
-                    if planes.len() == 1 {
+                let cap_vertices = raw_tris.len() * 3;
+                cur.vertices.reserve(cap_vertices);
+                if let Some(uvs) = &mut cur.uvs {
+                    uvs.reserve(cap_vertices);
+                }
+                others.clear();
+                others.extend(planes.iter().copied().filter(|&p| p != plane));
+                for &(tri, tet_idx) in &raw_tris {
+                    if others
+                        .iter()
+                        .all(|p| tri.iter().all(|&v| p.signed_distance(v) >= 0.))
+                    {
                         append_cap_tri(
                             &mut cur,
                             plane_index,
@@ -658,9 +675,9 @@ impl IndexedSurfaceClipper {
                     } else {
                         clipped_poly.clear();
                         clipped_poly.extend_from_slice(&tri);
-                        for (other_idx, &other) in planes.iter().enumerate() {
-                            if other_idx == plane_index || clipped_poly.len() < 3 {
-                                continue;
+                        for &other in &others {
+                            if clipped_poly.len() < 3 {
+                                break;
                             }
                             clip_polygon_3d(&clipped_poly, other, &mut next_poly);
                             std::mem::swap(&mut clipped_poly, &mut next_poly);
@@ -669,11 +686,7 @@ impl IndexedSurfaceClipper {
                             let v0 = clipped_poly[0];
                             for k in 1..clipped_poly.len() - 1 {
                                 let sub_tri = [v0, clipped_poly[k], clipped_poly[k + 1]];
-                                if (sub_tri[1] - sub_tri[0])
-                                    .cross(sub_tri[2] - sub_tri[0])
-                                    .length_squared()
-                                    > 1e-14
-                                {
+                                if let Some(sub_tri) = orient_cap_tri(sub_tri, cap_normal) {
                                     append_cap_tri(
                                         &mut cur,
                                         plane_index,
@@ -845,8 +858,10 @@ pub fn lerp_edge(positions: &[[f32; 3]], distances: &[f32], a: u32, b: u32) -> V
 
 #[inline]
 pub fn orient_cap_tri(mut tri: [Vec3; 3], cap_normal: Vec3) -> Option<[Vec3; 3]> {
-    let n = (tri[1] - tri[0]).cross(tri[2] - tri[0]);
-    if n.length_squared() <= 1e-14 {
+    let (a, b) = (tri[1] - tri[0], tri[2] - tri[0]);
+    let n = a.cross(b);
+    // Compare the squared sine of the angle, independent of model units.
+    if n.length_squared() <= f32::EPSILON * f32::EPSILON * a.length_squared() * b.length_squared() {
         return None;
     }
     if n.dot(cap_normal) < 0.0 {
@@ -913,23 +928,22 @@ pub fn extract_tet_cap_tris(
     }
 }
 
+#[inline]
 pub fn clip_polygon_3d(poly: &[Vec3], plane: ClipPlane, out: &mut Vec<Vec3>) {
     out.clear();
-    let n = poly.len();
-    if n < 3 {
+    if poly.len() < 3 {
         return;
     }
-    for i in 0..n {
-        let a = poly[i];
-        let b = poly[(i + 1) % n];
-        let da = plane.signed_distance(a);
+    let mut a = poly[0];
+    let mut da = plane.signed_distance(a);
+    for &b in poly[1..].iter().chain(&poly[..1]) {
         let db = plane.signed_distance(b);
         let a_in = da >= 0.0;
         let b_in = db >= 0.0;
         if a_in {
             out.push(a);
         }
-        if a_in != b_in {
+        if a_in != b_in && da != 0. && db != 0. {
             let denom = da - db;
             let t = if denom.abs() > 1e-12 {
                 (da / denom).clamp(0.0, 1.0)
@@ -938,6 +952,7 @@ pub fn clip_polygon_3d(poly: &[Vec3], plane: ClipPlane, out: &mut Vec<Vec3>) {
             };
             out.push(a.lerp(b, t));
         }
+        (a, da) = (b, db);
     }
 }
 
@@ -963,9 +978,12 @@ pub fn append_cap_tri<F>(
     for p in tri {
         surface.vertices.push(Vertex::new(p, cap_normal));
     }
-    if let Some(uvs) = &mut surface.uvs {
-        uvs.extend_from_slice(&mat.uvs);
-    }
+    let uvs = surface.uvs.get_or_insert_with(|| {
+        let mut uvs = Vec::with_capacity(surface.vertices.capacity());
+        uvs.resize(base as usize, [0.; 2]);
+        uvs
+    });
+    uvs.extend_from_slice(&mat.uvs);
     if let Some(sub) = surface
         .submeshes
         .iter_mut()

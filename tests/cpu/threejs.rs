@@ -1328,3 +1328,63 @@ fn shell_clip_thin_walled_bowl_preserves_inner_outer_materials_uv_seams_and_caps
     );
     Ok(())
 }
+
+#[cfg(feature = "shell-clip")]
+fn cube_cap(side: f32, normals: &[Vec3]) -> Result<(f32, bool)> {
+    use vela::geometry::{ClipPlane, CutCapMaterial, IndexedSurface, IndexedSurfaceClipper};
+
+    let mesh = Geometry::box_geometry(side, side, side)?;
+    let center = mesh.vertices().len() as u32;
+    let tets = mesh
+        .indices()
+        .as_chunks::<3>()
+        .0
+        .iter()
+        .map(|&[a, b, c]| [center, a, b, c])
+        .collect();
+    let volume = vela::geometry::TetraVolume::new(vec![[0.; 3]], tets);
+    let mut surface = IndexedSurface::from_geometry(&mesh, None);
+    surface.uvs = None;
+    let planes: Vec<_> = normals.iter().map(|&n| ClipPlane::new(n, 0.)).collect();
+    let mut area = 0.;
+    let cut = IndexedSurfaceClipper::with_capacity(24, 12).clip_planes(
+        &surface,
+        Some(&volume),
+        &planes,
+        |ctx| {
+            let [a, b, c] = ctx.triangle;
+            area += (b - a).cross(c - a).length() * 0.5;
+            CutCapMaterial {
+                material_id: Some(1),
+                uvs: ctx.planar_uvs(1.),
+            }
+        },
+    );
+    let mapped = cut
+        .uvs
+        .is_some_and(|uvs| uvs.len() == cut.vertices.len() && uvs.iter().any(|uv| *uv != [0.; 2]));
+    Ok((area / (side * side), mapped))
+}
+
+#[cfg(feature = "shell-clip")]
+#[test]
+fn cube_cap_is_scale_independent() -> Result<()> {
+    for normals in [&[Vec3::X][..], &[Vec3::X, Vec3::Y]] {
+        assert!((cube_cap(0.0004, normals)?.0 - 1.).abs() < 1e-5);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "shell-clip")]
+#[test]
+fn cube_cap_is_unique() -> Result<()> {
+    assert_eq!(cube_cap(1., &[Vec3::X; 2])?.0, 1.);
+    Ok(())
+}
+
+#[cfg(feature = "shell-clip")]
+#[test]
+fn cube_cap_keeps_uvs_without_surface_uvs() -> Result<()> {
+    assert!(cube_cap(1., &[Vec3::X])?.1);
+    Ok(())
+}

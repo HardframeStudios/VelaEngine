@@ -28,6 +28,7 @@
 pub mod dom;
 pub mod error;
 pub mod fetch;
+pub mod flight;
 pub mod gpu;
 pub mod host;
 pub mod input;

@@ -557,18 +557,21 @@ fn weather_zone_and_software_gpu_volumetric_smoke() -> Result<()> {
 
 #[test]
 #[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
-fn height_fog_uniform_keeps_curve_and_sky_dissolve_without_layer_albedo() {
-    use vela::lighting::{FogFalloffCurve, FogUniformInput, GodRayConfig, GpuFogUniform};
+fn height_fog_packs_curve_and_sky_dissolve() {
+    use vela::lighting::{
+        FogFalloffCurve, GodRayConfig,
+        volumetric_layouts::{FogUniformInput, GpuFogUniform},
+    };
     let mut fog = FogSettings::dual_layer_valley(0.02, 1.5, 0.1, 12.0);
     fog.curve = FogFalloffCurve::Gaussian;
     fog.sky_dissolve = 0.4;
     let uniform = GpuFogUniform::build(&FogUniformInput {
-        fog: &fog,
-        froxel: &FroxelFogConfig::default(),
-        god_rays: &GodRayConfig::default(),
+        fog,
+        froxel: FroxelFogConfig::default(),
+        god_rays: GodRayConfig::default(),
         eye_y: 2.0,
         clear_linear: Vec3::ZERO,
-        froxel_dims: [16, 9, 32],
+        froxel_dims: [16, 9, 32, 4],
         froxel_alloc: [16, 9],
         lfv_dims: [1, 1, 5, 0],
         active_vol_mask: 0,
@@ -578,6 +581,11 @@ fn height_fog_uniform_keeps_curve_and_sky_dissolve_without_layer_albedo() {
         camera_far: 200.0,
         orthographic: false,
     });
-    assert_eq!(uniform.layer0_albedo, [0.0, 0.0, 0.0, 1.0]);
-    assert_eq!(uniform.layer1_albedo, [0.0, 0.0, 0.0, 0.4]);
+    assert_eq!(size_of::<GpuFogUniform>(), 240);
+    assert_eq!(
+        std::mem::offset_of!(GpuFogUniform, curve_and_sky_dissolve),
+        32
+    );
+    assert_eq!(std::mem::offset_of!(GpuFogUniform, inscatter_params), 48);
+    assert_eq!(uniform.curve_and_sky_dissolve, [1.0, 0.4, 0.0, 0.0]);
 }

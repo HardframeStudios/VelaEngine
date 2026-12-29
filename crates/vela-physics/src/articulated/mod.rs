@@ -288,6 +288,7 @@ pub struct ArticulatedBody {
     pub shape_scratch: Vec<Option<Shape>>,
     pub contacts: Vec<ArticulatedContact>,
     pub chain_scratch: Vec<usize>,
+    pub q_chain_scratch: Vec<usize>,
     pub delta_pa_scratch: Vec<SpatialVec>,
     pub dirty: Vec<bool>,
     /// Parent local velocity last propagated into each link for exact `O(depth)` lazy updates.
@@ -342,6 +343,7 @@ impl ArticulatedBody {
             shape_scratch: vec![None; n],
             contacts: Vec::with_capacity(n * 4),
             chain_scratch: Vec::with_capacity(n),
+            q_chain_scratch: Vec::with_capacity(n),
             delta_pa_scratch: vec![SpatialVec::ZERO; n],
             dirty: vec![false; n],
             synced_parent_v: vec![SpatialVec::ZERO; n],

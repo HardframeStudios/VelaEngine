@@ -24,6 +24,12 @@ impl ArticulatedBody {
             },
         );
         self.shape_scratch.resize(n, None);
+        if self.chain_scratch.capacity() < n {
+            self.chain_scratch.reserve(n - self.chain_scratch.len());
+        }
+        if self.q_chain_scratch.capacity() < n {
+            self.q_chain_scratch.reserve(n - self.q_chain_scratch.len());
+        }
         self.delta_pa_scratch.resize(n, SpatialVec::ZERO);
         self.dirty.resize(n, false);
         self.synced_parent_v.resize(n, SpatialVec::ZERO);
@@ -405,17 +411,19 @@ impl ArticulatedBody {
                 dp = l.x_parent.child_to_parent_force(dp_proj);
             }
         }
-        let mut q_chain = [0usize; 64];
-        let mut q_len = 0usize;
+        self.q_chain_scratch.clear();
         let mut cur_q = Some(query_link);
         while let Some(idx) = cur_q {
-            if q_len < q_chain.len() {
-                q_chain[q_len] = idx;
-                q_len += 1;
-            }
+            self.q_chain_scratch.push(idx);
             cur_q = self.links[idx].parent;
         }
-        let root_idx = q_chain[q_len.saturating_sub(1)];
+        let q_len = self.q_chain_scratch.len();
+        let Some(&root_idx) = self.q_chain_scratch.last() else {
+            return Vec3::ZERO;
+        };
+        if self.chain_scratch.last() != Some(&root_idx) {
+            return Vec3::ZERO;
+        }
         let mut dv = if self.fixed_base {
             SpatialVec::ZERO
         } else {
@@ -424,12 +432,16 @@ impl ArticulatedBody {
                 self.delta_pa_scratch[root_idx].scale(-1.0),
             )
         };
+        let mut c_k = self.chain_scratch.len().saturating_sub(1);
+        let mut on_impulse_chain = true;
         for k in (0..q_len.saturating_sub(1)).rev() {
-            let idx = q_chain[k];
+            let idx = self.q_chain_scratch[k];
             let l = &self.links[idx];
-            let dp_i = if self.chain_scratch.contains(&idx) {
+            let dp_i = if on_impulse_chain && c_k > 0 && self.chain_scratch[c_k - 1] == idx {
+                c_k -= 1;
                 self.delta_pa_scratch[idx]
             } else {
+                on_impulse_chain = false;
                 SpatialVec::ZERO
             };
             let dv_prime = l.x_parent.parent_to_child_motion(dv);

@@ -150,6 +150,8 @@ same bytes as before, except with `--profile astc`.
   program had changed them. They start the tables anew, or panic if parcels are missing.
 - `liquid::scan_liquid_pure` read past the end of its slices when the range did not fit them. It
   panics now; `scan_liquid_pure_unchecked` is the same without the check, and `unsafe`.
+- `geometry::grid::push_grid_indices_simd` wrote past the end of its list when `u * v * 6` did not
+  fit into `usize`. It panics now, as `Vec` does when its capacity overflows.
 
 ### Added
 

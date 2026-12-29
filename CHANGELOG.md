@@ -151,6 +151,10 @@ same bytes as before, except with `--profile astc`.
 - `spatial_hash::hash_positions_a` wrote past the end of output slices that are shorter than the
   positions, and `SpatialHash3D::scan_pure_range` and `scan_mixed_range` read past the particles.
   They now panic, and so does a hash whose public tables were changed to sizes that do not fit.
+- A global name that one GLSL entry point declares twice is an error that names the line: inputs,
+  outputs, constants, variables, buffers and members of a block without an instance name. The later
+  declaration hid the earlier one, so a shader could read an output that nothing had written. Entry
+  points and stages may still use one name for different things.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Bloom of a light of one pixel keeps its strength while it moves through a picture with an odd
   width or height. It changed up to four times from pixel to pixel.

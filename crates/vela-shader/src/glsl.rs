@@ -4,6 +4,7 @@
 use crate::{
     contract::{CompiledShader, ShaderContract, Stage},
     error::ShaderError,
+    glsl_effects::EffectsFrontend,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_calls::lower_partial_pointer_arguments,
     ir_interface::reject_repeated_names,
@@ -481,7 +482,7 @@ pub fn compile_preprocessed(
     }
 
     let source = inject_glsl_atomic_stubs(&pp.source);
-    let mut frontend = naga::front::glsl::Frontend::default();
+    let mut frontend = EffectsFrontend::new(&source);
     let mut parsed = Vec::with_capacity(contract.entry_points.len());
 
     for ep_spec in &contract.entry_points {
@@ -493,6 +494,7 @@ pub fn compile_preprocessed(
         for (k, v) in defines {
             opts.defines.insert(k, v);
         }
+        let source = frontend.prepare(&opts, &source)?;
 
         let refused = |errors: naga::front::glsl::ParseErrors| ShaderError::GlslParse {
             entry: ep_spec.name.to_string(),

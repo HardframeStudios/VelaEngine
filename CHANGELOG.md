@@ -131,6 +131,10 @@ same bytes as before, except with `--profile astc`.
   Dense foliage no longer closes into solid cards; sparse foliage still does not
   vanish. Low cutoffs change the most. Texels of equal alpha stay or go together,
   so a mip where all of them are equal, such as that of a fine checker, stays solid.
+- In GLSL the right side of `&&` and `||` no longer runs its calls, atomics and `k++` when the
+  left side decides. `continue` in a `do … while` goes to the condition instead of past it, and
+  `d[k++] += 3`, `atomicAdd(d[k++], v)` and an `out` argument `d[k++]` evaluate the index once.
+  Where a call cannot be put right, as `f(k, d[k++])`, it is an error that names the call.
 - Roughness picks up normal map detail when the ORM map is smaller than the normal
   map, and detail that `--max-texture-size` removed. Such surfaces get rougher and
   sparkle less.

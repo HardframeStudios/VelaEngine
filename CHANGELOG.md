@@ -326,6 +326,8 @@ same bytes as before, except with `--profile astc`.
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - A GLSL `buffer` block in `std140` whose struct member is not a multiple of 16 bytes is an error:
   it read other bytes than GLSL says. Declare it `std430`, or pad the struct.
+- A stereo clip goes to one channel and back over 128 frames when its voice gets or loses an
+  emitter. That was a click.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - An atomic function in GLSL makes atomic only the member it is applied to, not the whole

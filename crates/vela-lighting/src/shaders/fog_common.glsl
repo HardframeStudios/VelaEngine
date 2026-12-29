@@ -109,6 +109,13 @@ float sun_optical_depth(vec2 sigma, float sun_y) {
          + layer_sun_depth(sigma.y, fog_u.layer1.z * sun_y);
 }
 
+float fog_sun_transmission(vec3 p, float sun_y) {
+    if ((fog_u.vol_flags.x & (STAGE_HEIGHT_FOG | STAGE_FROXEL_FOG)) != 0u) {
+        return exp(-sun_optical_depth(height_density(p.y), sun_y));
+    }
+    return 1.0;
+}
+
 float froxel_handoff(float z_rate) {
     return ((fog_u.vol_flags.x & STAGE_FROXEL_FOG) != 0u) ? (fog_u.sun_phase_b.z / z_rate) : 0.0;
 }

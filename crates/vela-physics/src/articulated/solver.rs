@@ -501,8 +501,9 @@ impl ArticulatedBody {
                 && needs_push
             {
                 // Lift the centre of mass only for contacts that actually press or carry the
-                // body; passive separating overlaps still push the link's pose without injecting
-                // free potential energy into the centre of mass.
+                // body, weighted smoothly by the squared supported share of weight so resting
+                // bodies depenetrate cleanly while grazing deep overlaps on a spinning body do
+                // not inject free potential energy.
                 let mut lift = Vec3::ZERO;
                 for (i, ct) in self.contacts.iter().enumerate() {
                     if ct.link_b.is_none()
@@ -512,7 +513,8 @@ impl ArticulatedBody {
                         lift += ct.normal * ct.push_impulse;
                     }
                 }
-                drift += lift / coast.mass;
+                let support_share = 1.0 - free_fall;
+                drift += lift * ((support_share * support_share) / coast.mass);
             }
             let mut pr = self.push_root_vel;
             let pl = pr.lin.length();

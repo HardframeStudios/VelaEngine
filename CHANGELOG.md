@@ -156,6 +156,8 @@ same bytes as before, except with `--profile astc`.
   into one object in `instantiate_with_lods` instead of being drawn side by side.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
+- An atomic function in GLSL makes atomic only the member it is applied to, not the whole
+  buffer, so a counter in front of an array works without `storage_atomic`.
 - Node matrices with a zero axis are imported.
 - On Mesa's software Vulkan driver (llvmpipe) occlusion culling no longer drops objects that show
   through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.

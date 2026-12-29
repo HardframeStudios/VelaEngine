@@ -11,6 +11,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- Whole-mesh shadow draws (CSM and local lights) now split per batch by each instance's
+  material coverage during `prepare`, so opaque meshes keep the fragment-less shadow shader
+  even when the material table also contains masked or transparent entries, and transparent
+  entries are skipped instead of discarded in the fragment shader.
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,

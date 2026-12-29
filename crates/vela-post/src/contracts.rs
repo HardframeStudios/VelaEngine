@@ -24,7 +24,7 @@ pub fn post_contract() -> ShaderContract {
             0,
             "meter_out",
             StageMask::COMPUTE,
-            StorageFormat::Rgba16Float,
+            StorageFormat::Rgba32Float,
             StorageTextureAccess::WriteOnly,
         )
         .compute_entry("meter_cs", [16, 16, 1])

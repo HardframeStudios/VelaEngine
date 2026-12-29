@@ -473,6 +473,11 @@ same bytes as before.
 - Cross-link impulses in `ArticulatedBody` no longer truncate chains past 64 links:
   `ArticulatedBody::q_chain_scratch` replaces the fixed stack array with zero per-step
   allocations and bitwise identical results on shorter chains.
+- Exposure adaptation and sun visibility no longer stall at high frame rates: the
+  1×1 meter target now stores `Rgba32Float` without requiring optional WebGPU
+  features. External half-float `velocity.z` values below `2^-18` fall back to
+  float32 camera-reprojected depth so distant static surfaces keep TAA history
+  without widening the motion texture.
 
 ### Added
 

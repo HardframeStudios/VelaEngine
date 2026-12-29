@@ -5,10 +5,10 @@ Features: `post` (`gpu,hdr`), `taa`, `temporal-upscaling`, `dynamic-resolution`,
 
 ## Math & Invariants
 
-- **Exposure:** `target = clamp(middle_grey * 2^(-EV), min_gain, max_gain)` (default `0.125..8.0`); adapts by `1 - exp(-rate * dt_sec)`; `middle_grey = 0.` fixes `gain = 1`. Scene scale = `gain * max(frame.exposure, 0) * 2^clamp(compensation_ev, -16, 16)` (compensation is **outside** meter clamp). Leave `pipe.settings.exposure = 1.` when post is active.
+- **Exposure:** `target = clamp(middle_grey * 2^(-EV), min_gain, max_gain)` (default `0.125..8.0`); adapts by `1 - exp(-rate * dt_sec)`; `middle_grey = 0.` fixes `gain = 1`. Scene scale = `gain * max(frame.exposure, 0) * 2^clamp(compensation_ev, -16, 16)` (compensation is **outside** meter clamp). Leave `pipe.settings.exposure = 1.` when post is active. Meter state is 1×1 `Rgba32Float` (`post::graph::METER`).
 - **Linear grade:** `c' = max(0, (sat * diag(wb) * mixer * contrast) * c + lift + 0.18 * (1 - contrast))`. `bodycam()` sets `lift = (0.012, 0.014, 0.018)` + `contrast = 1.06` → cool black floor `(+0.0012, +0.0032, +0.0072)`. Use `PostSettings::bodycam_dark_interior()` for pitch-black indoor rooms (`[0, 0, 0]` floor + zero `glass.{fog_tint, ambient_glint}`).
 - **Pass order:** `[pre_tonemap]` → `[TAA]` → `[meter]` → `[shutter]` → `[bloom]` → `composite` (distortion → water/glass UV → CA → sharpen → exposure → bloom → water/flare/glass → 3×4 grade → vignette → `display_transform` | `agx` | `filmic` → grain → gamma).
-- **Standalone depth:** must be float-color `R32Float` reverse-Z (clear `0`; ray dist `d` → `n*(f-d)/((f-n)*d)`, sky `0`), **not** `Depth32Float`. `PostFrame` takes **unjittered** matrices; call `post.reset_history()` on cuts.
+- **Standalone depth:** must be float-color `R32Float` reverse-Z (clear `0`; ray dist `d` → `n*(f-d)/((f-n)*d)`, sky `0`), **not** `Depth32Float`. `PostFrame` takes **unjittered** matrices; call `post.reset_history()` on cuts. External `velocity.z < 2^-18` falls back to `f32` camera reprojection so `Rgba16Float` subnormals do not drop distant TAA history.
 
 ## `PostSettings` Defaults & Presets
 

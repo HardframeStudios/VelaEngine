@@ -84,9 +84,11 @@ vec4 reproject(vec2 uv, float z, Raster r) {
     if (f.shutter.w > 0.5) {
         vec4 velocity = texelFetch(velocity_tex,f.shutter.w > 1.5 ? ivec2(gl_FragCoord.xy) : r.pixel,0);
         if (f.shutter.w > 1.5) { return vec4(uv-velocity.xy,velocity.zw); }
-        // External RG motion can omit expected previous depth.
+        // External RG motion can omit expected previous depth. Linear reverse-Z
+        // in RGBA16F loses precision deep in subnormals (< 2^-18), so fall back
+        // to f32 camera reprojection there instead of rejecting distant history.
         vec4 prev = project_surface(uv,z,r);
-        return vec4(uv-velocity.xy, z > 0.0 && velocity.z > 0.0 ? velocity.z : prev.z,prev.w);
+        return vec4(uv-velocity.xy, z > 0.0 && velocity.z >= 3.8146973e-6 ? velocity.z : prev.z,prev.w);
     }
     return project_surface(uv,z,r);
 }

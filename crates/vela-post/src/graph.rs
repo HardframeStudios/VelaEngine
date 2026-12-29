@@ -516,6 +516,11 @@ impl Topology {
 // texture is active, blur is always scheduled if enabled in the topology.
 pub const PLAN_COUNT: usize = 2 + cfg!(feature = "deformation") as usize;
 
+/// Full-precision 1×1 format for exposure and sun visibility state.
+/// Core WebGPU supports `Rgba32Float` as write-only storage and unfilterable sampled texture
+/// without optional features, preventing half-float adaptation stalls at high frame rates.
+pub const METER: w::TextureFormat = w::TextureFormat::Rgba32Float;
+
 pub struct Targets {
     pub topology: Topology,
     pub meter: [w::TextureView; 2],
@@ -535,7 +540,9 @@ impl Targets {
         Self::resize_bloom(device, topology, &mut bloom);
         Self {
             topology,
-            meter: std::array::from_fn(|_| image(device, "exposure + visibility", [1, 1], true)),
+            meter: std::array::from_fn(|_| {
+                image_with_format(device, "exposure + visibility", [1, 1], true, METER)
+            }),
             #[cfg(feature = "motion-vectors")]
             velocity: topology
                 .export_motion

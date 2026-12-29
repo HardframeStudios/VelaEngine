@@ -124,7 +124,7 @@ pub fn lit_group0_contract_with(
         .storage_ro(0, 7, "cell_headers", StageMask::FRAGMENT, Some(8))
         .storage_ro(0, 8, "cell_indices", StageMask::FRAGMENT, Some(4))
         .with_binding(blocker_array(16, "shadow_blockers"))
-        .uniform(0, 10, "fog_u", StageMask::FRAGMENT, Some(256))
+        .uniform(0, 10, "fog_u", StageMask::FRAGMENT, Some(240))
         .storage_ro(0, 11, "lfv_instances", StageMask::FRAGMENT, Some(112))
         .storage_ro(0, 12, "lfv_tiles", StageMask::FRAGMENT, Some(4))
         .texture_3d(0, 13, "froxel_lut", StageMask::FRAGMENT, true)
@@ -478,7 +478,7 @@ pub fn god_rays_contract() -> ShaderContract {
             StorageFormat::Rgba16Float,
             StorageTextureAccess::WriteOnly,
         )
-        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(256));
+        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(240));
     #[cfg(feature = "local-shadows")]
     let contract = contract
         .depth_texture_2d_array(0, 9, "local_shadow_array", StageMask::COMPUTE)
@@ -506,7 +506,7 @@ pub fn froxel_scatter_contract() -> ShaderContract {
             StorageFormat::Rgba16Float,
             StorageTextureAccess::WriteOnly,
         )
-        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(256));
+        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(240));
     #[cfg(feature = "local-shadows")]
     let contract = contract
         .depth_texture_2d_array(0, 5, "local_shadow_array", StageMask::COMPUTE)

@@ -51,13 +51,13 @@ impl LightingPipeline {
                 fog_u.layer0[0],
                 fog_u.layer0[1],
                 fog_u.layer0[2],
-                fog_u.layer0_albedo[3],
+                fog_u.curve_and_sky_dissolve[0],
             ],
             layer1: [
                 fog_u.layer1[0],
                 fog_u.layer1[1],
                 fog_u.layer1[2],
-                fog_u.layer1_albedo[3],
+                fog_u.curve_and_sky_dissolve[1],
             ],
             inscatter: fog_u.inscatter_params,
             distance: [

@@ -299,7 +299,7 @@ vec4 evaluate_volumetric_stack(
     bool height_on = (vmask & STAGE_HEIGHT_FOG) != 0u;
     float start = height_on ? max(fog_u.distance_params.x, handoff) : handoff;
     float cutoff = fog_u.distance_params.y;
-    uint curve = uint(fog_u.layer0_albedo.w + 0.5);
+    uint curve = uint(fog_u.curve_and_sky_dissolve.x + 0.5);
     float obs_y = min(eye.y, fog_u.clear_and_observer.w);
     vec3 acc_inscatter = vec3(0.0);
     float acc_trans = 1.0;
@@ -349,7 +349,7 @@ vec4 evaluate_volumetric_stack(
                 float ph = eval_phase_fn(fog_u.vol_flags.y, fog_u.sun_phase_a, fog_u.sun_phase_b, dot(ray_dir, frame.sun.xyz));
                 acc_inscatter += frame.radiance.rgb * (fog_u.sun_phase_a.x * ph * weight * beam);
             }
-            float dissolve = clamp(fog_f * fog_f * fog_u.layer1_albedo.w, 0.0, 1.0);
+            float dissolve = clamp(fog_f * fog_f * fog_u.curve_and_sky_dissolve.y, 0.0, 1.0);
             vec3 horizon = mix(frame.ground.rgb, frame.sky.rgb, clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0));
             vec3 base = mix(fog_u.inscatter_params.rgb, horizon, dissolve);
             acc_inscatter = base * fog_f + acc_inscatter * (fog_f / max(physical_opacity, 1e-7));
@@ -853,7 +853,7 @@ vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
         float fog_dist = sky ? end : (fade ? min(dist, end) : dist);
         vol_result = evaluate_volumetric_stack(pixel, screen_uv, ray_dir, fog_dist, tile_lfv_count);
 #ifdef VELA_AERIAL
-        if ((fog_u.vol_flags.x & STAGE_HEIGHT_FOG) != 0u && fog_u.layer0_albedo.w == 3.0) {
+        if ((fog_u.vol_flags.x & STAGE_HEIGHT_FOG) != 0u && fog_u.curve_and_sky_dissolve.x == 3.0) {
             // Retain T of surface luminance but only T² of its chroma.
             float luma = dot(hdr, vec3(0.2126, 0.7152, 0.0722));
             hdr = mix(vec3(luma), hdr, vol_result.a);

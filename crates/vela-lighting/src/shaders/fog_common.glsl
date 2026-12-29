@@ -43,8 +43,7 @@ layout(std140, set = 0, binding = 13)
 uniform FogUniform {
     vec4 layer0;
     vec4 layer1;
-    vec4 layer0_albedo;
-    vec4 layer1_albedo;
+    vec4 curve_and_sky_dissolve;
     vec4 inscatter_params;
     vec4 distance_params;
     vec4 sun_phase_a;

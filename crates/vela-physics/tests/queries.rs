@@ -2765,3 +2765,7 @@ fn articulated_ragdoll_stack_damping_energy_and_moving_floor() {
         rider.root_pos.x - x0
     );
 }
+
+#[cfg(feature = "articulated")]
+#[path = "suite/slope.rs"]
+pub mod slope;

@@ -114,6 +114,14 @@ same bytes as before, except with `--profile astc`.
   `eval_clustered_local_lights` in GLSL takes the geometric normal after the shading normal.
 - `Mixer::render_with_sends` clears both buses to their ends. With buses of different lengths
   the longer one kept the sound of the block before.
+- `gpu::skinning::SkinBatch` packs poses for all active instances sharing a `SkinMesh`
+  into one storage buffer with a descriptor table and skins each chunk in a single 2D
+  compute dispatch (`skinning_batch.glsl`), producing bit-identical vertices and previous
+  positions while supporting sparse LOD-held subsets, deformation velocity, and
+  generational `SkinBatchId` slot reuse via `despawn(id)`. Several dispatches may share
+  one submission, such as two views with new poses in between: each keeps its own poses.
+  Its compute pipeline compiles lazily in the background on first `SkinBatch::new` so apps
+  without batches pay zero startup or wasm-size overhead.
 - Transparent surfaces of `LightingPipeline` have a group 0 without the ambient occlusion
   and contact shadows of what is behind them, which they never read. Draw with
   `LitRenderer::blend_pipeline` after binding `prepare_blend()` in place of `lit_bg`.

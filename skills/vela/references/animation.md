@@ -1,6 +1,6 @@
 # Animation, `.vanim` & GPU Skinning
 
-Features: `animation` (`Skeleton`, `Pose`, `PoseSolver`, `AnimationClip`, `CompiledClip`, `AnimationTrack`, `AnimationLod`, `AnimationLodThresholds`), `animation-blending` (`AnimationMixer`, `AnimationLayer`, `LayerBlend`), `animation-state` (`Locomotion`), `root-motion` (`RootMotion`, `AnimationMixer::root`), `skinning` (`Skin`, `Influence`, `BonePalette`), `morph-targets` (`MorphTargets`), `animation-asset` (`AnimationAsset`), `gpu-skinning` (`GpuSkin`, `GpuSkinInstance`, `SkinMesh`, `SkinSource`, `SkinningPipeline`).
+Features: `animation` (`Skeleton`, `Pose`, `PoseSolver`, `AnimationClip`, `CompiledClip`, `AnimationTrack`, `AnimationLod`, `AnimationLodThresholds`), `animation-blending` (`AnimationMixer`, `AnimationLayer`, `LayerBlend`), `animation-state` (`Locomotion`), `root-motion` (`RootMotion`, `AnimationMixer::root`), `skinning` (`Skin`, `Influence`, `BonePalette`), `morph-targets` (`MorphTargets`), `animation-asset` (`AnimationAsset`), `gpu-skinning` (`GpuSkin`, `GpuSkinInstance`, `SkinMesh`, `SkinSource`, `SkinningPipeline`, `SkinBatch`, `SkinBatchId`).
 
 ## Invariants & Formulas
 
@@ -34,6 +34,11 @@ let base = Geometry::try_from(prim)?; // V3/V4 auto-attaches UVs; call `.with_uv
 // Single instance: GpuSkin::new(...). Crowds sharing 1 bind-vertex GPU buffer (N× VRAM reduction):
 // let shared = Arc::new(SkinMesh::new(&device, pipeline, SkinSource { ... })?);
 // let mut npc: GpuSkinInstance = GpuSkin::from_mesh(&device, shared.clone());
+// Large crowds (>=2 chars sharing a SkinMesh; 1 shared pose buffer + 1 compute dispatch per chunk):
+// let mut batch = SkinBatch::new(&device, shared.clone(), count); // starts batch pipeline compile in background (prewarm on web via `batch.pipelines()`)
+// let id: SkinBatchId = batch.spawn(); // `batch.despawn(id)?` recycles the slot with reset history; stale/foreign ids return `AnimationError::Target`
+// batch.prepare(id, &mut scene, &[actor], &palette, weights)?; // or batch.stage(id, &palette, [now, prev])?
+// batch.encode(&device, &queue, &mut enc, &gpu.pool)?; // or batch.dispatch(&device, &queue, &mut pass, &gpu.pool)?; may repeat within one submission (view, new poses, next view)
 let mut gpu_skin = GpuSkin::new(&device, Arc::new(SkinningPipeline::new(&device)), SkinSource {
     geometry: &base, bounds: base.bounds(), influences: &prim.influences, bones: asset.skins[0].joints.len(),
     #[cfg(feature = "morph-targets")] morphs: (!prim.morphs.deltas.is_empty()).then_some(&prim.morphs),

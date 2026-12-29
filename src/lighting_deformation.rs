@@ -124,6 +124,7 @@ impl DeformationHistory {
                     draw,
                     slot,
                     &positions.buffer,
+                    positions.offset,
                 ))
             })
             .peekable();
@@ -191,10 +192,10 @@ impl DeformationHistory {
         pass.set_bind_group(0, &resources.group, &[]);
         pass.set_vertex_buffer(2, rows.slice(..));
         pass.set_index_buffer(pool.indices.slice(..), w::IndexFormat::Uint32);
-        for (draw, slot, previous) in draws {
+        for (draw, slot, previous, previous_offset) in draws {
             // Only the current stream is pooled; both use mesh-local indices.
             pass.set_vertex_buffer(0, pool.vertices.slice(u64::from(slot.base_vertex) * 24..));
-            pass.set_vertex_buffer(1, previous.slice(..));
+            pass.set_vertex_buffer(1, previous.slice(previous_offset..));
             pass.draw_indexed(
                 slot.first_index..slot.first_index + slot.index_count,
                 0,

@@ -7,10 +7,11 @@ use crate::{
     animation::{AnimationError, BonePalette, Influence, Result},
     geometry::{Bounds, Data, Geometry},
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use w::util::DeviceExt;
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/skinning.wgsl"));
+pub const BATCH_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/skinning_batch.wgsl"));
 
 /// First three rows of a `Mat4`, packed for GPU skinning palettes.
 #[inline]
@@ -21,6 +22,7 @@ pub fn mat4_rows3(m: glam::Mat4) -> [[f32; 4]; 3] {
 
 pub struct SkinningPipeline {
     pub pipeline: LazyCompute,
+    pub batch_pipeline: OnceLock<LazyCompute>,
     pub layout: w::BindGroupLayout,
 }
 impl SkinningPipeline {
@@ -50,7 +52,11 @@ impl SkinningPipeline {
             })
         })
         .ahead();
-        Self { pipeline, layout }
+        Self {
+            pipeline,
+            batch_pipeline: OnceLock::new(),
+            layout,
+        }
     }
 }
 
@@ -72,8 +78,14 @@ pub static NEXT_DISPATCH: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 #[derive(Debug)]
 pub struct PreviousPositions {
     pub buffer: w::Buffer,
+    /// Byte offset of this mesh's previous positions within `buffer` (`0` for standalone [`GpuSkin`]).
+    pub offset: u64,
     pub revision: std::sync::atomic::AtomicU64,
 }
+
+#[path = "gpu_skinning_batch.rs"]
+pub mod batch;
+pub use batch::*;
 
 #[path = "skin_bounds.rs"]
 pub mod bounds;
@@ -375,6 +387,7 @@ impl GpuSkin {
             let stream = slot.deformation.get_or_init(|| {
                 super::GpuRef::new(PreviousPositions {
                     buffer: self.previous.clone(),
+                    offset: 0,
                     revision: AtomicU64::new(0),
                 })
             });

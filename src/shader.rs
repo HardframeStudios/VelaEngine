@@ -11,11 +11,11 @@ pub use crate::shader_contracts::hud_contract;
 pub use crate::shader_contracts::scene_pbr_contract;
 #[cfg(feature = "textures")]
 pub use crate::shader_contracts::scene_textured_contract;
-#[cfg(feature = "gpu-skinning")]
-pub use crate::shader_contracts::skinning_contract;
 pub use crate::shader_contracts::{all_root_contracts, instance_scatter_contract, scene_contract};
 #[cfg(feature = "clouds")]
 pub use crate::shader_contracts::{cloud_compute_contract, cloud_render_contract};
+#[cfg(feature = "gpu-skinning")]
+pub use crate::shader_contracts::{skinning_batch_contract, skinning_contract};
 pub use vela_shader::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, MaterialContext,
     NodeMaterial, OverrideSpec, ReflectedBlock, ReflectedMember, SampleKind, SamplerKind,

@@ -98,9 +98,10 @@ same bytes as before.
     link pose without lifting the centre of mass.
   - A flat capsule or box link rests on both outermost ends per plane (`OrientedCapsule::resting_ends`,
     `add_resting`), counting ends whose motion under gravity reaches the plane within `dt`.
-    At 30 Hz a resting capsule on a box or tiled floor drifts under 0.4 mm over 2 s instead
-    of rocking 65–72 mm; sliding over 0.1 m and 1 m box or triangle tiles keeps full speed
-    with 0 mm hop. With one point a capsule dropped flat from 1.8 m rebounded to 1.22 m at
+    At 30 Hz the largest drift over 2 s in 200 poses is 0.30 mm on a box and 1.05 mm on
+    0.1 m tiles. Sliding over the tiles loses at most 0.005 % of speed with no measurable hop.
+    On a slope within static grip, partial unloading no longer lifts the supports off the
+    plane during the gravity half-step. With one point a capsule dropped flat from 1.8 m rebounded to 1.22 m at
     240 Hz and spun; it now reaches 1.8 m.
   - Contacts share the work stored in compression. Prescribing a rebound speed at each
     point could let friction add energy through the joints. With friction 0.65, no damping

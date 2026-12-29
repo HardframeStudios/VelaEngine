@@ -139,6 +139,8 @@ pub struct LightingPipeline {
     pub deferred: prewarm::Deferred,
     /// View-projection of the view of the last `prepare`.
     pub frame_clip: glam::Mat4,
+    /// Geometries skipped because [`crate::gpu::GeometryPool`] hit a device buffer limit.
+    pub refused_meshes: crate::gpu::PoolRefusals,
 }
 
 #[cfg(feature = "gpu")]
@@ -260,6 +262,7 @@ impl LightingPipeline {
             optics: optics::SceneOptics::default(),
             deferred: prewarm::Deferred::default(),
             frame_clip: glam::Mat4::IDENTITY,
+            refused_meshes: crate::gpu::PoolRefusals::default(),
         }
     }
 
@@ -387,6 +390,7 @@ impl LightingPipeline {
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
         gpu.pool.release_dead();
+        self.refresh_refused_in_pool(&gpu.pool, extracted);
         // Without room for light in the pages the frame goes on: `pages_full` keeps the error.
         #[cfg(feature = "baked-light")]
         let _ = (self.baked).prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked);
@@ -398,66 +402,19 @@ impl LightingPipeline {
             self.instances_group = instances_group(&device, &self.renderer, &gpu.instances);
             self.bound_instances = gpu.instances.generation;
         }
-        self.color
-            .upload(&device, queue, view.into(), &mut gpu.pool)?;
+        self.color.upload_tolerant(
+            &device,
+            queue,
+            view.into(),
+            &mut gpu.pool,
+            &mut self.refused_meshes,
+        )?;
 
         #[cfg(feature = "csm")]
         let csm_state =
             self.upload_csm_streams(&device, queue, &mut gpu.pool, extracted, &settings)?;
         #[cfg(feature = "local-shadows")]
-        {
-            self.renderer.prepare_local_shadows(
-                extracted.local_shadows.allocated_budget,
-                settings.local_shadows.resolution,
-            );
-            self.renderer
-                .local_shadows
-                .upload_uniform(queue, &extracted.local_shadows.uniform);
-            let mut view_mask = extracted.local_shadows.dirty_mask;
-            while view_mask != 0 {
-                let slot = view_mask.trailing_zeros() as usize;
-                view_mask &= view_mask - 1;
-                self.renderer.local_shadows.upload_view(
-                    queue,
-                    slot,
-                    &extracted.local_shadows.views[slot],
-                );
-            }
-            let mut smask = extracted.local_shadows.static_dirty_mask;
-            while smask != 0 {
-                let slot = smask.trailing_zeros() as usize;
-                smask &= smask - 1;
-                let list = &extracted.local_shadows.static_lists[slot];
-                self.local_shadow_streams[slot].upload(
-                    &device,
-                    queue,
-                    crate::gpu::StreamInput {
-                        rows: list.draw_rows(),
-                        batches: &list.batches,
-                        clusters: &[],
-                        boxes: &[],
-                    },
-                    &mut gpu.pool,
-                )?;
-            }
-            let mut mmask = extracted.local_shadows.movable_dirty_mask;
-            while mmask != 0 {
-                let slot = mmask.trailing_zeros() as usize;
-                mmask &= mmask - 1;
-                let list = &extracted.local_shadows.movable_lists[slot];
-                self.local_movable_streams[slot].upload(
-                    &device,
-                    queue,
-                    crate::gpu::StreamInput {
-                        rows: list.draw_rows(),
-                        batches: &list.batches,
-                        clusters: &[],
-                        boxes: &[],
-                    },
-                    &mut gpu.pool,
-                )?;
-            }
-        }
+        self.upload_local_shadow_streams(&device, queue, &mut gpu.pool, extracted, &settings)?;
 
         #[cfg(feature = "shadow-cache")]
         let hit_mask = extracted.cache_plan.hit_mask;
@@ -465,9 +422,15 @@ impl LightingPipeline {
         let hit_mask = 0u8;
 
         #[cfg(feature = "advanced-lighting")]
-        let settings = self
-            .materials
-            .prepare(&self.renderer, queue, &mut gpu, view, settings)?;
+        let settings = self.materials.prepare_tolerant(
+            &self.renderer,
+            queue,
+            &mut gpu,
+            view,
+            settings,
+            &mut self.refused_meshes,
+        )?;
+        self.refused_meshes.finish_frame(&gpu.pool);
         let mut settings = settings;
         self.settle_split(&mut settings);
         let proj = view.projection_matrix();

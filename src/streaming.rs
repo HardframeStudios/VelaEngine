@@ -551,6 +551,8 @@ pub fn upload_dag_group(
         bytemuck::bytes_of(&res_word),
     );
 
+    pool.live.add_clusters(c_cnt, v_cnt, t_cnt);
+
     Ok(ResidentGroupAlloc {
         cluster_offset: c_off as u32,
         cluster_count: g.cluster_count as u32,
@@ -597,5 +599,10 @@ pub fn evict_dag_group(
     pool.free_cluster_tris
         .free(u64::from(alloc.tri_offset), u64::from(alloc.tri_count));
     pool.free_cluster_tris.trim_tail(&mut pool.cluster_tri_len);
+    pool.live.sub_clusters(
+        u64::from(alloc.cluster_count),
+        u64::from(alloc.vert_count),
+        u64::from(alloc.tri_count),
+    );
     alloc.resident = false;
 }

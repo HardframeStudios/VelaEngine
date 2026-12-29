@@ -167,6 +167,12 @@ pub struct GeometryPool {
     pub slots: KeyMap<Slot>,
     /// Incremented whenever the vertices of a geometry get a place, their first or another.
     pub vertex_moves: u64,
+    /// Incremented whenever [`Self::release_dead`] frees at least one geometry or page.
+    pub releases: u64,
+    /// Incremented whenever [`Self::repack`] compacts the pool.
+    pub repacks: u64,
+    /// Live element counts across all resident geometries and DAG pages, updated in O(1).
+    pub live: super::PoolLive,
     /// Incremented whenever any pool buffer is replaced or live slots move.
     pub generation: u64,
     /// Reusable scratch staging buffers for cluster uploads.
@@ -287,6 +293,9 @@ impl GeometryPool {
             streamer: VirtualStreamer::new(),
             slots: KeyMap::default(),
             vertex_moves: 0,
+            releases: 0,
+            repacks: 0,
+            live: super::PoolLive::default(),
             generation: 0,
             #[cfg(feature = "virtual-geometry")]
             scratch_meta: Vec::new(),
@@ -368,6 +377,7 @@ impl GeometryPool {
             if slot.owner.strong_count() > 0 {
                 return true;
             }
+            self.live.sub_slot(slot);
             self.free_vertices
                 .free(u64::from(slot.base_vertex), u64::from(slot.vertex_count));
             self.free_indices
@@ -424,6 +434,11 @@ impl GeometryPool {
                         .free(u64::from(a.vert_offset), u64::from(a.vert_count));
                     self.free_cluster_tris
                         .free(u64::from(a.tri_offset), u64::from(a.tri_count));
+                    self.live.sub_clusters(
+                        u64::from(a.cluster_count),
+                        u64::from(a.vert_count),
+                        u64::from(a.tri_count),
+                    );
                     self.streamer.resident_bytes =
                         self.streamer.resident_bytes.saturating_sub(a.payload_bytes);
                     freed_any = true;
@@ -431,6 +446,7 @@ impl GeometryPool {
             }
         }
         if freed_any {
+            self.releases = self.releases.wrapping_add(1);
             self.free_vertices.trim_tail(&mut self.vertex_len);
             self.free_indices.trim_tail(&mut self.index_len);
             #[cfg(feature = "virtual-geometry")]
@@ -774,6 +790,7 @@ impl GeometryPool {
         // A repack during capacity checks may have moved this DAG. Update the
         // current slot without registering a second copy of its streaming groups.
         self.vertex_moves += 1;
+        self.live.add_base(v_len, i_len, [c_cnt, cv_cnt, ct_cnt]);
         let slot = self.slots.entry(g.key()).or_default();
         slot.owner = Arc::downgrade(&g.0);
         slot.base_vertex = base_vertex as u32;
@@ -935,6 +952,7 @@ impl GeometryPool {
             }
         }
         self.slots.clear();
+        self.live = super::PoolLive::default();
         self.free_vertices.clear();
         self.free_indices.clear();
         self.vertex_len = 0;
@@ -973,6 +991,7 @@ impl GeometryPool {
         if let Some((encoder, _)) = poses {
             queue.submit([encoder.finish()]);
         }
+        self.repacks = self.repacks.wrapping_add(1);
         Ok(())
     }
 }

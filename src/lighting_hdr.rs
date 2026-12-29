@@ -287,6 +287,100 @@ impl LightingPipeline {
         )
     }
 
+    /// When previous frames skipped geometries, check whether the pool freed room before
+    /// extracting shadows so newly fitting static casters return on this very frame.
+    pub fn refresh_refused_before_extract(&mut self, extractor: &mut SceneLightingExtractor) {
+        if self.refused_meshes.is_empty() {
+            return;
+        }
+        let shared = self.scene_gpu.clone();
+        let mut gpu = crate::gpu::lock_scene(&shared);
+        gpu.pool.release_dead();
+        self.refresh_refused_in_pool(&gpu.pool, extractor);
+    }
+
+    /// Clear cached geometry refusals whose stored footprint now fits, and invalidate shadow
+    /// caches only when at least one live refusal was actually cleared.
+    pub fn refresh_refused_in_pool(
+        &mut self,
+        pool: &crate::gpu::GeometryPool,
+        extractor: &mut SceneLightingExtractor,
+    ) {
+        let limit = crate::gpu::GeometryPool::storage_limit(&self.renderer.device);
+        if self.refused_meshes.refresh(pool, limit) {
+            extractor.invalidate_static_shadows();
+            #[cfg(feature = "csm")]
+            self.movable_layer_valid.fill(false);
+        }
+    }
+
+    /// Upload local-shadow uniforms, views and static/movable caster streams, skipping
+    /// geometries that exceed device buffer limits.
+    #[cfg(feature = "local-shadows")]
+    pub fn upload_local_shadow_streams(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        pool: &mut crate::gpu::GeometryPool,
+        extracted: &SceneLightingExtractor,
+        settings: &LightingSettings,
+    ) -> Result<(), crate::gpu::BufferTooLarge> {
+        self.renderer.prepare_local_shadows(
+            extracted.local_shadows.allocated_budget,
+            settings.local_shadows.resolution,
+        );
+        self.renderer
+            .local_shadows
+            .upload_uniform(queue, &extracted.local_shadows.uniform);
+        let mut view_mask = extracted.local_shadows.dirty_mask;
+        while view_mask != 0 {
+            let slot = view_mask.trailing_zeros() as usize;
+            view_mask &= view_mask - 1;
+            self.renderer.local_shadows.upload_view(
+                queue,
+                slot,
+                &extracted.local_shadows.views[slot],
+            );
+        }
+        let mut smask = extracted.local_shadows.static_dirty_mask;
+        while smask != 0 {
+            let slot = smask.trailing_zeros() as usize;
+            smask &= smask - 1;
+            let list = &extracted.local_shadows.static_lists[slot];
+            self.local_shadow_streams[slot].upload_tolerant(
+                device,
+                queue,
+                crate::gpu::StreamInput {
+                    rows: list.draw_rows(),
+                    batches: &list.batches,
+                    clusters: &[],
+                    boxes: &[],
+                },
+                pool,
+                &mut self.refused_meshes,
+            )?;
+        }
+        let mut mmask = extracted.local_shadows.movable_dirty_mask;
+        while mmask != 0 {
+            let slot = mmask.trailing_zeros() as usize;
+            mmask &= mmask - 1;
+            let list = &extracted.local_shadows.movable_lists[slot];
+            self.local_movable_streams[slot].upload_tolerant(
+                device,
+                queue,
+                crate::gpu::StreamInput {
+                    rows: list.draw_rows(),
+                    batches: &list.batches,
+                    clusters: &[],
+                    boxes: &[],
+                },
+                pool,
+                &mut self.refused_meshes,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Offscreen linear-HDR counterpart to [`Self::render_captured_with_effects`].
     /// Takes an explicit `[width, height]` instead of a display view, forces
     /// linear HDR output (skipping display post-processing), submits, and
@@ -407,6 +501,7 @@ impl LightingPipeline {
                 },
             );
             let sun = sun_from_light(light, radius);
+            self.refresh_refused_before_extract(&mut extractor);
             extractor.extract(scene, &list, sun, &settings, width, height);
             #[cfg(feature = "post")]
             if post_active && let Some(post) = &self.post {

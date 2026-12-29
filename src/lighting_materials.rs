@@ -4,7 +4,7 @@ use super::{LightingPipeline, LightingSettings, gpu::LitRenderer};
 #[cfg(feature = "hdr-transparency")]
 use crate::gpu::{StreamInput, lock_scene};
 use crate::{
-    gpu::{BufferTooLarge, GeometryPool, GpuScene, pbr, wgpu as w},
+    gpu::{BufferTooLarge, GeometryPool, GpuScene, PoolRefusals, pbr, wgpu as w},
     texture::{MaterialTable, Texture, TextureError},
     view::RenderList,
 };
@@ -131,6 +131,34 @@ impl LightingMaterials {
         view: &RenderList,
         settings: LightingSettings,
     ) -> Result<LightingSettings, BufferTooLarge> {
+        self.prepare_inner(renderer, queue, gpu, view, settings, None)
+    }
+
+    /// Like [`Self::prepare`], skipping transparent geometries that hit a device buffer limit
+    /// and recording them in `refused`.
+    pub fn prepare_tolerant(
+        &mut self,
+        renderer: &LitRenderer,
+        queue: &w::Queue,
+        gpu: &mut GpuScene,
+        view: &RenderList,
+        settings: LightingSettings,
+        refused: &mut PoolRefusals,
+    ) -> Result<LightingSettings, BufferTooLarge> {
+        self.prepare_inner(renderer, queue, gpu, view, settings, Some(refused))
+    }
+
+    pub fn prepare_inner(
+        &mut self,
+        renderer: &LitRenderer,
+        queue: &w::Queue,
+        gpu: &mut GpuScene,
+        view: &RenderList,
+        settings: LightingSettings,
+        refused: Option<&mut PoolRefusals>,
+    ) -> Result<LightingSettings, BufferTooLarge> {
+        #[cfg(not(feature = "hdr-transparency"))]
+        let _ = refused;
         let device = &renderer.device;
         let rows = &view.table;
         let bytes = rows.len() as u64 * 4;
@@ -156,7 +184,8 @@ impl LightingMaterials {
             gpu.pool.enable_uvs(device, queue);
         }
         #[cfg(feature = "hdr-transparency")]
-        let settings = self.sort_blends(device, queue, &mut gpu.pool, view, settings)?;
+        let settings =
+            self.sort_blends_inner(device, queue, &mut gpu.pool, view, settings, refused)?;
         let instances = &gpu.instances.buffer;
         // All-zero material IDs skip vertex UV fetches when no table is installed.
         let uvs = gpu.pool.uvs.as_ref().unwrap_or(&self.records);
@@ -188,7 +217,20 @@ impl LightingMaterials {
         queue: &w::Queue,
         pool: &mut GeometryPool,
         view: &RenderList,
+        settings: LightingSettings,
+    ) -> Result<LightingSettings, BufferTooLarge> {
+        self.sort_blends_inner(device, queue, pool, view, settings, None)
+    }
+
+    #[cfg(feature = "hdr-transparency")]
+    pub fn sort_blends_inner(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        pool: &mut GeometryPool,
+        view: &RenderList,
         mut settings: LightingSettings,
+        mut refused: Option<&mut PoolRefusals>,
     ) -> Result<LightingSettings, BufferTooLarge> {
         self.blended.clear();
         self.tonemap = false;
@@ -223,7 +265,15 @@ impl LightingMaterials {
                 }
             }
             if start != self.blended.len() {
-                pool.ensure_base(device, queue, &batch.geometry)?;
+                let ok = if let Some(refused) = refused.as_deref_mut() {
+                    refused.ensure_base(device, queue, pool, &batch.geometry)
+                } else {
+                    pool.ensure_base(device, queue, &batch.geometry)?;
+                    true
+                };
+                if !ok {
+                    self.blended.truncate(start);
+                }
             }
         }
         if !self.blended.is_empty() {

@@ -18,10 +18,13 @@ use crate::{
 };
 use std::sync::Arc;
 
+#[path = "lighting_baked_fit.rs"]
+pub mod fit;
 #[path = "lighting_baked_pages.rs"]
 pub mod pages;
 #[path = "lighting_baked_planes.rs"]
 pub mod planes;
+pub use fit::BakedRefusal;
 pub use pages::{PAGE, PagedLevel, PagesFull, PoolContent};
 pub use planes::{HeldPlane, Plane, PlanePool};
 
@@ -139,6 +142,10 @@ pub struct BakedLighting {
     /// Why the pages have no light now. Until there is room, objects drawn from pages take the
     /// live light, and frames are drawn as usual.
     pub pages_full: Option<PagesFull>,
+    /// Objects drawn with live light because vertex-light / light-UV planes exceeded the buffer limit.
+    pub planes_full: Option<BakedRefusal>,
+    /// Objects drawn with live light because baked-light records exceeded the buffer limit.
+    pub records_full: Option<BakedRefusal>,
     /// How often all records were written, how often only the groups, and how many groups of
     /// clusters got or lost their light in place.
     pub rebuilds: u64,
@@ -245,6 +252,8 @@ impl BakedLighting {
             return Err(error.into());
         }
         if scene.records.is_empty() {
+            self.planes_full = None;
+            self.records_full = None;
             return Ok(());
         }
         if !(settings.hdr.enabled && settings.stage_enabled(STAGE_HDR)) {
@@ -279,9 +288,12 @@ impl BakedLighting {
         if let Some(inputs) = &mut self.inputs {
             inputs.maps = self.maps.as_ref().map(|maps| maps.texture.view.clone());
         }
-        let rows = &self.words[HEADER..];
-        let lit = |&row: &u32| rows[(row & lod::ROW_MASK) as usize] != 0;
-        self.visible = view.rows().iter().any(lit) || !renderer.draws_unbaked();
+        let has_lit = self.words.len() >= HEADER + built.rows && {
+            let rows = &self.words[HEADER..];
+            let lit = |&row: &u32| rows[(row & lod::ROW_MASK) as usize] != 0;
+            view.rows().iter().any(lit)
+        };
+        self.visible = self.inputs.is_some() && (has_lit || !renderer.draws_unbaked());
         renderer.set_baked_frame(self.inputs.as_ref().filter(|_| self.visible));
         Ok(())
     }
@@ -295,6 +307,8 @@ impl BakedLighting {
         scene: &BakedScene,
         rows: usize,
     ) -> Result<(), BufferTooLarge> {
+        self.planes_full = None;
+        self.records_full = None;
         self.planes.begin();
         self.paged.clear();
         self.pages_seen = pool.streamer.light.change_count;
@@ -324,22 +338,34 @@ impl BakedLighting {
         }
         let places = scene.groups.iter().map(|g| g.active.layers().count()).max();
         let places = places.unwrap_or(0) as u64;
-        self.planes.commit(device, queue, places, &self.options)?;
+        let mut skip = match self.planes.commit(device, queue, places, &self.options) {
+            Ok(()) => Vec::new(),
+            Err(error) => self.fit_planes((device, queue), pool, scene, &assets, places, error),
+        };
 
         let groups = HEADER + rows;
         let tables = scene.levels.iter().filter(|level| level.paged);
         let tables = tables.filter_map(|level| assets.get(&level.geometry));
         let tables = tables.map(|asset| asset.groups.len() * PAGE).sum::<usize>();
+        let fixed = groups + scene.groups.len() * GROUP;
+        let most = fixed + tables + (scene.records.len() + 2 * scene.levels.len()) * LEVEL;
+        let limit = GeometryPool::storage_limit(device);
+        if (most as u64) * 4 > limit {
+            self.fit_records(pool, scene, &assets, &mut skip, (fixed, limit));
+        }
         let mut words = std::mem::take(&mut self.words);
         words.clear();
-        words.reserve(
-            groups
-                + tables
-                + scene.groups.len() * GROUP
-                + (scene.records.len() + scene.levels.len()) * LEVEL,
-        );
-        words.resize(groups + scene.groups.len() * GROUP, 0);
-        for record in &scene.records {
+        if (fixed as u64) * 4 > limit {
+            self.words = words;
+            return Ok(());
+        }
+        let reserve = most.min((limit / 4) as usize);
+        words.reserve(reserve);
+        words.resize(fixed, 0);
+        for (idx, record) in scene.records.iter().enumerate() {
+            if !skip.is_empty() && skip[idx] {
+                continue;
+            }
             let at = words.len();
             let levels = &scene.levels[record.levels.clone()];
             if levels.iter().any(dark) {
@@ -414,6 +440,10 @@ impl BakedLighting {
         settings: &BakedLightSettings,
         rows: usize,
     ) -> Result<(), BakedLightError> {
+        let fixed = HEADER + rows + scene.groups.len() * GROUP;
+        if self.words.len() < fixed {
+            return Ok(());
+        }
         let squared = self.maps.as_ref().is_some_and(|maps| maps.squared);
         self.words[..HEADER].copy_from_slice(&header(squared, settings));
         if let Some(maps) = &mut self.maps {
@@ -428,6 +458,10 @@ impl BakedLighting {
     }
 
     pub fn upload(&mut self, device: &w::Device, queue: &w::Queue) -> Result<(), BufferTooLarge> {
+        if self.words.is_empty() {
+            self.inputs = None;
+            return Ok(());
+        }
         let Some(vertices) = &self.planes.buffer else {
             return Ok(());
         };

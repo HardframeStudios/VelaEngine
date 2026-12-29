@@ -243,7 +243,14 @@ impl GeometryPool {
         let group_vec4s = dag.groups.len() as u64 * u64::from(GPU_DAG_GROUP_VEC4S);
         let total_vec4s = tile_vec4s + group_vec4s;
         let hier_off = self.alloc_dag_vec4s(device, queue, total_vec4s)?;
-        let res_off = self.alloc_residency(device, queue, dag.groups.len() as u64)?;
+        let res_off = match self.alloc_residency(device, queue, dag.groups.len() as u64) {
+            Ok(off) => off,
+            Err(err) => {
+                self.free_dag_vec4s.free(hier_off, total_vec4s);
+                self.free_dag_vec4s.trim_tail(&mut self.dag_vec4_len);
+                return Err(err);
+            }
+        };
 
         let mut packed = Vec::with_capacity(total_vec4s as usize);
         for t in &dag.tiles {
@@ -307,14 +314,37 @@ impl GeometryPool {
 
         let mut group_allocs = vec![ResidentGroupAlloc::default(); dag.groups.len()];
         let upload_count = self.policy.initial_group_count(dag);
-        for (gid, dst) in group_allocs.iter_mut().enumerate().take(upload_count) {
+        for gid in 0..upload_count {
             let lit = (geometry.key(), &**dag);
-            let alloc = upload_dag_group(self, device, queue, lit, res_off as u32, gid)?;
+            let alloc = match upload_dag_group(self, device, queue, lit, res_off as u32, gid) {
+                Ok(alloc) => alloc,
+                Err(err) => {
+                    for (prev_gid, prev) in group_allocs.iter_mut().enumerate().take(gid) {
+                        if !prev.resident {
+                            continue;
+                        }
+                        self.streamer.resident_bytes = self
+                            .streamer
+                            .resident_bytes
+                            .saturating_sub(prev.payload_bytes);
+                        evict_dag_group(self, queue, res_off as u32, prev_gid, prev);
+                    }
+                    self.free_dag_vec4s.free(hier_off, total_vec4s);
+                    self.free_residency.free(res_off, dag.groups.len() as u64);
+                    self.free_clusters.trim_tail(&mut self.cluster_len);
+                    self.free_cluster_verts
+                        .trim_tail(&mut self.cluster_vert_len);
+                    self.free_cluster_tris.trim_tail(&mut self.cluster_tri_len);
+                    self.free_dag_vec4s.trim_tail(&mut self.dag_vec4_len);
+                    self.free_residency.trim_tail(&mut self.residency_len);
+                    return Err(err);
+                }
+            };
             self.streamer.resident_bytes = self
                 .streamer
                 .resident_bytes
                 .saturating_add(alloc.payload_bytes);
-            *dst = alloc;
+            group_allocs[gid] = alloc;
         }
         // Increment parent active_child_refs for eagerly uploaded groups.
         if upload_count > 1 {
@@ -336,6 +366,8 @@ impl GeometryPool {
         slot.root_cluster_global = group_allocs.first().map_or(0, |a| a.cluster_offset);
         slot.dag_leaf_clusters = dag.leaf_clusters;
         slot.dag_leaf_tris = dag.leaf_triangles;
+        self.live
+            .add_dag_tables(total_vec4s, dag.groups.len() as u64);
 
         // Register in streamer (replacing any stale entry for the same key).
         self.streamer.light.moves += 1;
@@ -728,6 +760,12 @@ impl GeometryPool {
         if evicted_words.is_empty() {
             return evicted;
         }
+        let total = |spans: &[[u64; 2]]| spans.iter().map(|span| span[1]).sum::<u64>();
+        self.live.sub_clusters(
+            total(&freed_clusters),
+            total(&freed_verts),
+            total(&freed_tris),
+        );
         self.free_clusters.free_batch(&freed_clusters);
         self.free_clusters.trim_tail(&mut self.cluster_len);
         self.free_cluster_verts.free_batch(&freed_verts);

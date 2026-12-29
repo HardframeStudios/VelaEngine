@@ -172,6 +172,8 @@ pub struct BakedScene {
     pub groups_epoch: u64,
     pub groups: Vec<LitGroup>,
     pub records: Vec<LitRecord>,
+    /// Scene [`Object`] owning each entry in [`Self::records`].
+    pub record_objects: Vec<Object>,
     pub levels: Vec<LitLevel>,
     /// [`ClusterDag::light_vertices`] of the geometries seen so far, by [`Geometry::key`].
     pub cluster_light: KeyMap<usize>,
@@ -221,6 +223,7 @@ impl BakedScene {
         self.error = self.rebuild(scene, table, lights).err();
         if self.error.is_some() {
             self.records.clear();
+            self.record_objects.clear();
         }
         self.stamp = Some(stamp);
         self.groups_epoch = groups_epoch;
@@ -230,6 +233,7 @@ impl BakedScene {
     pub fn clear(&mut self) {
         self.groups.clear();
         self.records.clear();
+        self.record_objects.clear();
         self.levels.clear();
         self.cluster_light.clear();
         self.paged_levels = 0;
@@ -258,6 +262,7 @@ impl BakedScene {
         lights: &Column<BakedLight>,
     ) -> Result<(), BakedLightError> {
         self.records.reserve(lights.ids.len());
+        self.record_objects.reserve(lights.ids.len());
         self.levels.reserve(lights.ids.len());
         let mut known = HashMap::with_capacity(16);
         if let Some(meshes) = scene.components.get::<Mesh>() {
@@ -373,6 +378,7 @@ impl BakedScene {
                 mapped,
                 texels_per_metre: texels,
             });
+            self.record_objects.push(id);
         }
         Ok(())
     }

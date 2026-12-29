@@ -153,7 +153,7 @@ bool hidden_aabb_hiz(vec3 center, vec3 half_ext) {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint b = gl_GlobalInvocationID.x;
+    uint b = row_thread(gl_GlobalInvocationID);
     if (b == 0u && (params.state.z & 1u) == 0u) {
         ctrl[0] = 0u;
         ctrl[1] = 1u;
@@ -296,7 +296,7 @@ shared uvec3 material_live[64];
 shared uint tile_base[2];
 void main() {
     uint lane = gl_LocalInvocationID.x;
-    uint b = gl_GlobalInvocationID.x;
+    uint b = row_thread(gl_GlobalInvocationID);
     uint count = 0u;
     uint key = 0u;
     uint region = 0u;

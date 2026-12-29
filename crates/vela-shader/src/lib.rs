@@ -25,6 +25,8 @@ pub const PARALLAX_GLSL: &str = include_str!("../shaders/parallax.glsl");
 
 pub mod background;
 pub mod contract;
+#[cfg(feature = "wgpu")]
+pub mod dispatch;
 pub mod error;
 pub mod ggx;
 #[cfg(feature = "glsl")]

@@ -121,7 +121,7 @@ Surface app_surface(Surface s, uint id) { // s.p world, s.object_p, s.n, s.base 
 ```
 
 - **Execution scope:** runs in visibility resolve (whole and virtual meshes, baked light, and SSR hits). Does not run on transparents, non-`STAGE_HDR` frames, shadows, GTAO, or depth. No UVs or derivatives (`textureLod` only).
-- **After `scene.rebase_origin`:** `s.p` is a scene position. For a pattern that stays in place use `s.p + frame.origin.xyz` (starts anew once in 8192 m of shifts).
+- **After `scene.rebase_origin`:** `s.p` is a scene position. For a pattern that stays in place use `s.p + frame.origin.xyz` (wrapped modulo `PATTERN_SPAN` = 1280 m; tile custom patterns by a divisor of 1280 m to avoid seams).
 - **Dielectrics only:** `App(id)` shares the metalness slot, so `Material::metalness` must be `0.0` (the function may write `s.base.w`). Without an installed shader, `App` draws as `Standard`.
 - **One function per renderer:** branch on `id`; pass `None` to restore untouched pipelines. Precompile with `pipe.frame_pipelines(&scene).compile().await`.
 - **Texture limit & zero-compiler builds:** 16 sampled textures hold all features together except `texture-buckets*` (up to 28 with `texture-buckets-4`; check `gpu::required_resources()`). For zero runtime compiler, run `SurfaceShader::compile` in `build.rs` with matching `vela-lighting` features and embed its public WGSL fields.

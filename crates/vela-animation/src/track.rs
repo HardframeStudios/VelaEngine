@@ -269,22 +269,73 @@ pub fn transpose4(v: [Vec4; 4]) -> [Vec4; 4] {
         all(target_arch = "wasm32", target_feature = "simd128"),
     )
 ))]
-/// Interpolate four unit quaternion pairs at fractions in [0,1]. Transpose once so each SIMD
-/// lane follows the same shortest-arc calculation as glam's Quat::slerp.
+/// Interpolate four quaternion pairs (not required to be pre-normalized) at fractions in `[0, 1]`.
+/// Transposes once via [`transpose4`], normalizes all eight inputs in 4-wide SIMD using IEEE
+/// `sqrt`/division (consistent across x86 and ARM), folds `1 / |a|`, `1 / |b|` and `1 / sin(theta)`
+/// into the two weights, and uses a minimax degree-9 sine polynomial (`< 5e-8` max error).
+/// Zero-length inputs fall back to identity `(0, 0, 0, 1)`, matching `Vec4::normalize_or(Vec4::W)`.
 #[inline]
-pub fn slerp4(a: [Vec4; 4], b: [Vec4; 4], u: [f32; 4]) -> [Vec4; 4] {
+pub fn slerp4_raw(a: [Vec4; 4], b: [Vec4; 4], u: Vec4) -> [Vec4; 4] {
     let dot = |[x, y, z, w]: [Vec4; 4], [i, j, k, l]: [Vec4; 4]| (x * i + z * k) + (y * j + w * l);
+    let madd = |x: Vec4, y: Vec4, z: Vec4| {
+        #[cfg(any(
+            target_feature = "fma",
+            all(target_arch = "aarch64", target_feature = "neon")
+        ))]
+        {
+            x.mul_add(y, z)
+        }
+        #[cfg(not(any(
+            target_feature = "fma",
+            all(target_arch = "aarch64", target_feature = "neon")
+        )))]
+        {
+            x * y + z
+        }
+    };
     let a = transpose4(a);
     let b = transpose4(b);
-    let d = dot(a, b);
-    let flip = d.cmplt(Vec4::ZERO);
-    let b = b.map(|v| Vec4::select(flip, -v, v));
-    let d = d.abs();
+    let da = dot(a, a);
+    let db = dot(b, b);
+    // Keys from `AnimationTrack::compress` are unit-normalized before 16-bit packing, so
+    // `|dot - 1| <= 6e-5` and one IEEE Newton step `1.5 - 0.5 * d` hits `~1e-9` accuracy
+    // with identical results on every IEEE-754 CPU (no approximate `rsqrt` instruction).
+    let unit_ok = (da - Vec4::ONE)
+        .abs()
+        .max((db - Vec4::ONE).abs())
+        .cmplt(Vec4::splat(1e-3));
+    let (a, b, inv_a, inv_b) = if unit_ok.all() {
+        let half = Vec4::splat(-0.5);
+        let one_half = Vec4::splat(1.5);
+        (a, b, madd(da, half, one_half), madd(db, half, one_half))
+    } else {
+        let za = da.cmple(Vec4::ZERO);
+        let zb = db.cmple(Vec4::ZERO);
+        let a = [
+            Vec4::select(za, Vec4::ZERO, a[0]),
+            Vec4::select(za, Vec4::ZERO, a[1]),
+            Vec4::select(za, Vec4::ZERO, a[2]),
+            Vec4::select(za, Vec4::ONE, a[3]),
+        ];
+        let b = [
+            Vec4::select(zb, Vec4::ZERO, b[0]),
+            Vec4::select(zb, Vec4::ZERO, b[1]),
+            Vec4::select(zb, Vec4::ZERO, b[2]),
+            Vec4::select(zb, Vec4::ONE, b[3]),
+        ];
+        (
+            a,
+            b,
+            Vec4::ONE / Vec4::select(za, Vec4::ONE, da.sqrt()),
+            Vec4::ONE / Vec4::select(zb, Vec4::ONE, db.sqrt()),
+        )
+    };
+    let d_raw = dot(a, b) * (inv_a * inv_b);
+    let sign = Vec4::select(d_raw.cmplt(Vec4::ZERO), Vec4::NEG_ONE, Vec4::ONE);
+    let d = d_raw.abs().min(Vec4::ONE);
     let linear = d.cmpgt(Vec4::splat(1. - f32::EPSILON));
-    let u = Vec4::from_array(u);
     let v = Vec4::ONE - u;
-    // Nonnegative dot and interpolation in [0,1] keep all angles in
-    // [0, pi/2]. No range reduction is needed for the sine polynomials.
+    // Nonnegative dot and interpolation in [0, 1] keep all angles in [0, pi/2].
     let mut p = Vec4::splat(-0.001_262_491_1);
     for c in [
         0.006_670_09,
@@ -296,46 +347,45 @@ pub fn slerp4(a: [Vec4; 4], b: [Vec4; 4], u: [f32; 4]) -> [Vec4; 4] {
         // The fitted constant is one ULP below pi/2, as in glam's acos approximation.
         core::f32::consts::FRAC_PI_2.next_down(),
     ] {
-        p = p * d + Vec4::splat(c);
+        p = madd(p, d, Vec4::splat(c));
     }
-    let theta = p * (Vec4::ONE - d).max(Vec4::ZERO).sqrt();
-    let madd = |a: Vec4, b: Vec4, c: Vec4| {
-        #[cfg(any(
-            target_feature = "fma",
-            all(target_arch = "aarch64", target_feature = "neon")
-        ))]
-        {
-            a.mul_add(b, c)
-        }
-        #[cfg(not(any(
-            target_feature = "fma",
-            all(target_arch = "aarch64", target_feature = "neon")
-        )))]
-        {
-            a * b + c
-        }
-    };
+    let s1 = (Vec4::ONE - d).max(Vec4::ZERO).sqrt();
+    let theta = p * s1;
+    let st = s1 * (Vec4::ONE + d).sqrt();
     let sin = |x: Vec4| {
         let xx = x * x;
-        let mut p = Vec4::splat(-2.388_985_9e-8);
-        for c in [
-            2.752_556_2e-6,
-            -0.000_198_408_74,
-            0.008_333_331,
-            -0.166_666_67,
-            1.,
-        ] {
-            p = madd(p, xx, Vec4::splat(c));
+        let mut r = Vec4::splat(2.601_903e-6);
+        for c in [-0.000_198_074_2, 0.008_333_025, -0.166_666_57, 1.] {
+            r = madd(r, xx, Vec4::splat(c));
         }
-        p * x
+        r * x
     };
-    let (sa, sb, st) = (sin(theta * v), sin(theta * u), sin(theta));
-    let denom = Vec4::select(linear, Vec4::ONE, st);
-    let mut q = std::array::from_fn(|i| madd(b[i], sb, a[i] * sa) / denom);
+    let inv_st = Vec4::ONE / Vec4::select(linear, Vec4::ONE, st);
+    let wa = sin(theta * v) * inv_st * inv_a;
+    let wb = sin(theta * u) * inv_st * (sign * inv_b);
+    let mut q = std::array::from_fn(|i| madd(b[i], wb, a[i] * wa));
     if linear.any() {
-        let lerp = std::array::from_fn(|i| a[i] * v + b[i] * u);
+        let la = v * inv_a;
+        let lb = u * (sign * inv_b);
+        let lerp = std::array::from_fn(|i| madd(b[i], lb, a[i] * la));
         let len = dot(lerp, lerp).sqrt();
-        q = std::array::from_fn(|i| Vec4::select(linear, lerp[i] / len, q[i]));
+        let inv_l = Vec4::ONE / Vec4::select(len.cmpgt(Vec4::ZERO), len, Vec4::ONE);
+        q = std::array::from_fn(|i| Vec4::select(linear, lerp[i] * inv_l, q[i]));
     }
     transpose4(q)
+}
+
+#[cfg(all(
+    feature = "simd",
+    any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        all(target_arch = "x86_64", target_feature = "sse2"),
+        all(target_arch = "wasm32", target_feature = "simd128"),
+    )
+))]
+/// Interpolate four unit quaternion pairs at fractions in `[0, 1]`. Transpose once so each SIMD
+/// lane follows the same shortest-arc calculation as glam's `Quat::slerp`.
+#[inline]
+pub fn slerp4(a: [Vec4; 4], b: [Vec4; 4], u: [f32; 4]) -> [Vec4; 4] {
+    slerp4_raw(a, b, Vec4::from_array(u))
 }

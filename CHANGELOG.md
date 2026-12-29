@@ -338,6 +338,11 @@ same bytes as before.
   parts stay on the fine cut until ~2 px, mid-range cuts of pure thin-part
   meshes draw ~2.2-2.7x more triangles and dense foliage crowns ~24% more
   (far cuts stay unchanged). Single-part meshes bake bit-for-bit the same.
+- Vertices with more than 32 seam wedges or 64 canonical neighbors (such as
+  high-sector flat-shaded poles or hubs) no longer stall simplification or
+  receive spurious border penalty planes during `ClusterDag` construction.
+  Meshes with rings up to 32 wedges bake bit-for-bit the same.
+  `collect_wedge_ring` is gone, walk a ring with `wedge_ring_iter`.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

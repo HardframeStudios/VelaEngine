@@ -355,21 +355,42 @@ impl SimplifyWorkspace {
     }
 }
 
-/// Collect all wedge vertex indices in `start`'s circular seam ring into `out` (`<= 32`).
-#[inline]
-pub fn collect_wedge_ring(wedge_next: &[u32], start: usize, out: &mut [u32; 32]) -> usize {
-    let mut cur = start;
-    let mut len = 0usize;
-    while len < 32 {
-        out[len] = cur as u32;
-        len += 1;
-        let next = wedge_next[cur] as usize;
-        if next == start {
-            break;
+/// Zero-allocation iterator over every wedge index in a circular `wedge_next` ring.
+pub struct WedgeRingIter<'a> {
+    pub wedge_next: &'a [u32],
+    pub start: usize,
+    pub cur: usize,
+    pub done: bool,
+}
+
+impl Iterator for WedgeRingIter<'_> {
+    type Item = usize;
+
+    #[inline]
+    fn next(&mut self) -> Option<usize> {
+        if self.done {
+            return None;
         }
-        cur = next;
+        let out = self.cur;
+        let next = self.wedge_next[out] as usize;
+        if next == self.start {
+            self.done = true;
+        } else {
+            self.cur = next;
+        }
+        Some(out)
     }
-    len
+}
+
+/// Iterate over every wedge vertex in `start`'s circular seam ring without any fixed cap.
+#[inline]
+pub fn wedge_ring_iter(wedge_next: &[u32], start: usize) -> WedgeRingIter<'_> {
+    WedgeRingIter {
+        wedge_next,
+        start,
+        cur: start,
+        done: false,
+    }
 }
 
 /// Fast O(1) QEM cost & optimal target vertex evaluation for heap insertion/refresh
@@ -407,15 +428,11 @@ pub fn eval_collapse_candidate(
         ws.local_quadrics[u].sum(&ws.local_quadrics[v])
     } else {
         let mut q = Quadric::default();
-        let mut ru = [0u32; 32];
-        let mut rv = [0u32; 32];
-        let nu = collect_wedge_ring(&ws.wedge_next, u, &mut ru);
-        let nv = collect_wedge_ring(&ws.wedge_next, v, &mut rv);
-        for &wu in &ru[..nu] {
-            q.add_assign(&ws.local_quadrics[wu as usize]);
+        for wu in wedge_ring_iter(&ws.wedge_next, u) {
+            q.add_assign(&ws.local_quadrics[wu]);
         }
-        for &wv in &rv[..nv] {
-            q.add_assign(&ws.local_quadrics[wv as usize]);
+        for wv in wedge_ring_iter(&ws.wedge_next, v) {
+            q.add_assign(&ws.local_quadrics[wv]);
         }
         q
     };
@@ -446,25 +463,21 @@ pub fn eval_collapse_candidate(
         let crease = edge_len * ((1.0 - n_u.dot(n_v)).max(0.0) * 0.5).sqrt() * 0.25;
         (perp, crease)
     } else {
-        let mut ru = [0u32; 32];
-        let mut rv = [0u32; 32];
-        let nu = collect_wedge_ring(&ws.wedge_next, u, &mut ru);
-        let nv = collect_wedge_ring(&ws.wedge_next, v, &mut rv);
         let du = p_opt - p_u;
         let dv = p_opt - p_v;
         let mut perp = 0.0_f32;
         let mut min_best_dot = 1.0_f32;
-        for &wu in &ru[..nu] {
-            let n_u = ws.local_nrm[wu as usize];
+        for wu in wedge_ring_iter(&ws.wedge_next, u) {
+            let n_u = ws.local_nrm[wu];
             perp = perp.max(du.dot(n_u).abs());
             let mut best_dot = -1.0_f32;
-            for &wv in &rv[..nv] {
-                best_dot = best_dot.max(n_u.dot(ws.local_nrm[wv as usize]));
+            for wv in wedge_ring_iter(&ws.wedge_next, v) {
+                best_dot = best_dot.max(n_u.dot(ws.local_nrm[wv]));
             }
             min_best_dot = min_best_dot.min(best_dot);
         }
-        for &wv in &rv[..nv] {
-            perp = perp.max(dv.dot(ws.local_nrm[wv as usize]).abs());
+        for wv in wedge_ring_iter(&ws.wedge_next, v) {
+            perp = perp.max(dv.dot(ws.local_nrm[wv]).abs());
         }
         let crease = edge_len * ((1.0 - min_best_dot).max(0.0) * 0.5).sqrt() * 0.25;
         (perp, crease)
@@ -527,6 +540,106 @@ pub fn queue_collapse(
     }
 }
 
+/// Fixed-capacity stack table for canonical link neighbors (fast path for `degree <= 64`).
+pub struct InlineLinkNeighbors {
+    pub nbs: [u32; 64],
+    pub cnt: [u8; 64],
+    pub len: usize,
+}
+
+/// Unbounded heap-backed table for canonical link neighbors (cold path for `degree > 64`).
+pub struct WideLinkNeighbors {
+    pub nbs: Vec<u32>,
+    pub cnt: Vec<u8>,
+    /// Place in `nbs` of each canonical vertex plus one, 0 for none: a search
+    /// of `nbs` for every face would make a hub cost the square of its degree.
+    pub places: Vec<u32>,
+}
+
+/// Backing store for the Link Condition neighbor set of the removed vertex `u`.
+pub trait LinkNeighbors {
+    /// Record one incidence of canonical neighbor `nb`; returns `false` on inline overflow.
+    fn record(&mut self, nb: u32) -> bool;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+    fn slices(&self) -> (&[u32], &[u8]);
+    /// Mark `nb` visited when seen around `v`; returns `true` on the first match.
+    fn take_common(&mut self, nb: u32) -> bool;
+}
+
+impl LinkNeighbors for InlineLinkNeighbors {
+    #[inline]
+    fn record(&mut self, nb: u32) -> bool {
+        for k in 0..self.len {
+            if self.nbs[k] == nb {
+                self.cnt[k] = self.cnt[k].saturating_add(1);
+                return true;
+            }
+        }
+        if self.len >= self.nbs.len() {
+            return false;
+        }
+        self.nbs[self.len] = nb;
+        self.cnt[self.len] = 1;
+        self.len += 1;
+        true
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    fn slices(&self) -> (&[u32], &[u8]) {
+        (&self.nbs[..self.len], &self.cnt[..self.len])
+    }
+
+    #[inline]
+    fn take_common(&mut self, nb: u32) -> bool {
+        for item in self.nbs.iter_mut().take(self.len) {
+            if *item == nb {
+                *item = u32::MAX;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl LinkNeighbors for WideLinkNeighbors {
+    #[inline]
+    fn record(&mut self, nb: u32) -> bool {
+        let place = &mut self.places[nb as usize];
+        if *place == 0 {
+            self.nbs.push(nb);
+            self.cnt.push(1);
+            *place = self.nbs.len() as u32;
+        } else {
+            let cnt = &mut self.cnt[*place as usize - 1];
+            *cnt = cnt.saturating_add(1);
+        }
+        true
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.nbs.len()
+    }
+
+    #[inline]
+    fn slices(&self) -> (&[u32], &[u8]) {
+        (&self.nbs, &self.cnt)
+    }
+
+    #[inline]
+    fn take_common(&mut self, nb: u32) -> bool {
+        std::mem::take(&mut self.places[nb as usize]) != 0
+    }
+}
+
 /// Exact topological Link Condition, locked-boundary half-edge guard, and scale-invariant
 /// foldover guard executed lazily when an edge pops at the top of the heap.
 pub fn can_collapse_topological_scaled(
@@ -542,23 +655,52 @@ pub fn can_collapse_topological_scaled(
     if ws.local_open[u] && !ws.local_open[v] {
         return false;
     }
+    if ws.local_canon[u] == ws.local_canon[v] {
+        return false;
+    }
+    let mut inline = InlineLinkNeighbors {
+        nbs: [0u32; 64],
+        cnt: [0u8; 64],
+        len: 0,
+    };
+    if let Some(ok) = check_collapse_link(ws, u, v, p_opt, min_len2, &mut inline) {
+        return ok;
+    }
+    can_collapse_topological_wide(ws, u, v, p_opt, min_len2)
+}
+
+/// Cold fallback for [`can_collapse_topological_scaled`] when removed vertex `u` has more than
+/// 64 distinct canonical neighbors, keeping the common path free of heap vectors and drop glue.
+#[cold]
+#[inline(never)]
+pub fn can_collapse_topological_wide(
+    ws: &SimplifyWorkspace,
+    u: usize,
+    v: usize,
+    p_opt: Vec3,
+    min_len2: f32,
+) -> bool {
+    let mut wide = WideLinkNeighbors {
+        nbs: Vec::with_capacity(128),
+        cnt: Vec::with_capacity(128),
+        places: vec![0; ws.local_canon.len()],
+    };
+    check_collapse_link(ws, u, v, p_opt, min_len2, &mut wide).unwrap_or(false)
+}
+
+/// Generic Link Condition + foldover check parameterized over `N` (`InlineLinkNeighbors` or
+/// `WideLinkNeighbors`). Returns `None` only when `N::record` overflows.
+#[inline]
+pub fn check_collapse_link<N: LinkNeighbors>(
+    ws: &SimplifyWorkspace,
+    u: usize,
+    v: usize,
+    p_opt: Vec3,
+    min_len2: f32,
+    nbs: &mut N,
+) -> Option<bool> {
     let lc_u = ws.local_canon[u];
     let lc_v = ws.local_canon[v];
-    if lc_u == lc_v {
-        return false;
-    }
-
-    let mut ru = [0u32; 32];
-    let mut rv = [0u32; 32];
-    let nu = collect_wedge_ring(&ws.wedge_next, u, &mut ru);
-    let nv = collect_wedge_ring(&ws.wedge_next, v, &mut rv);
-
-    // A partial ring would move only some of the wedges, opening a crack.
-    if ws.wedge_next[ru[nu - 1] as usize] as usize != u
-        || ws.wedge_next[rv[nv - 1] as usize] as usize != v
-    {
-        return false;
-    }
 
     // Whether moving both ends of the edge to `p_opt` keeps the face `ti`
     // of canonical corners `cs`, which is not on the edge, the right way up
@@ -620,10 +762,6 @@ pub fn can_collapse_topological_scaled(
 
     // Count each geometric face once in the link. A second incidence with the
     // same opposite vertex must be its reversed twin, not a third sheet.
-
-    let mut u_nbs = [0u32; 64];
-    let mut u_cnt = [0u8; 64];
-    let mut u_deg = 0usize;
     let mut shared_tris = 0usize;
     let mut shared_w = [u32::MAX; 2];
     let mut winding = [0u8; 2];
@@ -632,8 +770,9 @@ pub fn can_collapse_topological_scaled(
     let mut u_sides = [[0u32; 2]; 64];
     let mut u_faces = 0usize;
 
-    for &wu in &ru[..nu] {
-        for &ti_u in &ws.local_vtris[wu as usize] {
+    let mut wu = u;
+    loop {
+        for &ti_u in &ws.local_vtris[wu] {
             let ti = ti_u as usize;
             if !ws.tri_alive[ti] {
                 continue;
@@ -664,19 +803,19 @@ pub fn can_collapse_topological_scaled(
                     1
                 } else {
                     if shared_tris == 2 {
-                        return false;
+                        return Some(false);
                     }
                     shared_w[shared_tris] = w;
                     shared_tris += 1;
                     shared_tris - 1
                 };
                 if winding[slot] & side != 0 {
-                    return false;
+                    return Some(false);
                 }
                 winding[slot] |= side;
             } else {
                 if !keeps_face(ti, t, cs, true) {
-                    return false;
+                    return Some(false);
                 }
                 if let Some(sides) = u_sides.get_mut(u_faces) {
                     *sides = [cs[(k + 1) % 3], cs[(k + 2) % 3]];
@@ -687,50 +826,43 @@ pub fn can_collapse_topological_scaled(
                 if nb == lc_u || nb == lc_v {
                     continue;
                 }
-                let mut pos = u_deg;
-                for (k, &cand) in u_nbs.iter().enumerate().take(u_deg) {
-                    if cand == nb {
-                        pos = k;
-                        break;
-                    }
-                }
-                if pos == u_deg {
-                    if u_deg >= 64 {
-                        return false;
-                    }
-                    u_nbs[u_deg] = nb;
-                    u_cnt[u_deg] = 1;
-                    u_deg += 1;
-                } else {
-                    u_cnt[pos] = u_cnt[pos].saturating_add(1);
+                if !nbs.record(nb) {
+                    return None;
                 }
             }
+        }
+        wu = ws.wedge_next[wu] as usize;
+        if wu == u {
+            break;
         }
     }
     if shared_tris == 0 || (shared_tris == 2 && (winding[0] == 3) != (winding[1] == 3)) {
-        return false;
+        return Some(false);
     }
     let layers = if winding[0] == 3 { 2 } else { 1 };
+    let (u_nbs, u_cnt) = nbs.slices();
     if ws.local_open[u] {
         // Never pinch the boundary across an interior chord, collapse an
         // isolated face, or cut off a sharp corner of the perimeter.
-        if shared_tris != 1 || u_deg < 2 {
-            return false;
+        if shared_tris != 1 || u_nbs.len() < 2 {
+            return Some(false);
         }
         let mut other = None;
-        for k in 0..u_deg {
-            if u_cnt[k] == layers && other.replace(u_nbs[k]).is_some() {
-                return false;
+        for (&nb, &cnt) in u_nbs.iter().zip(u_cnt) {
+            if cnt == layers && other.replace(nb).is_some() {
+                return Some(false);
             }
         }
-        let Some(w) = other else { return false };
+        let Some(w) = other else {
+            return Some(false);
+        };
         let incoming = ws.local_pos[u] - ws.local_pos[ws.canon_head[w as usize] as usize];
         let outgoing = ws.local_pos[v] - ws.local_pos[u];
         if incoming.dot(outgoing) < 0.25 * incoming.length() * outgoing.length() {
-            return false;
+            return Some(false);
         }
     } else if shared_tris != 2 {
-        return false;
+        return Some(false);
     }
 
     // Locked-boundary edge preservation using already-counted `u_cnt` (zero nested loops).
@@ -738,15 +870,12 @@ pub fn can_collapse_topological_scaled(
         for &w_lc in &shared_w[..shared_tris] {
             let w_head = ws.canon_head[w_lc as usize] as usize;
             if ws.local_locked[w_head] {
-                let mut uw_tris = 0u8;
-                for k in 0..u_deg {
-                    if u_nbs[k] == w_lc {
-                        uw_tris = u_cnt[k];
-                        break;
-                    }
-                }
+                let uw_tris = u_nbs
+                    .iter()
+                    .position(|&nb| nb == w_lc)
+                    .map_or(0, |k| u_cnt[k]);
                 if uw_tris < 2 * layers {
-                    return false;
+                    return Some(false);
                 }
             }
         }
@@ -759,8 +888,9 @@ pub fn can_collapse_topological_scaled(
     // One pass over the alive faces of all wedges of `v`: the strict Link
     // Condition `|N(u) ∩ N(v)| == shared_tris`, and the faces off the edge.
     let mut common = 0usize;
-    for &wv in &rv[..nv] {
-        for &ti_v in &ws.local_vtris[wv as usize] {
+    let mut wv = v;
+    loop {
+        for &ti_v in &ws.local_vtris[wv] {
             let ti = ti_v as usize;
             if !ws.tri_alive[ti] {
                 continue;
@@ -775,42 +905,42 @@ pub fn can_collapse_topological_scaled(
                 if nb == lc_u || nb == lc_v {
                     continue;
                 }
-                for item in u_nbs.iter_mut().take(u_deg) {
-                    if *item == nb {
-                        *item = u32::MAX;
-                        common += 1;
-                        break;
-                    }
+                if nbs.take_common(nb) {
+                    common += 1;
                 }
             }
             if !cs.contains(&lc_u) {
                 v_link_edge |= spans_link(&cs);
                 if !keeps_face(ti, t, cs, false) {
-                    return false;
+                    return Some(false);
                 }
             }
         }
+        wv = ws.wedge_next[wv] as usize;
+        if wv == v {
+            break;
+        }
     }
     if common != shared_tris {
-        return false;
+        return Some(false);
     }
     if shared_tris == 2 && v_link_edge {
         let u_link_edge = if u_faces <= u_sides.len() {
             u_sides[..u_faces].iter().any(|sides| spans_link(sides))
         } else {
             // More faces around `u` than were kept: look at them again.
-            ru[..nu].iter().any(|&wu| {
-                ws.local_vtris[wu as usize].iter().any(|&ti| {
+            wedge_ring_iter(&ws.wedge_next, u).any(|wu| {
+                ws.local_vtris[wu].iter().any(|&ti| {
                     let cs = ws.tris[ti as usize].map(|w| ws.local_canon[w as usize]);
                     ws.tri_alive[ti as usize] && !cs.contains(&lc_v) && spans_link(&cs)
                 })
             })
         };
         if u_link_edge {
-            return false;
+            return Some(false);
         }
     }
-    true
+    Some(true)
 }
 
 /// Topological Link Condition + foldover guard with default `1e-18` area^2 threshold.

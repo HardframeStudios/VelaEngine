@@ -3,7 +3,7 @@
 
 use super::super::{
     Quadric, SheetTally, SimplifyWorkspace, can_collapse_topological_scaled, collect_edges,
-    collect_wedge_ring, queue_collapse, refit_normals_fem,
+    queue_collapse, refit_normals_fem, wedge_ring_iter,
 };
 use super::{
     PART_AREA_GUARD_MIN_FRAC, PART_AREA_LOSS_TOL_FRAC, charge_component_area_loss,
@@ -175,14 +175,13 @@ pub fn execute_collapse(
 
     // Coupled multi-wedge collapse: move every wedge in `ring(u)` and `ring(v)` in lockstep,
     // merging compatible normals and splicing sharp crease wedges into `ring(v)`.
-    let mut ru = [0u32; 32];
-    let mut rv = [0u32; 32];
-    let nu = collect_wedge_ring(&ws.wedge_next, u, &mut ru);
-    let nv = collect_wedge_ring(&ws.wedge_next, v, &mut rv);
     ws.u_wedges.clear();
-    ws.u_wedges.extend_from_slice(&ru[..nu]);
+    ws.u_wedges
+        .extend(wedge_ring_iter(&ws.wedge_next, u).map(|w| w as u32));
     ws.v_wedges.clear();
-    ws.v_wedges.extend_from_slice(&rv[..nv]);
+    ws.v_wedges
+        .extend(wedge_ring_iter(&ws.wedge_next, v).map(|w| w as u32));
+    let nv = ws.v_wedges.len();
 
     for i in 0..ws.u_wedges.len() {
         let w = ws.u_wedges[i] as usize;
@@ -525,7 +524,6 @@ pub fn simplify_one_group(
 
     // Add Garland-Heckbert border penalty planes on open outer perimeter edges (canonical-aware).
     let edge_min_len = (q * 0.25).max(1e-12);
-    let mut ring_a = [0u32; 32];
     for (ti, &t) in ws.tris.iter().enumerate() {
         let orig_n = ws.tri_orig_fn[ti];
         if orig_n.length_squared() <= 0.5 {
@@ -538,10 +536,9 @@ pub fn simplify_one_group(
             }
             let lc_b = ws.local_canon[b];
             let head_a = ws.canon_head[ws.local_canon[a] as usize] as usize;
-            let na = collect_wedge_ring(&ws.wedge_next, head_a, &mut ring_a);
             let mut opposite = None;
-            for &wa in &ring_a[..na] {
-                for &ti2 in &ws.local_vtris[wa as usize] {
+            for wa in wedge_ring_iter(&ws.wedge_next, head_a) {
+                for &ti2 in &ws.local_vtris[wa] {
                     let t2 = ws.tris[ti2 as usize];
                     if ws.local_canon[t2[0] as usize] == lc_b
                         || ws.local_canon[t2[1] as usize] == lc_b

@@ -64,7 +64,7 @@ wasm_bindgen_futures::spawn_local(pipe.pipelines().compile_each()); // warm the 
 
 ## Forward Pass Hooks, Shadow Caching & Contact AO (`gpu::Renderer`)
 
-- **Opaque-to-blended hook:** `renderer.render_with_opaque_hook(&queue, &mut scene, cam, &target, |r, encoder, target, depth| ...)` stores opaque depth before invoking the hook and opens a second pass only if clouds or blended draws exist.
+- **Opaque-to-blended hook:** `renderer.render_with_opaque_hook(&queue, &mut scene, cam, &target, |r, encoder, target, depth| ...)` stores opaque depth before invoking the hook and opens a second pass only if clouds or blended draws exist. Forward AO runs after the hook. For a view with `base_mip_level > 0` use `render_mip` / `render_mip_with_opaque_hook` and pass the level.
 - Use `gpu::ScenePipelineSpec::opaque(format, textured)` or `::blended(format, textured, blend)`. Both set `depth_compare` to `Greater`. With `depth_write: None`, only unblended passes write depth. The public helpers are `gpu::renderer::{begin_pass, pipeline}`.
 - **`Equal` depth test & shared Group 0 layout:** reuse `&r.group` and `&r.scene_gpu` via `gpu::begin_load_pass(encoder, target, depth, true)` and `ScenePipelineSpec::blended(format, textured, blend).with_layout(&gpu::scene_pipeline_layout(&device)).with_depth_compare(w::CompareFunction::Equal)` (`depth_write`, `scene_frame_layout`).
 - **Shadow-map cache:** `renderer.enable_shadow_cache(ShadowCache::new())` (optional `.with_fixed_light_vp(vp)`) reuses the shadow map on camera-only flythroughs when scene casters, `caster_revision`, and light frustum match (skips caster extraction, upload, and `draw_shadows`); call `renderer.bump_shadow_caster_revision()` or `invalidate_shadow_cache()` on door/cut/custom caster edits.

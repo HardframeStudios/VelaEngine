@@ -134,6 +134,13 @@ same bytes as before, except with `--profile astc`.
   on ARM64. Large DAG cuts subtract retired triangles before clamping the count.
 - An empty or closed DevTools queue no longer keeps an occluded window drawing.
   Clearing static voxel patches preserves dynamic blocks.
+- Forward renderer: an `Equal` pass works with `Renderer::with_textures`, and
+  `with_textured_shader` accepts the public `textures::SHADER` with `instance-uv-phase`.
+  `ShadowCache` draws, culls and samples with the fixed matrix, and new or changed
+  materials redraw the cached shadow. An empty hook or projector keeps UV offsets, small
+  projectors keep their UVs, and `lighting_body` reaches glass.
+- Forward AO stays with an opaque hook and runs after it. Two `ForwardAoPass::encode`
+  calls in one encoder keep their own options.
 - `vela-bake` exposes `volume` without `gltf`. The paths
   `gpu::renderer::{begin_pass, pipeline}` remain available.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
@@ -158,6 +165,8 @@ same bytes as before, except with `--profile astc`.
 - Forward rendering gains per-instance materials and UV offsets, pipeline
   prewarming, layer mip generation, opaque-pass hooks, shadow reuse, glass
   transmission, shader hooks and contact AO.
+- `Renderer::render_mip` and `render_mip_with_opaque_hook` draw into a view of a higher
+  mip level. `render` and `render_with_opaque_hook` expect level 0.
 - `Raycaster::intersect_scene_nearest`, `surface_grid_with_uvs`, DevTools wake
   hooks and fallible publication, preview device events, colour input options,
   shared scrollbar handling and RGBA and greyscale-alpha PNG export.

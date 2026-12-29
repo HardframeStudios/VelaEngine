@@ -40,7 +40,10 @@ same bytes as before, except with `--profile astc`.
   frictionless ditches do not lift zero-restitution links.
   - Free joints used to speed each other up in flight. As the pose changes, the solver now
     carries the momentum and energy of the body into the new pose. `max_angular_speed`
-    limits how far a joint turns in one step. The joint can keep a higher speed.
+    limits how far a joint turns in one step. The joint can keep a higher speed. For spherical
+    capsule links, axial spin and transverse swing are clamped separately so rapid spin about
+    the link axis does not stall swing out of a floor, and passive separating overlaps correct
+    link pose without lifting the centre of mass.
   - A flat capsule or box link rests on both outermost ends per plane (`OrientedCapsule::resting_ends`,
     `add_resting`), counting ends whose motion under gravity reaches the plane within `dt`.
     At 30 Hz a resting capsule on a box or tiled floor drifts under 0.4 mm over 2 s instead

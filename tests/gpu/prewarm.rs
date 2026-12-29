@@ -2,7 +2,9 @@
 //! meets stops the picture.
 #![cfg(all(feature = "lighting", feature = "pbr", not(target_arch = "wasm32")))]
 use crate::support;
-use anyhow::{Context, Result, ensure};
+#[cfg(all(feature = "hdr-transparency", feature = "texture-rgba8"))]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use vela::{
     gpu::{self, wgpu as w},
     lighting::{self, LightingPipeline, STAGE_HDR, gpu::LitRenderer},

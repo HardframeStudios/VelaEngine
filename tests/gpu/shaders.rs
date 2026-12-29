@@ -1319,6 +1319,35 @@ fn vertex_colors_modulate_textures_and_leave_plain_meshes_white() -> TestResult 
         .ok_or("left")?
         .set_geometry(tinted.clone());
     let image = render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?;
+    {
+        let mut gpu = gpu::lock_scene(&renderer.scene_gpu);
+        let capacity = gpu.pool.vertex_capacity;
+        assert!(gpu.pool.grow_base_buffers(&device, &queue, capacity, 0));
+    }
+    for _ in 0..1025 {
+        scene
+            .add("offscreen")
+            .at(50., 0., 0.)
+            .with(Mesh::new(plane.clone(), 0xffffff));
+    }
+    for _ in 0..20 {
+        scene.transform_mut(left)?.position.x = -12.;
+        render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?;
+        assert!(!renderer.color.has_vertex_colors);
+        scene.transform_mut(left)?.position.x = -0.5;
+        assert_eq!(
+            render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?,
+            image
+        );
+    }
+    assert!(gpu::lock_scene(&renderer.scene_gpu).instances.capacity > 1024);
+    assert!(
+        renderer
+            .textures
+            .as_ref()
+            .is_some_and(|t| t.ids.size() > 1024)
+    );
+    assert_eq!(renderer.color_pipeline_builds, 1);
     let p = (32 * 64 + 16) * 4;
     let rgb = &image[p..p + 3];
     assert!(rgb[0] < 100 && rgb[1] > 140 && rgb[2] < 100, "{rgb:?}");
@@ -1347,6 +1376,7 @@ fn vertex_colors_modulate_textures_and_leave_plain_meshes_white() -> TestResult 
         render_scene_64(&device, &queue, &mut renderer, &mut scene, camera)?,
         plain
     );
-    assert!(renderer.vertex_colors.is_none());
+    assert!(!renderer.color.has_vertex_colors);
+    assert_eq!(renderer.color_pipeline_builds, 1);
     Ok(())
 }

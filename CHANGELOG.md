@@ -354,6 +354,8 @@ same bytes as before.
   be submitted in `encode` order. Single-camera and same-scene multi-camera frames keep updating
   one shared `InstanceBuffer` in place, and orphaned or idle spare and staging buffers are
   released automatically.
+- `StageTimers::frame_ms` now records the measured scene interval even when no post-processing
+  pass ran, instead of remaining `None` without a `PostProcessor`.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

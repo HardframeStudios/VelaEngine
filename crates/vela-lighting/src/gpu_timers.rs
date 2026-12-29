@@ -342,6 +342,12 @@ impl StageTimers {
                             .flatten()
                             .map(|dt| dt as f64 * self.ms_per_tick)
                     });
+                    #[cfg(feature = "frame-timing")]
+                    if frame_ms_opt.is_none()
+                        && let Some(ms) = frame_ms
+                    {
+                        self.frame_ms = Some(ms as f32);
+                    }
                     let (slot_extent, slot_realloc) = (slot_ref.extent, slot_ref.reallocated);
                     self.latest = PassTimings {
                         extent: slot_extent,

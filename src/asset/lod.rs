@@ -564,14 +564,39 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
             }
         }
         let mut attached_levels = 0;
-        for fold in &plan.folds {
-            let geometry = self.geometries[(self.nodes[fold.node].0.geometry - 1) as usize].clone();
-            let radius = radii.get(&fold.object).copied().unwrap_or(1e-4);
-            let error = options.error(fold.rank, radius);
-            if let Some(mesh) = scene.get_mut::<Mesh>(resolved[fold.base])
-                && mesh.add_level(geometry, error).is_ok()
-            {
-                attached_levels += 1;
+        let mut fold_order: Vec<usize> = (0..plan.folds.len()).collect();
+        fold_order.sort_by_key(|&i| plan.folds[i].base);
+        for group in fold_order.chunk_by(|&a, &b| plan.folds[a].base == plan.folds[b].base) {
+            let base = plan.folds[group[0]].base;
+            let Some(mesh) = scene.get_mut::<Mesh>(resolved[base]) else {
+                continue;
+            };
+            if group.len() == 1 {
+                let fold = &plan.folds[group[0]];
+                let geometry =
+                    self.geometries[(self.nodes[fold.node].0.geometry - 1) as usize].clone();
+                let radius = radii.get(&fold.object).copied().unwrap_or(1e-4);
+                let error = options.error(fold.rank, radius);
+                if mesh.add_level(geometry, error).is_ok() {
+                    attached_levels += 1;
+                }
+            } else {
+                let mut valid = Vec::with_capacity(group.len());
+                for &idx in group {
+                    let fold = &plan.folds[idx];
+                    let radius = radii.get(&fold.object).copied().unwrap_or(1e-4);
+                    let error = options.error(fold.rank, radius);
+                    if error.is_finite() && error > 0. {
+                        let geometry = self.geometries
+                            [(self.nodes[fold.node].0.geometry - 1) as usize]
+                            .clone();
+                        valid.push((geometry, error));
+                    }
+                }
+                let count = valid.len();
+                if mesh.add_levels(valid).is_ok() {
+                    attached_levels += count;
+                }
             }
         }
         // Children of a folded mesh move to the base. Those of a hidden one stay: it

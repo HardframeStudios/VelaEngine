@@ -61,7 +61,8 @@ pub fn generate_mips_rgba8(
 }
 
 /// Encode 16 single-channel texels into one 8-byte BC4 block using SIMD min/max + remap.
-#[inline]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
 pub fn encode_bc4_block(vals: [u8; 16]) -> [u8; 8] {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     let (lo, hi) = {
@@ -122,8 +123,9 @@ pub fn encode_bc4_block(vals: [u8; 16]) -> [u8; 8] {
     [hi, lo, b[0], b[1], b[2], b[3], b[4], b[5]]
 }
 
-#[inline]
-fn gather_rgba_block(src: &[u8], w: usize, h: usize, bx: usize, by: usize) -> [[u8; 4]; 16] {
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
+pub fn gather_rgba_block(src: &[u8], w: usize, h: usize, bx: usize, by: usize) -> [[u8; 4]; 16] {
     let mut block = [[0u8; 4]; 16];
     for py in 0..4 {
         let y = (by + py).min(h - 1);
@@ -235,7 +237,8 @@ fn unpack_rgb565(c: u16) -> [f32; 3] {
 }
 
 /// Encode one opaque 4x4 RGBA block into 8-byte BC1 using principal-axis endpoints.
-#[inline]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
 pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
     let mut mean = [0.0f32; 3];
     for p in px {
@@ -374,7 +377,8 @@ fn quantize_bc7_endpoint(c: [f32; 4]) -> ([u8; 4], u8) {
 }
 
 /// Encode one 4x4 RGBA block into 16-byte hardware-spec BC7 Mode 6 (7.7.7.7.1 + 4-bit indices).
-#[inline]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
 pub fn encode_bc7_mode6_block(px: [[u8; 4]; 16]) -> [u8; 16] {
     let mut mean = [0.0f32; 4];
     let mut fpx = [[0.0f32; 4]; 16];

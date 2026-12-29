@@ -2627,3 +2627,7 @@ fn oriented_capsule_ray_narrowphase_sweep_long_and_soa_clamp() {
     let mask = test_soa_queries_64([9998.0, -2.0, -2.0], [10002.0, 2.0, 2.0], 0b11, 999, &q);
     assert_eq!(mask, 0b01);
 }
+
+#[cfg(feature = "dynamics")]
+#[path = "suite/rebound.rs"]
+pub mod rebound;

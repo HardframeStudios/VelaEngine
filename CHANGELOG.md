@@ -129,6 +129,9 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- Water, HDR crawlers, decals, and HDR liquid now dim direct sunlight by height-fog sun
+  transmittance (`sun_transmission` in `lit_group0.glsl`), matching opaque surfaces under
+  the same fog. With fog off the output is unchanged.
 
 ### Added
 

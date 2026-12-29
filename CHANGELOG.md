@@ -427,6 +427,9 @@ same bytes as before, except with `--profile astc`.
 - GPU `Particles` dispatches simulation workgroups in rows so emitters can reach up to
   `1 << 24` (`16,777,216`) particles when device buffer limits allow, instead of failing
   with `None` above `4,194,240`.
+- GPU skinning dispatches workgroups in rows up to `MAX_SKIN_VERTICES` (`1 << 24`) vertices
+  when device buffer limits allow instead of stopping at `4,194,240`, and reports limit
+  rejections as `AnimationError::Limit { kind, value, limit }`.
 
 ### Added
 

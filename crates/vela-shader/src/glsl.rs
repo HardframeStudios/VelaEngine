@@ -42,16 +42,23 @@ uint atomicExchange(out uint _vela_mem, uint _vela_val) { _vela_mem = _vela_val;
 int atomicExchange(out int _vela_mem, int _vela_val) { _vela_mem = _vela_val; return _vela_val; }
 ";
 
-/// Inject [`GLSL_ATOMIC_STUBS`] right after leading `#version` / `#extension` directives when
-/// `source` mentions any `atomic` identifier. Non-atomic shaders borrow `source` with zero copy.
+/// Inject [`GLSL_ATOMIC_STUBS`] in the place of `#version 450` when `source` mentions any
+/// `atomic` identifier, so that errors name the lines of `source`. Without that directive they
+/// are a line of their own. Non-atomic shaders borrow `source` with zero copy.
 pub fn inject_glsl_atomic_stubs(source: &str) -> Cow<'_, str> {
     if !source.contains("atomic") {
         return Cow::Borrowed(source);
     }
+    let stubs = GLSL_ATOMIC_STUBS.replace('\n', " ");
     let mut insert_at = 0usize;
     let mut offset = 0usize;
     for line in source.split_inclusive('\n') {
         let trimmed = line.trim();
+        // Version 450 is what the front end assumes, so nothing is lost with the directive.
+        if matches!(trimmed, "#version 450" | "#version 450 core") {
+            let rest = offset + line.trim_end().len();
+            return Cow::Owned([&source[..offset], &stubs, &source[rest..]].concat());
+        }
         if trimmed.is_empty()
             || trimmed.starts_with("//")
             || trimmed.starts_with("#version ")
@@ -63,12 +70,13 @@ pub fn inject_glsl_atomic_stubs(source: &str) -> Cow<'_, str> {
             break;
         }
     }
-    let mut out = String::with_capacity(source.len() + GLSL_ATOMIC_STUBS.len() + 2);
+    let mut out = String::with_capacity(source.len() + stubs.len() + 2);
     out.push_str(&source[..insert_at]);
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str(GLSL_ATOMIC_STUBS);
+    out.push_str(&stubs);
+    out.push('\n');
     out.push_str(&source[insert_at..]);
     Cow::Owned(out)
 }

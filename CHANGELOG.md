@@ -382,6 +382,7 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- Errors in a GLSL shader with atomics name the line of its source, not one 14 lines further.
 - `Water::shift_origin`, `WaterPatch::shift_origin` and `HdrWaterConfig::shift_origin` keep the
   waves in place after `Scene::rebase_origin`: pass the old origin less the new one. New fields
   `WaterPatch::pattern` and `HdrWaterConfig::wave_origin` hold where the fine pattern begins.

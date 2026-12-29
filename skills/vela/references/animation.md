@@ -4,6 +4,9 @@ Features: `animation` (`Skeleton`, `Pose`, `PoseSolver`, `AnimationClip`, `Compi
 
 ## Invariants & Formulas
 
+- **Streaming V5** with `vela-animation/streaming` uses `archive::v5::stream::Stream::open` with a ready rig and host `RangeSource`. Run `Ticket::load` on a worker, call `plan` and `publish` between frames and `seek` on jumps. Check HTTP headers with `Request::check_http` before reading the bounded body.
+  Read `stream.pose` after `try_sample`. Only advance motion on `Ready`. `Pending` keeps rest and `Held` keeps the previous pose.
+
 - **Key rate** defaults to `KeyRate::Auto` in `vela_bake::vanim`. Supply evaluated samples at 240 Hz or more. Check `Baked.frequency.warning()` for sparse input or use `KeyRate::Source` to retain every frame.
 
 - **Tool export** with `vela-bake` feature `vanim` uses `vela-bake animation --input scene.json --output motion.vanim` or `vanim::input::Scene::read` and `Scene::bake`. Send only the baked archive to the player. See [dense input](../../../crates/vela-bake/animation-input.md).

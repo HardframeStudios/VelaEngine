@@ -14,6 +14,9 @@ same bytes as before.
 
 ### Changed
 
+- Enable `vela-animation/streaming` to read V5 clips through a host range
+  source. Playback holds the last local pose while the next block loads.
+
 - Dense animation baking compares encoded key rates against the original
   samples. Use `--key-rate source` to preserve the input grid or specify
   an integer rate. Sparse inputs carry an interpolation warning.

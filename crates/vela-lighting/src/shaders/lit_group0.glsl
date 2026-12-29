@@ -113,6 +113,10 @@ float lit_csm_shadow(vec3 p, vec3 n, float view_depth) {
                          volume_uvz(frame.movable_vp[ci], biased), layers);
 }
 
+float sun_transmission(vec3 p) {
+    return fog_sun_transmission(p, frame.sun.y);
+}
+
 // Apply active STAGE_HEIGHT_FOG (matching forward_lit.glsl) or fallback Gaussian distance fog.
 vec3 lit_apply_fog(vec3 hdr, vec3 p, float cam_dist) {
     if ((fog_u.vol_flags.x & STAGE_HEIGHT_FOG) != 0u) {

@@ -255,11 +255,7 @@ vec4 sample_froxel_volume(vec2 screen_uv, float view_depth) {
 #include "volume_shadow.glsl"
 
 float sun_transmission(vec3 p) {
-    float beam = 1.0;
-    if ((fog_u.vol_flags.x & (STAGE_HEIGHT_FOG | STAGE_FROXEL_FOG)) != 0u) {
-        beam = exp(-sun_optical_depth(height_density(p.y), frame.sun.y));
-    }
-    return beam;
+    return fog_sun_transmission(p, frame.sun.y);
 }
 
 float fog_sun(vec3 p, float depth) {

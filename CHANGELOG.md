@@ -495,6 +495,9 @@ same bytes as before.
 - BC7 encoded while loading moved blocks of one colour by up to 1 of 255 and could make them
   slightly see-through. They are now exact in all four channels, and nearly flat blocks keep
   their mean closer.
+- Water, HDR crawlers, decals, and HDR liquid now dim direct sunlight by height-fog sun
+  transmittance (`sun_transmission` in `lit_group0.glsl`), matching opaque surfaces under
+  the same fog. With fog off the output is unchanged.
 
 ### Added
 

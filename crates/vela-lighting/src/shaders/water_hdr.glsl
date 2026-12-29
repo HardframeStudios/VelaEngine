@@ -280,7 +280,7 @@ void main() {
     vec3 sun_l = frame.sun.xyz;
     float sun_nl = max(dot(n, sun_l), 0.0);
     if (sun_nl > 0.0) {
-        float vis = lit_csm_shadow(v_p, n, view_depth);
+        float vis = lit_csm_shadow(v_p, n, view_depth) * sun_transmission(v_p);
         vec3 sun_rad = frame.radiance.rgb * vis;
         BrdfSplit sb = eval_pbr_split(energy, f0, rough, n, v, sun_l);
         direct_diff += sb.diffuse * sun_rad;

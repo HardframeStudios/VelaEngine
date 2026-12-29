@@ -457,12 +457,45 @@ impl Renderer {
         }
         self.list = list;
         self.shadow_list = shadow_list;
-        prepared?;
+        prepared.inspect_err(|_| self.invalidate_shadow_cache())?;
         if self.depth.as_ref().is_none_or(|(_, made)| *made != extent) {
             let view = depth_texture(&self.device, extent[0], extent[1]);
             self.depth = Some((view, extent));
         }
         Ok((light, skip_shadow_draw))
+    }
+
+    /// A failed cloud pass drops the encoder before the shadow map is drawn.
+    #[cfg(feature = "clouds")]
+    pub fn encode_clouds(
+        &mut self,
+        queue: &w::Queue,
+        encoder: &mut w::CommandEncoder,
+        light: Light,
+        extent: [u32; 2],
+    ) -> Result<bool, BufferTooLarge> {
+        let has_clouds = self.list.has_clouds();
+        if has_clouds {
+            let cloud = self
+                .cloud
+                .get_or_insert_with(|| CloudRenderer::new(&self.device, self.surface_format));
+            cloud.time_seconds = self.time_seconds;
+            cloud
+                .encode(
+                    queue,
+                    encoder,
+                    CloudEncode {
+                        list: &self.list,
+                        light,
+                        width: extent[0],
+                        height: extent[1],
+                    },
+                )
+                .inspect_err(|_| self.invalidate_shadow_cache())?;
+        } else if let Some(cloud) = &mut self.cloud {
+            cloud.active_batches = 0;
+        }
+        Ok(has_clouds)
     }
 
     /// True when the last prepared frame has blended forward PBR draws queued.
@@ -530,26 +563,7 @@ impl Renderer {
             gpu.instances.flush_scatter(&mut encoder);
         }
         #[cfg(feature = "clouds")]
-        let has_clouds = self.list.has_clouds();
-        #[cfg(feature = "clouds")]
-        if has_clouds {
-            let cloud = self
-                .cloud
-                .get_or_insert_with(|| CloudRenderer::new(&self.device, self.surface_format));
-            cloud.time_seconds = self.time_seconds;
-            cloud.encode(
-                queue,
-                &mut encoder,
-                CloudEncode {
-                    list: &self.list,
-                    light,
-                    width: size.width,
-                    height: size.height,
-                },
-            )?;
-        } else if let Some(cloud) = &mut self.cloud {
-            cloud.active_batches = 0;
-        }
+        let has_clouds = self.encode_clouds(queue, &mut encoder, light, extent)?;
         #[cfg(not(feature = "clouds"))]
         let _ = light;
         if !skip_shadow_draw {
@@ -614,26 +628,7 @@ impl Renderer {
             gpu.instances.flush_scatter(&mut encoder);
         }
         #[cfg(feature = "clouds")]
-        let has_clouds = self.list.has_clouds();
-        #[cfg(feature = "clouds")]
-        if has_clouds {
-            let cloud = self
-                .cloud
-                .get_or_insert_with(|| CloudRenderer::new(&self.device, self.surface_format));
-            cloud.time_seconds = self.time_seconds;
-            cloud.encode(
-                queue,
-                &mut encoder,
-                CloudEncode {
-                    list: &self.list,
-                    light,
-                    width: size.width,
-                    height: size.height,
-                },
-            )?;
-        } else if let Some(cloud) = &mut self.cloud {
-            cloud.active_batches = 0;
-        }
+        let has_clouds = self.encode_clouds(queue, &mut encoder, light, extent)?;
         #[cfg(not(feature = "clouds"))]
         let has_clouds = false;
         #[cfg(not(feature = "clouds"))]

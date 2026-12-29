@@ -1904,6 +1904,30 @@ fn renderer_render_auto_shadows_and_sphere_cloud() -> Result<()> {
             cyan_changed >= 20,
             "expected SphereCloud pixels in Renderer::render output, got {cyan_changed}"
         );
+
+        // A cloud allocation can fail after cache lookup but before the shadow draw.
+        renderer.enable_shadow_cache(gpu::ShadowCache::new());
+        let cloud = renderer.cloud.as_mut().context("cloud renderer")?;
+        let tiles = std::mem::replace(&mut cloud.max_tiles, u32::MAX);
+        assert!(
+            renderer
+                .render_with_opaque_hook(&queue, &mut scene, cam, &view_cloud, |_, _, _, _| {})
+                .is_err()
+        );
+        assert!(
+            renderer
+                .shadow_cache
+                .as_ref()
+                .is_some_and(|cache| !cache.valid)
+        );
+        renderer.cloud.as_mut().context("cloud renderer")?.max_tiles = tiles;
+        renderer.render(&queue, &mut scene, cam, &view_cloud)?;
+        assert!(
+            renderer
+                .shadow_cache
+                .as_ref()
+                .is_some_and(|cache| cache.valid && cache.hits == 0)
+        );
     }
     Ok(())
 }

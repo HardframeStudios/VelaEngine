@@ -7,17 +7,6 @@ use super::{
 use crate::{Aabb, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
 
-/// Whether contacts that push with the impulse `push`, and hold with up to `grip` of friction, can
-/// carry a body: it slides down a steeper slope, and a wall or a ceiling carries nothing.
-#[inline]
-pub fn carries(push: Vec3, grip: f32, up: Vec3) -> bool {
-    /// Slope that counts as level even without friction, for rounding.
-    const LEVEL: f32 = 1e-3;
-    let height = push.dot(up);
-    let aside = (push - up * height).length();
-    height > 0.0 && aside <= height * (grip / push.length() + LEVEL)
-}
-
 impl ArticulatedBody {
     /// Step this articulated body by `dt` seconds against a [`SpatialWorld`] using:
     /// 1. Single batched SIMD BVH query (`SpatialWorld::query_batch`) across all link AABBs.
@@ -334,11 +323,9 @@ impl ArticulatedBody {
         let baumgarte = self.config.baumgarte.max(0.0);
         let slop = self.config.slop;
         let mut needs_push = false;
-        // A body that stands on something does not fall in this tick. One contact may carry it, or
-        // all of them together, as the walls of a ditch do.
-        let mut stands = false;
-        let up = -Vec3::from_array(self.config.gravity).normalize_or_zero();
-        let (mut support, mut grip) = (Vec3::ZERO, 0.0);
+        let gravity = Vec3::from_array(self.config.gravity);
+        let up = -gravity.normalize_or_zero();
+        let mut support_up = 0.0_f32;
         for ct in &mut self.contacts {
             let share = if ct.restitution_bias > 0.0 {
                 1.0 - ct.restitution * ct.restitution
@@ -348,14 +335,12 @@ impl ArticulatedBody {
             ct.push_bias = ((ct.depth - slop) * share).max(0.0) * inv_dt;
             needs_push |= ct.push_bias > 0.0;
             if ct.link_b.is_none() && ct.normal_impulse > 0.0 && ct.restitution_bias <= 0.0 {
-                let push = ct.normal * ct.normal_impulse;
-                let hold = ct.friction * ct.normal_impulse;
-                stands |= carries(push, hold, up);
-                support += push;
-                grip += hold;
+                let impulse = ct.normal * ct.normal_impulse
+                    + ct.t1 * ct.tangent_impulse[0]
+                    + ct.t2 * ct.tangent_impulse[1];
+                support_up += impulse.dot(up);
             }
         }
-        stands |= carries(support, grip, up);
         if needs_push {
             for _ in 0..iters {
                 for c in 0..self.contacts.len() {
@@ -412,13 +397,20 @@ impl ArticulatedBody {
             let w_mat = Mat3A::from_quat(self.root_rot);
             let v_world_lin = Vec3::from(w_mat * total_root.lin);
             let v_world_ang = Vec3::from(w_mat * total_root.ang);
-            // The mean velocity of a fall is half a step of gravity behind the final one. Only
-            // gravity counts here: the same for stiff joints would make them swing up.
-            let half_step = if stands {
-                Vec3::ZERO
+            // The mean velocity of a fall is half a step of gravity behind the final one. Only the
+            // share of gravity impulse not cancelled by external contacts counts.
+            let weight = if support_up > 0.0 {
+                let mass: f32 = self.links.iter().map(|l| l.inertia.mass).sum();
+                mass * gravity.length() * dt
             } else {
-                Vec3::from_array(self.config.gravity) * (0.5 * dt)
+                0.0
             };
+            let free_fall = if weight > 1e-12 {
+                (1.0 - support_up / weight).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let half_step = gravity * (0.5 * dt * free_fall);
             self.root_pos += (v_world_lin - half_step) * dt;
             self.root_rot = (Quat::from_scaled_axis(v_world_ang * dt) * self.root_rot).normalize();
             // The velocity does not turn with the body: express it in the new axes.

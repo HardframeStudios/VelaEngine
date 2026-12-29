@@ -87,11 +87,12 @@ same bytes as before.
 - `ArticulatedBody` without damping flies and bounces the same at any `dt`. At 30 Hz a throw at
   6 m/s fell 10 cm short, a ball with restitution 1 came back 20 % too high, and a body that
   spun gained speed in the air. A fall along a smooth wall was 16 cm too long after a second:
-  only what friction can hold a body on counts as support now (`articulated::carries`).
+  midpoint gravity integration now uses the share of gravity impulse not cancelled by external
+  non-bouncing contacts, so free fall, smooth walls and elastic bounces stay exact while smooth
+  slopes, floor edges and frictionless ditches do not lift zero-restitution links.
   - A doll with loose joints can still gain energy when it lands, at 60 Hz and restitution 0.5
     20 J/kg on average, 470 before.
-  - A doll at rest at 30 Hz lies up to 7 mm deeper in the floor. In a ditch without any friction
-    it trembles by 24 mm at 30 Hz, 13 mm before; at 60 and 240 Hz as before.
+  - A doll at rest at 30 Hz lies up to 7 mm deeper in the floor.
   - `ArticulatedContact` has a new field, `push_bias`; `ArticulatedBody::contact_speed` is new.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB

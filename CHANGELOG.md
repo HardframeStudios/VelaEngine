@@ -34,8 +34,10 @@ same bytes as before, except with `--profile astc`.
   only what friction can hold a body on counts as support now (`articulated::carries`).
   - A doll with loose joints can still gain energy when it lands, at 60 Hz and restitution 0.5
     20 J/kg on average, 470 before.
-  - A doll at rest at 30 Hz lies up to 7 mm deeper in the floor. In a ditch without any friction
-    it trembles by 24 mm at 30 Hz, 13 mm before; at 60 and 240 Hz as before.
+  - A doll at rest at 30 Hz lies up to 7 mm deeper in the floor. Midpoint gravity
+    integration scales by the share of gravity acceleration not cancelled by contacts,
+    so smooth slopes, floor edges and frictionless ditches no longer lift zero-restitution
+    links or inject potential energy.
   - `ArticulatedContact` has a new field, `push_bias`; `ArticulatedBody::contact_speed` is new.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB

@@ -311,9 +311,10 @@ pub struct ArticulatedBody {
     /// Where the last step left the root.
     pub last_root: Option<(Vec3, Quat)>,
     pub contacts: Vec<ArticulatedContact>,
-    /// Triangles of the world behind the contacts of a step, until [`Self::flatten_seams`].
-    pub touched: Vec<TouchedTriangle>,
-    /// Index in [`Self::touched`] of the last triangle of every link.
+    /// Planar surfaces (triangles and boxes) behind the contacts of the current step, cleared at
+    /// the start of every step by [`Self::clear_touched`].
+    pub touched: Vec<TouchedSurface>,
+    /// Index in [`Self::touched`] of the last surface of every link.
     pub last_touched: Vec<Option<usize>>,
     pub chain_scratch: Vec<usize>,
     pub q_chain_scratch: Vec<usize>,

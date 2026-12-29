@@ -98,6 +98,7 @@ impl ArticulatedBody {
         let last_touched = &mut self.last_touched;
         let shapes = &self.shape_scratch;
         let links = &self.links;
+        let mut has_tilted = false;
         let from_shapes = &self.from_shapes;
         let crossed = &mut self.crossed;
         let floors = &mut self.floors;
@@ -161,20 +162,22 @@ impl ArticulatedBody {
                     t1,
                     t2,
                 });
-                if let Shape::Triangle(corners) = col.shape {
-                    let [a, b, c] = corners;
-                    touched.push(super::TouchedTriangle {
-                        link: li,
-                        contact: contacts.len() - 1,
-                        normal: ct.normal,
-                        corners,
-                        face: (b - a).cross(c - a),
-                        before: last_touched[li].replace(touched.len()),
-                    });
+                if let Some(surface) = super::TouchedSurface::from_shape(
+                    li,
+                    contacts.len() - 1,
+                    ct.normal,
+                    col.shape,
+                    last_touched[li],
+                ) {
+                    has_tilted |= !surface.is_flat();
+                    last_touched[li] = Some(touched.len());
+                    touched.push(surface);
                 }
             }
         });
-        self.flatten_seams();
+        if has_tilted {
+            self.flatten_seams();
+        }
 
         for &(a_u16, b_u16) in &self.self_pairs {
             let a = a_u16 as usize;

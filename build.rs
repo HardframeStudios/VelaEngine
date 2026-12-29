@@ -13,6 +13,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let name = contract.name.clone();
             compile(&name, contract)?;
         }
+        #[cfg(all(feature = "textures", feature = "instance-uv-phase"))]
+        {
+            // Keep the public custom-shader module on its three-binding contract.
+            let source = vela_shader::preprocess_file("src/shaders/scene_textured.glsl")?;
+            vela_shader::glsl::compile_preprocessed(
+                source,
+                shader_contracts::scene_textured_contract(),
+            )?
+            .write_to_out_dir("scene_textured_plain")?;
+        }
         #[cfg(feature = "forward-hooks")]
         {
             let pre = vela_shader::preprocess_file("src/shaders/scene_pbr.glsl")?;

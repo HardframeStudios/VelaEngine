@@ -247,7 +247,7 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             #[cfg(feature = "gpu-liquid")]
             "liquid" => Cow::Borrowed(gpu::liquid::SHADER),
             #[cfg(feature = "textures")]
-            "scene_textured" => Cow::Borrowed(gpu::textures::SHADER),
+            "scene_textured" => Cow::Borrowed(gpu::textures::BUILTIN_SHADER),
             #[cfg(feature = "texture-render-target")]
             "mip_gen" => Cow::Borrowed(gpu::mips::MIP_GEN_SHADER),
             #[cfg(feature = "pbr")]

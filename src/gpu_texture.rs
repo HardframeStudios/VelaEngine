@@ -14,7 +14,14 @@ use crate::{
     geometry::Geometry, shader::create_checked_shader_module, texture::Texture, view::InstanceTable,
 };
 
-pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene_textured.wgsl"));
+/// Three map bindings, suitable for [`Renderer::with_textured_shader`].
+#[cfg(feature = "instance-uv-phase")]
+pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene_textured_plain.wgsl"));
+#[cfg(not(feature = "instance-uv-phase"))]
+pub const SHADER: &str = BUILTIN_SHADER;
+
+/// The built-in renderer also binds UV phases when enabled.
+pub const BUILTIN_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene_textured.wgsl"));
 
 #[cfg(feature = "instance-uv-phase")]
 pub const TEXTURED_UV_PHASE_VERTEX_OPTIONS: w::PipelineCompilationOptions<'static> =
@@ -302,7 +309,8 @@ impl Renderer {
         maps: Texture,
         scene_gpu: SharedGpuScene,
     ) -> Self {
-        let shader = create_checked_shader_module(device, Some("vela textured scene"), SHADER);
+        let shader =
+            create_checked_shader_module(device, Some("vela textured scene"), BUILTIN_SHADER);
         #[cfg(feature = "instance-uv-phase")]
         {
             let layout = textured_layout(device, &scene_textured_builtin_contract());

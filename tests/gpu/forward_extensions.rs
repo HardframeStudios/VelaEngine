@@ -156,6 +156,26 @@ fn textured_renderer_instance_uv_phase_and_cpu_exporter_parity() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(feature = "texture-rgba8", feature = "instance-uv-phase"))]
+#[test]
+fn public_textured_module_matches_custom_shader_bindings() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let shader =
+        vela::shader::create_checked_shader_module(&device, None, vela::gpu::textures::SHADER);
+    Renderer::with_textured_shader(
+        &device,
+        w::TextureFormat::Rgba8UnormSrgb,
+        1,
+        white_maps(&device, &queue)?,
+        vela::gpu::GpuScene::shared(&device),
+        &shader,
+    );
+    Ok(())
+}
+
 #[cfg(all(
     feature = "pbr",
     feature = "instance-materials",

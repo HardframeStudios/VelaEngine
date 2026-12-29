@@ -221,6 +221,7 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
         + usize::from(cfg!(feature = "particle-sprites"))
         + usize::from(cfg!(feature = "gpu-water"))
         + usize::from(cfg!(feature = "gpu-liquid"))
+        + usize::from(cfg!(feature = "gpu-sand"))
         + usize::from(cfg!(feature = "textures"))
         + usize::from(cfg!(feature = "pbr"))
         + usize::from(cfg!(feature = "gpu-skinning"))
@@ -243,6 +244,8 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             "water" => Cow::Borrowed(gpu::effects::WATER_SHADER),
             #[cfg(feature = "gpu-liquid")]
             "liquid" => Cow::Borrowed(gpu::liquid::SHADER),
+            #[cfg(feature = "gpu-sand")]
+            "sand" => Cow::Borrowed(gpu::sand::SHADER),
             #[cfg(feature = "textures")]
             "scene_textured" => Cow::Borrowed(gpu::textures::SHADER),
             #[cfg(feature = "pbr")]

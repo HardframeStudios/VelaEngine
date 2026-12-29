@@ -6,7 +6,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 
 ## Default-Feature Caveats
 
-- **Pulled by `default` (may surprise lean apps):** `example-sound` (`audio-voices, audio-output` → `cpal`), `pelagia` (`devtools, glsl, spatial, droplet, gpu-liquid, aetherloom, particle-sprites`), `clouds`, `virtual-geometry`. Use `default-features = false` unless you want them.
+- **Pulled by `default` (may surprise lean apps):** `example-sound` (`audio-voices, audio-output` → `cpal`), `pelagia` (`devtools, glsl, spatial, droplet, gpu-liquid, aetherloom, particle-sprites`), `gpu-sand`, `clouds`, `virtual-geometry`. Use `default-features = false` unless you want them.
 - **OFF in `default` (must opt in):** `pbr`, `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `texture-render-target`, `advanced-lighting`, `ibl`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `hdr-transparency`, `parallax`, `baked-light`, `surface-shader`, `decals`, `hdr-water`, `hdr-liquid`, `gpu-crawlers`, `asset`, `asset-compress`, `asset-scene`, `asset-light`, `animation`, `time`, `replay`, `texture-buckets`, `texture-buckets-4`, `profile-bc`, `hud-images`, `ui-editor`.
 
 ## Recipes (`default-features = false`)
@@ -25,6 +25,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 | Lean height fog / decals / HDR liquid / QOA / physics serde | `height-fog` (`STAGE_HEIGHT_FOG`, no `VELA_AERIAL`/froxels) · `decals` · `hdr-liquid` · `audio-qoa` · `physics-serde` |
 | Analytic haze + sky + blur | `devtools,aerial-perspective,sunset-clouds,mip-blur` |
 | 3D liquid + sprites | `pelagia` (`devtools,glsl,spatial,droplet,gpu-liquid,aetherloom,particle-sprites`) |
+| Static sand, pouring and avalanches | `sand` (`vela-sand`, CPU) / `gpu-sand` (`sand,gpu`, in default; `vela::gpu::sand`) |
 | CPU muscle chains / HDR crawlers / interactive view | `crawlers` (`spatial`) / `gpu-crawlers` (`crawlers,hdr,gpu`) / `crawler-view` (`crawlers,devtools,preview`); `preview` = `desktop + anyhow` |
 | Indoor HDR water / static voxel collider cache | `hdr-water` (`water,hdr,gpu`) / `voxel-cache` (`spatial`) |
 | Build-time shader contracts (zero `wgpu`) / post serde | `shader-contracts` (`vela-post/contracts`, `vela-lighting/contracts`) · `post-serde` |
@@ -55,9 +56,9 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
   - `gameplay*` / `ui*`: `Events, GameplayEvent, Trigger`, `Actions, Control`, `NavGrid, Pathfinder, Route`, `Prefab`, `Ui, UiInput, button, column, menu, row, text, kit`
   - `transmission` / `software` / `pbr` / `time` / `replay`: `Dielectric`, `Canvas`, `AlphaMode, MaterialTable, PbrMaterial`, `TimeScale`, `Replay`
   - `csm|hdr`: `FogFalloffCurve, FogSettings, FroxelFogConfig, GodRayConfig, HeightFogLayer, LocalFogShape, LocalFogVolume, PhaseModel, WeatherZone, WeatherZoneShape`
-- **Explicit imports (not in `prelude`):** `vela::{physics, fluid, water, particles, aetherloom, gpu, lighting::LightingPipeline, lighting_contracts /*shader-contracts*/, post, asset, texture, devtools, hud, vela_shader, glam::FloatExt}`.
+- **Explicit imports (not in `prelude`):** `vela::{physics, fluid, water, sand, particles, aetherloom, gpu, lighting::LightingPipeline, lighting_contracts /*shader-contracts*/, post, asset, texture, devtools, hud, vela_shader, glam::FloatExt}`.
 - **Top-level crate re-exports:** `vela::glam`, `vela::time` (always); `vela::bytemuck` (`asset|gpu`); `vela::wgpu` (`gpu`); `vela::winit` (`desktop`, non-wasm/mobile); `vela::font8x8` (`hud`); `vela::devtools::json` (`devtools`).
 
 ## Workspace Crates
 
-`vela-engine` (lib `vela`) re-exports subsystem crates behind feature flags. Companion workspace crates: `vela-animation`, `vela-audio`, `vela-bake` (CLI/library asset baker), `vela-devtools`, `vela-fluid` *(separate from physics)*, `vela-ibl`, `vela-lighting`, `vela-navigation`, `vela-optics`, `vela-particles` (includes `aetherloom`), `vela-physics`, `vela-post`, `vela-shader`, `vela-texture`, `vela-time`, `vela-ui`, `vela-water`, `vela-web` (wasm32 WebGPU host).
+`vela-engine` (lib `vela`) re-exports subsystem crates behind feature flags. Companion workspace crates: `vela-animation`, `vela-audio`, `vela-bake` (CLI/library asset baker), `vela-devtools`, `vela-fluid` *(separate from physics)*, `vela-ibl`, `vela-lighting`, `vela-navigation`, `vela-optics`, `vela-particles` (includes `aetherloom`), `vela-physics`, `vela-post`, `vela-sand`, `vela-shader`, `vela-texture`, `vela-time`, `vela-ui`, `vela-water`, `vela-web` (wasm32 WebGPU host).

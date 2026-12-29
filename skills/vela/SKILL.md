@@ -61,7 +61,7 @@ Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`, `GreaterEq
   - [animation.md](references/animation.md) — `.vanim` V3/V4, `GpuSkin`/`SkinMesh`, `AnimationMixer`/layers, `Skeleton`, `MorphTargets`, root motion
   - [physics.md](references/physics.md) — `SpatialWorld`, `Collider`/`Shape`/`Ray`, `PlanePatchCache`, `Dynamics`, `articulated` ragdolls, `Voronoi`, crawlers
   - [fluids-water.md](references/fluids-water.md) — `Liquid`, `LiquidSurface`, `LiquidPass`, `HdrLiquidResolve`, `HdrWaterPass`, `Ripples`, `WaterPatch`, `Fluid`
-  - [particles.md](references/particles.md) — CPU `Particles`/`Style`, `Sprites`/`Stream`/`SpriteLight`, `Aetherloom`, GPU compute `Particles`
+  - [particles.md](references/particles.md) — `sand` surfaces, pouring and avalanches, CPU `Particles`/`Style`, `Sprites`/`Stream`/`SpriteLight`, `Aetherloom`, GPU compute `Particles`
 - **Gameplay, Audio & UI:**
   - [input.md](references/input.md) — `Actions<A>`, `Control`/`State`, mouse wheel, gamepad (`Gilrs`), `OrbitRig`/`OrbitInput`
   - [gameplay.md](references/gameplay.md) — `Events`/`GameplayEvent`, `Sensor`, `Markers`, `NavGrid`/`Pathfinder`/`Route`/`Steering`, `Replay<T>`

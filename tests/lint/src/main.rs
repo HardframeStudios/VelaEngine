@@ -4,7 +4,7 @@
 //!
 //! - `fmt`: formatting of the workspace.
 //! - `default`, `all`: Clippy over every target of the workspace.
-//! - `reduced`: Clippy over the libraries with few features. A name that one feature declares
+//! - `reduced`: Clippy over lean libraries and previews. A name that one feature declares
 //!   and another uses compiles in both of the above, and only fails for who enables one of them.
 //! - `each`: the same for every feature of the lighting and the engine by itself. It takes
 //!   minutes, so it is not part of a run without arguments. Run it after moving code between
@@ -20,7 +20,7 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 /// Package and features, without the default ones. Each set has broken before. One costs
 /// a few seconds: add the one that breaks next.
-const REDUCED: [(&str, &str); 7] = [
+const REDUCED: [(&str, &str); 8] = [
     // Shadows without HDR: no visibility buffer, no prepass, no resolve.
     ("vela-engine", "gpu csm clouds"),
     // HDR without any of the passes that ask whether it is on.
@@ -35,6 +35,8 @@ const REDUCED: [(&str, &str); 7] = [
     ("vela-engine", "asset-compress"),
     // One user of a file that several features share.
     ("vela-engine", "gpu-liquid"),
+    // Arakis must not rely on integer vector types pulled into glam by other demos.
+    ("vela-engine", "devtools gpu-sand glsl preview"),
     // Alone: in the workspace it gets what its neighbours ask of a shared crate.
     ("vela-particles", "gpu"),
 ];
@@ -103,7 +105,12 @@ fn sets(sets: impl IntoIterator<Item = (&'static str, String)>) -> Result<(), St
     for (package, features) in sets {
         let start = Instant::now();
         let library = ["-p", package, "--lib", "--no-default-features"];
-        let outcome = clippy(&[&library[..], &["--features", &features]].concat());
+        let examples: &[&str] = if features.split_whitespace().any(|f| f == "preview") {
+            &["--examples"]
+        } else {
+            &[]
+        };
+        let outcome = clippy(&[&library[..], examples, &["--features", &features]].concat());
         let took = start.elapsed().as_secs_f32();
         let said = if outcome.is_ok() { "ok" } else { "FAILED" };
         println!("  {package} with {features}: {said} in {took:.1} s");

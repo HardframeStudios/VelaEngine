@@ -115,6 +115,8 @@ same bytes as before, except with `--profile astc`.
 - GLSL that compiled and computed something else is an error with the file, the line and what to
   write instead:
   - `d[k++] += 3`: the side effect in the index ran twice. Write `uint i = k++; d[i] += 3;`.
+  - `atomicAdd(d[k++], 3)`, and `d[k++]` as an `out` or `inout` argument: the same. So is
+    `f(d[k], k++)`, which used the index after the change. Write `uint i = k;` before the call.
   - `a && f()` and `a || f()` where `f` changes data: `f` ran always. Write `a ? f() : false` and
     `a ? true : f()`. `if (a && ray(p, t)) { … }` stays if only that block reads `t`.
   - `continue` in `do … while` skipped the condition. Put the rest of the body into an `if`.

@@ -219,8 +219,8 @@ void main() {
         uvec2 lfv_tile = min(px >> uvec2(fx.lfv_dims.z), fx.lfv_dims.xy - uvec2(1u));
         uint tile_idx = lfv_tile.y * fx.lfv_dims.x + lfv_tile.x;
         uint hdr = lfv_tiles[tile_idx];
-        uint lfv_count = min(hdr & 0xFFFFu, fx.lfv_dims.w);
-        uint lfv_word = hdr >> 16u;
+        uint lfv_count = min(hdr & 0x1FFu, fx.lfv_dims.w);
+        uint lfv_word = hdr >> 9u;
         for (uint k = 0u; k < lfv_count; k = k + 1u) {
             uint packed_idx = lfv_tiles[lfv_word + (k >> 1u)];
             uint v_idx = ((k & 1u) == 0u) ? (packed_idx & 0xFFFFu) : (packed_idx >> 16u);

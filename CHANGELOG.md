@@ -37,6 +37,10 @@ same bytes as before, except with `--profile astc`.
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
+- A header in `FogVolumeTileCuller::packed_tiles` is `(offset << 9) | count`, before
+  `(offset << 16) | count`: a shader of the application that reads the tiles has to follow.
+  Local fog of many large volumes no longer ends in a stair of squares above the lower part
+  of a large picture.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a

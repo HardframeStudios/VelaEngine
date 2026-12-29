@@ -14,9 +14,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             (cfg!(feature = "temporal-upscaling"), "VELA_UPSCALE"),
             (cfg!(feature = "deformation"), "VELA_DEFORMATION"),
         ]);
-        let compiled = vela_shader::glsl::compile_preprocessed(source, contracts::post_contract())?;
+        let mut needs = vela_shader::ShaderNeeds::default();
+        let compiled = needs.compile(source, contracts::post_contract(), |_| &["post"])?;
         compiled.emit_rerun_if_changed();
         compiled.write_to_out_dir("post")?;
+        needs.write_to_out_dir()?;
     }
     Ok(())
 }

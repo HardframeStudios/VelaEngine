@@ -339,6 +339,15 @@ impl<A: WebApp> State<A> {
         Ok(())
     }
 
+    /// Compile what the first frame needs and draw it. Returns the pipelines that can wait.
+    pub async fn first_frame(&mut self, started_ms: f64) -> Result<PipelineSet> {
+        let rest = self.prepare().await?;
+        self.context.stats.compiled_ms = dom::now() - started_ms;
+        self.last_ms = dom::now();
+        self.frame(self.last_ms)?;
+        Ok(rest)
+    }
+
     /// Hand everything to the device and compile what the next frame needs. Returns the
     /// pipelines that can wait.
     pub async fn prepare(&mut self) -> Result<PipelineSet> {
@@ -472,7 +481,16 @@ impl<A: WebApp> Host<A> {
         let input = Input::listen(&canvas, options.input)?;
         let mut context = Context::new(gpu, size, input, options);
         context.stats.device_ms = dom::now() - started_ms;
-        let page = open(&mut context).await?;
+        let page = match open(&mut context).await {
+            Ok(page) => page,
+            Err(error) => {
+                // There is no application to tell. The reason may be among them.
+                for message in context.gpu.take_errors() {
+                    WebError::Gpu(message).log();
+                }
+                return Err(error);
+            }
+        };
         context.stats.loaded_ms = dom::now() - started_ms;
         #[cfg(feature = "devtools")]
         let panel = if context.options.panel {
@@ -489,10 +507,10 @@ impl<A: WebApp> Host<A> {
             told: Vec::with_capacity(TOLD_ERRORS),
             restores: Restores::default(),
         };
-        let rest = state.prepare().await?;
-        state.context.stats.compiled_ms = dom::now() - started_ms;
-        state.last_ms = dom::now();
-        state.frame(state.last_ms)?;
+        let first = state.first_frame(started_ms).await;
+        // Also if it failed: an error of the device may be the reason.
+        state.tell_gpu_errors();
+        let rest = first?;
         state.context.stats.drawn_ms = dom::now() - started_ms;
 
         let shared = Rc::new(Shared {

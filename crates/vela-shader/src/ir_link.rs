@@ -6,6 +6,7 @@ use crate::{
         Stage, StorageFormat, TextureDim,
     },
     error::ShaderError,
+    features::ShaderFeatures,
     ir_remap::merge_module_declarations,
 };
 use naga::{
@@ -409,6 +410,17 @@ pub fn link_entry_modules_with_source(
     contract: &ShaderContract,
     source_label: Option<&str>,
 ) -> Result<CompiledShader, ShaderError> {
+    link_entry_modules_with_needs(entries, contract, source_label, ShaderFeatures::NONE)
+        .map(|(compiled, _)| compiled)
+}
+
+/// [`link_entry_modules_with_source`], and those of `asked` that the WGSL cannot do without.
+pub fn link_entry_modules_with_needs(
+    entries: Vec<(&EntryPointSpec, Module)>,
+    contract: &ShaderContract,
+    source_label: Option<&str>,
+    asked: ShaderFeatures,
+) -> Result<(CompiledShader, ShaderFeatures), ShaderError> {
     let mut merged = Module::default();
     let mut binding_map: HashMap<(u32, u32), Handle<GlobalVariable>> =
         HashMap::with_capacity(contract.bindings.len().max(8));
@@ -456,28 +468,33 @@ pub fn link_entry_modules_with_source(
     let wgsl =
         naga::back::wgsl::write_string(&merged, &info, naga::back::wgsl::WriterFlags::empty())
             .map_err(|err| ShaderError::WgslWrite(format!("{}: {err}", diag_ctx())))?;
-    verify_written_wgsl(&merged, &wgsl)?;
+    let needs = verify_written_wgsl_for(&merged, &wgsl, asked)?;
     let layouts = crate::reflect::reflect_module_blocks(&merged);
 
-    Ok(CompiledShader {
+    let compiled = CompiledShader {
         contract: contract.clone(),
         wgsl: Cow::Owned(wgsl),
         included_files: Vec::new(),
         layouts,
-    })
+    };
+    Ok((compiled, needs))
 }
 
 /// The WGSL writer drops struct offsets and array strides, and can print
 /// text its own parser rejects. Parse the text back and compare every bound buffer layout.
 pub fn verify_written_wgsl(ir: &Module, wgsl: &str) -> Result<(), ShaderError> {
+    verify_written_wgsl_for(ir, wgsl, ShaderFeatures::NONE).map(|_| ())
+}
+
+/// [`verify_written_wgsl`], and those of `asked` that the text cannot do without.
+pub fn verify_written_wgsl_for(
+    ir: &Module,
+    wgsl: &str,
+    asked: ShaderFeatures,
+) -> Result<ShaderFeatures, ShaderError> {
     let text = naga::front::wgsl::parse_str(wgsl)
         .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
-    naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&text)
-    .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
+    let needs = asked.used_by(&text, wgsl)?;
     for (_, a) in ir.global_variables.iter() {
         let Some(slot) = a.binding else { continue };
         let Some((_, b)) = text
@@ -494,7 +511,7 @@ pub fn verify_written_wgsl(ir: &Module, wgsl: &str) -> Result<(), ShaderError> {
             )));
         }
     }
-    Ok(())
+    Ok(needs)
 }
 
 pub fn same_layout(a: &Module, x: Handle<Type>, b: &Module, y: Handle<Type>) -> bool {

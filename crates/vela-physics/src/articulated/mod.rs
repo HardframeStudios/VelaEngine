@@ -5,6 +5,7 @@
 //! solving, split-impulse penetration recovery, and zero-allocation [`SpatialWorld::query_batch`]
 //! environment collision.
 pub mod aba;
+pub mod contact;
 pub mod flight;
 pub mod impact;
 pub mod seam;
@@ -12,6 +13,7 @@ pub mod solver;
 pub mod spatial;
 pub mod trail;
 
+pub use contact::*;
 pub use flight::*;
 pub use seam::*;
 pub use solver::*;

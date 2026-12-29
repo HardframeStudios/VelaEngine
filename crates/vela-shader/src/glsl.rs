@@ -5,7 +5,7 @@ use crate::{
     contract::{CompiledShader, ShaderContract, Stage},
     error::ShaderError,
     features::ShaderFeatures,
-    glsl_effects::EffectsFrontend,
+    glsl_arrays::ListsFrontend,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_atomic_parts::split_atomic_accesses,
     ir_calls::lower_partial_pointer_arguments,
@@ -502,7 +502,7 @@ pub fn compile_with_needs(
     }
 
     let source = inject_glsl_atomic_stubs(&pp.source);
-    let mut frontend = EffectsFrontend::new(&source);
+    let mut frontend = ListsFrontend::new(&source);
     let mut parsed = Vec::with_capacity(contract.entry_points.len());
 
     for ep_spec in &contract.entry_points {
@@ -514,7 +514,7 @@ pub fn compile_with_needs(
         for (k, v) in defines {
             opts.defines.insert(k, v);
         }
-        let source = frontend.prepare(&opts, &source)?;
+        let (source, module) = frontend.parse(&opts, &source)?;
 
         let refused = |errors: naga::front::glsl::ParseErrors| ShaderError::GlslParse {
             entry: ep_spec.name.to_string(),
@@ -528,7 +528,7 @@ pub fn compile_with_needs(
                 )
             },
         };
-        let mut module = frontend.parse(&opts, &source).map_err(refused)?;
+        let mut module = module.map_err(refused)?;
 
         reject_lost_glsl(&source, &opts.defines, &contract.name, &ep_spec.name)?;
         if module.entry_points.is_empty() {

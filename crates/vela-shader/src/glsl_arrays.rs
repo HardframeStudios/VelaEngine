@@ -1,17 +1,57 @@
-//! Rewrites GLSL declarations that the front end reads as other array types.
+//! Rewrites GLSL lists of variables that the front end reads with another type.
 //!
-//! `naga` 30 applies the sizes of `float a[2][3]` from left to right and gets three arrays of two:
-//! other elements, and in a block other bytes. In `float a[2], b` it hands the `[2]` on to `b`.
-//! A source with one of the two is written out again before it is parsed, after macros and `#if`:
-//! `float a[3][2]`, which the front end reads as GLSL means `a[2][3]`, and `float a[2]; float b`.
-//! What takes an element of an array stays. Any other source goes to the front end as it is.
+//! In `float a[2], b` `naga` 30 hands the `[2]` on to `b`. A source with such a list is written out
+//! again before it is parsed, after macros and `#if`, as `float a[2]; float b`. Any other source
+//! goes to the front end as it is.
 
-use crate::{
-    error::ShaderError,
-    glsl_effects::{Calls, Text, is_word, word},
+use crate::error::ShaderError;
+use naga::{
+    FastHashMap, Module,
+    front::glsl::{Frontend, Options, ParseErrors},
 };
-use naga::FastHashMap;
-use std::ops::Range;
+use pp_rs::token::{Punct, Token, TokenValue};
+use std::{borrow::Cow, ops::Range};
+
+/// The front end behind [`split_lists`].
+pub struct ListsFrontend {
+    pub frontend: Frontend,
+    /// The source may have a list to split.
+    pub lists: bool,
+}
+
+impl ListsFrontend {
+    pub fn new(source: &str) -> Self {
+        Self {
+            frontend: Frontend::default(),
+            lists: may_declare_lists(source),
+        }
+    }
+
+    /// Parse one entry point. The text is what the places of the module and of its errors are in.
+    pub fn parse<'a>(
+        &mut self,
+        options: &Options,
+        source: &'a str,
+    ) -> Result<(Cow<'a, str>, Result<Module, ParseErrors>), ShaderError> {
+        if self.lists
+            && let Some(split) = split_lists(source, &options.defines)?
+        {
+            let parsed = self.frontend.parse(options, &split);
+            if parsed.is_ok() {
+                return Ok((Cow::Owned(split), parsed));
+            }
+            // An error in the source as written has places that its author knows.
+            let as_written = self.frontend.parse(options, source);
+            return Ok(if as_written.is_err() {
+                (Cow::Borrowed(source), as_written)
+            } else {
+                (Cow::Owned(split), parsed)
+            });
+        }
+        let parsed = self.frontend.parse(options, source);
+        Ok((Cow::Borrowed(source), parsed))
+    }
+}
 
 /// Tokens of any source, after macros and `#if`.
 pub fn glsl_token_results<'a>(
@@ -29,7 +69,7 @@ pub fn glsl_token_results<'a>(
 }
 
 /// The source to give to the front end instead, or `None` to keep it.
-pub fn rewrite_arrays(
+pub fn split_lists(
     source: &str,
     defines: &FastHashMap<String, String>,
 ) -> Result<Option<String>, ShaderError> {
@@ -38,63 +78,29 @@ pub fn rewrite_arrays(
     let Ok(words) = words.collect::<Result<Vec<_>, _>>() else {
         return Ok(None);
     };
-    let mut text = Text::new(words, Calls::default());
-    let rewritten = text.turn_sizes() | text.part_lists()?;
+    let mut text = Text::new(words);
+    let rewritten = text.part_lists()?;
     Ok(rewritten.then(|| text.finish()))
 }
 
-/// Whether a source may declare what the front end gets wrong: a quick look at the text before
-/// macros, once for all entries. `code` has no comments and no directives, `macros` are the lines
-/// after `#define`. It may find too much, never too little.
-pub fn may_declare_arrays(code: &str, macros: &[&str]) -> bool {
-    macros
-        .iter()
-        .any(|line| line.contains('[') || line.ends_with('\\') || parts_sized(line, true))
-        || parts_sized(code, false)
-        || code.match_indices(']').any(|(i, _)| {
-            let rest = code[i + 1..].trim_start();
-            if rest.starts_with('[') {
-                return may_declare(code, i);
-            }
-            // `float[3] a[2]` is right, but a macro may leave nothing of what is between.
-            let gap = rest.trim_start_matches(|c: char| c == ')' || c.is_whitespace());
-            gap.len() < rest.len() && gap.starts_with('[')
-        })
-}
-
-/// Whether the array with a size or an index that ends at `close` may be one that is declared.
-pub fn may_declare(code: &str, close: usize) -> bool {
-    let mut before = &code[..=close];
-    while before.ends_with(']') {
-        let open = end_of_brackets(before.bytes().rev(), b']', b'[');
-        before = before[..before.len() - open].trim_end();
-    }
-    let owner = before.trim_end_matches(is_word).trim_end();
-    let word = &owner[owner.trim_end_matches(is_word).len()..];
-    // Neither a member, nor an operand, nor the start of a statement.
-    let used = owner.is_empty()
-        || owner.ends_with(|c: char| ".=+-*/%<>&|^!~?:;{[".contains(c))
-        || matches!(word, "return" | "else" | "do" | "case");
-    let next = code[close + 1..].trim_start();
-    let after = next[end_of_brackets(next.bytes(), b'[', b']')..].trim_start();
-    !used || after.starts_with(|c: char| c == '(' || is_word(c))
-}
-
-/// The length of the brackets that `bytes` start with.
-pub fn end_of_brackets(bytes: impl Iterator<Item = u8>, open: u8, close: u8) -> usize {
-    let (mut depth, mut length) = (0_usize, 0);
-    for byte in bytes {
-        length += 1;
-        if byte == open {
-            depth += 1;
-        } else if byte == close {
-            depth = depth.saturating_sub(1);
-            if depth == 0 {
-                break;
-            }
+/// Whether a source may have a list that the front end gets wrong: a quick look at the text before
+/// macros, once for all entries. It may find too much, never too little.
+pub fn may_declare_lists(source: &str) -> bool {
+    let text = without_comments(source);
+    let mut code = String::with_capacity(text.len());
+    for line in text.lines() {
+        let Some(directive) = line.trim_start().strip_prefix('#') else {
+            code.push_str(line);
+            code.push('\n');
+            continue;
+        };
+        if directive.trim_start().starts_with("define")
+            && (directive.contains('[') || line.ends_with('\\') || parts_sized(directive, true))
+        {
+            return true;
         }
     }
-    length
+    parts_sized(&code, false)
 }
 
 /// Whether a comma outside of brackets follows an array, or in a macro any such comma.
@@ -133,59 +139,74 @@ pub struct List {
     pub name: usize,
 }
 
+/// A source as words, one for a token.
+pub struct Text {
+    pub words: Vec<String>,
+    /// For a bracket of any kind, the place of the other one.
+    pub partner: Vec<usize>,
+}
+
 impl Text {
+    pub fn new(words: Vec<String>) -> Self {
+        Self {
+            partner: Vec::with_capacity(words.len()),
+            words,
+        }
+    }
+
+    pub fn is(&self, at: usize, word: &str) -> bool {
+        self.words.get(at).is_some_and(|w| w == word)
+    }
+
+    pub fn pair_brackets(&mut self) {
+        self.partner.clear();
+        self.partner.resize(self.words.len(), usize::MAX);
+        let mut open = Vec::with_capacity(16);
+        for (i, word) in self.words.iter().enumerate() {
+            match word.as_str() {
+                "(" | "[" | "{" => open.push(i),
+                ")" | "]" | "}" => {
+                    if let Some(start) = open.pop() {
+                        self.partner[start] = i;
+                        self.partner[i] = start;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn opens(&self, at: usize) -> bool {
+        matches!(self.words[at].as_str(), "(" | "[" | "{") && self.partner[at] != usize::MAX
+    }
+
+    pub fn closes(&self, at: usize) -> bool {
+        matches!(self.words[at].as_str(), ")" | "]" | "}") && self.partner[at] != usize::MAX
+    }
+
+    pub fn replace(&mut self, range: Range<usize>, words: Vec<String>) {
+        self.words.splice(range, words);
+        self.pair_brackets();
+    }
+
+    pub fn finish(self) -> String {
+        let length: usize = self.words.iter().map(|word| word.len() + 1).sum();
+        let mut out = String::with_capacity(length);
+        for word in &self.words {
+            out.push_str(word);
+            // A directive ends its line itself.
+            if !word.starts_with('\n') {
+                out.push(if word == ";" { '\n' } else { ' ' });
+            }
+        }
+        out
+    }
+
     pub fn is_name(&self, at: usize) -> bool {
         self.words.get(at).is_some_and(|word| {
             word.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
                 && !matches!(word.as_str(), "return" | "else" | "do" | "case")
         })
-    }
-
-    /// `a[2][3]` becomes `a[3][2]` where it declares.
-    pub fn turn_sizes(&mut self) -> bool {
-        self.pair_brackets();
-        let mut turned = false;
-        for at in 1..self.words.len() {
-            if !self.is(at, "[") || self.is(at - 1, "]") {
-                continue;
-            }
-            let mut sizes = Vec::with_capacity(4);
-            let mut end = at;
-            while self.is(end, "[") && self.opens(end) {
-                let next = self.partner[end] + 1;
-                sizes.push(end..next);
-                end = next;
-            }
-            if sizes.len() > 1 && self.declares(at - 1, end) {
-                let sizes = sizes.into_iter().rev();
-                let words = sizes.flat_map(|size| self.words[size].iter().cloned());
-                let words = words.collect();
-                self.replace(at..end, words);
-                turned = true;
-            }
-        }
-        turned
-    }
-
-    /// Whether the brackets between the word at `owner` and `end` are sizes, not indices.
-    pub fn declares(&self, owner: usize, end: usize) -> bool {
-        // `float[2][3] a` and `float[2][3](…)`.
-        if self.is_name(end) || self.is(end, "(") {
-            return true;
-        }
-        if !self.is_name(owner) || owner == 0 {
-            return false;
-        }
-        if self.type_before(owner).is_some() {
-            return true;
-        }
-        // `float a, b[2][3]`, or a parameter without a name.
-        let parameter = || {
-            let open = self.enclosing(owner)?;
-            (open > 0 && self.is(open, "(")).then(|| self.type_before(open - 1))?
-        };
-        self.is(owner - 1, ",") && self.list_before(owner - 1).is_some()
-            || (self.is(owner - 1, ",") || self.is(owner - 1, "(")) && parameter().is_some()
     }
 
     /// Where the type starts that stands before a name which is declared.
@@ -298,4 +319,98 @@ impl Text {
         }
         words
     }
+}
+
+/// A token as text. Directives are lines of their own and start with `\n`.
+pub fn word(token: &Token) -> String {
+    let directive = |name: &str, tokens: &[Token]| {
+        let mut line = format!("\n#{name}");
+        for token in tokens {
+            line.push(' ');
+            line.push_str(&word(token));
+        }
+        line.push('\n');
+        line
+    };
+    match &token.value {
+        TokenValue::Ident(name) => name.clone(),
+        TokenValue::Integer(integer) if integer.signed => integer.value.to_string(),
+        TokenValue::Integer(integer) => format!("{}u", integer.value),
+        TokenValue::Float(float) => format!("{:?}", float.value),
+        TokenValue::Punct(punct) => punct_text(*punct).to_owned(),
+        TokenValue::Version(version) => directive("version", &version.tokens),
+        TokenValue::Extension(extension) => directive("extension", &extension.tokens),
+        TokenValue::Pragma(pragma) => directive("pragma", &pragma.tokens),
+    }
+}
+
+pub fn punct_text(punct: Punct) -> &'static str {
+    match punct {
+        Punct::AddAssign => "+=",
+        Punct::SubAssign => "-=",
+        Punct::MulAssign => "*=",
+        Punct::DivAssign => "/=",
+        Punct::ModAssign => "%=",
+        Punct::LeftShiftAssign => "<<=",
+        Punct::RightShiftAssign => ">>=",
+        Punct::AndAssign => "&=",
+        Punct::XorAssign => "^=",
+        Punct::OrAssign => "|=",
+        Punct::Increment => "++",
+        Punct::Decrement => "--",
+        Punct::LogicalAnd => "&&",
+        Punct::LogicalOr => "||",
+        Punct::LogicalXor => "^^",
+        Punct::LessEqual => "<=",
+        Punct::GreaterEqual => ">=",
+        Punct::EqualEqual => "==",
+        Punct::NotEqual => "!=",
+        Punct::LeftShift => "<<",
+        Punct::RightShift => ">>",
+        Punct::LeftBrace => "{",
+        Punct::RightBrace => "}",
+        Punct::LeftParen => "(",
+        Punct::RightParen => ")",
+        Punct::LeftBracket => "[",
+        Punct::RightBracket => "]",
+        Punct::LeftAngle => "<",
+        Punct::RightAngle => ">",
+        Punct::Semicolon => ";",
+        Punct::Comma => ",",
+        Punct::Colon => ":",
+        Punct::Dot => ".",
+        Punct::Equal => "=",
+        Punct::Bang => "!",
+        Punct::Minus => "-",
+        Punct::Tilde => "~",
+        Punct::Plus => "+",
+        Punct::Star => "*",
+        Punct::Slash => "/",
+        Punct::Percent => "%",
+        Punct::Pipe => "|",
+        Punct::Caret => "^",
+        Punct::Ampersand => "&",
+        Punct::Question => "?",
+    }
+}
+
+pub fn without_comments(source: &str) -> String {
+    let mut out = String::with_capacity(source.len());
+    let mut rest = source;
+    while let Some(start) = rest.find('/') {
+        out.push_str(&rest[..start]);
+        let comment = &rest[start..];
+        let end = if comment.starts_with("//") {
+            comment.find('\n')
+        } else if comment.starts_with("/*") {
+            out.push(' ');
+            comment.find("*/").map(|end| end + 2)
+        } else {
+            out.push('/');
+            Some(1)
+        };
+        rest = &comment[end.unwrap_or(comment.len())..];
+    }
+    out.push_str(rest);
+    out
 }

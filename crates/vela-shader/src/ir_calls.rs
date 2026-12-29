@@ -91,8 +91,8 @@ pub fn base_variable(
 /// module variables into locals by itself. Calls that take `private` pointers exist in WGSL alone
 /// and stay as they are, since a local temporary would have the wrong type for them.
 ///
-/// The front end evaluates an `out` / `inout` argument twice before this pass sees it, so the
-/// source of `f(a[i++])` is rewritten before that: see [`rewrite_effects`](crate::glsl_effects).
+/// Not repaired here: the front end evaluates an `out` / `inout` argument twice before this pass
+/// sees it, so `f(a[i++])` advances `i` by two.
 pub fn lower_partial_pointer_arguments(module: &mut Module) {
     let parameters = pointer_parameters(module);
     if parameters.is_empty() {

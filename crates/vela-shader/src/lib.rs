@@ -41,8 +41,6 @@ pub mod glsl;
 #[cfg(feature = "glsl")]
 pub mod glsl_arrays;
 #[cfg(feature = "glsl")]
-pub mod glsl_effects;
-#[cfg(feature = "glsl")]
 pub mod ir_atomic;
 #[cfg(feature = "glsl")]
 pub mod ir_atomic_parts;

@@ -12,8 +12,7 @@ pub struct Measurement {
     pub all: ErrorStats,
     pub without_cuts: ErrorStats,
     pub observed_m_s: f32,
-    /// Maximum local T/S distance or sign-invariant rotation chord along a protected chain.
-    pub protected_peak: f32,
+    pub protection: Protection,
     pub mesh: usize,
     pub vertex: usize,
     pub seconds: f64,
@@ -141,88 +140,117 @@ pub fn times<'a>(job: &'a Job<'_>, raw: Option<&'a v::Raw>) -> impl Iterator<Ite
         Some(time)
     })
 }
+#[derive(Clone, Copy, Debug, Default)]
 pub struct Protection {
-    pub peak: f32,
-    pub errors: Vec<[f32; 3]>,
+    pub stats: ErrorStats,
+    pub joint: u16,
+    /// Local offset of the worst probe, including its length in metres.
+    pub offset: Vec3,
+    pub seconds: f64,
 }
-impl Protection {
-    /// Check the actual decoded interpolation before spending a full surface pass.
-    pub fn check(job: &Job<'_>, decoded: &v::Asset) -> Result<Self> {
-        let a = job.asset;
-        let clip = decoded.clips.first().context("missing decoded clip")?;
-        if clip.binding.clip.coverage.protected.is_empty() {
-            return Ok(Self {
-                peak: 0.,
-                errors: Vec::default(),
-            });
+#[derive(Clone, Copy)]
+pub struct Probes {
+    pub joint: u16,
+    pub offsets: [Vec3; 7],
+}
+impl Probes {
+    pub fn build(job: &Job<'_>, protected: &[u16]) -> Vec<Self> {
+        let joints = &job.asset.rig.skeleton.joints;
+        let mut arms = vec![0.; joints.len()];
+        for &j in protected {
+            arms[j as usize] = job.options.arm_m;
         }
-        let joints = &a.rig.skeleton.joints;
-        let mut required = vec![false; joints.len()];
-        for &j in &clip.binding.clip.coverage.protected {
-            required[j as usize] = true;
+        for &(j, length) in &job.options.arms {
+            arms[j as usize] = length;
         }
         for (i, j) in joints.iter().enumerate().rev() {
-            if required[i]
-                && let Some(p) = j.parent
+            if arms[i] > 0.
+                && let Some(parent) = j.parent
+                && arms[parent as usize] == 0.
             {
-                required[p as usize] = true;
+                arms[parent as usize] = job.options.arm_m;
             }
         }
-        let protected: Vec<_> = required
-            .iter()
+        arms.iter()
             .enumerate()
-            .filter_map(|(j, &b)| b.then_some(j))
-            .collect();
+            .filter(|(_, r)| **r > 0.)
+            .map(|(i, &r)| Self {
+                joint: i as u16,
+                offsets: [
+                    Vec3::ZERO,
+                    Vec3::X,
+                    -Vec3::X,
+                    Vec3::Y,
+                    -Vec3::Y,
+                    Vec3::Z,
+                    -Vec3::Z,
+                ]
+                .map(|p| p * r),
+            })
+            .collect()
+    }
+}
+impl Protection {
+    /// Apply both chains, including all scales, to the same offsets at the same time.
+    pub fn check(job: &Job<'_>, decoded: &v::Asset) -> Result<Self> {
+        let clip = decoded.clips.first().context("missing decoded clip")?;
+        let probes = Probes::build(job, &clip.binding.clip.coverage.protected);
+        let mut worst = Self::default();
+        if probes.is_empty() {
+            return Ok(worst);
+        }
         let raw = match &clip.data {
             v::Payload::Raw(raw) => Some(raw),
             _ => None,
         };
         let mut scratch = vec![Vec4::ZERO; raw.map_or(0, |r| r.curves.len())];
-        let mut src = Pose::new(a.rig.skeleton.clone());
-        let mut dst = Pose::new(a.rig.skeleton.clone());
-        let mut errors = vec![[0f32; 3]; joints.len()];
-        let mut peak = 0f32;
+        let mut src = Pose::new(job.asset.rig.skeleton.clone());
+        let mut dst = Pose::new(job.asset.rig.skeleton.clone());
+        let mut total = Sum::default();
         for time in times(job, raw) {
             job.sample_source(time, &mut src)?;
             clip.sample_local(time, false, &mut dst, &mut scratch)?;
-            for &j in &protected {
-                let x = src.local[j];
-                let y = dst.local[j];
-                let r = Vec4::from_array(x.rotation.to_array());
-                let q = Vec4::from_array(y.rotation.to_array());
-                let distances = [
-                    x.translation.distance(y.translation),
-                    r.distance(q).min(r.distance(-q)),
-                    x.scale.distance(y.scale),
-                ];
-                for (err, d) in errors[j].iter_mut().zip(distances) {
-                    ensure!(d.is_finite(), "non-finite protected sample");
-                    *err = err.max(d);
-                    peak = peak.max(d);
+            src.compose();
+            dst.compose();
+            let mut sum = 0.;
+            for p in &probes {
+                let j = p.joint as usize;
+                for &offset in &p.offsets {
+                    let d = src.world[j]
+                        .transform_point3(offset)
+                        .distance_squared(dst.world[j].transform_point3(offset));
+                    sum += f64::from(d);
+                    if d > total.peak {
+                        total.peak = d;
+                        worst.joint = p.joint;
+                        worst.offset = offset;
+                        worst.seconds = time;
+                    }
                 }
             }
+            ensure!(sum.is_finite(), "non-finite attachment position");
+            total.add(total.peak, sum, probes.len() * 7)?;
         }
-        Ok(Self { peak, errors })
+        worst.stats = total.stats();
+        Ok(worst)
     }
-    pub fn refine(&self, plan: &mut fit::Plan, limit: f32) -> bool {
-        let mut changed = false;
-        for t in &mut plan.tracks {
-            let d = &mut t.descriptor;
-            let target = d.target;
-            if target.channel == Channel::Weight
-                || self.errors[target.index as usize][target.channel as usize] <= limit
-            {
-                continue;
-            }
-            let e = d.exponent as usize;
-            t.costs[..=e].fill(fit::Cost::INVALID);
-            let Some(better) = t.costs.iter().position(|v| v.loss.is_finite()) else {
-                return false;
-            };
-            d.exponent = better as u8;
-            changed = true;
+}
+pub enum Worst {
+    Vertex(Measurement),
+    Probe(Protection),
+}
+impl Worst {
+    pub fn seconds(&self) -> f64 {
+        match self {
+            Self::Vertex(v) => v.seconds,
+            Self::Probe(p) => p.seconds,
         }
-        changed
+    }
+    pub fn position(&self, s: &Sample, a: &v::Asset) -> Vec3 {
+        match self {
+            Self::Vertex(v) => s.point(&a.meshes[v.mesh], v.vertex),
+            Self::Probe(p) => s.pose.world[p.joint as usize].transform_point3(p.offset),
+        }
     }
 }
 pub fn measure(job: &Job<'_>, decoded: &v::Asset) -> Result<Measurement> {
@@ -316,18 +344,18 @@ pub fn improve(
     job: &Job<'_>,
     plan: &mut fit::Plan,
     decoded: &v::Asset,
-    worst: &Measurement,
+    worst: Worst,
 ) -> Result<bool> {
     let a = job.asset;
-    let m = &a.meshes[worst.mesh];
+
     let mut sample = Sample::new(a);
-    let t = worst.seconds;
+    let t = worst.seconds();
     job.sample_source(t, &mut sample.pose)?;
     sample.compose(a);
-    let goal = sample.point(m, worst.vertex);
+    let goal = worst.position(&sample, a);
     decoded.clips[0].sample_local(t, false, &mut sample.pose, &mut [])?;
     sample.compose(a);
-    let before = goal.distance_squared(sample.point(m, worst.vertex));
+    let before = goal.distance_squared(worst.position(&sample, a));
     let at = job.grid.position(t, false)?;
     let f = (at.block * job.grid.intervals) as usize + at.frame;
     let mut best = (0., 0, 0);
@@ -361,7 +389,7 @@ pub fn improve(
             };
             v::assign(&mut sample.pose, d.target, value, v::Key::clip(1).at(0))?;
             sample.compose(a);
-            let after = goal.distance_squared(sample.point(m, worst.vertex));
+            let after = goal.distance_squared(worst.position(&sample, a));
             let gain = (before - after) / f32::from(e - d.exponent);
             if gain > best.0 {
                 best = (gain, i, e);

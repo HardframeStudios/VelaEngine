@@ -168,7 +168,7 @@ pub fn prepare(job: &Job<'_>, plan: &Plan, raw: bool) -> Result<PreparedClip> {
     } else {
         v::Layout::Grid(grid)
     };
-    let clip = v::Clip {
+    let mut clip = v::Clip {
         id: 1,
         name: job.input.name.into(),
         seamless: job.input.seamless,
@@ -203,6 +203,27 @@ pub fn prepare(job: &Job<'_>, plan: &Plan, raw: bool) -> Result<PreparedClip> {
         sections.push(v::Raw { times, curves }.section(1, l)?);
     } else {
         blocks(&clip, &active, &mut sections)?;
+        // A short tail otherwise pays every constant literal and axis tag twice.
+        let grid = clip.grid()?;
+        if job.options.intervals.is_none()
+            && grid.count() == 2
+            && grid.duration() <= 2.
+            && grid.frames as usize * active.len() <= l.page / 16
+        {
+            let mut merged = clip.clone();
+            if let v::Layout::Grid(g) = &mut merged.layout {
+                g.intervals = g.frames - 1;
+            }
+            let mut candidate = Vec::with_capacity(2);
+            candidate.push(merged.section(l)?);
+            blocks(&merged, &active, &mut candidate)?;
+            let bytes =
+                |v: &[v::Section]| v.iter().map(|s| s.bytes.len() + v::ENTRY).sum::<usize>();
+            if bytes(&candidate) < bytes(&sections) {
+                clip = merged;
+                sections = candidate;
+            }
+        }
     }
     Ok(PreparedClip {
         clip,

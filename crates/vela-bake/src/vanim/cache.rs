@@ -1,7 +1,7 @@
 use super::*;
 
 /// Invalidate cached output on any change to the allocator, sampler or file layout.
-pub const VERSION: &[u8] = b"VANIM5-SLERP-BAKE-1";
+pub const VERSION: &[u8] = b"VANIM5-SLERP-BAKE-2";
 
 pub fn key(surface: &v::Prepared, input: Dense<'_>, o: &Options) -> v::Id {
     let mut h = blake3::Hasher::new();
@@ -58,7 +58,17 @@ pub fn key(surface: &v::Prepared, input: Dense<'_>, o: &Options) -> v::Id {
         .update(&o.rms().to_le_bytes())
         .update(&o.validation_hz.to_le_bytes());
     h.update(&o.intervals.unwrap_or_default().to_le_bytes())
-        .update(&o.protected_tolerance.to_le_bytes());
+        .update(&o.arm_m.to_le_bytes())
+        .update(&[
+            o.protected_mm.is_some() as u8,
+            o.protected_rms_mm.is_some() as u8,
+        ])
+        .update(&o.attachment_max().to_le_bytes())
+        .update(&o.attachment_rms().to_le_bytes())
+        .update(&(o.arms.len() as u64).to_le_bytes());
+    for (joint, arm) in &o.arms {
+        h.update(&joint.to_le_bytes()).update(&arm.to_le_bytes());
+    }
     for j in &o.protected {
         h.update(&j.to_le_bytes());
     }

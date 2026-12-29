@@ -101,7 +101,9 @@ pub fn half_turn_morph_and_protected_chain() -> Result<()> {
             let b = bake(&surface, input(&keys), &o)?;
             assert!(b.coverage.omitted.is_empty());
             assert!(b.coverage.protected.contains(&2));
-            assert!(b.measured.protected_peak <= o.protected_tolerance);
+            let protected = b.measured.protection.stats;
+            assert!(protected.max_mm <= max && protected.rms_mm <= f64::from(max / 4.));
+            assert_eq!(protected.samples, 241 * 3 * 7);
             assert!(b.measured.all.max_mm <= max && b.measured.all.rms_mm <= f64::from(max / 4.));
             assert_eq!(b.measured.all.samples, 241 * 3);
             assert_eq!(b.measured.without_cuts.samples, 122 * 3);
@@ -114,15 +116,21 @@ pub fn half_turn_morph_and_protected_chain() -> Result<()> {
             let mut pose = Pose::new(asset.rig.skeleton.clone());
             d.clips[0].sample_local(0.25, false, &mut pose, &mut [vela::glam::Vec4::ZERO; 12])?;
             assert_eq!(pose.local[0].rotation.z.is_sign_positive(), angle < 180.);
-            assert!((pose.local[1].translation.x - 0.062655).abs() <= o.protected_tolerance);
+            pose.compose();
+            let parent = Quat::IDENTITY.slerp(keys[4].rotation, 0.5);
+            let arm = parent * Vec3::X * 0.062655;
+            let mount = parent * Quat::IDENTITY.slerp(keys[6].rotation, 0.5);
+            for p in [Vec3::ZERO, Vec3::X * o.arm_m, Vec3::Y * (-o.arm_m)] {
+                assert!(pose.world[2].transform_point3(p).distance(arm + mount * p) * 1000. <= max);
+            }
             assert!((pose.weights[0] - 0.4125).abs() < 0.005);
             println!(
-                "turn {angle} budget {max} raw {} bytes {} max {} rms {} local {}",
+                "turn {angle} budget {max} raw {} bytes {} max {} rms {} attachment_mm {}",
                 b.raw,
                 b.bytes.len(),
                 b.measured.all.max_mm,
                 b.measured.all.rms_mm,
-                b.measured.protected_peak
+                protected.max_mm
             );
         }
     }
@@ -166,6 +174,25 @@ pub fn pruning_is_auditable_and_never_implicit() -> Result<()> {
     let b = bake(&surface, input(&keys), &o)?;
     assert!(b.coverage.omitted.is_empty());
     assert_eq!(b.coverage.protected, [2]);
+    o.protected.clear();
+    o.arms = vec![(2, 0.6)];
+    keys[5].scale = Vec3::new(2., 0.5, 1.);
+    keys[6].scale.x = 1.000001;
+    let c = bake(&surface, input(&keys), &o)?;
+    assert_eq!(c.coverage.protected, [2]);
+    assert!(c.coverage.omitted.is_empty());
+    assert!(
+        c.constant_channels
+            .contains(&Target::new(Channel::Scale, 2))
+    );
+    assert!(c.measured.protection.stats.max_mm <= o.max_surface_mm);
+    keys[6].scale.x = 1.00015;
+    let d = bake(&surface, input(&keys), &o)?;
+    assert!(
+        !d.constant_channels
+            .contains(&Target::new(Channel::Scale, 2))
+    );
+    assert!(d.measured.protection.stats.max_mm <= o.max_surface_mm);
     Ok(())
 }
 
@@ -245,6 +272,11 @@ pub fn cache_covers_source_and_policy() -> Result<()> {
     let c = cache.bake(&surface, input(&keys), &o)?.key;
     assert_ne!(b, c);
     o.rms_surface_mm = Some(0.03125);
-    assert_ne!(c, cache.bake(&surface, input(&keys), &o)?.key);
+    let d = cache.bake(&surface, input(&keys), &o)?.key;
+    assert_ne!(c, d);
+    o.arms = vec![(2, 0.6)];
+    assert_ne!(d, cache.bake(&surface, input(&keys), &o)?.key);
+    o.arm_m = 0.;
+    assert!(cache.bake(&surface, input(&keys), &o).is_err());
     Ok(())
 }

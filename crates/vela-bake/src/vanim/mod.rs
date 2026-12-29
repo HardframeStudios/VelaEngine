@@ -30,13 +30,18 @@ pub struct Options {
     /// None selects one quarter of max_surface_mm.
     pub rms_surface_mm: Option<f32>,
     pub validation_hz: u32,
-    /// None selects the nearest whole number of intervals in one second.
+    /// None targets a second and also tries one block for clips up to two seconds.
     pub intervals: Option<u32>,
     /// Opt in to surface-only pruning. Explicit protected joints always win.
     pub allow_omissions: bool,
     pub protected: Vec<u16>,
-    /// Local distance at every validation time in metres, scale units or quaternion chord length.
-    pub protected_tolerance: f32,
+    /// Distance to each of six axis probes in joint space, before inherited scaling.
+    pub arm_m: f32,
+    /// Per-joint overrides in metres. An override also protects the joint and its ancestors.
+    pub arms: Vec<(u16, f32)>,
+    /// None uses the same maximum and RMS as the real surface.
+    pub protected_mm: Option<f32>,
+    pub protected_rms_mm: Option<f32>,
     pub fallback: Fallback,
     pub max_passes: u8,
 }
@@ -49,13 +54,22 @@ impl Default for Options {
             intervals: None,
             allow_omissions: false,
             protected: Vec::default(),
-            protected_tolerance: 0.00001,
+            arm_m: 0.30,
+            arms: Vec::default(),
+            protected_mm: None,
+            protected_rms_mm: None,
             fallback: Fallback::Raw,
             max_passes: 10,
         }
     }
 }
 impl Options {
+    pub fn attachment_max(&self) -> f32 {
+        self.protected_mm.unwrap_or(self.max_surface_mm)
+    }
+    pub fn attachment_rms(&self) -> f32 {
+        self.protected_rms_mm.unwrap_or_else(|| self.rms())
+    }
     pub fn rms(&self) -> f32 {
         self.rms_surface_mm.unwrap_or(self.max_surface_mm / 4.)
     }
@@ -74,6 +88,8 @@ pub struct Dense<'a> {
 pub struct Baked {
     pub bytes: Vec<u8>,
     pub coverage: v::Coverage,
+    /// Moving source tracks stored as one value throughout the clip. Still present on disk.
+    pub constant_channels: Vec<v::Target>,
     pub measured: Measurement,
     pub raw: bool,
     /// Grid candidates decoded, including those rejected by the attachment pass.
@@ -160,7 +176,8 @@ impl<'a> Job<'a> {
             [
                 options.max_surface_mm,
                 options.rms(),
-                options.protected_tolerance
+                options.attachment_max(),
+                options.attachment_rms()
             ]
             .iter()
             .all(|&x| x.is_finite() && x >= 0.)
@@ -172,6 +189,21 @@ impl<'a> Job<'a> {
             options.protected.iter().all(|&i| (i as usize) < n),
             "protected joint outside rig"
         );
+        let mut seen = vec![false; n];
+        ensure!(
+            options.arm_m.is_finite() && options.arm_m > 0.,
+            "invalid attachment length"
+        );
+        for &(j, arm) in &options.arms {
+            let slot = seen
+                .get_mut(j as usize)
+                .context("attachment joint outside rig")?;
+            ensure!(
+                !*slot && arm.is_finite() && arm > 0.,
+                "invalid or duplicate attachment length"
+            );
+            *slot = true;
+        }
         if input.seamless {
             for (a, b) in input.locals[..n]
                 .iter()
@@ -260,9 +292,18 @@ pub fn run(
     let job = Job::new(&asset, input, options)?;
     let mut plan = fit::Plan::new(&job)?;
     let mut validation = Duration::ZERO;
-    let mut raw = options.max_surface_mm == 0. || options.rms() == 0.;
+    let mut raw = options.max_surface_mm == 0.
+        || options.rms() == 0.
+        || (!plan.coverage.protected.is_empty()
+            && (options.attachment_max() == 0. || options.attachment_rms() == 0.));
     let mut passes = 0;
-    let mut precision = 1.;
+    // Joint and vertex estimates take the larger penalty per channel. Start with
+    // a cheaper proposal for the two populations. Both measured limits stay fixed.
+    let mut precision = if plan.coverage.protected.is_empty() {
+        1.
+    } else {
+        2.
+    };
     let mut checked: Vec<Vec<u8>> = Vec::with_capacity(options.max_passes as usize);
     if !raw && !plan.select(precision) {
         ensure!(
@@ -296,24 +337,39 @@ pub fn run(
         if !raw {
             passes += 1;
         }
-        if protection.peak > options.protected_tolerance {
+        if protection.stats.max_mm > options.attachment_max()
+            || protection.stats.rms_mm > f64::from(options.attachment_rms())
+        {
             validation += check.elapsed();
-            if !raw
-                && passes < options.max_passes
-                && protection.refine(&mut plan, options.protected_tolerance)
-            {
-                continue;
+            if !raw && passes < options.max_passes {
+                if protection.stats.rms_mm <= f64::from(options.attachment_rms())
+                    && surface::improve(
+                        &job,
+                        &mut plan,
+                        &decoded,
+                        surface::Worst::Probe(protection),
+                    )?
+                {
+                    continue;
+                }
+                precision *= 0.49;
+                if plan.select(precision) {
+                    continue;
+                }
             }
             ensure!(
                 !raw && options.fallback == Fallback::Raw,
-                "BudgetUnreachable: protected chain error {}",
-                protection.peak
+                "BudgetUnreachable: protected joint {}, t={}, max {} mm, RMS {} mm",
+                protection.joint,
+                protection.seconds,
+                protection.stats.max_mm,
+                protection.stats.rms_mm
             );
             raw = true;
             continue;
         }
         let mut measured = surface::measure(&job, &decoded)?;
-        measured.protected_peak = protection.peak;
+        measured.protection = protection;
         validation += check.elapsed();
         if measured.all.max_mm <= options.max_surface_mm
             && measured.all.rms_mm <= f64::from(options.rms())
@@ -322,6 +378,7 @@ pub fn run(
             return Ok(Baked {
                 bytes,
                 coverage: encoded.clip.coverage,
+                constant_channels: plan.constants(&decoded)?,
                 measured,
                 raw,
                 passes,
@@ -343,7 +400,7 @@ pub fn run(
         }
         if passes < options.max_passes {
             if measured.all.rms_mm <= f64::from(options.rms())
-                && surface::improve(&job, &mut plan, &decoded, &measured)?
+                && surface::improve(&job, &mut plan, &decoded, surface::Worst::Vertex(measured))?
             {
                 continue;
             }

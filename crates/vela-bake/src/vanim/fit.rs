@@ -12,6 +12,47 @@ impl Gain {
         self.sum += f64::from(x).powi(2);
     }
 }
+/// Approximate leverage for planning only. Propagate each point up the rest chain
+/// in joint space so that singular rest scales need no inverse.
+pub fn probe_gains(job: &Job<'_>, probes: &[surface::Probes]) -> Vec<[Gain; 3]> {
+    let joints = &job.asset.rig.skeleton.joints;
+    let mut gains = vec![[Gain::default(); 3]; joints.len()];
+    for group in probes {
+        for &offset in &group.offsets {
+            let mut j = group.joint as usize;
+            let mut p = offset;
+            loop {
+                let b = &joints[j];
+                gains[j][0].add(1.);
+                gains[j][1].add(2. * (p * b.rest.scale).length());
+                gains[j][2].add(p.length());
+                let Some(parent) = b.parent else {
+                    break;
+                };
+                p = b.rest.matrix().transform_point3(p);
+                j = parent as usize;
+            }
+        }
+    }
+    gains
+}
+#[derive(Clone, Copy)]
+pub struct Penalty {
+    pub mean: f64,
+    pub peak: f64,
+}
+impl Penalty {
+    pub fn new(gain: Gain, count: usize, max: f32, rms: f32) -> Self {
+        Self {
+            mean: gain.sum / count as f64 / (f64::from(rms) * 0.00094).powi(2),
+            peak: 0.1 * (f64::from(gain.peak) / (f64::from(max) * 0.00094)).powi(2),
+        }
+    }
+    pub fn include(&mut self, other: Self) {
+        self.mean = self.mean.max(other.mean);
+        self.peak = self.peak.max(other.peak);
+    }
+}
 pub struct Influence {
     pub joints: Vec<[Gain; 3]>,
     pub weights: Vec<Gain>,
@@ -175,15 +216,8 @@ impl Track {
             )
             .ok()
     }
-    pub fn cost(
-        &self,
-        e: u8,
-        gain: Gain,
-        vertices: usize,
-        opt: &Options,
-        protected: bool,
-    ) -> Option<Cost> {
-        if e == 0 && (protected || !opt.allow_omissions) {
+    pub fn cost(&self, e: u8, penalty: Penalty, required: bool) -> Option<Cost> {
+        if e == 0 && required {
             return None;
         }
         let rotation = self.descriptor.target.channel == Channel::Rotation;
@@ -193,7 +227,7 @@ impl Track {
         let mut last = Vec4::ZERO;
         let mut bits = 0.;
         let mut constant = true;
-        let mut moving = false;
+
         for (f, &v) in self.values.iter().enumerate() {
             let x = if e == 0 {
                 self.rest
@@ -219,14 +253,9 @@ impl Track {
                 }
                 last = aligned;
             }
-            moving |= v != self.values[0] && (!rotation || v != -self.values[0]);
+
             peak = peak.max(err);
             sum += f64::from(err);
-        }
-        // Preserve the channel even when every key maps to the same finest code.
-        // Sub-ULP variation alone must not force a full RAW clip.
-        if protected && (peak.sqrt() > opt.protected_tolerance || (moving && constant && e < 22)) {
-            return None;
         }
         let lanes = self.descriptor.lanes() as f64;
         let bits = if e == 0 {
@@ -234,10 +263,7 @@ impl Track {
         } else {
             6. + lanes * f64::from(e + 2) + if constant { 0. } else { bits + 7. * lanes }
         };
-        let rms = f64::from(opt.rms()) * 0.00094;
-        let max = f64::from(opt.max_surface_mm) * 0.00094;
-        let loss = sum / self.values.len() as f64 * gain.sum / vertices as f64 / rms.powi(2)
-            + 0.1 * f64::from(peak) * (f64::from(gain.peak) / max).powi(2);
+        let loss = sum / self.values.len() as f64 * penalty.mean + f64::from(peak) * penalty.peak;
         loss.is_finite().then_some(Cost { loss, bits })
     }
 }
@@ -258,17 +284,18 @@ impl Plan {
         for &j in &opt.protected {
             protect[j as usize] = true;
         }
-        let protected = protect
+        for &(j, _) in &opt.arms {
+            protect[j as usize] = true;
+        }
+        let protected: Vec<_> = protect
             .iter()
             .enumerate()
             .filter_map(|(i, &v)| v.then_some(i as u16))
             .collect();
-        for (i, j) in s.joints.iter().enumerate().rev() {
-            if protect[i]
-                && let Some(p) = j.parent
-            {
-                protect[p as usize] = true;
-            }
+        let probes = surface::Probes::build(job, &protected);
+        let gains = probe_gains(job, &probes);
+        for p in &probes {
+            protect[p.joint as usize] = true;
         }
         let mut coverage = v::Coverage {
             protected,
@@ -326,8 +353,17 @@ impl Plan {
                     g.joints[j][kind as usize]
                 };
                 if opt.rms() > 0. && opt.max_surface_mm > 0. {
+                    let mut penalty = Penalty::new(gain, g.vertices, opt.max_surface_mm, opt.rms());
+                    if required {
+                        penalty.include(Penalty::new(
+                            gains[j][kind as usize],
+                            probes.len() * 7,
+                            opt.attachment_max(),
+                            opt.attachment_rms(),
+                        ));
+                    }
                     for e in 0..=22 {
-                        if let Some(cost) = t.cost(e, gain, g.vertices, opt, required) {
+                        if let Some(cost) = t.cost(e, penalty, required || !opt.allow_omissions) {
                             t.costs[e as usize] = cost;
                         }
                     }
@@ -337,6 +373,39 @@ impl Plan {
         }
         coverage.rest.sort_unstable_by_key(|t| t.word());
         Ok(Self { tracks, coverage })
+    }
+    pub fn constants(&self, decoded: &v::Asset) -> Result<Vec<v::Target>> {
+        let mut out = Vec::with_capacity(self.tracks.len());
+        let Some(clip) = decoded.clips.first() else {
+            bail!("missing decoded clip");
+        };
+        let v::Payload::Grid(pages) = &clip.data else {
+            return Ok(out);
+        };
+        let grid = clip.binding.clip.grid()?;
+        let width = grid.tracks.len();
+        let mut active = self.tracks.iter().filter(|t| t.descriptor.exponent > 0);
+        for (i, d) in grid.tracks.iter().enumerate() {
+            let t = active.next().context("missing source track")?;
+            ensure!(d.target == t.descriptor.target, "channel mismatch");
+            let first = *t.values.first().context("missing source keys")?;
+            let same =
+                |x: Vec4, y: Vec4| x == y || (d.target.channel == Channel::Rotation && x == -y);
+            if t.values.iter().all(|&x| same(x, first)) {
+                continue;
+            }
+            let key = *pages
+                .first()
+                .and_then(|p| p.keys.get(i))
+                .context("missing decoded keys")?;
+            if pages
+                .iter()
+                .all(|page| page.keys.chunks_exact(width).all(|row| same(row[i], key)))
+            {
+                out.push(d.target);
+            }
+        }
+        Ok(out)
     }
     pub fn select(&mut self, limit: f64) -> bool {
         for track in &mut self.tracks {

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use vela_animation::archive::v5::Target;
 use vela_bake::vanim::input::{Layout, Scene};
 
-pub const HELP: &str = "vela-bake animation --input JOB.json --output FILE.vanim [--layout bundle|clips|rig] [--max-surface-mm MM] [--block-seconds S]";
+pub const HELP: &str = "vela-bake animation --input JOB.json --output FILE.vanim [--layout bundle|clips|rig] [--max-surface-mm MM] [--block-seconds S] [--key-rate auto|source|HZ]";
 
 pub fn targets(list: &[Target]) -> Vec<Value> {
     list.iter()
@@ -14,6 +14,8 @@ pub fn targets(list: &[Target]) -> Vec<Value> {
 }
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
+    use vela_bake::vanim::KeyRate;
+    let mut rate = None;
     let mut input = None;
     let mut output = None;
     let mut layout = Layout::default();
@@ -30,6 +32,13 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             .next()
             .with_context(|| format!("missing value for {flag}\n{HELP}"))?;
         match flag.as_str() {
+            "--key-rate" => {
+                rate = Some(match value.as_str() {
+                    "auto" => KeyRate::Auto,
+                    "source" => KeyRate::Source,
+                    _ => KeyRate::Hz(value.parse().context("--key-rate")?),
+                })
+            }
             "--input" => input = Some(PathBuf::from(value)),
             "--output" => output = Some(PathBuf::from(value)),
             "--layout" => {
@@ -60,6 +69,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         "--output must end in .vanim"
     );
     let mut scene = Scene::read(&input)?;
+    if let Some(r) = rate {
+        scene.options.key_rate = r;
+    }
     if let Some(max) = max {
         scene.options.max_surface_mm = max;
     }
@@ -73,6 +85,9 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
             let p = m.protection;
             json!({
                 "name":c.name,
+            "source_rate":c.frequency.source,"key_rate":c.frequency.stored,
+            "grids":c.frequency.grids,"full_checks":c.frequency.full_checks,
+            "warning":c.frequency.warning(),
                 "raw":c.raw,
                 "surface":{"max_mm":m.all.max_mm,"rms_mm":m.all.rms_mm,"samples":m.all.samples},
                 "attachments":{

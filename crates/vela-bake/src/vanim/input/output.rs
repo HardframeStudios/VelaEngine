@@ -9,6 +9,7 @@ pub enum Layout {
     Rig,
 }
 pub struct Summary {
+    pub frequency: crate::vanim::RateReport,
     pub name: String,
     pub measured: Measurement,
     pub raw: bool,
@@ -78,6 +79,7 @@ impl Scene {
                 .filter(|&n| n <= limits.memory)
                 .with_context(|| format!("job.clips[{i}]: output memory budget"))?;
             clips.push(Summary {
+                frequency: baked.frequency,
                 name: c.name.clone(),
                 measured: baked.measured,
                 raw: baked.raw,

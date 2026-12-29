@@ -13,6 +13,23 @@ The same Rust entry point is `vela_bake::vanim::input::Scene::read("scene.json")
 - `--layout clips` writes one or more clips for an external rig. Keep the matching static asset for playback.
 - `--max-surface-mm` overrides the job tolerance. `--block-seconds` (0.5 to 2) rounds to whole intervals per clip. The corresponding library call is `scene.bake_with_blocks(layout, Some(seconds))`.
 
+### Choosing the key rate
+
+The clip's `rate` always describes the input. The job field `key_rate`, CLI
+`--key-rate` and Rust `Options.key_rate` control the output.
+
+| Setting | Behaviour |
+|---|---|
+| `"auto"` (default) | For dense input, compare nested grids by encoded byte count. Each grid keeps every kth input sample, where k divides the rate numerator and the interval count. Retain at least one Hz. Prefer more samples on a tie. |
+| `"source"` | Keep the source grid. |
+| Positive integer Hz | Require an exact subgrid, including the last sample. Fail if the rate is incompatible or violates the error limits. |
+
+Clips with cuts retain their original grid. Auto also keeps inputs below 240 Hz
+and reports a warning because the poses between samples are unknown. All modes
+validate against the original dense motion, including morphs and attachments.
+Inspect `source_rate`, `key_rate`, `grids`, `full_checks` and `warning` in the
+CLI report or `Baked.frequency` in Rust. Keep the dense input for subsequent bakes.
+
 ## Python example
 
 Given an evaluated array `poses` and a matching prepared rig without morph slots, write one external clip. Use a sample rate that captures motion **between** authored keys.

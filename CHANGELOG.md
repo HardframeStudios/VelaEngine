@@ -14,6 +14,10 @@ same bytes as before.
 
 ### Changed
 
+- Dense animation baking compares encoded key rates against the original
+  samples. Use `--key-rate source` to preserve the input grid or specify
+  an integer rate. Sparse inputs carry an interpolation warning.
+
 - `vela-bake animation --input scene.json --output motion.vanim` accepts evaluated
   local poses, skins and morphs with the `vanim` feature. The [tool input guide](crates/vela-bake/animation-input.md)
   covers shared rigs, clip-only output and per-joint attachment lengths.

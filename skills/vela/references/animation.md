@@ -4,6 +4,8 @@ Features: `animation` (`Skeleton`, `Pose`, `PoseSolver`, `AnimationClip`, `Compi
 
 ## Invariants & Formulas
 
+- **Key rate** defaults to `KeyRate::Auto` in `vela_bake::vanim`. Supply evaluated samples at 240 Hz or more. Check `Baked.frequency.warning()` for sparse input or use `KeyRate::Source` to retain every frame.
+
 - **Tool export** with `vela-bake` feature `vanim` uses `vela-bake animation --input scene.json --output motion.vanim` or `vanim::input::Scene::read` and `Scene::bake`. Send only the baked archive to the player. See [dense input](../../../crates/vela-bake/animation-input.md).
 
 - **Offline V5** uses the independent `vela-bake` feature `vanim`. Call `vela_bake::vanim::bake(&static_bundle, dense, &options)` with a `Prepared::bundle` and frame-major local poses and weights. Set `Options.max_surface_mm` and optional `rms_surface_mm` (defaults to max/4). Keep one `BakeCache` per asset when rebaking. The existing glTF importer is independent.

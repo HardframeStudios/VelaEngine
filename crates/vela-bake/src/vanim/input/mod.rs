@@ -117,6 +117,7 @@ impl Scene {
         };
         root.fields(&[
             "version",
+            "key_rate",
             "rig",
             "meshes",
             "skins",
@@ -161,6 +162,13 @@ impl Scene {
 
 pub fn options(root: &Field<'_>, n: usize) -> Result<Options> {
     let mut o = Options::default();
+    if let Some(rate) = root.opt("key_rate") {
+        o.key_rate = match rate.value.as_str() {
+            Some("auto") => super::KeyRate::Auto,
+            Some("source") => super::KeyRate::Source,
+            _ => super::KeyRate::Hz(rate.number()?),
+        };
+    }
     let tolerance = |name| -> Result<Option<f32>> {
         root.opt(name)
             .map(|a| {

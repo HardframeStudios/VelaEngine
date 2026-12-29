@@ -442,6 +442,15 @@ pub fn link_entry_modules_with_source(
     }
 
     naga::compact::compact(&mut merged, naga::compact::KeepUnused::No);
+    // What is left is called, and the front end closes even an empty body with a `return`.
+    let mut functions = merged.functions.iter();
+    if let Some((_, function)) = functions.find(|(_, function)| function.body.is_empty()) {
+        return Err(ShaderError::IrLink(format!(
+            "{}: function `{}` is called but has a prototype only",
+            diag_ctx(),
+            function.name.as_deref().unwrap_or("?")
+        )));
+    }
 
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),

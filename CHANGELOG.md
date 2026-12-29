@@ -7,7 +7,10 @@
 Bake assets again to get these changes, except to mips built while loading. Files
 baked before still load and look as they did. Without a size limit, colour maps
 without transparency, normal maps and ORM maps without a normal map bake to the
-same bytes as before, except with `--profile astc`.
+same bytes as before, except with `--profile astc`. Virtualized meshes (`--dag`)
+made of many thin separate parts (boards, slats, pickets) also change their baked
+hierarchy and need a rebake for the coverage fix; single-part meshes bake to the
+same bytes as before.
 
 ### Changed
 
@@ -115,6 +118,15 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Virtualized meshes (`ClusterDag`) built from many thin separate parts (boards,
+  slats, pickets, stair treads) no longer thin out by 20-45 % while parts are
+  still wider than 2 px. Mixed-scale multi-part groups simplify larger surfaces
+  before thin parts shrink, per-part surface area loss enters the group error,
+  and coarse-level pruning scales surviving unlocked peers up to 1.45x (snapped
+  to the dyadic lattice) without moving boundary-locked vertices. Because thin
+  parts stay on the fine cut until ~2 px, mid-range cuts of pure thin-part
+  meshes draw ~2.2-2.7x more triangles and dense foliage crowns ~24% more
+  (far cuts stay unchanged). Single-part meshes bake bit-for-bit the same.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

@@ -342,6 +342,7 @@ impl LightingPipeline {
     /// Encode custom work before opaque geometry and again after transparent
     /// draws, before post. The effects hook sees the jittered render list and
     /// current sized depth/HDR views (use linear HDR with post enabled).
+    /// What the first hook encodes is submitted even if the frame then fails.
     pub fn render_captured_with_effects(
         &mut self,
         queue: &w::Queue,

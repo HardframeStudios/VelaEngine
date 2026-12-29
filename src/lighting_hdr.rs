@@ -480,8 +480,10 @@ impl LightingPipeline {
                     self.encode_post(queue, &mut encoder, scene, &list, target, frame);
                 }
                 overlay(&mut encoder);
-                queue.submit([encoder.finish()]);
             }
+            // Also a frame that failed: the hook counts on what it has encoded. Skinning, for
+            // one, dispatches every pose once.
+            queue.submit([encoder.finish()]);
         }
         #[cfg(feature = "post")]
         if let Some(frame) = post_frame {

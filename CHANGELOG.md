@@ -139,6 +139,10 @@ same bytes as before, except with `--profile astc`.
   the object, by a mask and by the direction of the eye. `SurfaceDetail::App(id)` picks the
   meshes. Without such a function nothing is compiled, bound or drawn otherwise. Example
   `surface_shader`.
+- `vela-compare` judges examples without a GPU timer by whole-frame time (`ms/f`,
+  `wall_ms`, `frame_ms`), supports `--metric NAME`, `--args "LIST"` and `--build-only`,
+  uses `cpu_median=` from `garden`/`terrain`, and refuses missing, non-finite or
+  non-positive durations instead of falling back to earlier JSON records.
 - Several environments in one scene: `LitRenderer::set_environments` takes up to 16 of one
   size and format, and `Mesh::with_environment` picks the one that lights an object and shows
   in it. They share one texture binding. `Environment::write` replaces one in a running scene,

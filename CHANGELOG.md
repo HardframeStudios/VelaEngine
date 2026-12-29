@@ -507,6 +507,9 @@ same bytes as before.
   Cargo features `csm` and `hdr`. The previews and the examples use it. Applications that call
   `instance.request_adapter` get a warning from `gpu::request_device`; replace the call with
   `gpu::request_adapter(&instance, &options)`. `gpu::check_fit` checks one adapter.
+- `LightingSettings::low` and `with_low_quality`: low-cost shading preset lowering god-ray
+  steps, GTAO spatial filtering, contact shadows, PCSS sun shadow filtering, and SSR steps
+  while keeping native resolution.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `Emitter::rest_speed` (0.1 m/s) of `Aetherloom`: with `Collision::Bounce`, slower contacts send no

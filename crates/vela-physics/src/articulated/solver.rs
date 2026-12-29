@@ -133,6 +133,11 @@ impl ArticulatedBody {
         for c in 0..self.contacts.len() {
             self.contacts[c].restitution_bias = self.contact_speed(c);
         }
+        let pre_world_lin = if self.fixed_base {
+            Vec3::ZERO
+        } else {
+            self.root_rot * Vec3::from(self.root_vel.lin)
+        };
 
         // 3. Featherstone ABA forward dynamics (implicit joint damping) -> unconstrained velocity update
         self.compute_aba_with_dt(dt);
@@ -252,6 +257,7 @@ impl ArticulatedBody {
         // A body that stands on something does not fall in this tick. One contact may carry it, or
         // all of them together, as the walls of a ditch do.
         let mut stands = false;
+        let mut bounced = false;
         let up = -Vec3::from_array(self.config.gravity).normalize_or_zero();
         let (mut support, mut grip) = (Vec3::ZERO, 0.0);
         for ct in &mut self.contacts {
@@ -262,12 +268,16 @@ impl ArticulatedBody {
             };
             ct.push_bias = ((ct.depth - slop) * share).max(0.0) * inv_dt;
             needs_push |= ct.push_bias > 0.0;
-            if ct.link_b.is_none() && ct.normal_impulse > 0.0 && ct.restitution_bias <= 0.0 {
-                let push = ct.normal * ct.normal_impulse;
-                let hold = ct.friction * ct.normal_impulse;
-                stands |= carries(push, hold, up);
-                support += push;
-                grip += hold;
+            if ct.link_b.is_none() && ct.normal_impulse > 0.0 {
+                if ct.restitution_bias > 0.0 {
+                    bounced = true;
+                } else {
+                    let push = ct.normal * ct.normal_impulse;
+                    let hold = ct.friction * ct.normal_impulse;
+                    stands |= carries(push, hold, up);
+                    support += push;
+                    grip += hold;
+                }
             }
         }
         stands |= carries(support, grip, up);
@@ -328,11 +338,23 @@ impl ArticulatedBody {
             let v_world_lin = Vec3::from(w_mat * total_root.lin);
             let v_world_ang = Vec3::from(w_mat * total_root.ang);
             // The mean velocity of a fall is half a step of gravity behind the final one. Only
-            // gravity counts here: the same for stiff joints would make them swing up.
+            // gravity that was not cancelled by contacts counts: subtracting full gravity on a
+            // smooth slope or floor edge lifts the body upward and injects potential energy.
+            let gravity = Vec3::from_array(self.config.gravity);
             let half_step = if stands {
                 Vec3::ZERO
+            } else if bounced {
+                gravity * (0.5 * dt)
             } else {
-                Vec3::from_array(self.config.gravity) * (0.5 * dt)
+                let g_step = gravity * dt;
+                let g_len2 = g_step.length_squared();
+                if g_len2 > 1e-12 {
+                    let post_lin = Vec3::from(w_mat * self.root_vel.lin);
+                    let frac = ((post_lin - pre_world_lin).dot(g_step) / g_len2).clamp(0.0, 1.0);
+                    g_step * (0.5 * frac)
+                } else {
+                    Vec3::ZERO
+                }
             };
             self.root_pos += (v_world_lin - half_step) * dt;
             self.root_rot = (Quat::from_scaled_axis(v_world_ang * dt) * self.root_rot).normalize();

@@ -173,6 +173,8 @@ same bytes as before, except with `--profile astc`.
   had a smaller highlight and too little reflection.
 - glTF cameras without `zfar` see 2000 km, not 1000 times their near
   distance. Set `BakeOptions::open_far` to choose another one.
+- The streak of a particle sprite ends where the particle was when the exposure began. One that
+  flew at the camera drew it across the screen, one that flew away drew it too short.
 
 - One mesh above the streaming budget no longer keeps others from loading:
   `ResidencyManager::prepare_geometry`, `prepare_meshes` and `prepare_view` return

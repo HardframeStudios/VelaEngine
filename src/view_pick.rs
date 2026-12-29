@@ -208,14 +208,15 @@ pub fn ray_boxes_x4(
             let z0 = f32x4_mul(f32x4_sub(f32x4_sub(cz, hz), oz), iz);
             let z1 = f32x4_mul(f32x4_sub(f32x4_add(cz, hz), oz), iz);
 
-            let near = core::arch::wasm32::f32x4_pmax(
-                core::arch::wasm32::f32x4_pmax(f32x4_min(x0, x1), f32x4_splat(0.0)),
-                core::arch::wasm32::f32x4_pmax(f32x4_min(y0, y1), f32x4_min(z0, z1)),
-            );
-            let tmax = core::arch::wasm32::f32x4_pmin(
-                core::arch::wasm32::f32x4_pmin(f32x4_max(x0, x1), f32x4_splat(far)),
-                core::arch::wasm32::f32x4_pmin(f32x4_max(y0, y1), f32x4_max(z0, z1)),
-            );
+            // pmin/pmax keep the first operand on unordered comparisons. Fold each
+            // slab into a finite bound so a parallel face ignores only its own axis.
+            use core::arch::wasm32::{f32x4_pmax, f32x4_pmin};
+            let near = f32x4_pmax(f32x4_splat(0.0), f32x4_min(x0, x1));
+            let near = f32x4_pmax(near, f32x4_min(y0, y1));
+            let near = f32x4_pmax(near, f32x4_min(z0, z1));
+            let tmax = f32x4_pmin(f32x4_splat(far), f32x4_max(x0, x1));
+            let tmax = f32x4_pmin(tmax, f32x4_max(y0, y1));
+            let tmax = f32x4_pmin(tmax, f32x4_max(z0, z1));
             i32x4_bitmask(f32x4_le(
                 near,
                 f32x4_mul(tmax, f32x4_splat(1.0 + 8.0 * f32::EPSILON)),

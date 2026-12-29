@@ -129,6 +129,9 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- `LightingPipeline::render_captured_with_effects` submits what its first hook encoded even
+  if the frame then fails. A character that was skinned in such a frame and then held still
+  kept the pose before it.
 
 ### Added
 

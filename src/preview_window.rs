@@ -171,11 +171,14 @@ impl WindowSession {
         descriptor.flags = gpu::instance_flags();
         let instance = w::Instance::new(descriptor);
         let surface = instance.create_surface(window.clone())?;
-        let adapter = gpu::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-            power_preference: cfg.power,
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))?;
+        let adapter = gpu::block_on(gpu::request_adapter(
+            &instance,
+            &w::RequestAdapterOptions {
+                power_preference: cfg.power,
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            },
+        ))?;
         let physical = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
         let mut config = surface
@@ -478,11 +481,14 @@ pub fn run_window_with<H: WindowHost + 'static>(
 /// Request a headless GPU adapter with standard Vela flags.
 pub fn headless_adapter(power: w::PowerPreference) -> Result<w::Adapter> {
     let instance = w::Instance::new(gpu::instance_descriptor());
-    let adapter = gpu::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-        power_preference: power,
-        compatible_surface: None,
-        ..Default::default()
-    }))?;
+    let adapter = gpu::block_on(gpu::request_adapter(
+        &instance,
+        &w::RequestAdapterOptions {
+            power_preference: power,
+            compatible_surface: None,
+            ..Default::default()
+        },
+    ))?;
     Ok(adapter)
 }
 

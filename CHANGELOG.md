@@ -43,6 +43,8 @@ same bytes as before, except with `--profile astc`.
   missing for that frame.
 - A view draws more than 4,194,240 flat clusters, tiles of virtual geometry or whole
   instances, hidden or not. One more, and the frame failed in validation.
+- The same limit is gone for batches of whole instances and for instances that change here and
+  there in one frame.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The

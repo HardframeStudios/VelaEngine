@@ -117,14 +117,14 @@ same bytes as before, except with `--profile astc`.
   tuned for at a tick of `dt`, set `jump_speed` to `sqrt(jump_speed * max(jump_speed - gravity * dt, 0))`.
   Zero means it did not leave the ground before.
   `last_landing_speed` is the speed at the touch, not at the end of that tick.
-- `Body::sweep_integrated` and `sweep_integrated_with` take `delta` as the mean velocity over
-  the tick times `dt`, `(velocity - acceleration_step * 0.5) * dt`. Code that steps bodies by
-  hand and still passes `velocity * dt` gets lower bounces than before: 1.80 instead of 1.87 m
-  after a fall from 2 m at 30 Hz, 2.01 m with the mean.
+- Rename `Body::sweep_integrated` to `sweep_mean_delta` and `sweep_integrated_with` to
+  `sweep_mean_delta_with`. After adding `acceleration_step` to `velocity`, replace
+  `velocity * dt` with `(velocity - acceleration_step * 0.5) * dt` for the displacement.
+  With `None` the displacement is still a position correction.
+- `Dynamics` gains `rebounds`, a reusable scratch vector. Use `..Default::default()`
+  in struct literals or initialize it with `Vec::with_capacity(body_count)`.
 - `Body::velocity` in `Dynamics` is the velocity at the end of the tick. A body that hangs still
   on a link reads half a tick of gravity (0.08 m/s at 60 Hz) instead of zero.
-- The time of `Dynamics::step` changed with it: a body that rolls costs 6 ns more per step with
-  `swept_constraints` and 11 ns more without (2.5 %). Free flight with it is 16 % cheaper.
 
 ### Fixed
 
@@ -145,8 +145,10 @@ same bytes as before, except with `--profile astc`.
 - A `Body` in `Dynamics` bounces to the height its `restitution` gives, at any tick length. It
   lost 4 % per bounce at 60 Hz, and with `swept_constraints = false` it hardly bounced at all.
   With `swept_constraints = false`, a body that a link pulls in that tick does not bounce.
-  Known limit: at 30 Hz, linked bodies with a `restitution` of 0.9 or more can still gain energy
-  when they land. That is rare, but the worst case is about twice as strong as before.
+  With swept constraints, distance links now limit velocity corrections after a bounce.
+  A link can still be stretched when its endpoints are already moving together. Turning
+  that stretch into speed used to accelerate the rebound. Residual stretch can still
+  add energy in later ticks.
 
 ### Added
 

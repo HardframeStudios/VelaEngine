@@ -11,6 +11,9 @@ layout(location = 4) out vec3 v_object_p;
 layout(location = 5) flat out uint v_lod;
 
 void main() {
+#ifdef VELA_VERTEX_COLORS
+    v_tint = vertex_tint(uint(gl_VertexIndex));
+#endif
 #ifdef VELA_MATERIALS
     v_map = map_ids[instance_row(in_row)];
     v_uv = vec2(0.0);

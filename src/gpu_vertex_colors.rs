@@ -201,3 +201,24 @@ impl Renderer {
         true
     }
 }
+
+#[cfg(any(feature = "csm", feature = "hdr"))]
+impl crate::lighting::LightingPipeline {
+    pub fn sync_vertex_colors(&mut self, queue: &w::Queue, pool: &GeometryPool) {
+        if !self.color.has_vertex_colors {
+            self.renderer.set_vertex_colors(None);
+            return;
+        }
+        if self
+            .color_stream
+            .as_ref()
+            .is_none_or(|s| s.vertices != pool.vertices)
+        {
+            self.color_stream = Some(Box::new(ColorStream::new(&self.renderer.device, pool)));
+        }
+        if let Some(stream) = &mut self.color_stream {
+            stream.sync(queue, pool);
+            self.renderer.set_vertex_colors(Some(&stream.buffer));
+        }
+    }
+}

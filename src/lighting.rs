@@ -72,6 +72,8 @@ pub struct LightingPipeline {
     #[cfg(feature = "temporal-upscaling")]
     pub texture_gradient_scale: [f32; 2],
     pub color: Stream,
+    #[cfg(feature = "vertex-colors")]
+    pub color_stream: Option<Box<crate::gpu::vertex_colors::ColorStream>>,
     #[cfg(feature = "csm")]
     pub static_streams: [Stream; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
@@ -201,6 +203,8 @@ impl LightingPipeline {
             #[cfg(feature = "temporal-upscaling")]
             texture_gradient_scale: [1., 1.],
             color: Stream::default(),
+            #[cfg(feature = "vertex-colors")]
+            color_stream: None,
             #[cfg(feature = "csm")]
             static_streams: std::array::from_fn(|_| Stream::default()),
             #[cfg(feature = "csm")]
@@ -580,6 +584,8 @@ impl LightingPipeline {
             &settings,
         )?;
 
+        #[cfg(feature = "vertex-colors")]
+        self.sync_vertex_colors(queue, &gpu.pool);
         let hdr_on = cfg!(feature = "hdr") && (self.renderer.active_stages & STAGE_HDR) != 0;
         let occ_active =
             hdr_on && self.renderer.supports_gpu_cull && self.renderer.occlusion.is_some();

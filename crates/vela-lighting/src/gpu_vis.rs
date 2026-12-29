@@ -313,6 +313,18 @@ impl LitRenderer {
             depth_stencil_attachment: None,
             ..Default::default()
         });
+        #[cfg(all(feature = "vertex-colors", not(feature = "materials")))]
+        let pipeline =
+            if let Some(tint) = self.active_colors().and_then(|colors| colors.tint.as_ref()) {
+                pass.set_bind_group(3, &tint.group, &[]);
+                if std::ptr::eq(output, &self.screen.hdr_view) {
+                    &tint.filtered
+                } else {
+                    &tint.direct
+                }
+            } else {
+                pipeline
+            };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.lit_bg, &[]);
         pass.set_bind_group(1, inst_bg, &[]);

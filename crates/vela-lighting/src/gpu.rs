@@ -94,6 +94,8 @@ pub struct LitRenderer {
     pub lit_bg: w::BindGroup,
     /// Set by [`Self::set_map_wraps`].
     pub map_wraps: MapWraps,
+    #[cfg(feature = "vertex-colors")]
+    pub vertex_colors: Option<Box<crate::gpu_vertex_colors::VertexColors>>,
     pub lit_ldr_pipeline: LazyRender,
     #[cfg(feature = "hdr")]
     pub lit_hdr_pipeline: LazyRender,
@@ -760,6 +762,8 @@ impl LitRenderer {
             blend_ssr_key: (0, 0),
             lit_bg,
             map_wraps,
+            #[cfg(feature = "vertex-colors")]
+            vertex_colors: None,
             lit_ldr_pipeline,
             #[cfg(feature = "hdr")]
             lit_hdr_pipeline,

@@ -45,6 +45,16 @@ impl LitRenderer {
                 built.add(&*pipeline);
             }
         };
+        #[cfg(feature = "vertex-colors")]
+        if let Some(colors) = self.vertex_colors.as_mut() {
+            renew(&mut colors.direct);
+            renew(&mut colors.clusters);
+            #[cfg(feature = "hdr")]
+            for pair in [&mut colors.prepass, &mut colors.prepass_virtual] {
+                renew(&mut pair.solid);
+                renew(&mut pair.cutout);
+            }
+        }
         renew(&mut self.lit_ldr_pipeline);
         renew(&mut self.culler.lit_ldr_virtual);
         #[cfg(feature = "csm")]

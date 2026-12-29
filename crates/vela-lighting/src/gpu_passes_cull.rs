@@ -273,6 +273,12 @@ impl LitRenderer {
         } else {
             SLOT_PREPASS
         };
+        #[cfg(feature = "baked-light")]
+        let extra = self.baked.get().and_then(|b| Some(b.prepass()?.1));
+        #[cfg(not(feature = "baked-light"))]
+        let extra = None;
+        #[cfg(all(feature = "vertex-colors", not(feature = "materials")))]
+        let extra = extra.or_else(|| self.vertex_colors.as_deref()?.tint_view());
         let ts = self.timers.as_mut().and_then(|t| t.render_writes(slot));
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
             label: Some(if late {
@@ -287,10 +293,7 @@ impl LitRenderer {
                 } else {
                     w::LoadOp::Clear(w::Color::TRANSPARENT)
                 },
-                #[cfg(feature = "baked-light")]
-                self.baked.get().and_then(|b| Some(b.prepass()?.1)),
-                #[cfg(not(feature = "baked-light"))]
-                None,
+                extra,
             ),
             depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
                 view: &self.screen.depth_view,
@@ -409,6 +412,14 @@ impl LitRenderer {
             }),
             ..Default::default()
         });
+        #[cfg(feature = "vertex-colors")]
+        let (pipeline, virtual_pipeline) =
+            if let Some(colors) = self.active_colors().filter(|_| !hdr_on) {
+                pass.set_bind_group(3, &colors.group, &[]);
+                (&colors.direct, &colors.clusters)
+            } else {
+                (pipeline, virtual_pipeline)
+            };
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.lit_bg, &[]);
         if flags.has_whole_occ {

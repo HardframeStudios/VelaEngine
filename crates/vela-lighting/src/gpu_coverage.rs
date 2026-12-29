@@ -58,6 +58,8 @@ pub struct PrepassKind {
     /// Writes the target of baked light too.
     pub baked: bool,
     pub cutout: bool,
+    #[cfg(all(feature = "vertex-colors", not(feature = "materials")))]
+    pub tint: bool,
 }
 
 #[cfg(feature = "hdr")]
@@ -116,6 +118,18 @@ pub fn create_prepass_pipeline(
         Some(crate::gpu_baked::BAKED_FORMAT.into()),
     ];
     let without_light = targets.len() - usize::from(cfg!(feature = "baked-light"));
+    let outputs = if kind.baked {
+        &targets[..]
+    } else {
+        &targets[..without_light]
+    };
+    #[cfg(all(feature = "vertex-colors", not(feature = "materials")))]
+    let tint = [
+        Some(crate::gpu_targets::VIS_FORMAT.into()),
+        Some(w::TextureFormat::Rgba16Float.into()),
+    ];
+    #[cfg(all(feature = "vertex-colors", not(feature = "materials")))]
+    let outputs = if kind.tint { &tint[..] } else { outputs };
     device.create_render_pipeline(&w::RenderPipelineDescriptor {
         label: Some(match (kind.baked, kind.clusters) {
             (false, false) => "vela-lighting prepass",
@@ -151,11 +165,7 @@ pub fn create_prepass_pipeline(
                 "prepass_solid_fs"
             }),
             compilation_options: options,
-            targets: if kind.baked {
-                &targets
-            } else {
-                &targets[..without_light]
-            },
+            targets: outputs,
         }),
         multiview_mask: None,
         cache: vela_shader::pipeline_cache!(device),

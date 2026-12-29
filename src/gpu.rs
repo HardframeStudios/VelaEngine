@@ -352,8 +352,8 @@ impl Stream {
                 .contains(w::Features::INDIRECT_FIRST_INSTANCE);
         for batch in batches {
             #[cfg(feature = "vertex-colors")]
-            if !self.has_vertex_colors && vertex_colors::colors(&batch.geometry).is_some() {
-                self.has_vertex_colors = true;
+            {
+                self.has_vertex_colors |= vertex_colors::colors(&batch.geometry).is_some();
             }
             let key = batch.geometry.key();
             let bounds = batch.geometry.bounds();

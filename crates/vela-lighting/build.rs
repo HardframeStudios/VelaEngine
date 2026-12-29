@@ -19,6 +19,27 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     {
         let all = contracts::all_lighting_contracts();
         compile("forward_lit", &all)?;
+        #[cfg(feature = "vertex-colors")]
+        {
+            let flags = [
+                (true, "VELA_VERTEX_COLORS"),
+                (
+                    cfg!(all(feature = "hdr", not(feature = "materials"))),
+                    "VELA_TINT_TARGET",
+                ),
+            ];
+            compile_as(
+                "forward_lit",
+                contracts::colored(contracts::forward_lit_contract()),
+                &flags,
+            )?;
+            #[cfg(feature = "hdr")]
+            compile_as(
+                "prepass",
+                contracts::colored(contracts::prepass_contract()),
+                &flags,
+            )?;
+        }
         #[cfg(feature = "mip-blur")]
         compile("mip_blur", &all)?;
         #[cfg(feature = "crawlers")]

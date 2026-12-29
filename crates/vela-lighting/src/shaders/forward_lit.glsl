@@ -82,6 +82,7 @@ layout(std430, set = 1, binding = 0) readonly buffer InstancesBuf {
     Instance instances[];
 };
 #include "material.glsl"
+#include "vertex_colors.glsl"
 #include "baked_light.glsl"
 #include "forward_vertex.glsl"
 #ifdef ENTRY_vertex_virtual
@@ -133,6 +134,12 @@ void main() {
         vn = vec3(v_pool_verts[gv + 3u], v_pool_verts[gv + 4u], v_pool_verts[gv + 5u]);
     }
 #include "virtual_uv.glsl"
+#ifdef VELA_VERTEX_COLORS
+    v_tint = vec3(1.0);
+    if ((vis.y & 0xC0000000u) == 0u) {
+        v_tint = vertex_tint(v_cluster_verts[vis.y + local_v]);
+    }
+#endif
     Instance inst = instances[instance_row(vis.x)];
     vec4 p4 = vec4(vp, 1.0);
     vec3 world = vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));

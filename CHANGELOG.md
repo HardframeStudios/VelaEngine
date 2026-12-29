@@ -618,11 +618,6 @@ same bytes as before.
 - Water, HDR crawlers, decals, and HDR liquid now dim direct sunlight by height-fog sun
   transmittance (`sun_transmission` in `lit_group0.glsl`), matching opaque surfaces under
   the same fog. With fog off the output is unchanged.
-- Wide directional soft-shadow penumbras (`radius > 4` texels) now sample two outer
-  equal-area rings (8 taps) first with light-space texel rotation and exit early when
-  all outer taps and the center blocker agree (full umbra or lit), sampling the two
-  inner rings (16 taps total) only inside true penumbras. Narrow contact shadows keep
-  the 8-tap path.
 - A `Body` in `Dynamics` bounces to the height its `restitution` gives, at any tick length. It
   lost 4 % per bounce at 60 Hz, and with `swept_constraints = false` it hardly bounced at all.
   With `swept_constraints = false`, a body that a link pulls in that tick does not bounce.

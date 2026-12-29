@@ -479,6 +479,43 @@ pub fn remap_entry_point(ep: &EntryPoint, remap: &ModuleRemap) -> Result<EntryPo
     })
 }
 
+/// The functions in arena order, except that a callee declared by a prototype and defined below
+/// its caller moves in front of it: Naga accepts calls of earlier functions only.
+pub fn callees_first(functions: &Arena<Function>) -> Result<Vec<Handle<Function>>, ShaderError> {
+    let name = |h: Handle<Function>| functions[h].name.as_deref().unwrap_or("?");
+    let mut calls = Vec::with_capacity(functions.len());
+    for (_, function) in functions.iter() {
+        let mut callees = Vec::with_capacity(8);
+        collect_calls(&function.body, &mut callees);
+        calls.push(callees.into_iter());
+    }
+    let mut seen = vec![false; functions.len()];
+    let mut open = Vec::with_capacity(functions.len());
+    let mut order = Vec::with_capacity(functions.len());
+    for (root, _) in functions.iter() {
+        if std::mem::replace(&mut seen[root.index()], true) {
+            continue;
+        }
+        open.push(root);
+        while let Some(&caller) = open.last() {
+            let Some(callee) = calls[caller.index()].next() else {
+                order.push(caller);
+                open.pop();
+                continue;
+            };
+            if !std::mem::replace(&mut seen[callee.index()], true) {
+                open.push(callee);
+            } else if open.contains(&callee) {
+                return Err(ShaderError::IrLink(format!(
+                    "function `{}` is recursive, which GLSL and WGSL forbid",
+                    name(callee)
+                )));
+            }
+        }
+    }
+    Ok(order)
+}
+
 /// Re-index `Range<Expression>` spans (helper kept for potential expression compaction).
 #[inline]
 pub fn identity_range(range: Range<Expression>) -> Range<Expression> {
@@ -518,6 +555,32 @@ pub fn append_global_expressions(
         remap.global_expressions.push(new_h);
     }
     Ok(())
+}
+
+/// Collect the functions that `block` calls, in order and with repeats.
+pub fn collect_calls(block: &Block, out: &mut Vec<Handle<Function>>) {
+    for statement in block {
+        match statement {
+            Statement::Call { function, .. } => out.push(*function),
+            Statement::Block(b) => collect_calls(b, out),
+            Statement::If { accept, reject, .. } => {
+                collect_calls(accept, out);
+                collect_calls(reject, out);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    collect_calls(&case.body, out);
+                }
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                collect_calls(body, out);
+                collect_calls(continuing, out);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Remap `types`, `overrides`, `constants`, `global_expressions`, and `global_variables` from `src`
@@ -723,15 +786,20 @@ pub fn merge_module_declarations(
     }
 
     // 4. Functions: prefix helper names with entry name so multi-entry modules never collide.
-    for (h, func) in src.functions.iter() {
+    // Reserve the handles first: a prototype may stand anywhere among the functions.
+    let order = callees_first(&src.functions)?;
+    remap.functions.clone_from(&order);
+    for &h in &order {
         let span = src.functions.get_span(h);
+        remap.functions[h.index()] = dst.functions.append(Function::default(), span);
+    }
+    for h in order {
+        let func = &src.functions[h];
         let new_name = match func.name.as_deref() {
             Some("main") | None => format!("{ep_name}_body"),
             Some(raw) => format!("{ep_name}_{raw}"),
         };
-        let mapped_fn = remap_function(func, Some(new_name), &remap)?;
-        let new_h = dst.functions.append(mapped_fn, span);
-        remap.functions.push(new_h);
+        dst.functions[remap.func(h)?] = remap_function(func, Some(new_name), &remap)?;
     }
 
     // 5. Entry points.

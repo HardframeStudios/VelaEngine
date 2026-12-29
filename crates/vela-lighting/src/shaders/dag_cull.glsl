@@ -630,9 +630,10 @@ void main() {
 
     uint dag_rc = min(ctrl[31], params.stream_info.z);
     ctrl[31] = dag_rc;
-    ctrl[32] = (dag_rc + 63u) / 64u;
-    ctrl[33] = 1u;
-    ctrl[34] = 1u;
+    uvec3 dag_rows = dispatch_rows((dag_rc + 63u) / 64u);
+    ctrl[32] = dag_rows.x;
+    ctrl[33] = dag_rows.y;
+    ctrl[34] = dag_rows.z;
 
     uint tile_rc = min(ctrl[35], params.tile_reject_info.y);
     ctrl[35] = tile_rc;
@@ -645,9 +646,9 @@ void main() {
     dispatch_args[4] = ctrl[4];
     dispatch_args[5] = 1u;
     dispatch_args[6] = 1u;
-    dispatch_args[32] = ctrl[32];
-    dispatch_args[33] = 1u;
-    dispatch_args[34] = 1u;
+    dispatch_args[32] = dag_rows.x;
+    dispatch_args[33] = dag_rows.y;
+    dispatch_args[34] = dag_rows.z;
     dispatch_args[40] = ctrl[40];
     dispatch_args[41] = 1u;
     dispatch_args[42] = 1u;
@@ -721,7 +722,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = row_thread(gl_GlobalInvocationID);
     uint rcount = min(ctrl[31], params.stream_info.z);
     if (r >= rcount) {
         return;

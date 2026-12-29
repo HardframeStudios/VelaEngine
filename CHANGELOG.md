@@ -32,15 +32,39 @@ same bytes as before, except with `--profile astc`.
 - `scene_pipeline`, `create_prepass_pipeline`, `shadow_depth_pipeline` and the other functions
   that make a pipeline with `material_maps.glsl` take the options of its fragment stage. Pass
   `WRAP_PIPELINE_OPTIONS` if the table mirrors or clamps, else `FAST_PIPELINE_OPTIONS`.
-- `ArticulatedBody` without damping flies and bounces the same at any `dt`. At 30 Hz a throw at
-  6 m/s fell 10 cm short, a ball with restitution 1 came back 20 % too high, and a body that
-  spun gained speed in the air. A fall along a smooth wall was 16 cm too long after a second:
-  only what friction can hold a body on counts as support now (`articulated::carries`).
-  - A doll with loose joints can still gain energy when it lands, at 60 Hz and restitution 0.5
-    20 J/kg on average, 470 before.
-  - A doll at rest at 30 Hz lies up to 7 mm deeper in the floor. In a ditch without any friction
-    it trembles by 24 mm at 30 Hz, 13 mm before; at 60 and 240 Hz as before.
-  - `ArticulatedContact` has a new field, `push_bias`; `ArticulatedBody::contact_speed` is new.
+- An undamped ball in an `ArticulatedBody` follows a ballistic arc. At 30 Hz a throw at
+  6 m/s fell 10 cm short and a ball with restitution 1 came back 20 % too high. A fall along
+  a smooth wall was 16 cm too long after a second. Only a surface with enough grip to hold
+  the body counts as support (`articulated::carries`).
+  - Free joints used to speed each other up in flight. As the pose changes, the solver now
+    carries the momentum and energy of the body into the new pose. `max_angular_speed`
+    limits how far a joint turns in one step. The joint can keep a higher speed.
+  - A flat capsule or box link rests on both ends. With one point a capsule dropped flat
+    from 1.8 m rebounded to 1.22 m at 240 Hz and spun. It now reaches 1.8 m.
+    A resting doll can still lie several millimetres deep in the floor. In a frictionless
+    45-degree ditch the median motion of the root at 30 Hz fell from 24 to 17 mm.
+  - Contacts share the work stored in compression. Prescribing a rebound speed at each
+    point could let friction add energy through the joints. With friction 0.65, no damping
+    and restitution 0.05, 0.5 or 1, none of 300 drops gained over 1 % at 30, 60 or 240 Hz.
+    Even at restitution 1 a doll can lose more energy to friction at higher step rates.
+    Overlap recovery can still lift a fast spinning body, particularly without friction.
+  - A chain swinging freely on a `fixed_base` samples gravity at both ends of a step
+    and turns at the joint rates predicted halfway through it. A single pendulum keeps
+    its previous step. Hitting the turn limit can still cause energy drift.
+  - With the same two contacts, the new impact solve took about 30 % longer per step on
+    a nine-link doll. The midpoint step on a three-link chain took about 40 % longer.
+    Including the second contact and the change to flight, the first impact took about
+    twice as long as with one point, and the three-link step took about 84 % longer.
+  - `ArticulatedConfig::angular_damping` is now a rate in 1/s with a default of 8.
+    To match an old setting `c`, use `c * mass / inertia` about the spin axis, or
+    `2.5 * c / radius²` for a ball. Linear damping acts at each link's centre of mass.
+    Small joint inertias are now judged relative to their scale, so light links can
+    swing at the right period.
+  - `ArticulatedContact` gains `push_bias`. Its `restitution_bias` gives the separation
+    speed before support or the approach allowed across a gap. Use
+    `ArticulatedBody::contact_speed` for the current normal speed. When building a
+    `Link` as a literal, add `axes` and `hold`. For `ArticulatedBody`, add two work
+    vectors, `coasting` and `stops`. The constructors initialise these fields.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
@@ -91,8 +115,8 @@ same bytes as before, except with `--profile astc`.
     links then starts anew. Setting `root_pos` or `root_rot` does that by itself.
   - New fields, to be filled by who builds the body as a literal and not with `new`:
     `from_shapes`, `from_bounds`, `sweep_scratch`, `crossed`, `floors`, `last_floors` (empty
-    vectors will do), `last_root` (`None`) and `last_epoch` (0). `new` makes 17 allocations for
-    a doll of 5 links, not 11; a step makes none, as before.
+    vectors will do), `last_root` (`None`) and `last_epoch` (0). `new` also allocates the
+    two buffers for joint motion. A steady-state step reuses all these buffers.
 - The same goes for the post chain, glass, water, liquid, decals, crawlers, clouds,
   particles, HUD, debug lines, skinning and sparse instance updates. In a browser their
   constructors build no pipeline; `LightingPipeline::frame_pipelines` includes the post

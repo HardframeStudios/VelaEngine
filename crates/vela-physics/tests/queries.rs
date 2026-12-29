@@ -2622,3 +2622,146 @@ fn oriented_capsule_ray_narrowphase_sweep_long_and_soa_clamp() {
     let mask = test_soa_queries_64([9998.0, -2.0, -2.0], [10002.0, 2.0, 2.0], 0b11, 999, &q);
     assert_eq!(mask, 0b01);
 }
+
+#[cfg(feature = "articulated")]
+#[test]
+fn articulated_ragdoll_stack_damping_energy_and_moving_floor() {
+    use glam::Quat;
+    use vela_physics::articulated::{
+        ArticulatedBody, ArticulatedConfig, JointKind, Link, LinkShape, SpatialInertia,
+    };
+
+    let empty = SpatialWorld::new(vec![]);
+    let filter = Filter::default();
+
+    // 1. `angular_damping_rate` is a scale-independent decay rate in 1/s.
+    let mut final_spin = [0.0_f32; 2];
+    for (idx, &radius) in [0.05_f32, 0.5_f32].iter().enumerate() {
+        let mut b = ArticulatedBody::new(
+            vec![Link::new(
+                None,
+                Vec3::ZERO,
+                JointKind::Fixed,
+                SpatialInertia::sphere(2.0, radius),
+                LinkShape::Sphere {
+                    offset: Vec3::ZERO,
+                    radius,
+                },
+            )],
+            Vec3::ZERO,
+            Quat::IDENTITY,
+        );
+        b.config = ArticulatedConfig {
+            gravity: [0.0; 3],
+            linear_damping: 0.0,
+            angular_damping_rate: 2.0,
+            ..ArticulatedConfig::default()
+        };
+        b.root_vel.ang = Vec3::new(0.0, 10.0, 0.0).into();
+        b.update_kinematics();
+        for _ in 0..30 {
+            b.step_world(&empty, filter, 1.0 / 60.0);
+        }
+        final_spin[idx] = b.root_vel.ang.length();
+    }
+    let expected_spin = 10.0 * (-2.0_f32 * 0.5).exp();
+    assert!(
+        (final_spin[0] - final_spin[1]).abs() < 1e-4
+            && (final_spin[0] - expected_spin).abs() < 0.08,
+        "angular_damping_rate must be scale-independent in 1/s: got {final_spin:?}, ref {expected_spin:.3}"
+    );
+
+    // 2. Flat elastic capsule dropped from 1.8 m rebounds cleanly without energy loss.
+    let floor = SpatialWorld::new(vec![Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::new(0.0, -1.0, 0.0),
+            half: Vec3::new(20.0, 1.0, 20.0),
+        }),
+    )]);
+    let mut cap = ArticulatedBody::new(
+        vec![
+            Link::new(
+                None,
+                Vec3::ZERO,
+                JointKind::Fixed,
+                SpatialInertia::capsule_y(4.0, 0.18, 0.08),
+                LinkShape::Capsule {
+                    a: Vec3::new(0.0, -0.18, 0.0),
+                    b: Vec3::new(0.0, 0.18, 0.0),
+                    radius: 0.08,
+                },
+            )
+            .with_friction(0.65)
+            .with_restitution(1.0),
+        ],
+        Vec3::new(0.0, 1.8, 0.0),
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+    );
+    cap.config.linear_damping = 0.0;
+    cap.config.angular_damping_rate = 0.0;
+    cap.update_kinematics();
+    let mut fell = false;
+    let mut peak = 0.0_f32;
+    for _ in 0..240 {
+        cap.step_world(&floor, filter, 1.0 / 120.0);
+        if cap.root_pos.y < 0.2 {
+            fell = true;
+        }
+        if fell {
+            peak = peak.max(cap.root_pos.y);
+        }
+    }
+    assert!(
+        (peak - 1.8).abs() < 0.02,
+        "flat elastic capsule rebound should reach ~1.8 m, got {peak:.4} m"
+    );
+
+    // 3. Moving conveyor floor (+2 m/s along +X) accelerates a resting capsule to match its speed.
+    let mut conv = SpatialWorld::new(vec![]);
+    conv.dynamic.push(Collider::new(
+        10,
+        Shape::Box(Aabb {
+            center: Vec3::new(0.0, -0.5, 0.0),
+            half: Vec3::new(10.0, 0.5, 5.0),
+        }),
+    ));
+    let mut rider = ArticulatedBody::new(
+        vec![
+            Link::new(
+                None,
+                Vec3::ZERO,
+                JointKind::Fixed,
+                SpatialInertia::capsule_y(4.0, 0.18, 0.08),
+                LinkShape::Capsule {
+                    a: Vec3::new(0.0, -0.18, 0.0),
+                    b: Vec3::new(0.0, 0.18, 0.0),
+                    radius: 0.08,
+                },
+            )
+            .with_friction(0.65)
+            .with_restitution(0.0),
+        ],
+        Vec3::new(0.0, 0.08, 0.0),
+        Quat::from_rotation_z(std::f32::consts::FRAC_PI_2),
+    );
+    rider.update_kinematics();
+    for _ in 0..15 {
+        rider.step_world(&conv, filter, 1.0 / 60.0);
+    }
+    let x0 = rider.root_pos.x;
+    for step in 1..=60 {
+        let fx = 2.0 * (step as f32) / 60.0;
+        conv.dynamic[0].shape = Shape::Box(Aabb {
+            center: Vec3::new(fx, -0.5, 0.0),
+            half: Vec3::new(10.0, 0.5, 5.0),
+        });
+        rider.step_world(&conv, filter, 1.0 / 60.0);
+    }
+    let vx = (rider.root_rot * Vec3::from(rider.root_vel.lin)).x;
+    assert!(
+        rider.root_pos.x - x0 > 1.5 && (vx - 2.0).abs() < 0.05,
+        "moving floor must carry capsule at ~2 m/s: dx={:.3}, vx={vx:.3}",
+        rider.root_pos.x - x0
+    );
+}

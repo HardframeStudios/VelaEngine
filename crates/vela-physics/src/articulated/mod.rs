@@ -289,9 +289,10 @@ pub struct ArticulatedBody {
     pub aabb_scratch: Vec<Aabb>,
     pub shape_scratch: Vec<Option<Shape>>,
     pub contacts: Vec<ArticulatedContact>,
-    /// Triangles of the world behind the contacts of a step, until [`Self::flatten_seams`].
-    pub touched: Vec<TouchedTriangle>,
-    /// Index in [`Self::touched`] of the last triangle of every link.
+    /// Planar surfaces (triangles and boxes) behind the contacts of a step, until
+    /// [`Self::flatten_seams`].
+    pub touched: Vec<TouchedSurface>,
+    /// Index in [`Self::touched`] of the last surface of every link.
     pub last_touched: Vec<Option<usize>>,
     pub chain_scratch: Vec<usize>,
     pub delta_pa_scratch: Vec<SpatialVec>,

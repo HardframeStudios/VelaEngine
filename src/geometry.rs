@@ -1,10 +1,11 @@
-//! Immutable, shared triangle data. Positions and normals are interleaved for
-//! direct use as a vertex buffer. Colors, lighting and emission are linear RGB.
+//! Shared interleaved positions and normals. Colors, lighting and emission are linear RGB.
 use glam::{Affine3A, Vec3};
 use std::{fmt, sync::Arc};
 
 pub use crate::surface::SurfaceDetail;
 
+#[cfg(feature = "animation-asset")]
+pub mod animation;
 pub mod beveled;
 #[cfg(feature = "shell-clip")]
 pub mod clip;
@@ -30,41 +31,6 @@ pub use volume::{TetraVolume, orient3d_f64};
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
-}
-/// Create indexed bind geometry once at load time. Morph deltas and skin
-/// influences stay in the primitive and use this same vertex order.
-#[cfg(feature = "animation-asset")]
-impl From<&crate::animation::archive::PrimitiveMaterial> for Material {
-    fn from(m: &crate::animation::archive::PrimitiveMaterial) -> Self {
-        Self {
-            color: Vec3::new(m.base_color[0], m.base_color[1], m.base_color[2]),
-            roughness: m.roughness,
-            metalness: m.metalness,
-            emissive: Vec3::from_array(m.emissive),
-        }
-    }
-}
-
-#[cfg(feature = "animation-asset")]
-impl TryFrom<&crate::animation::archive::Primitive> for Geometry {
-    type Error = GeometryError;
-    fn try_from(mesh: &crate::animation::archive::Primitive) -> Result<Self, Self::Error> {
-        let mut geometry = Self::new(
-            mesh.vertices
-                .iter()
-                .map(|p| Vertex::new(p.position, p.normal))
-                .collect(),
-            mesh.indices.clone(),
-        )?;
-        if !mesh.uvs.is_empty() && mesh.uvs.len() == mesh.vertices.len() {
-            geometry = geometry.with_uvs(mesh.uvs.clone())?;
-        }
-        if let Some([min, max]) = mesh.envelope {
-            let data = Arc::get_mut(&mut geometry.0).ok_or(GeometryError::InvalidVertex)?;
-            data.bounds = data.bounds.union(Bounds::from_min_max(min, max));
-        }
-        Ok(geometry)
-    }
 }
 impl Vertex {
     pub fn new(position: Vec3, normal: Vec3) -> Self {

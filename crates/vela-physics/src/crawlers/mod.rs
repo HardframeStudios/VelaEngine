@@ -251,7 +251,25 @@ impl Colony {
     }
     /// One fixed tick. Only supported pads drive the chain; muscular bending
     /// and inter-body contacts are equal and opposite even during a jump.
+    ///
+    /// # Panics
+    /// If `previous` is not as long as `points`, if `worm_of` or `is_head` is
+    /// shorter, or if `worm_of` names a worm that is not in `worms`.
     pub fn step(&mut self, goal: Vec3A) {
+        let beads = self.points.len();
+        assert!(
+            self.previous.len() == beads
+                && self.worm_of.len() >= beads
+                && self.is_head.len() >= beads,
+            "a colony needs `previous`, `worm_of` and `is_head` for each of its {beads} points"
+        );
+        let worms = self.worms.len();
+        if let Some(last) = self.worm_of[..beads].iter().copied().max() {
+            assert!(
+                usize::from(last) < worms,
+                "`worm_of` names worm {last}, a colony of {worms} has no such worm"
+            );
+        }
         if let Some(origin) = self.pending_blast.take() {
             self.scatter(origin);
         }
@@ -340,8 +358,9 @@ impl Colony {
         let thrust_scale = cfg.speed * ready / HZ;
         let friction = cfg.friction;
         self.pairs = self.grid.project(&mut self.points, |i, j, delta, squared| {
-            // SAFETY: `i, j < points.len() == previous.len() == worm_of.len() == is_head.len()`,
-            // and `worm_of[k] < worms.len()`.
+            // SAFETY: `project` passes `j < i < points.len()`. The checks at the start of `step`
+            // hold here, as nothing in between resizes a list or writes `worm_of`: `previous`,
+            // `worm_of` and `is_head` cover every point, and `worm_of[k] < worms.len()`.
             unsafe {
                 if i == j + 1 && *is_head.get_unchecked(i) == 0 {
                     return Vec3A::ZERO;

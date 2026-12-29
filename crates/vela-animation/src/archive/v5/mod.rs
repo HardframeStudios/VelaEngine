@@ -148,3 +148,6 @@ pub fn rig_digest(bytes: &[u8]) -> Id {
     h.update(b"VANIM5-RIG").update(bytes);
     *h.finalize().as_bytes()
 }
+
+pub mod rig;
+pub use rig::*;

@@ -1,6 +1,7 @@
 #pragma once
 // Dispatches of more workgroups than one dimension takes, laid out in rows of that many. Only the
 // last row is not full: its spare threads find no item and return at once.
+// Keep in sync with `gpu_cull::prepare::ROW_WORKGROUPS`.
 
 const uint ROW_WORKGROUPS = 65535u;
 

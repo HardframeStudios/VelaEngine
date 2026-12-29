@@ -4,6 +4,7 @@
 // issue only `num_batches` indirect draws (e.g. ~12 in Garden) with compact Pass-1 reject queues.
 
 #include "common.glsl"
+#include "dispatch.glsl"
 
 layout(std140, set = 0, binding = 0) uniform InstCullParams {
     mat4 hiz_clip;
@@ -191,7 +192,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint i = gl_GlobalInvocationID.x;
+    uint i = row_thread(gl_GlobalInvocationID);
     if (i >= params.state.x) {
         return;
     }
@@ -244,12 +245,13 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 void main() {
     uint rcount = min(ctrl[3], params.state.w);
     ctrl[3] = rcount;
-    ctrl[0] = (rcount + 63u) / 64u;
-    ctrl[1] = 1u;
-    ctrl[2] = 1u;
-    dispatch_args[0] = ctrl[0];
-    dispatch_args[1] = 1u;
-    dispatch_args[2] = 1u;
+    uvec3 late_rows = dispatch_rows((rcount + 63u) / 64u);
+    ctrl[0] = late_rows.x;
+    ctrl[1] = late_rows.y;
+    ctrl[2] = late_rows.z;
+    dispatch_args[0] = late_rows.x;
+    dispatch_args[1] = late_rows.y;
+    dispatch_args[2] = late_rows.z;
 }
 #endif
 
@@ -257,7 +259,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = row_thread(gl_GlobalInvocationID);
     uint rcount = min(ctrl[3], params.state.w);
     if (r >= rcount) {
         return;

@@ -456,7 +456,8 @@ float shadow_disk(ShadowPlane plane, float receiver_z, float texel_z, float texe
     if (limit <= 0.0) {
         return shadow_compare(plane, vec2(0.0));
     }
-    vec2 blockers = shadow_blocker(plane, vec2(0.0));
+    vec2 center_b = shadow_blocker(plane, vec2(0.0));
+    vec2 blockers = center_b;
     // One close pair and one wide pair, orthogonal in light space. Each
     // reaches across both axis-aligned edges. Keep the centre for contact.
     vec2 inner = vec2(0.707107, 0.707107) * min(2.0, limit * 0.5);
@@ -469,16 +470,30 @@ float shadow_disk(ShadowPlane plane, float receiver_z, float texel_z, float texe
     if (radius <= 0.0) {
         return shadow_compare(plane, vec2(0.0));
     }
-    // Rotate the same eight taps in light space for large footprints.
-    // Sharing the comparison instructions keeps contact shadows cheap.
-    vec2 v = vec2(radius, 0.0);
+    // Wide penumbras sample the two outer equal-area rings (8 taps) first,
+    // keeping light-space texel rotation so the pattern stays anchored on
+    // surfaces in motion. Uniform umbra/lit pixels matching the centre
+    // blocker exit early, reserving the inner 8 taps for true penumbra.
     if (radius > 4.0) {
-        float angle = 1.5707963 * fract(52.982 * fract(dot(floor(plane.center),vec2(0.06711,0.005837))));
-        v = vec2(cos(angle),sin(angle))*radius;
+        float angle = 1.5707963 * fract(52.982 * fract(dot(floor(plane.center), vec2(0.06711, 0.005837))));
+        vec2 v = vec2(cos(angle), sin(angle)) * radius;
+        vec2 w = vec2(-v.y, v.x);
+        float outer_sum = shadow_ring(plane, 0.4392 * v + 0.6573 * w)
+                        + shadow_ring(plane, 0.1825 * v + 0.9174 * w);
+        if (outer_sum <= 0.0 && center_b.y > 0.0) {
+            return 0.0;
+        }
+        if (outer_sum >= 8.0 && center_b.y <= 0.0) {
+            return 1.0;
+        }
+        return (outer_sum
+              + shadow_ring(plane, 0.3468 * v + 0.0690 * w)
+              + shadow_ring(plane, 0.5092 * v + 0.3402 * w)) * 0.0625;
     }
-    vec2 w = vec2(-v.y,v.x);
-    return (shadow_ring(plane, 0.483*v + 0.129*w)
-          + shadow_ring(plane, 0.433*v + 0.750*w)) * 0.125;
+    vec2 v = vec2(radius, 0.0);
+    vec2 w = vec2(0.0, radius);
+    return (shadow_ring(plane, 0.483 * v + 0.129 * w)
+          + shadow_ring(plane, 0.433 * v + 0.750 * w)) * 0.125;
 }
 
 float shadow_layer(vec3 p, vec3 n, float cam_dist, uint c, bool pinned, bool thin) {

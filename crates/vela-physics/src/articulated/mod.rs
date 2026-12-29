@@ -4,10 +4,12 @@
 //! joints with limits, `O(depth)` lazy impulse propagation, 3×3 Coulomb friction PGS contact
 //! solving, split-impulse penetration recovery, and zero-allocation [`SpatialWorld::query_batch`]
 //! environment collision.
+pub mod contact;
 pub mod seam;
 pub mod solver;
 pub mod spatial;
 
+pub use contact::*;
 pub use seam::*;
 pub use solver::*;
 

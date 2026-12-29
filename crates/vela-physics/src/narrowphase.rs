@@ -749,11 +749,7 @@ impl OrientedCapsule {
     /// `shape`: its deepest point alone would let the other end fall. That end may be over the
     /// face still, its depth is negative then. Both are `None` if the capsule does not lie flat
     /// over the face.
-    pub fn resting_ends(
-        self,
-        shape: Shape,
-        (contact, _point): (Contact, Vec3),
-    ) -> [Option<(Contact, Vec3)>; 2] {
+    pub fn resting_ends(self, shape: Shape, contact: Contact) -> [Option<(Contact, Vec3)>; 2] {
         /// Smallest cosine between the normals of the contact and of the face.
         const FLAT: f32 = 0.999;
         let way = self.b - self.a;
@@ -782,7 +778,7 @@ impl OrientedCapsule {
             Shape::Box(b) => {
                 return self.resting_ends(
                     Shape::OrientedBox(OrientedBox::from_aabb(b, glam::Quat::IDENTITY)),
-                    (contact, _point),
+                    contact,
                 );
             }
             Shape::OrientedBox(b) => {

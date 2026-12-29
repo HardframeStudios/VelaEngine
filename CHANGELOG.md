@@ -11,6 +11,10 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- On aarch64, animation quaternion interpolation (`slerp4`, pose blending), GPU skinning
+  bone-row packing, frustum plane extraction, cloud culling and EPOS-14 sphere bounds use
+  NEON register transposes and deinterleaved loads instead of memory-bound transposes or
+  scalar gathers, keeping bit-identical results.
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,

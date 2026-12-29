@@ -99,6 +99,48 @@ pub fn create_resolve_pipeline(
     })
 }
 
+/// Select the area-light or non-area resolve pipeline for a live frame.
+///
+/// On native targets, frames with rectangular area lights always use `area` (waiting on any
+/// in-flight background compilation rather than drawing without the lights); frames without them
+/// start compiling `area` in a background thread so a later `RectAreaLight` does not stall. In a
+/// browser (`wasm32`), `area.ready()` starts asynchronous compilation on demand and keeps drawing
+/// until ready.
+#[cfg(feature = "area-lights")]
+pub fn select_area_pipeline<'a>(
+    no_area: &'a LazyRender,
+    area: &'a LazyRender,
+    #[cfg(not(target_arch = "wasm32"))] warming: &std::sync::atomic::AtomicBool,
+    area_lights: bool,
+) -> &'a LazyRender {
+    #[cfg(target_arch = "wasm32")]
+    {
+        if area_lights {
+            return if area.ready() { area } else { no_area };
+        }
+        no_area
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        if area_lights {
+            return area;
+        }
+        if !area.is_built() && !warming.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let bg = area.clone();
+            if std::thread::Builder::new()
+                .name("vela-area-prewarm".into())
+                .spawn(move || {
+                    let _ = bg.build();
+                })
+                .is_err()
+            {
+                warming.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        no_area
+    }
+}
+
 /// Visibility buffer resolve resources owned by [`LitRenderer`].
 pub struct VisResolveState {
     pub bgl: w::BindGroupLayout,
@@ -189,37 +231,19 @@ impl VisResolveState {
             } else {
                 &self.area_pipeline
             };
-            #[cfg(target_arch = "wasm32")]
-            if area_lights {
-                return if area.ready() {
-                    area
-                } else {
-                    self.resolve_into(intermediate)
-                };
-            }
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                if area_lights {
-                    return area;
-                }
-                let slot = &self.area_warming[usize::from(intermediate)];
-                if !area.is_built() && !slot.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                    let bg = area.clone();
-                    if std::thread::Builder::new()
-                        .name("vela-area-prewarm".into())
-                        .spawn(move || {
-                            let _ = bg.build();
-                        })
-                        .is_err()
-                    {
-                        slot.store(false, std::sync::atomic::Ordering::Relaxed);
-                    }
-                }
-            }
+            select_area_pipeline(
+                self.resolve_into(intermediate),
+                area,
+                #[cfg(not(target_arch = "wasm32"))]
+                &self.area_warming[usize::from(intermediate)],
+                area_lights,
+            )
         }
         #[cfg(not(feature = "area-lights"))]
-        let _ = area_lights;
-        self.resolve_into(intermediate)
+        {
+            let _ = area_lights;
+            self.resolve_into(intermediate)
+        }
     }
 
     pub fn new(
@@ -337,7 +361,7 @@ impl<'a> ResolveChoices<'a> {
         }
         #[cfg(feature = "baked-light")]
         if let Some(baked) = self.baked {
-            return baked.resolve_into(intermediate);
+            return baked.resolve_for_draw(intermediate, area);
         }
         self.vis_resolve.resolve_for_draw(intermediate, area)
     }

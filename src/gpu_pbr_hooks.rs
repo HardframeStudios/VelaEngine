@@ -224,8 +224,13 @@ impl SunTransmittanceSpec {
         let uu = self.u_axis.length_squared();
         let vv = self.v_axis.length_squared();
         let uv = self.u_axis.dot(self.v_axis);
-        let det = (uu * vv - uv * uv).max(1e-12);
-        let inv_det = 1.0 / det;
+        // Scale the degeneracy guard with the squared area of the enclosing rectangle.
+        let det = uu * vv - uv * uv;
+        let inv_det = if det > f32::EPSILON * uu * vv {
+            det.recip()
+        } else {
+            0.0
+        };
         let u_dual = (self.u_axis * vv - self.v_axis * uv) * inv_det;
         let v_dual = (self.v_axis * uu - self.u_axis * uv) * inv_det;
         let d = self.origin.dot(normal);

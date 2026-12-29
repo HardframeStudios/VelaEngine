@@ -69,6 +69,21 @@ fn fixed_projection_and_material_coverage() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "forward-transmittance")]
+#[test]
+fn small_projector_preserves_uv_scale() {
+    use vela::gpu::SunTransmittanceSpec;
+    let spec = SunTransmittanceSpec {
+        u_axis: Vec3::X * 0.0005,
+        v_axis: Vec3::Y * 0.0005,
+        ..Default::default()
+    };
+    let uniform = spec.pack();
+    let u = Vec3::from_slice(&uniform.u_dual_gain).dot(spec.u_axis);
+    let v = Vec3::from_slice(&uniform.v_dual_pad).dot(spec.v_axis);
+    assert!((u - 1.0).abs() < 1e-5 && (v - 1.0).abs() < 1e-5, "{u}, {v}");
+}
+
 #[cfg(all(
     feature = "forward-hooks",
     feature = "forward-transmittance",

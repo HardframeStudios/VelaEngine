@@ -40,3 +40,40 @@ pub fn a_supported_body_does_not_drop_a_link_across_a_small_gap() {
     let tip = body.links[1].world_pos + body.links[1].world_rot * (Vec3::X * 0.3);
     assert!(tip.y > 0.099, "tip {tip:?}");
 }
+
+#[test]
+pub fn a_replaced_edge_contact_does_not_roll_a_capsule() {
+    let mut tiles = Vec::with_capacity(8);
+    for x in 1..=4 {
+        for z in 3..=4 {
+            tiles.push(Collider::new(
+                x * 10 + z,
+                Shape::Box(Aabb {
+                    center: Vec3::new(x as f32 + 0.5, -5.0, z as f32 + 0.5) * 0.1,
+                    half: Vec3::new(0.05, 0.5, 0.05),
+                }),
+            ));
+        }
+    }
+    let floor = SpatialWorld::new(tiles);
+    let link = Link::new(
+        None,
+        Vec3::ZERO,
+        JointKind::Fixed,
+        SpatialInertia::capsule_y(5.0, 0.16, 0.08),
+        LinkShape::Capsule {
+            a: -Vec3::Y * 0.16,
+            b: Vec3::Y * 0.16,
+            radius: 0.08,
+        },
+    );
+    let start = Vec3::new(0.32879895, 0.08, 0.40027016);
+    let rot =
+        Quat::from_rotation_y(4.4940844e-6) * Quat::from_rotation_z(std::f32::consts::FRAC_PI_2);
+    let mut body = ArticulatedBody::new(vec![link], start, rot);
+    for _ in 0..60 {
+        body.step_world(&floor, Filter::default(), 1.0 / 30.0);
+    }
+    let drift = (body.root_pos.z - start.z).abs();
+    assert!(drift < 0.0001, "drift {drift}");
+}

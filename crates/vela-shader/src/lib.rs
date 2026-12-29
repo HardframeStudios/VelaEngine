@@ -37,6 +37,8 @@ pub mod ir_calls;
 pub mod ir_link;
 #[cfg(feature = "glsl")]
 pub mod ir_remap;
+#[cfg(feature = "glsl")]
+pub mod ir_std140;
 pub mod material;
 #[cfg(feature = "wgpu")]
 pub mod pipeline;

@@ -674,7 +674,7 @@ pub mod cloud;
 pub mod cloud_layouts;
 #[cfg(feature = "clouds")]
 pub use cloud::{
-    CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER, CloudBuffers, CloudEncode, CloudFrame,
+    CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER, CloudBuffers, CloudEncode, CloudFog, CloudFrame,
     CloudRenderer, CloudStats,
 };
 

@@ -1,4 +1,8 @@
 #version 450
+#ifdef ENTRY_expand_cull_and_splat_fog
+#define ENTRY_expand_cull_and_splat
+#define CLOUD_FOG
+#endif
 
 // QAVR v3 Compute Stage:
 // 1. Instance-level frustum culling & area-conserving stochastic prefix LOD -> 128-particle WorkTiles
@@ -350,6 +354,28 @@ void main() {
                                     vec2 ebm = unpackHalf2x16(s_local.emission_b_metallic);
                                     vec3 v_view = is_ortho ? vec3(0.0, 0.0, 1.0) : normalize(-c_view);
                                     vec3 n_view = normalize(v_view + frame.sun_view.xyz * 0.25);
+#ifdef CLOUD_FOG
+                                    vec3 lit_rad = frame.radiance.rgb * cloud_sun_transmission(w_pos.y);
+                                    vec3 lin = shade_pbr_linear(
+                                        frame.sun_view.xyz,
+                                        lit_rad,
+                                        frame.sky.rgb,
+                                        frame.ground.rgb,
+                                        frame.inv_view,
+                                        ar.rgb,
+                                        max(ar.w, 0.08),
+                                        vec3(erg.x, erg.y, ebm.x),
+                                        clamp(ebm.y, 0.0, 1.0),
+                                        n_view,
+                                        v_view
+                                    );
+                                    if (!cloud_linear_output()) {
+                                        float cam_dist = is_ortho ? z_front : length(c_view);
+                                        vec4 fog = cloud_eval_fog(w_pos, cam_dist, is_ortho);
+                                        lin = lin * fog.a + fog.rgb;
+                                    }
+                                    vec3 rgb = cloud_output(lin);
+#else
                                     vec3 rgb = shade_pbr(
                                         frame.sun_view.xyz,
                                         frame.radiance.rgb,
@@ -363,6 +389,7 @@ void main() {
                                         n_view,
                                         v_view
                                     );
+#endif
                                     uint cand = (z17 << 15u) | pack_rgb555(rgb);
                                     if (cand > micro_vis[pidx]) {
                                         atomicMax(micro_vis[pidx], cand);
@@ -378,6 +405,15 @@ void main() {
                             float rough = max(ar.w, 0.08);
                             vec3 emission = vec3(erg.x, erg.y, ebm.x);
                             float metal = clamp(ebm.y, 0.0, 1.0);
+#ifdef CLOUD_FOG
+                            bool ldr_haze = !cloud_linear_output();
+                            vec3 lit_rad = frame.radiance.rgb * cloud_sun_transmission(w_pos.y);
+                            vec4 sphere_fog = vec4(0.0, 0.0, 0.0, 1.0);
+                            if (ldr_haze) {
+                                float cam_dist = is_ortho ? max(cz - r_core, near_z) : length(c_view);
+                                sphere_fog = cloud_eval_fog(w_pos, cam_dist, is_ortho);
+                            }
+#endif
 
                             int x0 = int(floor(clamp(px0, 0.0, w - 1.0)));
                             int x1 = int(floor(clamp(px1, 0.0, w - 1.0)));
@@ -416,6 +452,25 @@ void main() {
                                                 uint z17 = pack_depth_z17(rev_z);
                                                 uint pidx = uint(py * wi + px);
                                                 if (((z17 << 15u) | 0x7FFFu) > micro_vis[pidx]) {
+#ifdef CLOUD_FOG
+                                                    vec3 lin = shade_pbr_linear(
+                                                        frame.sun_view.xyz,
+                                                        lit_rad,
+                                                        frame.sky.rgb,
+                                                        frame.ground.rgb,
+                                                        frame.inv_view,
+                                                        base,
+                                                        rough,
+                                                        emission,
+                                                        metal,
+                                                        n_view,
+                                                        vec3(0.0, 0.0, 1.0)
+                                                    );
+                                                    if (ldr_haze) {
+                                                        lin = lin * sphere_fog.a + sphere_fog.rgb;
+                                                    }
+                                                    vec3 rgb = cloud_output(lin);
+#else
                                                     vec3 rgb = shade_pbr(
                                                         frame.sun_view.xyz,
                                                         frame.radiance.rgb,
@@ -429,6 +484,7 @@ void main() {
                                                         n_view,
                                                         vec3(0.0, 0.0, 1.0)
                                                     );
+#endif
                                                     uint cand = (z17 << 15u) | pack_rgb555(rgb);
                                                     if (cand > micro_vis[pidx]) {
                                                         atomicMax(micro_vis[pidx], cand);
@@ -467,6 +523,25 @@ void main() {
                                                 if (((z17 << 15u) | 0x7FFFu) > micro_vis[pidx]) {
                                                     vec3 n_raw = inside ? (c_view - p_view) : (p_view - c_view);
                                                     vec3 n_view = (dot(n_raw, n_raw) > 1e-10) ? normalize(n_raw) : (-d);
+#ifdef CLOUD_FOG
+                                                    vec3 lin = shade_pbr_linear(
+                                                        frame.sun_view.xyz,
+                                                        lit_rad,
+                                                        frame.sky.rgb,
+                                                        frame.ground.rgb,
+                                                        frame.inv_view,
+                                                        base,
+                                                        rough,
+                                                        emission,
+                                                        metal,
+                                                        n_view,
+                                                        -d
+                                                    );
+                                                    if (ldr_haze) {
+                                                        lin = lin * sphere_fog.a + sphere_fog.rgb;
+                                                    }
+                                                    vec3 rgb = cloud_output(lin);
+#else
                                                     vec3 rgb = shade_pbr(
                                                         frame.sun_view.xyz,
                                                         frame.radiance.rgb,
@@ -480,6 +555,7 @@ void main() {
                                                         n_view,
                                                         -d
                                                     );
+#endif
                                                     uint cand = (z17 << 15u) | pack_rgb555(rgb);
                                                     if (cand > micro_vis[pidx]) {
                                                         atomicMax(micro_vis[pidx], cand);

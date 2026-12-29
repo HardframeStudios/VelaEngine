@@ -215,6 +215,7 @@ pub struct VolumetricGpuState {
     pub active_vol_mask: u32,
     pub last_lfv_count: u32,
     pub last_lfv_tiles_dims: [u32; 4],
+    pub last_fog_uniform: GpuFogUniform,
 }
 
 impl VolumetricGpuState {
@@ -371,6 +372,7 @@ impl VolumetricGpuState {
             active_vol_mask: 0,
             last_lfv_count: 0,
             last_lfv_tiles_dims: [1, 1, 5, 0],
+            last_fog_uniform: GpuFogUniform::default(),
         }
     }
 
@@ -531,6 +533,7 @@ impl LitRenderer {
             camera_far: cam.far,
             orthographic: cam.orthographic,
         });
+        self.volumetric.last_fog_uniform = fog_u;
         queue.write_buffer(&self.volumetric.fog_ubo, 0, bytemuck::bytes_of(&fog_u));
 
         let phase = PrecomputedPhase::from_model(s.fog.phase);

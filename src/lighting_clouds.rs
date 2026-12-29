@@ -41,6 +41,33 @@ impl LightingPipeline {
             let pipelines = self.deferred.clouds(device, format, linear).clone();
             crate::gpu::CloudRenderer::with_pipelines(device, linear, pipelines)
         });
+        let fog_u = &self.renderer.volumetric.last_fog_uniform;
+        let gaussian_density = vela_lighting::fog_bounds::up_to(
+            self.settings.fog_density,
+            vela_lighting::fog_bounds::MAX_FOG_MEDIUM,
+        );
+        cloud.fog = crate::gpu::CloudFog {
+            layer0: [
+                fog_u.layer0[0],
+                fog_u.layer0[1],
+                fog_u.layer0[2],
+                fog_u.layer0_albedo[3],
+            ],
+            layer1: [
+                fog_u.layer1[0],
+                fog_u.layer1[1],
+                fog_u.layer1[2],
+                fog_u.layer1_albedo[3],
+            ],
+            inscatter: fog_u.inscatter_params,
+            distance: [
+                fog_u.distance_params[0],
+                fog_u.distance_params[1],
+                fog_u.clear_and_observer[3],
+                gaussian_density,
+            ],
+            vol_flags: fog_u.vol_flags[0],
+        };
         cloud.encode(
             queue,
             encoder,

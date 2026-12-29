@@ -118,35 +118,24 @@ float sun_transmission(vec3 p) {
 
 // Apply active STAGE_HEIGHT_FOG (matching forward_lit.glsl) or fallback Gaussian distance fog.
 vec3 lit_apply_fog(vec3 hdr, vec3 p, float cam_dist) {
-    if ((fog_u.vol_flags.x & STAGE_HEIGHT_FOG) != 0u) {
-        vec3 ray_dir = (p - frame.eye.xyz) / max(cam_dist, 1.0e-5);
-        float start = fog_u.distance_params.x;
-        float cutoff = fog_u.distance_params.y;
-        uint curve = uint(fog_u.layer0_albedo.w + 0.5);
-        float obs_y = min(frame.eye.y, fog_u.clear_and_observer.w);
-        if (cam_dist > start && (cutoff <= 0.0 || curve == 2u || cam_dist <= cutoff)) {
-            float tau = height_tau(obs_y, ray_dir.y, start, cam_dist);
-            float trans = exp(-tau);
-            if (curve == 1u) {
-                trans = exp(-tau * tau);
-            } else if (curve == 2u) {
-                trans = 1.0 - clamp((cam_dist - start) / max(cutoff - start, 1.0), 0.0, 1.0);
-            }
-            trans = clamp(max(trans, fog_u.inscatter_params.w), 0.0, 1.0);
-            float fog_f = 1.0 - trans;
-            float dissolve = clamp(fog_f * fog_f * fog_u.layer1_albedo.w, 0.0, 1.0);
-            vec3 horizon = mix(frame.ground.rgb, frame.sky.rgb, clamp(ray_dir.y * 0.5 + 0.5, 0.0, 1.0));
-            vec3 base = mix(fog_u.inscatter_params.rgb, horizon, dissolve);
-            return hdr * trans + base * fog_f;
-        }
+    if ((fog_u.vol_flags.x & STAGE_HEIGHT_FOG) == 0u && frame.environment.x <= 0.0) {
         return hdr;
     }
-    if (frame.environment.x > 0.0) {
-        float fog_t = 1.0 - exp(-frame.environment.x * frame.environment.x * cam_dist * cam_dist);
-        vec3 fog_col = mix(frame.ground.rgb, frame.sky.rgb, 0.35);
-        return mix(hdr, fog_col, clamp(fog_t, 0.0, 1.0));
-    }
-    return hdr;
+    float ray_dir_y = (p.y - frame.eye.y) / max(cam_dist, 1.0e-5);
+    vec4 fog = eval_surface_fog(
+        fog_u.vol_flags.x,
+        frame.environment.x,
+        frame.eye.y,
+        ray_dir_y,
+        cam_dist,
+        vec4(fog_u.layer0.xyz, fog_u.layer0_albedo.w),
+        vec4(fog_u.layer1.xyz, fog_u.layer1_albedo.w),
+        fog_u.inscatter_params,
+        vec3(fog_u.distance_params.xy, fog_u.clear_and_observer.w),
+        frame.sky.rgb,
+        frame.ground.rgb
+    );
+    return hdr * fog.a + fog.rgb;
 }
 
 // Optional extra spotlight evaluation for custom deferred flashlight projectors.

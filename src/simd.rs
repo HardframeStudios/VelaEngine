@@ -151,14 +151,22 @@ pub struct Slabs4 {
     pub active: u8,
 }
 
+/// Distance of the center of a box to a plane and the reach of its half size along the normal.
+/// Multiplies, adds and rounds as [`plane_side`] does, so that both keep the same boxes.
+#[inline(always)]
+pub fn box_plane_terms(p: &Vec4, c: [f32; 3], h: [f32; 3]) -> (f32, f32) {
+    (
+        mul_add(p.x, c[0], mul_add(p.y, c[1], mul_add(p.z, c[2], p.w))),
+        mul_add(p.x.abs(), h[0], mul_add(p.y.abs(), h[1], p.z.abs() * h[2])),
+    )
+}
 /// Scalar reference of [`cull_boxes`]: conservative box test against six inward planes.
 #[inline]
 pub fn box_in_planes(planes: &[Vec4; 6], c: [f32; 3], h: [f32; 3]) -> bool {
     let mut inside = true;
     for p in planes {
-        let d = ((p.x * c[0] + p.y * c[1]) + (p.z * c[2] + p.w))
-            + ((p.x.abs() * h[0] + p.y.abs() * h[1]) + p.z.abs() * h[2]);
-        inside &= d >= 0.0;
+        let (center, extent) = box_plane_terms(p, c, h);
+        inside &= center + extent >= 0.0;
     }
     inside
 }
@@ -167,9 +175,8 @@ pub fn box_in_planes(planes: &[Vec4; 6], c: [f32; 3], h: [f32; 3]) -> bool {
 pub fn box_inside_planes(planes: &[Vec4; 6], c: [f32; 3], h: [f32; 3]) -> bool {
     let mut inside = true;
     for p in planes {
-        let d = ((p.x * c[0] + p.y * c[1]) + (p.z * c[2] + p.w))
-            - ((p.x.abs() * h[0] + p.y.abs() * h[1]) + p.z.abs() * h[2]);
-        inside &= d >= 0.0;
+        let (center, extent) = box_plane_terms(p, c, h);
+        inside &= center - extent >= 0.0;
     }
     inside
 }

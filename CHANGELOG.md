@@ -455,6 +455,8 @@ same bytes as before, except with `--profile astc`.
   shrink and vanish with the distance. There `shadow_bias` and `bias` now count texels of the map:
   the default is half a texel. A scene shader of your own that reads the shadow map adds
   `frame.sun.w * 0.5 / q.w`. Parallel lights draw as before.
+- `vela-compare` builds every base example before switching the worktree to build the new
+  examples, avoiding repeated recompiles when comparing multiple examples across two commits.
 - `vela-bake` reads glTF files with `EXT_meshopt_compression` (new feature `meshopt`, on
   by default, no dependency) and `KHR_mesh_quantization`, also when the buffer for other
   loaders is a placeholder. `BakeOptions::max_decompressed_size` limits the decoded size.

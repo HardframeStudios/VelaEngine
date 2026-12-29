@@ -167,3 +167,56 @@ fn closed_mesh_tetrahedralizer_handles_convex_star_and_concave_l_shape() -> Resu
     );
     Ok(())
 }
+
+fn skew_prism() -> Result<Geometry> {
+    let vertices = [
+        [0., 0., 0.1],
+        [1., 0., 0.1],
+        [0., 1., 0.1],
+        [0., 0., 0.],
+        [1., 0.12, 0.],
+        [0., 1., 0.],
+    ]
+    .map(|p| Vertex::new(Vec3::from(p), Vec3::Z));
+    let indices = vec![
+        0, 1, 2, 3, 5, 4, 2, 1, 5, 1, 4, 5, 0, 2, 5, 0, 5, 3, 1, 0, 3, 1, 3, 4,
+    ];
+    Ok(Geometry::new(vertices.into(), indices)?)
+}
+
+#[test]
+fn paired_shell_follows_skew_side() -> Result<()> {
+    let mesh = skew_prism()?;
+    let (volume, report) =
+        build_paired_shell_volume(&mesh, &[[0, 1, 2]], &[3, 4, 5, 0, 1, 2], Default::default())?;
+    assert!((report.total_volume - 0.05).abs() < 1e-8, "{report:?}");
+    for face in mesh.indices().as_chunks::<3>().0 {
+        let owners = volume
+            .tetrahedra
+            .iter()
+            .filter(|tet| face.iter().all(|v| tet.contains(v)))
+            .count();
+        assert_eq!(owners, 1, "boundary face {face:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn paired_shell_rejects_missing_partner() -> Result<()> {
+    let mesh = skew_prism()?;
+    let map = [u32::MAX, 4, 5, 0, 1, 2];
+    assert!(build_paired_shell_volume(&mesh, &[[0, 1, 2]], &map, Default::default()).is_err());
+    Ok(())
+}
+
+#[test]
+fn paired_shell_rejects_cyclic_side_diagonals() -> Result<()> {
+    let mesh = skew_prism()?;
+    let mut indices = mesh.indices().to_vec();
+    // The three sides require 0 before 1, 1 before 2 and 2 before 0.
+    indices[12..].copy_from_slice(&[0, 2, 3, 2, 5, 3, 1, 0, 4, 0, 3, 4]);
+    let mesh = Geometry::new(mesh.vertices().to_vec(), indices)?;
+    let map = [3, 4, 5, 0, 1, 2];
+    assert!(build_paired_shell_volume(&mesh, &[[0, 1, 2]], &map, Default::default()).is_err());
+    Ok(())
+}

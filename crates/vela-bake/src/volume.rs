@@ -6,7 +6,7 @@
 //! `.vela` `VOLUME` stream and cut at runtime with `vela::geometry::IndexedSurfaceClipper`.
 
 use anyhow::{Result, bail, ensure};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use vela::geometry::{Geometry, TetraVolume, Vertex, orient3d_f64};
 
 /// Configuration for [`build_closed_mesh_volume`] and [`build_paired_shell_volume`].
@@ -48,10 +48,28 @@ pub fn split_prism_dompierre(
     vertices: &[Vertex],
     min_orient3d: f64,
 ) -> Result<[[u32; 4]; 3]> {
-    // Cyclically rotate so `a[0]` has the smallest index (preserving triangle winding).
-    let rot = if outer[0] <= outer[1] && outer[0] <= outer[2] {
+    split_ordered_prism(outer, inner, outer, vertices, min_orient3d)
+}
+
+/// Split along the diagonal from the lower-ranked outer vertex to the higher-ranked inner one.
+pub fn split_ordered_prism(
+    outer: [u32; 3],
+    inner: [u32; 3],
+    mut rank: [u32; 3],
+    vertices: &[Vertex],
+    min_orient3d: f64,
+) -> Result<[[u32; 4]; 3]> {
+    ensure!(
+        outer
+            .into_iter()
+            .chain(inner)
+            .all(|v| (v as usize) < vertices.len()),
+        "prism vertex out of range"
+    );
+    // Cyclically rotate so `a[0]` has the lowest rank (preserving triangle winding).
+    let rot = if rank[0] <= rank[1] && rank[0] <= rank[2] {
         0
-    } else if outer[1] <= outer[2] {
+    } else if rank[1] <= rank[2] {
         1
     } else {
         2
@@ -59,7 +77,8 @@ pub fn split_prism_dompierre(
     let a = [outer[rot], outer[(rot + 1) % 3], outer[(rot + 2) % 3]];
     let b = [inner[rot], inner[(rot + 1) % 3], inner[(rot + 2) % 3]];
 
-    let mut raw = if a[1] < a[2] {
+    rank.rotate_left(rot);
+    let mut raw = if rank[1] < rank[2] {
         [
             [a[0], a[1], a[2], b[2]],
             [a[0], a[1], b[2], b[1]],
@@ -116,23 +135,51 @@ pub fn build_paired_shell_volume(
     // prisms share identical vertex IDs in Dompierre's global diagonal ordering!
     let canon = canonical_position_indices(verts, options.position_quantize);
 
+    let mut faces = HashSet::with_capacity(mesh.indices().len() / 3);
+    for tri in mesh.indices().as_chunks::<3>().0 {
+        let mut face = tri.map(|v| canon[v as usize]);
+        face.sort_unstable();
+        faces.insert(face);
+    }
+    let has_face = |mut face: [u32; 3]| {
+        face.sort_unstable();
+        faces.contains(&face)
+    };
+    let canonical = |v: u32| {
+        canon
+            .get(v as usize)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("shell vertex {v} out of range"))
+    };
+
     let mut tets = Vec::with_capacity(outer_tris.len() * 3);
     let mut min_vol = f64::INFINITY;
     let mut total_vol = 0.0f64;
 
     for &[o0, o1, o2] in outer_tris {
-        let i0 = *inner_of_outer
-            .get(o0 as usize)
-            .ok_or_else(|| anyhow::anyhow!("outer vertex {o0} out of range"))?;
-        let i1 = *inner_of_outer
-            .get(o1 as usize)
-            .ok_or_else(|| anyhow::anyhow!("outer vertex {o1} out of range"))?;
-        let i2 = *inner_of_outer
-            .get(o2 as usize)
-            .ok_or_else(|| anyhow::anyhow!("outer vertex {o2} out of range"))?;
-        let outer = [canon[o0 as usize], canon[o1 as usize], canon[o2 as usize]];
-        let inner = [canon[i0 as usize], canon[i1 as usize], canon[i2 as usize]];
-        let prism_tets = split_prism_dompierre(outer, inner, verts, options.min_orient3d)?;
+        let outer = [canonical(o0)?, canonical(o1)?, canonical(o2)?];
+        let partner = |v: u32| canonical(inner_of_outer[v as usize]);
+        let inner = [partner(o0)?, partner(o1)?, partner(o2)?];
+
+        // A side triangle fixes its quad's diagonal. Missing sides (including
+        // internal faces) retain the same canonical ordering in both prisms.
+        let mut rank = [0; 3];
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            let (a, b, c, d) = (outer[i], outer[j], inner[j], inner[i]);
+            let ac = has_face([a, b, c]) || has_face([a, c, d]);
+            let bd = has_face([a, b, d]) || has_face([b, c, d]);
+            ensure!(!(ac && bd), "conflicting shell diagonals on edge {a}-{b}");
+            if ac || (!bd && a < b) {
+                rank[j] += 1;
+            } else {
+                rank[i] += 1;
+            }
+        }
+        ensure!(
+            rank != [1; 3],
+            "cyclic side diagonals on shell prism {outer:?}"
+        );
+        let prism_tets = split_ordered_prism(outer, inner, rank, verts, options.min_orient3d)?;
         for tet in prism_tets {
             let vol = orient3d_f64(
                 verts[tet[0] as usize].position,

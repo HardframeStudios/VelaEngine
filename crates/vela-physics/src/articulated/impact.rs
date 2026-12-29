@@ -11,6 +11,9 @@ impl ArticulatedBody {
             .map(|link| super::RootSolve::new(&link.ia))
     }
 
+    /// Incoming normal speed above which the solver treats a contact as an impact, m/s.
+    pub const IMPACT_SPEED: f32 = 0.5;
+
     /// Gravity and motor torques act after the impact. In particular a ball
     /// heading for the floor at rest must not rebound from this tick's gravity.
     pub fn prepare_contacts(&mut self, dt: f32) -> bool {
@@ -18,7 +21,7 @@ impl ArticulatedBody {
         for i in 0..self.contacts.len() {
             let speed = self.contact_speed(i);
             let ct = &mut self.contacts[i];
-            if speed < -0.5 {
+            if speed < -Self::IMPACT_SPEED {
                 // Use the independent split-impulse field to find a compression direction.
                 ct.push_bias = -speed;
                 impact = true;

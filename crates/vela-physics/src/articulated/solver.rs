@@ -16,7 +16,22 @@ impl ArticulatedBody {
         filter: Filter,
         dt: f32,
     ) {
+        self.collect_contacts::<MOVING>(world, filter, dt, None);
+    }
+
+    /// Collect contacts, optionally continuing support on a stationary floor.
+    pub fn collect_contacts<const MOVING: bool>(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        dt: f32,
+        support: Option<Vec3>,
+    ) {
         self.clear_touched();
+        // An empty world has no candidates to pack into query packets.
+        if world.colliders.is_empty() && world.dynamic.is_empty() {
+            return;
+        }
         let contacts = &mut self.contacts;
         let touched = &mut self.touched;
         let last_touched = &mut self.last_touched;
@@ -168,7 +183,7 @@ impl ArticulatedBody {
             self.flatten_seams();
         }
         if has_speculative {
-            self.prune_unsupported_resting();
+            self.prune_resting(support);
         }
     }
 
@@ -256,6 +271,30 @@ impl ArticulatedBody {
         let ways = self.from_bounds.iter().zip(&self.aabb_scratch);
         self.sweep_scratch
             .extend(ways.map(|(&from, &to)| joined_bounds(from, to)));
+        // A passive body can unload one link for a tick while the others
+        // still carry it. Include the same gravity travel used by arrives.
+        let mut support = None;
+        if !loose
+            && went_on
+            && n > 1
+            && !self.fixed_base
+            && self.links.iter().all(|l| l.motor.is_none())
+        {
+            let fall = Vec3::from_array(self.config.gravity) * (0.5 * dt * dt);
+            let up = -fall.normalize_or_zero();
+            if self.contacts.iter().any(|c| {
+                c.link_b.is_none()
+                    && c.friction > 0.0
+                    && c.normal_impulse > 0.0
+                    && c.normal.dot(up) >= 1.0 - f32::EPSILON
+            }) {
+                support = Some(up);
+                for bounds in &mut self.sweep_scratch {
+                    bounds.center += fall * 0.5;
+                    bounds.half += fall.abs() * 0.5;
+                }
+            }
+        }
         if moving {
             // The way as a floor sees it that took the link along for two ticks.
             for way in &mut self.sweep_scratch {
@@ -269,7 +308,7 @@ impl ArticulatedBody {
         if moving {
             self.gather_contacts::<true>(world, filter, dt);
         } else {
-            self.gather_contacts::<false>(world, filter, dt);
+            self.collect_contacts::<false>(world, filter, dt, support);
         }
 
         // Near floors tell how they move before a link touches them, in a world where they may.

@@ -4,9 +4,11 @@
 //! joints with limits, `O(depth)` lazy impulse propagation, 3×3 Coulomb friction PGS contact
 //! solving, split-impulse penetration recovery, and zero-allocation [`SpatialWorld::query_batch`]
 //! environment collision.
+pub mod seam;
 pub mod solver;
 pub mod spatial;
 
+pub use seam::*;
 pub use solver::*;
 
 use crate::{Aabb, OrientedBox, OrientedCapsule, Shape, Sphere};
@@ -287,6 +289,10 @@ pub struct ArticulatedBody {
     pub aabb_scratch: Vec<Aabb>,
     pub shape_scratch: Vec<Option<Shape>>,
     pub contacts: Vec<ArticulatedContact>,
+    /// Triangles of the world behind the contacts of a step, until [`Self::flatten_seams`].
+    pub touched: Vec<TouchedTriangle>,
+    /// Index in [`Self::touched`] of the last triangle of every link.
+    pub last_touched: Vec<Option<usize>>,
     pub chain_scratch: Vec<usize>,
     pub delta_pa_scratch: Vec<SpatialVec>,
     pub dirty: Vec<bool>,
@@ -341,6 +347,8 @@ impl ArticulatedBody {
             ],
             shape_scratch: vec![None; n],
             contacts: Vec::with_capacity(n * 4),
+            touched: Vec::with_capacity(n * 4),
+            last_touched: vec![None; n],
             chain_scratch: Vec::with_capacity(n),
             delta_pa_scratch: vec![SpatialVec::ZERO; n],
             dirty: vec![false; n],

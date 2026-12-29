@@ -49,7 +49,10 @@ impl ArticulatedBody {
 
         // 2. Single batched SIMD BVH query for all links + self-collisions
         self.contacts.clear();
+        self.clear_touched();
         let contacts = &mut self.contacts;
+        let touched = &mut self.touched;
+        let last_touched = &mut self.last_touched;
         let shapes = &self.shape_scratch;
         let links = &self.links;
         world.query_batch(&self.aabb_scratch, filter, |li, col, _leaf_bounds| {
@@ -79,8 +82,20 @@ impl ArticulatedBody {
                     t1,
                     t2,
                 });
+                if let Shape::Triangle(corners) = col.shape {
+                    let [a, b, c] = corners;
+                    touched.push(super::TouchedTriangle {
+                        link: li,
+                        contact: contacts.len() - 1,
+                        normal: ct.normal,
+                        corners,
+                        face: (b - a).cross(c - a),
+                        before: last_touched[li].replace(touched.len()),
+                    });
+                }
             }
         });
+        self.flatten_seams();
 
         for &(a_u16, b_u16) in &self.self_pairs {
             let a = a_u16 as usize;

@@ -67,7 +67,7 @@ float visibility(vec3 p, vec3 n, float nl) {
     vec3 l = frame.sun.xyz; vec3 perp = n - l * dot(n, l); float pl = length(perp); vec3 np = (pl > 1e-4) ? (perp / max(pl, 1e-5)) : n;
     vec4 q0 = frame.shadow * vec4(p, 1.0); vec4 q = frame.shadow * vec4(p + np * (max(0.0002, frame.sky.w * max(abs(q0.w), 1e-5) * 1.35) * sqrt(max(1.0 - nl * nl, 0.0))), 1.0);
     vec3 ndc = q.xyz / q.w; if (any(greaterThan(abs(ndc.xy), vec2(1.0))) || ndc.z < 0.0 || ndc.z > 1.0) { return 1.0; }
-    return texture(sampler2DShadow(shadow_map, shadow_sampler), vec3(ndc.xy * vec2(0.5, -0.5) + 0.5, min(ndc.z + frame.sun.w * 0.5, 1.0)));
+    return texture(sampler2DShadow(shadow_map, shadow_sampler), vec3(ndc.xy * vec2(0.5, -0.5) + 0.5, min(ndc.z + frame.sun.w * 0.5 / q.w, 1.0)));
 }
 void main() {
     float metal = max(v_base.w, 0.0); float rough = clamp(mod(abs(v_glow.w), 2.0), 0.08, 1.0); vec3 v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));

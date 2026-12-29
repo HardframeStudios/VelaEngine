@@ -56,7 +56,9 @@ pub struct Renderer {
     /// Dimension of the square light depth texture in texels.
     pub shadow_size: u32,
     /// Reverse-Z depth offset, packed into `frame.sun.w`. Zero is a valid bias:
-    /// shadows are switched by `frame.radiance.w`, not by this value.
+    /// shadows are switched by `frame.radiance.w`, not by this value. A light with
+    /// perspective takes it in texels, where the default is half a texel, and the
+    /// shader divides by the clip `w`.
     pub shadow_bias: f32,
     /// Application-controlled shader input, packed into `frame.eye.w`.
     pub time_seconds: f32,
@@ -280,7 +282,7 @@ impl Renderer {
             depth: None,
             shadows: false,
             shadow_size,
-            shadow_bias: 0.0008,
+            shadow_bias: crate::view::SHADOW_BIAS,
             time_seconds: 0.,
         }
     }
@@ -499,6 +501,12 @@ impl Renderer {
             let scale = p.x_axis.x.abs().min(p.y_axis.y.abs()).max(1e-6);
             2.0 / (scale * self.shadow_size.max(1) as f32)
         });
+        // Depth is `a / w + b` in perspective. A step that grows with `w` as a texel does is `a * k / w`.
+        if let Some(p) = shadow.map(RenderList::projection_matrix)
+            && p.w_axis.w == 0.
+        {
+            data[10][3] *= p.w_axis.z * shadow_texel_per_w / crate::view::SHADOW_BIAS;
+        }
         data[12] = light.sky.extend(shadow_texel_per_w).to_array();
         data[13] = light.ground.extend(0.).to_array();
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&data));

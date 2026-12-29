@@ -16,6 +16,10 @@ use glam::{Affine3A, Mat3A, Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 use std::{fmt, ops::Range};
 
+/// Default depth bias of the single shadow map of `gpu::Renderer` and `software::ShadowMap`. Under a
+/// light with perspective it stands for half a texel of the map at any distance.
+pub const SHADOW_BIAS: f32 = 0.0008;
+
 #[path = "view_kinds.rs"]
 pub mod kinds;
 #[path = "view_lod.rs"]

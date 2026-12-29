@@ -173,8 +173,9 @@ fn cluster_boxes_are_tight_across_gpu_descriptor_boundaries() -> Result<()> {
                 lo = lo.min(p);
                 hi = hi.max(p);
             }
-            assert_eq!(Vec3::from(boxes.center(i)), lo * 0.5 + hi * 0.5);
-            assert_eq!(Vec3::from(boxes.half(i)), hi * 0.5 - lo * 0.5);
+            let tight = Bounds::from_min_max(lo, hi);
+            assert_eq!(Vec3::from(boxes.center(i)), tight.center);
+            assert_eq!(Vec3::from(boxes.half(i)), tight.half_size);
             for sub in run.chunks(3 * vela::clusters::MAX_GPU_CLUSTER_TRIANGLES) {
                 let desc = gpu.next().context("missing GPU descriptor")?;
                 assert_eq!(desc.tri_count as usize * 3, sub.len());

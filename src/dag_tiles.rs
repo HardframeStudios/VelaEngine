@@ -99,10 +99,11 @@ pub fn build_dag_tiles(groups: &[DagGroup], clusters: &[DagCluster]) -> Vec<DagT
             aabb_min = Vec3::ZERO;
             aabb_max = Vec3::ZERO;
         }
+        let bounds = Bounds::from_min_max(aabb_min, aabb_max);
         tiles.push(DagTile {
             sphere,
-            aabb_center: ((aabb_min + aabb_max) * 0.5).to_array(),
-            aabb_half: ((aabb_max - aabb_min) * 0.5).to_array(),
+            aabb_center: bounds.center.to_array(),
+            aabb_half: bounds.half_size.to_array(),
             max_group_error: max_err,
             group_start: start as u32,
             group_count: (end - start) as u32,

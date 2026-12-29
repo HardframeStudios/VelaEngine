@@ -465,6 +465,7 @@ impl Renderer {
     /// `DirectionalLight` in component insertion order; see [`DirectionalLight::primary_from_scene`])
     /// has `cast_shadow = true` and `shadow_size > 1`, and [`crate::cloud::SphereCloud`] objects
     /// render lazily in the same pass.
+    /// For a view into a nonzero mip level, use [`Self::render_mip`].
     pub fn render(
         &mut self,
         queue: &w::Queue,
@@ -472,11 +473,34 @@ impl Renderer {
         camera: Object,
         target: &w::TextureView,
     ) -> Result<(), RenderError> {
+        self.render_mip(queue, scene, camera, target, 0)
+    }
+
+    /// Render to a single-mip view. Pass the view's `base_mip_level` as `mip`.
+    /// wgpu exposes only the underlying texture's size through a view.
+    pub fn render_mip(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut Scene,
+        camera: Object,
+        target: &w::TextureView,
+        mip: u32,
+    ) -> Result<(), RenderError> {
         #[cfg(feature = "forward-ao")]
         if self.forward_ao.is_some() {
-            return self.render_with_opaque_hook(queue, scene, camera, target, |_, _, _, _| {});
+            return self.render_mip_with_opaque_hook(
+                queue,
+                scene,
+                camera,
+                target,
+                mip,
+                |_, _, _, _| {},
+            );
         }
-        let size = target.texture().size();
+        let size = target
+            .texture()
+            .size()
+            .mip_level_size(mip, w::TextureDimension::D2);
         let extent = [size.width, size.height];
         let (light, skip_shadow_draw) = self.prepare_render_frame(queue, scene, camera, extent)?;
         let mut encoder = self.device.create_command_encoder(&Default::default());
@@ -529,6 +553,7 @@ impl Renderer {
     /// retained reverse-Z `depth` view (finalized and ready for sampling or read-only
     /// `CompareFunction::Equal` passes via [`begin_load_pass`]), and `&Self` for scene buffers.
     /// Forward AO runs after the hook, before clouds and blended draws.
+    /// For higher mip levels use [`Self::render_mip_with_opaque_hook`].
     pub fn render_with_opaque_hook<F>(
         &mut self,
         queue: &w::Queue,
@@ -540,7 +565,26 @@ impl Renderer {
     where
         F: FnOnce(&Self, &mut w::CommandEncoder, &w::TextureView, &w::TextureView),
     {
-        let size = target.texture().size();
+        self.render_mip_with_opaque_hook(queue, scene, camera, target, 0, after_opaque)
+    }
+
+    /// Like [`Self::render_with_opaque_hook`] for a view with `base_mip_level = mip`.
+    pub fn render_mip_with_opaque_hook<F>(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut Scene,
+        camera: Object,
+        target: &w::TextureView,
+        mip: u32,
+        after_opaque: F,
+    ) -> Result<(), RenderError>
+    where
+        F: FnOnce(&Self, &mut w::CommandEncoder, &w::TextureView, &w::TextureView),
+    {
+        let size = target
+            .texture()
+            .size()
+            .mip_level_size(mip, w::TextureDimension::D2);
         let extent = [size.width, size.height];
         let (light, skip_shadow_draw) = self.prepare_render_frame(queue, scene, camera, extent)?;
         let mut encoder = self.device.create_command_encoder(&Default::default());

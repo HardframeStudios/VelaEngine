@@ -181,7 +181,8 @@ impl ForwardAoPass {
             list,
             options,
         } = input;
-        let size = target.texture().size();
+        // Retained depth is allocated at the color view's actual mip extent.
+        let size = depth.texture().size();
         let data =
             Self::build_uniform(list.projection_matrix(), [size.width, size.height], options);
         // Queue writes all precede submission. Order each snapshot with its own draw.

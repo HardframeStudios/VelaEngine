@@ -84,6 +84,56 @@ fn small_projector_preserves_uv_scale() {
     assert!((u - 1.0).abs() < 1e-5 && (v - 1.0).abs() < 1e-5, "{u}, {v}");
 }
 
+#[test]
+fn opaque_hook_targets_one_mip() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    let cam = scene
+        .add("cam")
+        .at(0.0, 2.0, 5.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(45.0, 0.1, 40.0))
+        .id();
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = Renderer::new(&device, format, 1);
+    let texture = device.create_texture(&w::TextureDescriptor {
+        label: None,
+        size: w::Extent3d {
+            width: 128,
+            height: 128,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 2,
+        sample_count: 1,
+        dimension: w::TextureDimension::D2,
+        format,
+        usage: w::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    let view = texture.create_view(&w::TextureViewDescriptor {
+        base_mip_level: 1,
+        mip_level_count: Some(1),
+        ..Default::default()
+    });
+    renderer.render_mip_with_opaque_hook(&queue, &mut scene, cam, &view, 1, |_, _, _, _| {})?;
+    renderer.render_mip(&queue, &mut scene, cam, &view, 1)?;
+    #[cfg(feature = "forward-ao")]
+    {
+        renderer.set_forward_ao(Some(Default::default()));
+        renderer.render_mip(&queue, &mut scene, cam, &view, 1)?;
+    }
+    assert_eq!(
+        renderer.depth.as_ref().map(|(_, size)| *size),
+        Some([64, 64])
+    );
+    Ok(())
+}
+
 #[cfg(all(
     feature = "forward-hooks",
     feature = "forward-transmittance",

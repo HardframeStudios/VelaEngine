@@ -597,10 +597,16 @@ pub fn extract_cloud_neon_identity(
 ) {
     use core::arch::aarch64::{
         vaddq_f32, vandq_u32, vcgeq_f32, vcgtq_f32, vdupq_n_f32, vfmaq_f32, vld1q_f32, vst1q_u32,
+        vzip1q_f32, vzip2q_f32,
     };
+    const _: () = assert!(
+        std::mem::offset_of!(Sphere, center) == 0 && std::mem::offset_of!(Sphere, radius) == 12
+    );
     let (chunks, remainder) = spheres.as_chunks::<4>();
-    // SAFETY: ARMv8-A aarch64 mandates NEON; all stack arrays have exact length 4 matching
-    // `vld1q_f32` / `vst1q_u32` (16 bytes) and are valid for aligned/unaligned vector loads.
+    // SAFETY: ARMv8-A aarch64 mandates NEON; `Sphere` is `#[repr(C)]` and 32 bytes wide, with
+    // `center: [f32; 3]` at offset 0 and `radius: f32` at offset 12 (checked above), so casting a
+    // pointer to the whole `Sphere` gives provenance over 4 contiguous `f32`s for `vld1q_f32`.
+    // Stack arrays have length 4 matching `vld1q_f32` / `vst1q_u32` (16 bytes).
     unsafe {
         let zero = vdupq_n_f32(0.0);
         let mut p_x = [vdupq_n_f32(0.0); 6];
@@ -614,33 +620,21 @@ pub fn extract_cloud_neon_identity(
             p_w[k] = vdupq_n_f32(norm_planes[k].w);
         }
         for chunk in chunks {
-            let xs = [
-                chunk[0].center[0],
-                chunk[1].center[0],
-                chunk[2].center[0],
-                chunk[3].center[0],
-            ];
-            let ys = [
-                chunk[0].center[1],
-                chunk[1].center[1],
-                chunk[2].center[1],
-                chunk[3].center[1],
-            ];
-            let zs = [
-                chunk[0].center[2],
-                chunk[1].center[2],
-                chunk[2].center[2],
-                chunk[3].center[2],
-            ];
+            let c0 = vld1q_f32(std::ptr::from_ref(&chunk[0]).cast::<f32>());
+            let c1 = vld1q_f32(std::ptr::from_ref(&chunk[1]).cast::<f32>());
+            let c2 = vld1q_f32(std::ptr::from_ref(&chunk[2]).cast::<f32>());
+            let c3 = vld1q_f32(std::ptr::from_ref(&chunk[3]).cast::<f32>());
+            let ac = vzip1q_f32(c0, c2);
+            let bd = vzip1q_f32(c1, c3);
+            let vx = vzip1q_f32(ac, bd);
+            let vy = vzip2q_f32(ac, bd);
+            let vz = vzip1q_f32(vzip2q_f32(c0, c2), vzip2q_f32(c1, c3));
             let rs = [
                 chunk[0].outer_radius(),
                 chunk[1].outer_radius(),
                 chunk[2].outer_radius(),
                 chunk[3].outer_radius(),
             ];
-            let vx = vld1q_f32(xs.as_ptr());
-            let vy = vld1q_f32(ys.as_ptr());
-            let vz = vld1q_f32(zs.as_ptr());
             let vr = vld1q_f32(rs.as_ptr());
             let mut mask = vcgtq_f32(vr, zero);
             for k in 0..6 {

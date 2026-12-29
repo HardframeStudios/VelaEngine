@@ -34,25 +34,7 @@ pub const VOL_FORMAT: w::TextureFormat = w::TextureFormat::Rgba16Float;
 
 /// Create a 1x1x1 dummy `Rgba16Float` 3D texture view so `@group(0)` bindings are always valid.
 pub fn create_dummy_3d_tex(device: &w::Device) -> (w::Texture, w::TextureView) {
-    let tex = device.create_texture(&w::TextureDescriptor {
-        label: Some("vela-lighting dummy 3d"),
-        size: w::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: w::TextureDimension::D3,
-        format: VOL_FORMAT,
-        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::STORAGE_BINDING,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&w::TextureViewDescriptor {
-        dimension: Some(w::TextureViewDimension::D3),
-        ..Default::default()
-    });
-    (tex, view)
+    create_froxel_tex(device, "vela-lighting dummy 3d", [1, 1, 1])
 }
 
 /// Create a 2D `Rgba16Float` texture (`TEXTURE_BINDING | STORAGE_BINDING`) for half-res god-rays.
@@ -210,6 +192,9 @@ pub struct VolumetricGpuState {
     pub active_vol_mask: u32,
     pub last_lfv_count: u32,
     pub last_lfv_tiles_dims: [u32; 4],
+    pub keep_frames: u32,
+    pub god_rays_idle_frames: u32,
+    pub froxel_idle_frames: u32,
 }
 
 impl VolumetricGpuState {
@@ -365,6 +350,9 @@ impl VolumetricGpuState {
             active_vol_mask: 0,
             last_lfv_count: 0,
             last_lfv_tiles_dims: [1, 1, 5, 0],
+            keep_frames: crate::gpu_targets::IDLE_KEEP_FRAMES,
+            god_rays_idle_frames: 0,
+            froxel_idle_frames: 0,
         }
     }
 
@@ -429,6 +417,7 @@ impl VolumetricGpuState {
         }
 
         if (vol_mask & STAGE_GOD_RAYS) != 0 {
+            self.god_rays_idle_frames = 0;
             let h = halved([inputs.width.max(1), inputs.height.max(1)]);
             if self.god_rays_size != h || self.god_rays_tex.is_none() {
                 let (tex, view) = create_god_rays_tex(device, h[0], h[1]);
@@ -437,9 +426,17 @@ impl VolumetricGpuState {
                 self.god_rays_size = h;
                 dirty = true;
             }
+        } else if self.god_rays_tex.is_some() {
+            self.god_rays_idle_frames = self.god_rays_idle_frames.saturating_add(1);
+            if self.god_rays_idle_frames > self.keep_frames {
+                (self.god_rays_tex, self.god_rays_view, self.god_rays_bg) = (None, None, None);
+                self.god_rays_size = [0, 0];
+                dirty = true;
+            }
         }
 
         if (vol_mask & STAGE_FROXEL_FOG) != 0 {
+            self.froxel_idle_frames = 0;
             let dims = inputs
                 .settings
                 .froxel_fog
@@ -464,6 +461,28 @@ impl VolumetricGpuState {
             }
         } else {
             self.history_valid = false;
+            if self.integrated_tex.is_some() {
+                self.froxel_idle_frames = self.froxel_idle_frames.saturating_add(1);
+                if self.froxel_idle_frames > self.keep_frames {
+                    self.scatter_current = None;
+                    (self.scatter_history, self.scatter_views) = (None, None);
+                    (self.integrated_tex, self.integrated_view) = (None, None);
+                    (self.froxel_scatter_bgs, self.froxel_integrate_bgs) = (None, None);
+                    self.history_key = None;
+                    self.froxel_alloc = [1, 1, 1];
+                    dirty = true;
+                }
+            }
+        }
+        if !need_pyramid
+            && !shared_pyramid
+            && self.god_rays_tex.is_none()
+            && self.integrated_tex.is_none()
+            && self.vol_pyramid.texture.is_some()
+        {
+            self.vol_pyramid.clear();
+            self.vol_pyramid_full_view = None;
+            dirty = true;
         }
         dirty
     }

@@ -9,6 +9,9 @@ pub static NEXT_SCREEN_GEN: AtomicU64 = AtomicU64::new(1);
 pub static NEXT_HDR_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
+/// Default number of idle frames to retain transient stage targets before freeing them,
+/// avoiding per-frame reallocation when an application toggles a stage frequently.
+pub const IDLE_KEEP_FRAMES: u32 = 60;
 #[cfg(feature = "materials")]
 pub const SURFACE_FORMAT: w::TextureFormat = w::TextureFormat::Rgba32Uint;
 pub const VIS_FORMAT: w::TextureFormat = w::TextureFormat::Rg32Uint;

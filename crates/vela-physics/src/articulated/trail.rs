@@ -370,6 +370,29 @@ impl FloorMove {
             }
         }
     }
+
+    /// A step across the plane can exceed half an edge without reaching a neighbour.
+    /// Keep all three vertices in the same columns and prefer a closer match.
+    pub fn follow_lift(&mut self, col: &Collider) {
+        if col.id != self.id {
+            return;
+        }
+        let Shape::Triangle(now) = col.shape else {
+            return;
+        };
+        let [a, b, c] = self.last;
+        let delta = now[0] - a;
+        if now[1] - b != delta || now[2] - c != delta {
+            return;
+        }
+        let normal = (b - a).cross(c - a);
+        if normal != Vec3::ZERO && normal.cross(delta) == Vec3::ZERO {
+            let far = delta.length_squared();
+            if !self.moved() || far < self.reach {
+                (self.now, self.reach) = (now, far);
+            }
+        }
+    }
 }
 
 /// Find where the floors known from the last tick are now. Returns how far they went at most in one
@@ -411,6 +434,17 @@ pub fn follow_floors(
                 floor.follow(col);
             }
         });
+    }
+    // The local search comes first, even when a mesh reuses an id across layers.
+    for floor in floors.iter_mut().filter(|f| f.reach > 0.0 && !f.moved()) {
+        if let Some(col) = floor.index.and_then(|i| world.colliders.get(i))
+            && filter.accepts(col)
+        {
+            floor.follow_lift(col);
+        }
+        for col in world.dynamic.iter().filter(|col| filter.accepts(col)) {
+            floor.follow_lift(col);
+        }
     }
     let shifts = (floors.iter().filter(|floor| floor.restless())).flat_map(|floor| {
         let corners = floor.before.iter().zip(floor.last).zip(floor.now);

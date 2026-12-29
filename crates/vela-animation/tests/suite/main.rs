@@ -2,3 +2,6 @@
 pub mod locomotion;
 pub mod playback;
 pub mod steady;
+
+#[cfg(feature = "archive")]
+pub mod vanim;

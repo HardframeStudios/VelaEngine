@@ -14,6 +14,15 @@ use crate::{
 use glam::Vec3;
 use wgpu as w;
 
+/// Whether whole meshes draw with an indirect count. Mesa's llvmpipe has the feature, but keeps
+/// the count for the plain indirect draws that follow in the pass, so clusters would go missing.
+#[cfg(feature = "gpu-driven")]
+pub fn counted_draws(device: &w::Device) -> bool {
+    let offered = device.features();
+    offered.contains(w::Features::MULTI_DRAW_INDIRECT_COUNT)
+        && device.adapter_info().driver != "llvmpipe"
+}
+
 /// Draw whole-mesh batches filtered by [`WholeInstSlotBuffers`] via `multi_draw_indexed_indirect`.
 pub fn draw_whole_indirect(
     pass: &mut w::RenderPass<'_>,

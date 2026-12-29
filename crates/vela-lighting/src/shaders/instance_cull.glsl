@@ -132,7 +132,8 @@ bool hidden_aabb_hiz(vec3 center, vec3 half_ext) {
         level = level + 1u;
     }
     int ilevel = int(level);
-    uvec2 edge = uvec2(textureSize(pyramid, ilevel)) - uvec2(1u);
+    // Not `textureSize`: Mesa's llvmpipe before 25.3 gives every invocation the size of one level.
+    uvec2 edge = max(uvec2(size) >> uvec2(level + 1u), uvec2(1u)) - uvec2(1u);
     ivec2 t0 = ivec2(min(p0 >> uvec2(level + 1u), edge));
     ivec2 t1 = ivec2(min(p1 >> uvec2(level + 1u), edge));
     float farthest = min(

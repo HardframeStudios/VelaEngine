@@ -815,15 +815,37 @@ pub fn orthonormal_basis(n: Vec3) -> (Vec3, Vec3) {
     (t1, t2)
 }
 
+/// Inverse of a symmetric matrix with no negative eigenvalue, of any scale: links of a gram work
+/// like links of a ton. Directions that rounding made flat are held up a little, and a matrix of
+/// zeros gives zeros, so nothing moves along it.
 #[inline]
 pub fn safe_inv_mat3a(m: Mat3A) -> Mat3A {
-    let det = m.determinant();
-    if det.abs() > 1e-12 && det.is_finite() {
-        m.inverse()
+    /// Determinant over the cube of the mean eigenvalue below which a matrix is flat.
+    const FLAT: f32 = 1e-7;
+    /// Smallest determinant whose terms are far from the end of the range of `f32`.
+    const SMALL: f32 = 1e-30;
+    let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis);
+    let xy = x.cross(y);
+    let det = z.dot(xy);
+    let mean = (x.x + y.y + z.z) / 3.0;
+    if det > (FLAT * mean * mean * mean).max(SMALL) && det.is_finite() {
+        let scale = det.recip();
+        Mat3A::from_cols(y.cross(z) * scale, z.cross(x) * scale, xy * scale).transpose()
     } else {
-        let reg = m + Mat3A::from_diagonal(Vec3::splat(1e-4));
-        reg.inverse()
+        lifted_inverse(m, mean)
     }
+}
+
+/// [`safe_inv_mat3a`] of a tiny or flat matrix with the mean eigenvalue `mean`.
+#[cold]
+pub fn lifted_inverse(m: Mat3A, mean: f32) -> Mat3A {
+    /// What is added to the diagonal of the matrix scaled to a mean eigenvalue of 1.
+    const LIFT: f32 = 1e-6;
+    if !(mean > f32::MIN_POSITIVE && mean.is_finite()) {
+        return Mat3A::ZERO;
+    }
+    let scale = mean.recip();
+    (m * scale + Mat3A::from_diagonal(Vec3::splat(LIFT))).inverse() * scale
 }
 
 /// Solve symmetric 6×6 positive-definite linear system `I * x = rhs` via block Schur complement.

@@ -348,6 +348,11 @@ same bytes as before, except with `--profile astc`.
 
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
+- `Emitter::rest_speed` (0.1 m/s) of `Aetherloom`: with `Collision::Bounce`, slower contacts send no
+  impact, and the particle lies or slides. One at rest on a floor sent an impact and its splashes
+  every frame. Bounces happen at their moment within the frame, so their height no longer depends on
+  the frame rate, as long as gravity is in `Emitter::acceleration`. Add the field where you build an
+  `Emitter` without `new`.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal
   or emission of a surface in `LightingPipeline` before it is lit, by its place in the world or
   the object, by a mask and by the direction of the eye. `SurfaceDetail::App(id)` picks the

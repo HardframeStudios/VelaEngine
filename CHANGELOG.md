@@ -14,6 +14,10 @@ same bytes as before.
 
 ### Changed
 
+- `vela-bake animation --input scene.json --output motion.vanim` accepts evaluated
+  local poses, skins and morphs with the `vanim` feature. The [tool input guide](crates/vela-bake/animation-input.md)
+  covers shared rigs, clip-only output and per-joint attachment lengths.
+
 - The optional `vanim` feature of `vela-bake` writes V5 clips directly from
   dense poses and morph weights. It checks maximum and RMS vertex errors and
   preserves unweighted joints and their ancestors by default. Attachment errors

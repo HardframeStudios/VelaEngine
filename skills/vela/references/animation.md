@@ -4,6 +4,8 @@ Features: `animation` (`Skeleton`, `Pose`, `PoseSolver`, `AnimationClip`, `Compi
 
 ## Invariants & Formulas
 
+- **Tool export** with `vela-bake` feature `vanim` uses `vela-bake animation --input scene.json --output motion.vanim` or `vanim::input::Scene::read` and `Scene::bake`. Send only the baked archive to the player. See [dense input](../../../crates/vela-bake/animation-input.md).
+
 - **Offline V5** uses the independent `vela-bake` feature `vanim`. Call `vela_bake::vanim::bake(&static_bundle, dense, &options)` with a `Prepared::bundle` and frame-major local poses and weights. Set `Options.max_surface_mm` and optional `rms_surface_mm` (defaults to max/4). Keep one `BakeCache` per asset when rebaking. The existing glTF importer is independent.
 - **Attachments** keep all authored channels by default. Unweighted joints and their ancestors use the same max and RMS budgets at the origin and six axis tips after scaling and composition. Set `arm_m` (default 0.30 m in joint space) or `arms` per joint. Use `protected_mm` and `protected_rms_mm` for separate limits. Set `protected` or `arms` before opting into `allow_omissions`. Inspect `Baked.measured.protection`, `constant_channels` for motion reduced to a constant and `coverage.omitted` for dropped channels.
 

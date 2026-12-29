@@ -116,6 +116,10 @@ same bytes as before, except with `--profile astc`.
 - Ambient occlusion and contact shadows that are switched off hold no textures: 19 MB less at
   1920x1080. `ScreenTargets::new` makes them one texel large, and `set_gtao` and `set_contact`
   give them their size in the first frame that runs the stage.
+- Volumetric froxel and god-ray textures, sunless contact shadows, and clustered light-grid
+  index buffers now allocate lazily and release idle GPU memory (including GTAO) after
+  `LitRenderer::idle_keep_frames` (default 60) idle frames so frequent stage toggles do not
+  reallocate.
 
 ### Fixed
 

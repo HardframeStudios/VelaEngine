@@ -12,7 +12,9 @@ same bytes as before, except with `--profile astc`.
 ### Changed
 
 - Removed the unused `HeightFogLayer::albedo` field (it was never read by GPU or
-  software fog; use `FogSettings::inscatter_color` for fog color).
+  software fog; use `FogSettings::inscatter_color` for fog color). Packed the
+  curve and sky dissolve into `GpuFogUniform::curve_and_sky_dissolve` (240-byte
+  uniform, down from 256). Update custom fog bindings and member offsets.
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,

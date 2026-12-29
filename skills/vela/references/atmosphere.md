@@ -10,6 +10,8 @@ Features (`hdr` required except `mesh-fade`): `height-fog`, `volumetric-fog`, `a
 
 ## Config Structs & Defaults (`pipe.settings.*`)
 
+Custom GPU fog blocks must match `volumetric_layouts::GpuFogUniform` (std140, 240 bytes). At byte 32, `curve_and_sky_dissolve.xy` holds the curve ID and clamped sky dissolve. `inscatter_params` starts at byte 48.
+
 ```rust
 // Stage bits: STAGE_{HEIGHT_FOG, LOCAL_FOG, GOD_RAYS, FROXEL_FOG, GTAO, BENT_NORMAL, CONTACT_SHADOWS, SSR}
 FogSettings         { curve: Exponential /* | Gaussian | Linear | Aerial */,

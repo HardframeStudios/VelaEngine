@@ -260,7 +260,7 @@ pub fn deformation_contract() -> ShaderContract {
 #[cfg(feature = "gpu-water")]
 pub fn water_contract() -> ShaderContract {
     ShaderContract::new("water")
-        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(416))
+        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(432))
         .storage_ro(0, 1, "cells", StageMask::VERTEX, Some(16))
         .vertex_entry("vertex")
         .fragment_entry("fragment")

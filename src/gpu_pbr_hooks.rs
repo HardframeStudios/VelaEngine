@@ -421,6 +421,27 @@ impl ForwardPbrShader {
     }
 }
 
+impl PbrBindings {
+    pub fn install_extension(
+        &mut self,
+        device: &w::Device,
+        format: w::TextureFormat,
+        shader: w::ShaderModule,
+        layout: w::PipelineLayout,
+        group: w::BindGroup,
+    ) {
+        let extension = ForwardExtension::new(device, format, self.wraps, shader, layout, group);
+        self.forward_ext = Some(extension);
+        // A static instance table can skip the next sync entirely.
+        #[cfg(feature = "instance-uv-phase")]
+        if self.has_uv_phases
+            && let Some(ext) = &mut self.forward_ext
+        {
+            ext.ensure_phase_main(device, format);
+        }
+    }
+}
+
 impl Renderer {
     /// Attach or detach a planar directional RGB [`SunTransmittanceProjector`] on this
     /// forward PBR renderer. Passing `None` restores the base PBR pipelines.
@@ -450,14 +471,13 @@ impl Renderer {
             Some("vela PBR transmittance"),
             TRANSMITTANCE_SHADER,
         );
-        pbr.forward_ext = Some(ForwardExtension::new(
+        pbr.install_extension(
             &self.device,
             self.surface_format,
-            pbr.wraps,
             shader,
             layout,
             proj.bind_group.clone(),
-        ));
+        );
         true
     }
 
@@ -493,14 +513,7 @@ impl Renderer {
             Some("vela PBR hook"),
             hook_shader.wgsl.as_ref(),
         );
-        pbr.forward_ext = Some(ForwardExtension::new(
-            &self.device,
-            self.surface_format,
-            pbr.wraps,
-            shader,
-            layout,
-            group2,
-        ));
+        pbr.install_extension(&self.device, self.surface_format, shader, layout, group2);
         true
     }
 }

@@ -155,6 +155,9 @@ fn textured_renderer_instance_uv_phase_and_cpu_exporter_parity() -> Result<()> {
         right[1] > right[0] + 60,
         "right board (phase 0.5) should sample green in one batch: {right:?}"
     );
+
+    #[cfg(all(feature = "forward-hooks", feature = "forward-transmittance"))]
+    regressions::phase_after_attach(&mut renderer, &queue, &mut scene, cam, &color)?;
     Ok(())
 }
 

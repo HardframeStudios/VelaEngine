@@ -69,6 +69,73 @@ fn fixed_projection_and_material_coverage() -> Result<()> {
     Ok(())
 }
 
+#[cfg(all(
+    feature = "forward-hooks",
+    feature = "forward-transmittance",
+    feature = "texture-rgba8",
+    feature = "instance-uv-phase"
+))]
+pub fn phase_after_attach(
+    renderer: &mut Renderer,
+    queue: &w::Queue,
+    scene: &mut Scene,
+    cam: vela::scene::Object,
+    color: &w::Texture,
+) -> Result<()> {
+    let device = &renderer.device.clone();
+    let view = color.create_view(&Default::default());
+    let format = color.format();
+    use vela::{
+        gpu::{
+            ForwardHookSource, ForwardPbrShader, SunTransmittanceProjector, SunTransmittanceSpec,
+        },
+        texture::{MaterialTable, PbrMaterial},
+    };
+    let maps = renderer
+        .textures
+        .take()
+        .ok_or_else(|| anyhow::anyhow!("missing maps"))?
+        .maps;
+    let table = MaterialTable::new(
+        maps,
+        [PbrMaterial {
+            base_map: Some(0),
+            ..Default::default()
+        }],
+    );
+    let mut pbr = Renderer::with_materials(device, format, 1, table)?;
+    pbr.render(queue, scene, cam, &view)?;
+    let sample = || support::read_texel::<4>(device, queue, color, [44, 16]);
+    let original = sample()?;
+    assert!(original[1] > original[0]);
+    let shader = ForwardPbrShader::compile(&ForwardHookSource::default())?;
+    let empty_layout = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
+        label: Some("empty hook g2"),
+        entries: &[],
+    });
+    let empty_group = device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("empty hook g2"),
+        layout: &empty_layout,
+        entries: &[],
+    });
+    assert!(pbr.set_forward_hook(Some((&shader, &empty_layout, empty_group))));
+    pbr.render(queue, scene, cam, &view)?;
+    let hooked = sample()?;
+    let projector = SunTransmittanceProjector::from_texture(
+        device,
+        SunTransmittanceSpec {
+            strength: 0.0,
+            ..Default::default()
+        },
+        &white_maps(device, queue)?,
+    )?;
+    assert!(pbr.set_sun_transmittance(Some(&projector)));
+    pbr.render(queue, scene, cam, &view)?;
+    assert_eq!([hooked, sample()?], [original; 2]);
+
+    Ok(())
+}
+
 fn changed_pixels(a: &[u8], b: &[u8]) -> usize {
     assert_eq!(a.len(), b.len());
     a.as_chunks::<4>()

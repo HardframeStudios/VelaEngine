@@ -32,6 +32,15 @@ same bytes as before, except with `--profile astc`.
 - `scene_pipeline`, `create_prepass_pipeline`, `shadow_depth_pipeline` and the other functions
   that make a pipeline with `material_maps.glsl` take the options of its fragment stage. Pass
   `WRAP_PIPELINE_OPTIONS` if the table mirrors or clamps, else `FAST_PIPELINE_OPTIONS`.
+- `ArticulatedBody` without damping flies and bounces the same at any `dt`. At 30 Hz a throw at
+  6 m/s fell 10 cm short, a ball with restitution 1 came back 20 % too high, and a body that
+  spun gained speed in the air. A fall along a smooth wall was 16 cm too long after a second:
+  only what friction can hold a body on counts as support now (`articulated::carries`).
+  - A doll with loose joints can still gain energy when it lands, at 60 Hz and restitution 0.5
+    20 J/kg on average, 470 before.
+  - A doll at rest at 30 Hz lies up to 7 mm deeper in the floor. In a ditch without any friction
+    it trembles by 24 mm at 30 Hz, 13 mm before; at 60 and 240 Hz as before.
+  - `ArticulatedContact` has a new field, `push_bias`; `ArticulatedBody::contact_speed` is new.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding

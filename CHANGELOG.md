@@ -355,6 +355,8 @@ same bytes as before, except with `--profile astc`.
 - Entries of one GLSL shader that declare different blocks at one binding read their own block.
   All of them read by the layout of the first entry, without an error, or did not compile in
   another order.
+- `FogSettings::sky_max_distance = f32::INFINITY` means no limit instead of a black sky, and
+  `f32::MAX` no longer blackens the horizon. Values above 1e9 count as 1e9.
 - Node matrices with a zero axis are imported.
 - On Mesa's software Vulkan driver (llvmpipe) occlusion culling no longer drops objects that show
   through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.

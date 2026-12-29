@@ -327,7 +327,7 @@ pub struct FogSettings {
     pub max_opacity: f32,
     /// iX-Ray quadratic horizon sky-dissolve factor `0..=1`.
     pub sky_dissolve: f32,
-    /// Effective optical integration distance for `vis.x == 0` sky rays.
+    /// How far a sky ray runs through the fog; `f32::INFINITY` for no limit.
     pub sky_max_distance: f32,
     /// Fade distant geometry into the same atmosphere as sky rays by `sky_max_distance`.
     /// Zero disables the fade. Distances are measured along the camera ray.

@@ -291,6 +291,8 @@ pub struct ArticulatedContact {
     pub inv_mass_t2: f32,
     pub t1: Vec3,
     pub t2: Vec3,
+    /// Surface velocity used for contact work. Zero for self contacts and a one-off lift.
+    pub floor_velocity: Vec3,
 }
 
 /// Tree-structured multi-body articulated character driven by Featherstone's ABA.
@@ -321,6 +323,11 @@ pub struct ArticulatedBody {
     /// floor that moves takes the way along.
     pub floors: Vec<(u32, [Vec3; 3])>,
     pub last_floors: Vec<(u32, [Vec3; 3])>,
+    /// Motion history for contacts and nearby surfaces, including boxes.
+    pub floor_moves: Vec<FloorMove>,
+    pub last_floor_moves: Vec<FloorMove>,
+    /// Whether the last search covered all nearby surfaces.
+    pub looked: bool,
     /// [`crate::SpatialWorld::epoch`] of the last step.
     pub last_epoch: u64,
     /// Where the last step left the root.
@@ -395,6 +402,9 @@ impl ArticulatedBody {
             crossed: Vec::with_capacity(n),
             floors: Vec::with_capacity(n * 4),
             last_floors: Vec::with_capacity(n * 4),
+            floor_moves: Vec::with_capacity(n * 4 + NEAR),
+            last_floor_moves: Vec::with_capacity(n * 4 + NEAR),
+            looked: false,
             last_epoch: 0,
             last_root: None,
             contacts: Vec::with_capacity(n * 4),
@@ -618,6 +628,51 @@ impl ArticulatedBody {
             _ => {}
         }
         kd
+    }
+
+    /// Project a point impulse up the tree for a valid link. Both a trial response and
+    /// a real impulse need this path and the projected force at each joint.
+    #[inline]
+    pub fn project_impulse(
+        &mut self,
+        link: usize,
+        impulse: Vec3,
+        world_point: Vec3,
+    ) -> (usize, SpatialVec) {
+        let l0 = &self.links[link];
+        let rot_inv = l0.axes.transpose();
+        let f_lin = rot_inv * Vec3A::from(impulse);
+        let r_local = rot_inv * Vec3A::from(world_point - l0.world_pos);
+        // External impulse J enters ABA as delta_pA = -J_spatial
+        let mut dp = SpatialVec::new(r_local.cross(f_lin), f_lin).scale(-1.0);
+
+        // Save the path for the downward pass while projecting the impulse up it.
+        self.chain_scratch.clear();
+        let mut idx = link;
+        loop {
+            self.chain_scratch.push(idx);
+            self.delta_pa_scratch[idx] = dp;
+            let l = &self.links[idx];
+            let Some(parent) = l.parent else {
+                break;
+            };
+            let dp_proj = match l.joint {
+                JointKind::Fixed => dp,
+                JointKind::Revolute { axis } => {
+                    let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
+                    let u_tau = -s.dot(dp);
+                    dp.plus(l.u1.scale(u_tau * l.d_inv_1))
+                }
+                JointKind::Spherical => {
+                    let u_tau = -dp.ang;
+                    let du = l.d_inv_3 * u_tau;
+                    dp.plus(SpatialVec::new(l.u3_ang * du, l.u3_lin * du))
+                }
+            };
+            dp = l.x_parent.child_to_parent_force(dp_proj);
+            idx = parent;
+        }
+        (idx, dp)
     }
 
     /// Exact `O(depth)` velocity change at `world_point` on `link` resulting from a unit world

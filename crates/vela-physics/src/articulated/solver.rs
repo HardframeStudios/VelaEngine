@@ -1,8 +1,9 @@
 //! Contact collection (`SpatialWorld::query_batch`), 3×3 Coulomb friction PGS solver,
 //! and pose integration for [`super::ArticulatedBody`].
 use super::{
-    ArticulatedBody, ArticulatedContact, JointKind, JointLimits, LinkWay, SpatialMat, SpatialVec,
-    joined_bounds, last_place, same_pose, shape_core,
+    ArticulatedBody, ArticulatedContact, FloorMove, JointKind, JointLimits, LinkTouch, LinkWay,
+    Ride, SpatialMat, SpatialVec, floor_corners, floor_move, follow_floors, is_fast, joined_bounds,
+    look_ahead, note_near, remember, same_pose, shape_core,
 };
 use crate::{Aabb, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
@@ -17,7 +18,9 @@ impl super::Link {
 }
 
 impl ArticulatedContact {
-    /// A contact of the links `pair`, or of one with the world, before it is solved.
+    /// A contact of the links `pair`, or of one with the world, before it is solved. `rub` is the
+    /// friction and the restitution.
+    #[inline]
     pub fn new(
         (link_a, link_b): (usize, Option<usize>),
         contact: crate::Contact,
@@ -45,6 +48,7 @@ impl ArticulatedContact {
             inv_mass_t2: 0.0,
             t1,
             t2,
+            floor_velocity: Vec3::ZERO,
         }
     }
 }
@@ -52,6 +56,7 @@ impl ArticulatedContact {
 /// Add a point where a link lies on a flat face. Of the points on one plane only the outermost two
 /// stay, so a floor of many triangles or tiles holds a link like a single flat face. Returns the
 /// slot index in `contacts` (or `None` if dropped as interior).
+#[inline]
 pub fn add_resting(
     contacts: &mut Vec<ArticulatedContact>,
     new: ArticulatedContact,
@@ -96,6 +101,167 @@ pub fn add_resting(
 }
 
 impl ArticulatedBody {
+    /// One batched query. In a still world no link needs a transformation into floor axes.
+    pub fn gather_contacts<const MOVING: bool>(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        dt: f32,
+    ) {
+        self.clear_touched();
+        let contacts = &mut self.contacts;
+        let touched = &mut self.touched;
+        let last_touched = &mut self.last_touched;
+        let shapes = &self.shape_scratch;
+        let links = &self.links;
+        let gravity = Vec3::from_array(self.config.gravity);
+        let from_shapes = &self.from_shapes;
+        let crossed = &mut self.crossed;
+        let triangles = &mut self.floors;
+        let floors = &mut self.floor_moves;
+        let last_floors = &self.last_floor_moves;
+        let sure = self.looked;
+        let mut way: (usize, Option<LinkWay>) = (usize::MAX, None);
+        let mut has_tilted = false;
+        let mut has_speculative = false;
+        world.query_batch(&self.sweep_scratch, filter, |li, col, _leaf_bounds| {
+            let Some(link_shape) = shapes[li] else {
+                return;
+            };
+            let triangle = match col.shape {
+                Shape::Triangle(triangle) => Some(triangle),
+                _ => None,
+            };
+            if triangle.is_some() && way.0 != li {
+                let from = from_shapes[li].unwrap_or(link_shape);
+                way = (li, LinkWay::new(from, link_shape));
+            }
+            let way = triangle.and(way.1);
+            let floor = if MOVING {
+                (floor_corners(col.shape))
+                    .and_then(|now| floor_move(last_floors, sure, col.id, now))
+                    .filter(|floor| floor.restless())
+            } else {
+                None
+            };
+            let ride = if let Some(floor) = floor {
+                floor.ride(col.shape, link_shape, links[li].world_pos, way)
+            } else {
+                Ride {
+                    taken: Vec3::ZERO,
+                    share: 0.0,
+                    touch: LinkTouch::find(col.shape, link_shape, way),
+                }
+            };
+            let taken = ride.taken;
+            let Some(LinkTouch {
+                contact: ct,
+                point: pt,
+                core,
+                through,
+            }) = ride.touch
+            else {
+                return;
+            };
+            if let Some(from) = through {
+                let from = Shape::OrientedCapsule(OrientedCapsule {
+                    a: from.a - taken,
+                    b: from.b - taken,
+                    ..from
+                });
+                match crossed.iter_mut().find(|(link, _)| *link == li) {
+                    Some(link) => link.1 = from,
+                    None => crossed.push((li, from)),
+                }
+            }
+            // The ends of a link on a rotating floor can see different velocities.
+            let velocity = |pt| {
+                floor.map_or(Vec3::ZERO, |floor| {
+                    floor.displacement(pt) * (ride.share / dt)
+                })
+            };
+            let cap_core = core.filter(|core| core.a != core.b);
+            // Count an end still above the face if its motion (including this tick's gravity)
+            // brings it onto the face within `dt`, preventing first-tick single-end rocking.
+            let arrives = |&(ct, pt): &(crate::Contact, Vec3)| {
+                if ct.depth > 0.0 {
+                    return true;
+                }
+                let v_n = (links[li].velocity_at(pt) - velocity(pt)).dot(ct.normal);
+                let g_n = gravity.dot(ct.normal);
+                ct.depth > (v_n + 0.5 * g_n * dt) * dt
+            };
+            if ct.depth <= 0.0 && (cap_core.is_none() || !arrives(&(ct, pt))) {
+                return;
+            }
+            if ct.depth > 0.0 {
+                let index = world.colliders.element_offset(col);
+                if let Some(corners) = triangle {
+                    triangles.push((col.id, corners));
+                }
+                remember(floors, (col, index), true, floor, ride.share);
+            }
+            let rub = (links[li].friction, links[li].restitution);
+            let touch = |(ct, pt)| ArticulatedContact {
+                floor_velocity: velocity(pt),
+                ..ArticulatedContact::new((li, None), ct, pt, rub, col.surface)
+            };
+            let ends = cap_core
+                .map_or([None; 2], |core| {
+                    core.resting_ends(col.shape, (ct, pt + taken))
+                })
+                .map(|end| end.map(|(ct, pt)| (ct, pt - taken)).filter(arrives));
+            if ends.iter().all(Option::is_none) {
+                if ct.depth <= 0.0 {
+                    return;
+                }
+                contacts.push(touch((ct, pt)));
+                if (!MOVING || taken == Vec3::ZERO)
+                    && let Some(surface) = super::TouchedSurface::from_shape(
+                        li,
+                        Some(contacts.len() - 1),
+                        ct.normal,
+                        col.shape,
+                        last_touched[li],
+                    )
+                {
+                    has_tilted |= !surface.is_flat();
+                    last_touched[li] = Some(touched.len());
+                    touched.push(surface);
+                }
+            } else {
+                has_speculative |= ct.depth <= 0.0;
+                let mut slot_recorded = None;
+                let mut face_normal = ct.normal;
+                for end in ends.into_iter().flatten() {
+                    face_normal = end.0.normal;
+                    if let Some(slot) = add_resting(contacts, touch(end)) {
+                        slot_recorded.get_or_insert(slot);
+                    }
+                }
+                if (!MOVING || taken == Vec3::ZERO)
+                    && let Some(surface) = super::TouchedSurface::from_shape(
+                        li,
+                        slot_recorded,
+                        face_normal,
+                        col.shape,
+                        last_touched[li],
+                    )
+                {
+                    has_tilted |= !surface.is_flat();
+                    last_touched[li] = Some(touched.len());
+                    touched.push(surface);
+                }
+            }
+        });
+        if has_tilted {
+            self.flatten_seams();
+        }
+        if has_speculative {
+            self.prune_unsupported_resting();
+        }
+    }
+
     /// Step this articulated body by `dt` seconds against a [`SpatialWorld`] using:
     /// 1. Single batched SIMD BVH query (`SpatialWorld::query_batch`) across all link AABBs.
     /// 2. Optional self-collision pairs.
@@ -130,7 +296,9 @@ impl ArticulatedBody {
         self.crossed.clear();
         core::mem::swap(&mut self.floors, &mut self.last_floors);
         self.floors.clear();
-        let moving = world.epoch != self.last_epoch || !world.dynamic.is_empty();
+        core::mem::swap(&mut self.floor_moves, &mut self.last_floor_moves);
+        self.floor_moves.clear();
+        let rebuilt = world.epoch != self.last_epoch;
         self.last_epoch = world.epoch;
 
         // 1. Forward kinematics + world shapes + AABBs. The query covers the whole way of a link,
@@ -155,130 +323,57 @@ impl ArticulatedBody {
             self.from_shapes.clone_from(&self.shape_scratch);
             self.from_bounds.clone_from(&self.aabb_scratch);
             self.last_floors.clear();
+            self.last_floor_moves.clear();
+            self.looked = false;
         }
+        // A floor that moved may have passed links that did not touch it.
+        let restless = self.last_floor_moves.iter().any(FloorMove::restless);
+        let changes = rebuilt || !world.dynamic.is_empty();
+        let [down, up] = if changes || restless {
+            follow_floors(world, filter, rebuilt, &mut self.last_floor_moves)
+        } else {
+            [Vec3::ZERO; 2]
+        };
+        let moving = down != up;
+        let loose = moving || self.contacts.is_empty();
         self.sweep_scratch.clear();
-        self.sweep_scratch.extend(
-            (self.from_bounds.iter().zip(&self.aabb_scratch))
-                .map(|(&from, &to)| joined_bounds(from, to)),
-        );
+        let ways = self.from_bounds.iter().zip(&self.aabb_scratch);
+        self.sweep_scratch
+            .extend(ways.map(|(&from, &to)| joined_bounds(from, to)));
+        if moving {
+            // The way as a floor sees it that took the link along for two ticks.
+            for way in &mut self.sweep_scratch {
+                way.center += down + up;
+                way.half += up - down;
+            }
+        }
 
         // 2. Single batched SIMD BVH query for all links + self-collisions
         self.contacts.clear();
-        self.clear_touched();
-        let contacts = &mut self.contacts;
-        let touched = &mut self.touched;
-        let last_touched = &mut self.last_touched;
-        let shapes = &self.shape_scratch;
-        let links = &self.links;
-        let gravity_v = Vec3::from_array(self.config.gravity);
-        let from_shapes = &self.from_shapes;
-        let crossed = &mut self.crossed;
-        let floors = &mut self.floors;
-        let last_floors = &self.last_floors;
-        let mut way: (usize, Option<LinkWay>) = (usize::MAX, None);
-        let mut has_tilted = false;
-        let mut has_speculative = false;
-        world.query_batch(&self.sweep_scratch, filter, |li, col, _leaf_bounds| {
-            let Some(link_shape) = shapes[li] else {
-                return;
-            };
-            let (ct, pt, core) = if let Shape::Triangle(triangle) = col.shape {
-                if way.0 != li {
-                    let from = from_shapes[li].unwrap_or(link_shape);
-                    way = (li, LinkWay::new(from, link_shape));
-                }
-                let Some(mut way) = way.1 else {
-                    return;
-                };
-                if moving
-                    && let Some(last) = last_place(last_floors, col.id, triangle)
-                    && last != triangle
-                {
-                    way = way.carried(last, triangle);
-                }
-                let Some((ct, pt, through)) = way.contact(triangle) else {
-                    return;
-                };
-                if ct.depth > 0.0 {
-                    floors.push((col.id, triangle));
-                }
-                if through {
-                    let from = Shape::OrientedCapsule(way.from);
-                    match crossed.iter_mut().find(|(link, _)| *link == li) {
-                        Some(link) => link.1 = from,
-                        None => crossed.push((li, from)),
-                    }
-                }
-                (ct, pt, Some(way.to))
-            } else {
-                let Some((ct, pt)) = shape_contact_point(link_shape, col.shape) else {
-                    return;
-                };
-                (ct, pt, shape_core(link_shape))
-            };
-            let cap_core = core.filter(|c| c.a != c.b);
-            // Count an end still above the face if its motion (including this tick's gravity)
-            // brings it onto the face within `dt`, preventing first-tick single-end rocking.
-            let arrives = |&(ct, pt): &(crate::Contact, Vec3)| {
-                if ct.depth > 0.0 {
-                    return true;
-                }
-                let v_n = links[li].velocity_at(pt).dot(ct.normal);
-                let g_n = gravity_v.dot(ct.normal);
-                ct.depth > (v_n + 0.5 * g_n * dt) * dt
-            };
-            if ct.depth <= 0.0 && (cap_core.is_none() || !arrives(&(ct, pt))) {
-                return;
-            }
-            let rub = (links[li].friction, links[li].restitution);
-            let touch = |(ct, pt)| ArticulatedContact::new((li, None), ct, pt, rub, col.surface);
-            let ends = cap_core
-                .map_or([None; 2], |core| core.resting_ends(col.shape, (ct, pt)))
-                .map(|end| end.filter(arrives));
-            if ends.iter().all(Option::is_none) {
-                if ct.depth <= 0.0 {
-                    return;
-                }
-                contacts.push(touch((ct, pt)));
-                if let Some(surface) = super::TouchedSurface::from_shape(
-                    li,
-                    Some(contacts.len() - 1),
-                    ct.normal,
-                    col.shape,
-                    last_touched[li],
-                ) {
-                    has_tilted |= !surface.is_flat();
-                    last_touched[li] = Some(touched.len());
-                    touched.push(surface);
-                }
-            } else {
-                has_speculative |= ct.depth <= 0.0;
-                let mut slot_recorded = None;
-                let mut face_normal = ct.normal;
-                for end in ends.into_iter().flatten() {
-                    face_normal = end.0.normal;
-                    if let Some(slot) = add_resting(contacts, touch(end)) {
-                        slot_recorded.get_or_insert(slot);
-                    }
-                }
-                if let Some(surface) = super::TouchedSurface::from_shape(
-                    li,
-                    slot_recorded,
-                    face_normal,
-                    col.shape,
-                    last_touched[li],
-                ) {
-                    has_tilted |= !surface.is_flat();
-                    last_touched[li] = Some(touched.len());
-                    touched.push(surface);
-                }
-            }
-        });
-        if has_tilted {
-            self.flatten_seams();
+        if moving {
+            self.gather_contacts::<true>(world, filter, dt);
+        } else {
+            self.gather_contacts::<false>(world, filter, dt);
         }
-        if has_speculative {
-            self.prune_unsupported_resting();
+
+        // Near floors tell how they move before a link touches them, in a world where they may.
+        let ahead = if changes {
+            (self.links.iter().zip(&self.aabb_scratch))
+                .filter(|(link, bounds)| bounds.half.x >= 0.0 && (loose || is_fast(link)))
+                .map(|(link, &bounds)| look_ahead(link, bounds, loose, dt))
+                .reduce(|(a, far), (b, other)| (joined_bounds(a, b), far.max(other)))
+        } else {
+            None
+        };
+        let known = (self.root_pos, &self.last_floor_moves[..], self.looked);
+        self.looked = ahead
+            .is_some_and(|ahead| note_near(world, filter, ahead, known, &mut self.floor_moves));
+
+        // A body that hopped off a moving floor meets it again.
+        if self.contacts.is_empty() && self.floor_moves.is_empty() {
+            let gone = self.last_floor_moves.iter().filter(|floor| floor.moved());
+            self.floor_moves
+                .extend(gone.map(|floor| floor.followed(self.root_pos)));
         }
 
         for &(a_u16, b_u16) in &self.self_pairs {
@@ -340,6 +435,7 @@ impl ArticulatedBody {
         let baumgarte = self.config.baumgarte.max(0.0);
         let slop = self.config.slop;
         let mut needs_push = false;
+        let gravity_v = Vec3::from_array(self.config.gravity);
         let up = -gravity_v.normalize_or_zero();
         let mut support_up = 0.0_f32;
         for i in 0..self.contacts.len() {
@@ -543,50 +639,10 @@ impl ArticulatedBody {
         let mut velocity = self.point_velocity(ct.link_a, ct.point);
         if let Some(other) = ct.link_b {
             velocity -= self.point_velocity(other, ct.point);
+        } else {
+            velocity -= ct.floor_velocity;
         }
         velocity.dot(ct.normal)
-    }
-
-    /// Project a point impulse up the tree for a valid link. Both a trial response and a real
-    /// impulse need this ancestor path and the projected force at each joint.
-    #[inline]
-    pub fn project_impulse(
-        &mut self,
-        link: usize,
-        impulse: Vec3,
-        world_point: Vec3,
-    ) -> (usize, SpatialVec) {
-        let l0 = &self.links[link];
-        let rot_inv = l0.axes.transpose();
-        let f_lin = rot_inv * Vec3A::from(impulse);
-        let r_local = rot_inv * Vec3A::from(world_point - l0.world_pos);
-        // External impulse J enters ABA as delta_pA = -J_spatial
-        let mut dp = SpatialVec::new(r_local.cross(f_lin), f_lin).scale(-1.0);
-
-        self.chain_scratch.clear();
-        let mut idx = link;
-        loop {
-            self.chain_scratch.push(idx);
-            self.delta_pa_scratch[idx] = dp;
-            let l = &self.links[idx];
-            let Some(parent) = l.parent else {
-                break;
-            };
-            let dp_proj = match l.joint {
-                JointKind::Fixed => dp,
-                JointKind::Revolute { axis } => {
-                    let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
-                    dp.plus(l.u1.scale(-s.dot(dp) * l.d_inv_1))
-                }
-                JointKind::Spherical => {
-                    let du = l.d_inv_3 * (-dp.ang);
-                    dp.plus(SpatialVec::new(l.u3_ang * du, l.u3_lin * du))
-                }
-            };
-            dp = l.x_parent.child_to_parent_force(dp_proj);
-            idx = parent;
-        }
-        (idx, dp)
     }
 
     /// Exact `O(depth)` cross-link velocity change at `world_point` on `query_link` caused by a

@@ -174,11 +174,14 @@ impl ArticulatedBody {
                     };
                     let mut new_t1 = old_t1 - velocity.dot(ct.t1) * a;
                     let mut new_t2 = old_t2 - velocity.dot(ct.t2) * b;
-                    let mag = new_t1.hypot(new_t2);
-                    if mag > max_f {
-                        let scale = max_f / mag;
-                        new_t1 *= scale;
-                        new_t2 *= scale;
+                    // Inside the inscribed diamond the impulse already fits the disk.
+                    if new_t1.abs() + new_t2.abs() > max_f {
+                        let mag = new_t1.hypot(new_t2);
+                        if mag > max_f {
+                            let scale = max_f / mag;
+                            new_t1 *= scale;
+                            new_t2 *= scale;
+                        }
                     }
                     let dt1 = new_t1 - old_t1;
                     let dt2 = new_t2 - old_t2;
@@ -208,6 +211,8 @@ impl ArticulatedBody {
         if let Some(lb) = ct.link_b {
             self.ensure_velocity_fresh(lb);
             v_rel -= self.point_velocity(lb, ct.point);
+        } else {
+            v_rel -= ct.floor_velocity;
         }
         v_rel
     }

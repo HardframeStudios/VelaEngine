@@ -108,19 +108,24 @@ same bytes as before, except with `--profile astc`.
   through, and a fast one jumped over it. A body now keeps where its links were a tick ago, and
   they go back to the side they came from. Of dolls without motors dropped at 30 Hz, 62 % fell
   through, now none.
-  - A floor of triangles that moves takes the way of the links along, from the first tick and in
-    `SpatialWorld::dynamic` too. The body finds where a triangle was by the id of its collider
-    and by its corners: one that moves farther than half its shortest edge in a tick counts as
-    standing still. On a floor that rises at 1.5 m/s at 60 Hz all dolls ended up under it, now
-    2 %; at 4 m/s they still do.
+  - Moving triangles and boxes carry a ragdoll. Bounce, grip and support now use the floor
+    velocity at each contact. A single upward jump moves the links out of the floor without
+    launching them at the speed of the jump. At 30, 60 and 240 Hz all 100 drops in each run
+    ended above the floor, both on a lift rising at 1.5 m/s and after a 10 cm jump, with
+    motors on or off. A fast start can still put a link below the surface briefly.
+  - Keep collider ids and triangle corner order stable across ticks. Motion is usually tracked
+    within half the shortest edge. A lift moving straight across its plane can travel farther
+    when all three corners match, even on a fine horizontal mesh rebuilt in a different order.
   - A fast link may be past a triangle for a while before it is back: up to 0.4 s at 30 Hz and
     0.23 s at 60 Hz in drops at 2 to 30 m/s.
   - A link that a joint turned by hand moves through a triangle goes back to the side it came
     from. If it is meant to be there, set `last_root = None` before the step: the way of all
     links then starts anew. Setting `root_pos` or `root_rot` does that by itself.
   - New fields, to be filled by who builds the body as a literal and not with `new`:
-    `from_shapes`, `from_bounds`, `sweep_scratch`, `crossed`, `floors`, `last_floors` (empty
-    vectors will do), `last_root` (`None`) and `last_epoch` (0). `new` also allocates the
+    `from_shapes`, `from_bounds`, `sweep_scratch`, `crossed`, `floors`, `last_floors`,
+    `floor_moves`, `last_floor_moves` (empty vectors will do), `looked` (false), `last_root`
+    (`None`) and `last_epoch` (0). Set `ArticulatedContact::floor_velocity` to `Vec3::ZERO`
+    for a stationary floor or self-contact. `ArticulatedBody::new` also allocates the
     two buffers for joint motion. A steady-state step reuses all these buffers.
 - The same goes for the post chain, glass, water, liquid, decals, crawlers, clouds,
   particles, HUD, debug lines, skinning and sparse instance updates. In a browser their

@@ -228,6 +228,10 @@ impl LitRenderer {
 impl LitRenderer {
     pub fn ensure_targets(&mut self, inputs: &FrameInputs<'_>) {
         let mut dirty = false;
+        #[cfg(feature = "gtao")]
+        let mut rebind = false;
+        #[cfg(not(feature = "gtao"))]
+        let rebind = false;
         let w = inputs.width.max(1);
         let h = inputs.height.max(1);
 
@@ -236,14 +240,7 @@ impl LitRenderer {
         #[cfg(not(feature = "gtao"))]
         let ds = 2u32;
 
-        #[cfg(feature = "gtao")]
-        let ds_changed = self.gtao_downsample != ds
-            || self.gtao_spatial_filter != inputs.settings.gtao.spatial_filter;
-        #[cfg(not(feature = "gtao"))]
-        let ds_changed = false;
-
-        let mut screen_reallocated = false;
-        if self.screen.width != w || self.screen.height != h || ds_changed {
+        if self.screen.width != w || self.screen.height != h {
             self.screen = ScreenTargets::new(&self.device, w, h, ds);
             #[cfg(feature = "gtao")]
             {
@@ -251,7 +248,18 @@ impl LitRenderer {
                 self.gtao_spatial_filter = inputs.settings.gtao.spatial_filter;
             }
             dirty = true;
-            screen_reallocated = true;
+        } else {
+            #[cfg(feature = "gtao")]
+            {
+                if self.gtao_downsample != ds {
+                    dirty |= self.screen.set_gtao_downsample(&self.device, ds);
+                    self.gtao_downsample = ds;
+                }
+                if self.gtao_spatial_filter != inputs.settings.gtao.spatial_filter {
+                    self.gtao_spatial_filter = inputs.settings.gtao.spatial_filter;
+                    rebind = true;
+                }
+            }
         }
 
         #[cfg(feature = "hdr")]
@@ -456,11 +464,11 @@ impl LitRenderer {
             dirty = true;
         }
 
-        if dirty {
+        if dirty || rebind {
             self.rebuild_bind_groups();
         }
         if let Some(timers) = &mut self.timers {
-            timers.set_frame_meta([w, h], screen_reallocated || dirty);
+            timers.set_frame_meta([w, h], dirty);
         }
     }
 }

@@ -553,3 +553,8 @@ same bytes as before, except with `--profile astc`.
   `rough_glass`, `clouds` and `Debug`), and `frame_pipelines` delegates to it.
 - `vela_bake::maps::{compress_sources, bucket_sources, filter_layer, cap_layer}`
   take the alpha mode of each layer.
+- Toggling `GtaoConfig::spatial_filter` no longer reallocates `ScreenTargets` (depth,
+  visibility, HDR, filtered GTAO, and contact buffers) or bumps `ScreenTargets::generation`
+  / `hdr_generation`; it only rebuilds bind groups with zero GPU allocations. Changing
+  `GtaoConfig::downsample_factor` now resizes only `gtao_raw_texture` via
+  `ScreenTargets::set_gtao_downsample`.

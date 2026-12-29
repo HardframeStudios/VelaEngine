@@ -265,8 +265,6 @@ pub struct HeightFogLayer {
     pub height: f32,
     /// Exponential decay rate `b >= 0` (`1 / scale_height`). Zero yields homogeneous fog.
     pub falloff: f32,
-    /// Single-scattering albedo tint of this layer.
-    pub albedo: Vec3,
 }
 
 impl Default for HeightFogLayer {
@@ -275,7 +273,6 @@ impl Default for HeightFogLayer {
             density: 0.0,
             height: 0.0,
             falloff: 0.08,
-            albedo: Vec3::ONE,
         }
     }
 }
@@ -376,7 +373,6 @@ impl FogSettings {
                     density: sigma,
                     height: 0.0,
                     falloff: 0.0,
-                    albedo: Vec3::ONE,
                 },
                 HeightFogLayer::default(),
             ],
@@ -398,7 +394,6 @@ impl FogSettings {
                     density: 1.0 / span,
                     height: 0.0,
                     falloff: 0.0,
-                    albedo: Vec3::ONE,
                 },
                 HeightFogLayer::default(),
             ],
@@ -429,13 +424,11 @@ impl FogSettings {
                     density: valley_density,
                     height: valley_height,
                     falloff: valley_falloff,
-                    albedo: Vec3::new(0.88, 0.93, 1.0),
                 },
                 HeightFogLayer {
                     density: valley_density * 0.18,
                     height: valley_height + 24.0,
                     falloff: valley_falloff * 0.25,
-                    albedo: Vec3::new(0.68, 0.78, 0.94),
                 },
             ],
             inscatter_color: Vec3::new(0.36, 0.48, 0.66),

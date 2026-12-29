@@ -15,9 +15,9 @@ pub struct GpuFogUniform {
     pub layer0: [f32; 4],
     /// `(density, height, falloff, collapsed_cam_density)` for layer 1.
     pub layer1: [f32; 4],
-    /// `(albedo.rgb, curve_mode as f32)` for layer 0.
+    /// `(unused, unused, unused, curve_mode as f32)` for layer 0.
     pub layer0_albedo: [f32; 4],
-    /// `(albedo.rgb, sky_dissolve)` for layer 1.
+    /// `(unused, unused, unused, sky_dissolve)` for layer 1.
     pub layer1_albedo: [f32; 4],
     /// `(inscatter_color.rgb, min_transmittance = 1 - max_opacity)`.
     pub inscatter_params: [f32; 4],
@@ -202,18 +202,8 @@ impl GpuFogUniform {
                 inp.fog.layers[1].falloff.max(0.0),
                 collapsed[1],
             ],
-            layer0_albedo: [
-                inp.fog.layers[0].albedo.x,
-                inp.fog.layers[0].albedo.y,
-                inp.fog.layers[0].albedo.z,
-                (inp.fog.curve as u32) as f32,
-            ],
-            layer1_albedo: [
-                inp.fog.layers[1].albedo.x,
-                inp.fog.layers[1].albedo.y,
-                inp.fog.layers[1].albedo.z,
-                inp.fog.sky_dissolve.clamp(0.0, 1.0),
-            ],
+            layer0_albedo: [0.0, 0.0, 0.0, (inp.fog.curve as u32) as f32],
+            layer1_albedo: [0.0, 0.0, 0.0, inp.fog.sky_dissolve.clamp(0.0, 1.0)],
             inscatter_params: [
                 inp.fog.inscatter_color.x,
                 inp.fog.inscatter_color.y,

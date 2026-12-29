@@ -819,6 +819,8 @@ impl OrientedCapsule {
         /// Smallest cosine between the normals of the contact and of the face.
         const FLAT: f32 = 0.999;
         let way = self.b - self.a;
+        // The part of the capsule over the face: `inside` and its change along the capsule, for
+        // each side of the face, are not negative there.
         let (mut first, mut last) = (0.0f32, 1.0f32);
         let mut cut = |inside: f32, change: f32| {
             if change > 0.0 {
@@ -838,6 +840,7 @@ impl OrientedCapsule {
                     let inward = front.cross(to - from);
                     cut(inward.dot(self.a - from), inward.dot(way));
                 }
+                // The closest point of a large triangle is rounded, and the contact with it.
                 let normal = front * front.dot(contact.normal).signum();
                 (normal, normal.dot(a))
             }

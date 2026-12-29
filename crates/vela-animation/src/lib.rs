@@ -3,6 +3,8 @@
 use glam::{Mat4, Quat, Vec3};
 use std::sync::Arc;
 
+pub mod compiled;
+pub use compiled::*;
 pub mod track;
 pub use track::*;
 #[cfg(feature = "blending")]
@@ -350,6 +352,11 @@ impl AnimationClip {
         pose.compose();
         Ok(())
     }
+    /// Compile this clip into a self-contained [`CompiledClip`] with deduplicated timelines,
+    /// packed constant channels, and interleaved 4-track rotation batches for crowd sampling.
+    pub fn compile(&self) -> CompiledClip {
+        CompiledClip::new(self)
+    }
 }
 
 #[cfg(all(
@@ -396,11 +403,15 @@ pub fn sample_rotation_batch(
             boundary[i] = Some(start.normalize_or(glam::Vec4::W));
         } else {
             u[i] = (seconds - track.times[lo]) / (track.times[hi] - track.times[lo]);
-            a[i] = start.normalize();
-            b[i] = track.values.decode(hi).normalize();
+            a[i] = start;
+            b[i] = track.values.decode(hi);
         }
     }
-    for ((track, value), endpoint) in tracks.iter().zip(slerp4(a, b, u)).zip(boundary) {
+    for ((track, value), endpoint) in tracks
+        .iter()
+        .zip(slerp4_raw(a, b, glam::Vec4::from_array(u)))
+        .zip(boundary)
+    {
         pose.local
             .get_mut(track.index as usize)
             .ok_or(AnimationError::Target)?

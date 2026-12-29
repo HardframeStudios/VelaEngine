@@ -43,53 +43,26 @@ impl Deferred {
 }
 
 impl LightingPipeline {
-    /// What `scene` and the current settings ask of the renderer.
+    /// What `scene`, the materials and the current settings ask of the renderer.
     pub fn frame_needs(&self, scene: &Scene) -> FrameNeeds {
-        #[cfg(feature = "post")]
-        let post = self.post.is_some();
-        #[cfg(not(feature = "post"))]
-        let post = false;
         #[cfg(feature = "transmission")]
-        let glass = self.optics.enabled
-            && (self.optics.panorama.is_some()
-                || self.optics.sky.is_some()
-                || scene.iter::<crate::optics::Dielectric>().next().is_some());
-        #[cfg(not(feature = "transmission"))]
-        let glass = {
-            let _ = scene;
-            false
+        let (glass, rough_glass) = {
+            let rough = |(_, glass): (_, &crate::optics::Dielectric)| glass.roughness > 0.;
+            (
+                scene.iter::<crate::optics::Dielectric>().next().is_some(),
+                scene.iter::<crate::optics::Dielectric>().any(rough),
+            )
         };
+        #[cfg(not(feature = "transmission"))]
+        let (glass, rough_glass) = (false, false);
+        #[cfg(feature = "clouds")]
+        let clouds = scene.iter::<crate::cloud::SphereCloud>().next().is_some();
+        #[cfg(not(feature = "clouds"))]
+        let clouds = false;
         #[cfg(feature = "hdr-transparency")]
         let blend = self.materials.has_blend;
         #[cfg(not(feature = "hdr-transparency"))]
         let blend = false;
-        #[cfg(all(
-            feature = "transmission",
-            feature = "rough-transmission",
-            feature = "mip-blur"
-        ))]
-        let settings = {
-            // As `prepare_optics` does: rough glass looks through a blurred picture.
-            let mut settings = self.settings;
-            settings.hdr.hdr_blur_mips |= glass
-                && scene
-                    .iter::<crate::optics::Dielectric>()
-                    .any(|(_, material)| material.roughness > 0.);
-            settings
-        };
-        #[cfg(not(all(
-            feature = "transmission",
-            feature = "rough-transmission",
-            feature = "mip-blur"
-        )))]
-        let settings = self.settings;
-        #[cfg(feature = "post")]
-        let settings = {
-            let mut settings = settings;
-            // The chain tone maps, not the lighting.
-            settings.hdr.linear_output |= post && settings.debug_view == super::DebugView::Lit;
-            settings
-        };
         #[cfg(feature = "clustered-lights")]
         let local = scene.iter::<super::cluster::LocalLight>().next().is_some();
         #[cfg(not(feature = "clustered-lights"))]
@@ -138,8 +111,8 @@ impl LightingPipeline {
         };
         #[cfg(not(feature = "advanced-lighting"))]
         let (masked, see_through) = (false, false);
-        FrameNeeds {
-            settings,
+        self.complete(FrameNeeds {
+            settings: self.settings,
             sun: scene.iter::<DirectionalLight>().next().is_some(),
             lamps: local
                 || scene.iter::<PointLight>().next().is_some()
@@ -152,12 +125,47 @@ impl LightingPipeline {
             whole,
             cutouts: fading || masked,
             masked_casters: whole && see_through,
-            // Debug views bypass both.
-            intermediate: (post || glass) && self.settings.debug_view == super::DebugView::Lit,
+            intermediate: false,
             blend,
             #[cfg(feature = "baked-light")]
             baked: scene.iter::<super::baked::BakedLight>().next().is_some(),
+            glass,
+            rough_glass,
+            clouds,
+        })
+    }
+
+    /// `needs` with what this pipeline knows better than whoever speaks of a scene: its
+    /// settings, and whether a pass after the lighting reads linear color.
+    pub fn complete(&self, mut needs: FrameNeeds) -> FrameNeeds {
+        #[cfg(feature = "post")]
+        let post = self.post.is_some();
+        #[cfg(not(feature = "post"))]
+        let post = false;
+        #[cfg(feature = "transmission")]
+        let glass = self.optics.enabled
+            && (self.optics.panorama.is_some() || self.optics.sky.is_some() || needs.glass);
+        #[cfg(not(feature = "transmission"))]
+        let glass = false;
+        needs.settings = self.settings;
+        #[cfg(all(
+            feature = "transmission",
+            feature = "rough-transmission",
+            feature = "mip-blur"
+        ))]
+        {
+            // As `prepare_optics` does: rough glass looks through a blurred picture.
+            needs.settings.hdr.hdr_blur_mips |= glass && needs.rough_glass;
         }
+        // Debug views bypass both.
+        let lit = self.settings.debug_view == super::DebugView::Lit;
+        #[cfg(feature = "post")]
+        {
+            // The chain tone maps, not the lighting.
+            needs.settings.hdr.linear_output |= post && lit;
+        }
+        needs.intermediate = lit && (needs.intermediate || post || glass);
+        needs
     }
 
     /// The pipelines a frame of `scene` can draw with under the current settings: lighting,
@@ -166,7 +174,14 @@ impl LightingPipeline {
     /// wait for them before the first frame:
     /// `lighting.frame_pipelines(&scene).compile().await`.
     pub fn frame_pipelines(&self, scene: &Scene) -> PipelineSet {
-        let needs = self.frame_needs(scene);
+        self.pipelines_for(self.frame_needs(scene))
+    }
+
+    /// [`Self::frame_pipelines`] for a scene that is not there yet, in words: compile them while
+    /// it loads. Settings and the post chain come first, they decide too. After it has loaded,
+    /// `frame_pipelines` has what the words left out.
+    pub fn pipelines_for(&self, needs: FrameNeeds) -> PipelineSet {
+        let needs = self.complete(needs);
         let set = self.renderer.frame_pipelines(&needs);
         #[cfg(any(feature = "post", feature = "transmission", feature = "clouds"))]
         let mut set = set;
@@ -196,10 +211,10 @@ impl LightingPipeline {
         }
         #[cfg(feature = "transmission")]
         if needs.intermediate && hdr && self.optics.enabled {
-            self.add_glass_pipelines(&mut set, scene);
+            self.add_glass_pipelines_for(&mut set, &needs);
         }
         #[cfg(feature = "clouds")]
-        if scene.iter::<crate::cloud::SphereCloud>().next().is_some() {
+        if needs.clouds {
             #[cfg(feature = "hdr")]
             let linear = hdr && (needs.intermediate || needs.settings.hdr.linear_output);
             #[cfg(not(feature = "hdr"))]
@@ -218,11 +233,21 @@ impl LightingPipeline {
     /// The passes of [`Self::draw_optics`] for what is in `scene`.
     #[cfg(feature = "transmission")]
     pub fn add_glass_pipelines(&self, set: &mut PipelineSet, scene: &Scene) {
+        let needs = FrameNeeds {
+            glass: scene.iter::<crate::optics::Dielectric>().next().is_some(),
+            ..FrameNeeds::default()
+        };
+        self.add_glass_pipelines_for(set, &needs);
+    }
+
+    /// The passes of [`Self::draw_optics`] for a scene that has what `needs` says.
+    #[cfg(feature = "transmission")]
+    pub fn add_glass_pipelines_for(&self, set: &mut PipelineSet, needs: &FrameNeeds) {
         let glass = self.deferred.glass(&self.renderer.device);
         if self.optics.panorama.is_some() && self.optics.sky.is_none() {
             set.add(&glass.sky);
         }
-        if scene.iter::<crate::optics::Dielectric>().next().is_none() {
+        if !needs.glass {
             return;
         }
         #[cfg(feature = "post")]

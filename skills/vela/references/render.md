@@ -45,7 +45,7 @@ wasm_bindgen_futures::spawn_local(pipe.pipelines().compile_each()); // warm the 
 ```
 
 - `PipelineSet`: `compile()` builds all at once (shortest total time), `compile_each()` builds one at a time (keeps frame pacing), `build()` waits synchronously, `pending()` counts remaining pipelines. `vela::shader::gpu_bridge::stalls()` counts mid-frame stalls. Skipping `pipelines()` causes a hitch on the first switch of HDR, AA, or blending.
-- `frame_pipelines(&scene)` covers lighting, post, glass (`Dielectric`, panorama, caustics), and clouds (`SphereCloud`) present in **that** scene + settings: call it again before adding the first lens, cloud, light, cluster mesh, DAG, or `BakedLight`, or enabling post.
+- `frame_pipelines(&scene)` covers lighting, post, glass (`Dielectric`, panorama, caustics), and clouds (`SphereCloud`) present in **that** scene + settings: call it again before adding the first lens, cloud, light, cluster mesh, DAG, or `BakedLight`, or enabling post. Use `pipelines_for(FrameNeeds { .. })` to start compiling before the scene is loaded (`frame_needs(&scene)` prints the exact flags for a loaded scene).
 - **Compile cost follows Cargo features, not runtime settings:** `csm`, `clustered-lights`, `height-fog`, and `volumetric-fog` compile into lit shaders even with their stages disabled. A scene using only baked light builds faster without them.
 - Append app-owned pipelines before compiling: `let mut set = pipe.frame_pipelines(&scene); set.append(hud.pipelines()); set.append(particle_pipeline.pipelines()); set.add(&water.pipeline); set.compile().await;`. Register HUD images before `hud.pipelines()`.
 - `gpu::Renderer` (forward) always compiles eagerly at construction.

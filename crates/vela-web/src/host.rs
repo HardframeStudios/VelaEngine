@@ -1,6 +1,7 @@
 //! The application on its canvas: start, one frame per animation frame, stop.
 use crate::{
     Gpu, Result, WebError,
+    ahead::Ahead,
     dom::{self, Listener},
     flight::Flight,
     gpu::AdjustDevice,
@@ -195,6 +196,8 @@ pub struct Context {
     /// The camera frames are drawn from.
     pub camera: Object,
     pub lighting: LightingPipeline,
+    /// See [`Self::compile_ahead`].
+    pub ahead: Ahead,
     #[cfg(feature = "devtools")]
     pub inspector: Inspector,
     /// Let one frame pass although the inspector holds the application.
@@ -216,6 +219,7 @@ impl Context {
             .id();
         Self {
             lighting: Self::lighting(&gpu, &options),
+            ahead: Ahead::default(),
             size,
             pixel_ratio: 1.,
             waker: input.queue.waker.clone(),
@@ -439,7 +443,7 @@ impl<A: WebApp> State<A> {
         self.page.upload(context)?;
         let mut first = context.lighting.frame_pipelines(&context.app.world.scene);
         first.items.extend(self.page.pipelines(context).items);
-        first.compile().await;
+        std::mem::take(&mut context.ahead).finish(first).await;
         Ok(context.lighting.pipelines())
     }
 

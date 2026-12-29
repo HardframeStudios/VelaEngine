@@ -7,8 +7,8 @@ use crate::{
     clusters::MAX_GPU_CLUSTER_TRIANGLES,
     geometry::{Bounds, Vertex},
     simd::{
-        self, BoundingSphere, compute_normal_cone, compute_sphere_epos14, oct_decode_snorm16x2,
-        oct_encode_snorm16x2,
+        self, BoundingSphere, compute_packed_normal_cone, compute_sphere_epos14,
+        oct_decode_snorm16x2, oct_encode_snorm16x2,
     },
 };
 use glam::Vec3;
@@ -820,7 +820,7 @@ pub fn pack_dag_cluster_data(
     }
     let box_radius = box_r2.sqrt() * (1.0 + 4.0 * f32::EPSILON);
     let sphere = compute_sphere_epos14(&pts);
-    let cone = compute_normal_cone(&tri_pos, Some(&tri_nrm)).pack_snorm8x4();
+    let cone = compute_packed_normal_cone(&tri_pos, Some(&tri_nrm));
 
     DagCluster {
         center: center.to_array(),

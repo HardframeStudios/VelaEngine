@@ -168,6 +168,20 @@ pub fn eval_height_fog_paths<const SIMD: bool>(
         .min(rays.dir_z.len())
         .min(out_inscatter.len())
         .min(out_transmittance.len());
+    #[cfg(target_arch = "x86_64")]
+    if SIMD && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
+        // SAFETY: AVX2 and FMA were detected at runtime above.
+        unsafe {
+            super::x86_height::eval_height_fog_paths_avx2(
+                ctx,
+                rays,
+                paths,
+                out_inscatter,
+                out_transmittance,
+            );
+        }
+        return;
+    }
     let s = &ctx.settings;
     let min_t = 1.0 - s.max_opacity.clamp(0.0, 1.0);
     let default_origin = Vec3::Y * ctx.eye_y;

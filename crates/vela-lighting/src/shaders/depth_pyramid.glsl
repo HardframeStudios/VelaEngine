@@ -17,17 +17,23 @@ void main() {
     uvec2 src_size = uvec2(textureSize(src, 0));
     uvec2 last = src_size - uvec2(1u);
     uvec2 base = id * 2u;
-    bvec2 odd = equal(src_size & uvec2(1u), uvec2(1u));
-    bvec2 edge = equal(id, dst_size - uvec2(1u));
-    uvec2 reach = uvec2(2u) + uvec2(
-        (odd.x && edge.x) ? 1u : 0u,
-        (odd.y && edge.y) ? 1u : 0u
+    // Issue the common four reads together. A one-texel axis repeats its
+    // only sample; an odd edge folds in the remaining row or column.
+    uvec2 next = min(base + uvec2(1u), last);
+    float far = min(
+        min(texelFetch(src, ivec2(base), 0).r, texelFetch(src, ivec2(next.x, base.y), 0).r),
+        min(texelFetch(src, ivec2(base.x, next.y), 0).r, texelFetch(src, ivec2(next), 0).r)
     );
-    float far = 1.0;
-    for (uint y = 0u; y < reach.y; y++) {
-        for (uint x = 0u; x < reach.x; x++) {
-            far = min(far, texelFetch(src, ivec2(min(base + uvec2(x, y), last)), 0).r);
-        }
+    bool extra_x = base.x + 2u == last.x;
+    bool extra_y = base.y + 2u == last.y;
+    if (extra_x) {
+        far = min(far, min(texelFetch(src, ivec2(last.x, base.y), 0).r,
+                           texelFetch(src, ivec2(last.x, next.y), 0).r));
+    }
+    if (extra_y) {
+        far = min(far, min(texelFetch(src, ivec2(base.x, last.y), 0).r,
+                           texelFetch(src, ivec2(next.x, last.y), 0).r));
+        if (extra_x) { far = min(far, texelFetch(src, ivec2(last), 0).r); }
     }
     imageStore(dst, ivec2(id), vec4(far, 0.0, 0.0, 1.0));
 }

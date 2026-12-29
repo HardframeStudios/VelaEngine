@@ -144,8 +144,63 @@ impl BoundingSphere {
     }
 }
 
+/// Track all seven projections of each point in parallel. Visiting points in
+/// input order preserves the first index on ties without a horizontal reduction.
+///
+/// # Panics
+/// For more than `u32::MAX` points, use [`epos14_extremals`] instead.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub fn epos14_extremals_avx2(points: &[[f32; 3]]) -> [usize; 14] {
+    use core::arch::x86_64::*;
+    assert!(
+        u32::try_from(points.len()).is_ok(),
+        "EPOS indices must fit in u32"
+    );
+    let mut lo = _mm256_set1_ps(f32::INFINITY);
+    let mut hi = _mm256_set1_ps(f32::NEG_INFINITY);
+    let mut min_idx = _mm256_setzero_ps();
+    let mut max_idx = _mm256_setzero_ps();
+    for (i, &[x, y, z]) in points.iter().enumerate() {
+        let sum = x + y;
+        let diff = x - y;
+        let p = _mm256_setr_ps(x, y, z, 0., sum + z, sum - z, diff + z, z - diff);
+        let index = _mm256_castsi256_ps(_mm256_set1_epi32(i as i32));
+        min_idx = _mm256_blendv_ps(min_idx, index, _mm256_cmp_ps::<_CMP_LT_OQ>(p, lo));
+        max_idx = _mm256_blendv_ps(max_idx, index, _mm256_cmp_ps::<_CMP_GT_OQ>(p, hi));
+        // MINPS/MAXPS select their second operand on NaNs and ties.
+        lo = _mm256_min_ps(p, lo);
+        hi = _mm256_max_ps(p, hi);
+    }
+    let mut mins = [0u32; 8];
+    let mut maxs = [0u32; 8];
+    // SAFETY: each unaligned store writes exactly eight 32-bit indices.
+    unsafe {
+        _mm256_storeu_si256(mins.as_mut_ptr().cast(), _mm256_castps_si256(min_idx));
+        _mm256_storeu_si256(maxs.as_mut_ptr().cast(), _mm256_castps_si256(max_idx));
+    }
+    let mut out = [0; 14];
+    for (pair, lane) in out
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip([0, 1, 2, 4, 5, 6, 7])
+    {
+        *pair = [mins[lane] as usize, maxs[lane] as usize];
+    }
+    out
+}
+
 /// EPOS-14 direction scan (7 zero-multiply axes) returning up to 14 extremal point indices.
 pub fn epos14_extremals(points: &[[f32; 3]]) -> [usize; 14] {
+    #[cfg(target_arch = "x86_64")]
+    if u32::try_from(points.len()).is_ok() && crate::simd::avx2() {
+        // SAFETY: both the CPU and the index range were checked above.
+        return unsafe { epos14_extremals_avx2(points) };
+    }
     let mut min_v = [f32::INFINITY; 7];
     let mut max_v = [f32::NEG_INFINITY; 7];
     let mut min_i = [0usize; 7];
@@ -344,6 +399,7 @@ pub fn epos14_extremals(points: &[[f32; 3]]) -> [usize; 14] {
 
 /// Compute a tight, conservatively enclosing bounding sphere via Larsson's EPOS-14
 /// extremal projection followed by a `sqrt`-free SIMD Ritter refinement pass.
+#[inline]
 pub fn compute_sphere_epos14(points: &[[f32; 3]]) -> BoundingSphere {
     if points.is_empty() {
         return BoundingSphere::default();
@@ -356,21 +412,45 @@ pub fn compute_sphere_epos14(points: &[[f32; 3]]) -> BoundingSphere {
     }
 
     let ext = epos14_extremals(points);
-    let mut best_a = Vec3::from(points[ext[0]]);
-    let mut best_b = Vec3::from(points[ext[1]]);
-    let mut best_d2 = best_a.distance_squared(best_b);
-    for ia in 0..14 {
-        let pa = Vec3::from(points[ext[ia]]);
-        for ib in (ia + 1)..14 {
-            let pb = Vec3::from(points[ext[ib]]);
-            let d2 = pa.distance_squared(pb);
-            if d2 > best_d2 {
-                best_d2 = d2;
-                best_a = pa;
-                best_b = pb;
+    sphere_from_extremals(points, ext)
+}
+
+/// Refine a sphere seeded by the 14 indices from [`epos14_extremals`].
+///
+/// # Panics
+/// Any seed index outside `points` is invalid, including for empty inputs.
+pub fn sphere_from_extremals(points: &[[f32; 3]], indices: [usize; 14]) -> BoundingSphere {
+    let mut ext = indices.map(|i| Vec3::from(points[i]));
+    let widest = |points: &[Vec3], mut a: Vec3, mut b: Vec3| {
+        let mut best = a.distance_squared(b);
+        for (i, &pa) in points.iter().enumerate() {
+            for &pb in &points[i + 1..] {
+                let d2 = pa.distance_squared(pb);
+                if d2 > best {
+                    best = d2;
+                    a = pa;
+                    b = pb;
+                }
             }
         }
-    }
+        (a, b, best)
+    };
+    let (best_a, best_b, best_d2) = if points.len() <= u64::BITS as usize {
+        // Several directions often select the same point on small meshes.
+        // Keep first occurrences and the original seed to preserve tie order.
+        let (a, b) = (ext[0], ext[1]);
+        let mut count = 0;
+        let mut seen = 0u64;
+        for (slot, i) in indices.into_iter().enumerate() {
+            let bit = 1u64 << i;
+            ext[count] = ext[slot];
+            count += usize::from(seen & bit == 0);
+            seen |= bit;
+        }
+        widest(&ext[..count], a, b)
+    } else {
+        widest(&ext, ext[0], ext[1])
+    };
 
     let mut center = best_a * 0.5 + best_b * 0.5;
     let mut radius = best_d2.sqrt() * 0.5;
@@ -574,16 +654,105 @@ pub fn compute_sphere_epos14(points: &[[f32; 3]]) -> BoundingSphere {
         i += 1;
     }
 
-    // Final exact conservative sweep so IEEE-754 rounding never leaves a vertex outside.
-    let mut max_d2 = radius * radius;
-    for p_arr in points {
-        let d2 = (Vec3::from(*p_arr) - center).length_squared();
+    BoundingSphere::new(center, enclosing_radius(points, center, radius_sq))
+}
+
+/// Deinterleave eight consecutive XYZ triples without scalar gathers.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+#[target_feature(enable = "avx2")]
+pub fn load_xyz_avx2(block: &[[f32; 3]; 8]) -> [core::arch::x86_64::__m256; 3] {
+    use core::arch::x86_64::*;
+    // SAFETY: the block contains exactly 24 contiguous f32 values;
+    // the three unaligned loads cover disjoint groups of eight.
+    let (a, b, c) = unsafe {
+        let ptr = block.as_ptr().cast::<f32>();
+        (
+            _mm256_loadu_ps(ptr),
+            _mm256_loadu_ps(ptr.add(8)),
+            _mm256_loadu_ps(ptr.add(16)),
+        )
+    };
+    // Each 128-bit half now contains the same XYZ pattern, four points apart.
+    let p = _mm256_permute2f128_ps::<0x30>(a, b);
+    let q = _mm256_permute2f128_ps::<0x21>(a, c);
+    let r = _mm256_permute2f128_ps::<0x30>(b, c);
+    let xy = _mm256_shuffle_ps::<0b10_01_11_10>(q, r);
+    let yz = _mm256_shuffle_ps::<0b01_00_10_01>(p, q);
+    let x = _mm256_shuffle_ps::<0b10_00_11_00>(p, xy);
+    let y = _mm256_shuffle_ps::<0b11_01_10_00>(yz, xy);
+    let z = _mm256_shuffle_ps::<0b11_00_11_01>(yz, r);
+    [x, y, z]
+}
+
+/// Maximum squared distance with a squared lower bound. Preserve the scalar
+/// multiply/add order and ignore unordered distances, including in the tail.
+///
+/// # Safety
+/// The CPU must support AVX2.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+pub fn max_distance_sq_avx2(points: &[[f32; 3]], center: Vec3, lower: f32) -> f32 {
+    use core::arch::x86_64::*;
+    let (blocks, tail) = points.as_chunks::<8>();
+    let mut high = _mm256_set1_ps(lower);
+    let cx = _mm256_set1_ps(center.x);
+    let cy = _mm256_set1_ps(center.y);
+    let cz = _mm256_set1_ps(center.z);
+    for block in blocks {
+        let [x, y, z] = load_xyz_avx2(block);
+        let dx = _mm256_sub_ps(x, cx);
+        let dy = _mm256_sub_ps(y, cy);
+        let dz = _mm256_sub_ps(z, cz);
+        let xy = _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy));
+        high = _mm256_max_ps(_mm256_add_ps(xy, _mm256_mul_ps(dz, dz)), high);
+    }
+    let h = _mm_max_ps(
+        _mm256_castps256_ps128(high),
+        _mm256_extractf128_ps::<1>(high),
+    );
+    let h = _mm_max_ps(h, _mm_movehl_ps(h, h));
+    let mut max = _mm_cvtss_f32(_mm_max_ss(h, _mm_shuffle_ps::<0x55>(h, h)));
+    for &p in tail {
+        let d = Vec3::from(p).distance_squared(center);
+        if d > max {
+            max = d;
+        }
+    }
+    max
+}
+
+/// Conservative radius about a fixed center, preserving a squared lower bound.
+/// Four independent maxima let the compiler vectorize without reassociating distances.
+#[inline]
+pub fn enclosing_radius(points: &[[f32; 3]], center: Vec3, radius_sq: f32) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    if points.len() >= 48 && crate::simd::avx2() {
+        // SAFETY: runtime detection guarantees AVX2.
+        let max = unsafe { max_distance_sq_avx2(points, center, radius_sq) };
+        return max.sqrt() * (1.0 + 4.0 * f32::EPSILON);
+    }
+    let (blocks, tail) = points.as_chunks::<4>();
+    let mut maxima = [radius_sq; 4];
+    for block in blocks {
+        for (max, &point) in maxima.iter_mut().zip(block) {
+            let d2 = Vec3::from(point).distance_squared(center);
+            if d2 > *max {
+                *max = d2;
+            }
+        }
+    }
+    let mut max_d2 = maxima.into_iter().fold(radius_sq, f32::max);
+    for &point in tail {
+        let d2 = Vec3::from(point).distance_squared(center);
         if d2 > max_d2 {
             max_d2 = d2;
         }
     }
-    let conservative_r = max_d2.sqrt() * (1.0 + 4.0 * f32::EPSILON);
-    BoundingSphere::new(center, conservative_r)
+    max_d2.sqrt() * (1.0 + 4.0 * f32::EPSILON)
 }
 
 /// Exact conservative union `S1 U S2` with `sqrt`-free containment fast path and
@@ -633,17 +802,23 @@ impl NormalCone {
     /// Pack `(axis.xyz, safe_cutoff)` into 4 signed bytes (`snorm8x4`). Byte 3 == 127 disables culling.
     #[inline]
     pub fn pack_snorm8x4(&self) -> u32 {
-        if self.cutoff >= 1.0 {
+        Self::pack_axis_cutoff(self.axis, self.cutoff)
+    }
+
+    /// Encode the angular bound without requiring a perspective apex.
+    #[inline]
+    pub fn pack_axis_cutoff(axis: [f32; 3], cutoff: f32) -> u32 {
+        if cutoff >= 1.0 {
             return 0x7F00_0000;
         }
         let enc = |v: f32| -> u32 { (v.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8 as u32 };
         // Inflate cutoff slightly to absorb 8-bit axis + cutoff quantization error.
-        let safe_cut = (self.cutoff + 0.025).min(1.0);
+        let safe_cut = (cutoff + 0.025).min(1.0);
         if safe_cut >= 0.995 {
             return 0x7F00_0000;
         }
         let cut_byte = (safe_cut * 127.0).ceil().clamp(0.0, 126.0) as u8 as u32;
-        enc(self.axis[0]) | (enc(self.axis[1]) << 8) | (enc(self.axis[2]) << 16) | (cut_byte << 24)
+        enc(axis[0]) | (enc(axis[1]) << 8) | (enc(axis[2]) << 16) | (cut_byte << 24)
     }
 
     /// Division-free & `sqrt`-free perspective backface cull test in instance local space.
@@ -664,73 +839,33 @@ impl NormalCone {
     }
 }
 
-/// Compute a conservative normal cone and apex over triangles on S^2.
-///
-/// If `vertex_normals` is `Some`, each triangle's geometric face normal is oriented to match
-/// the sum of its three vertex normals (handles heightfields whose triangle winding differs
-/// from authored shading normals).
-pub fn compute_normal_cone(
-    tris: &[[[f32; 3]; 3]],
-    vertex_normals: Option<&[[[f32; 3]; 3]]>,
-) -> NormalCone {
-    if tris.is_empty() {
-        return NormalCone::UNCULLABLE;
-    }
-    let mut normals = Vec::with_capacity(tris.len());
-    let mut pts = Vec::with_capacity(tris.len() * 3);
-    for (idx, t) in tris.iter().enumerate() {
-        let p0 = Vec3::from(t[0]);
-        let p1 = Vec3::from(t[1]);
-        let p2 = Vec3::from(t[2]);
-        pts.push(t[0]);
-        pts.push(t[1]);
-        pts.push(t[2]);
-        let mut n = (p1 - p0).cross(p2 - p0);
-        let len2 = n.length_squared();
-        if len2 <= 1e-24 {
-            continue;
-        }
-        n *= rcp_nr_f32(len2.sqrt());
-        if let Some(vns) = vertex_normals
-            && let Some(vn) = vns.get(idx)
-        {
-            let avg = Vec3::from(vn[0]) + Vec3::from(vn[1]) + Vec3::from(vn[2]);
-            if n.dot(avg) < 0.0 {
-                n = -n;
-            }
-        }
-        normals.push(n.to_array());
-    }
-    if normals.is_empty() {
-        return NormalCone::UNCULLABLE;
-    }
+#[path = "simd_cone.rs"]
+pub mod cone;
 
-    // Seed cone axis from EPOS-14 bounding sphere center of unit face normals.
-    let nsphere = compute_sphere_epos14(&normals);
-    let c = nsphere.center_vec();
+/// Fit the axis and guarded sine cutoff, or `None` for an un-cullable cap.
+pub fn fit_normal_cone(normals: &[[f32; 3]]) -> Option<(Vec3, f32)> {
+    if normals.is_empty() {
+        return None;
+    }
+    let c = compute_sphere_epos14(normals).center_vec();
     let clen2 = c.length_squared();
-    if clen2 <= 1e-10 {
-        return NormalCone::UNCULLABLE;
+    if !(clen2 > 1e-10 && clen2.is_finite()) {
+        return None;
     }
     let mut axis = c * rcp_nr_f32(clen2.sqrt());
 
-    // 10 farthest-point tangent-ascent steps on S^2 for tight Chebyshev spherical cap.
+    // Only the first nine candidates need a step towards the next axis.
+    const CANDIDATES: u32 = 10;
     let mut best_axis = axis;
     let mut best_min_dot = -2.0_f32;
-    for iter in 0..10u32 {
-        let mut min_dot = 2.0_f32;
-        let mut worst = Vec3::ZERO;
-        for &na in &normals {
-            let n = Vec3::from(na);
-            let dp = n.dot(axis);
-            if dp < min_dot {
-                min_dot = dp;
-                worst = n;
-            }
-        }
+    for iter in 0..CANDIDATES {
+        let (min_dot, worst) = cone::least_aligned(normals, axis);
         if min_dot > best_min_dot {
             best_min_dot = min_dot;
             best_axis = axis;
+        }
+        if iter + 1 == CANDIDATES {
+            break;
         }
         let tang = worst - axis * min_dot;
         let tlen2 = tang.length_squared();
@@ -746,21 +881,55 @@ pub fn compute_normal_cone(
         axis = next * rcp_nr_f32(nlen2.sqrt());
     }
 
-    // Exact conservative minimum dot over all normals.
-    let mut min_dot = 1.0_f32;
-    for &na in &normals {
-        min_dot = min_dot.min(Vec3::from(na).dot(best_axis));
+    // Each candidate was tested against every normal. Reuse the minimum
+    // from the winning iteration instead of scanning again.
+    if !(best_min_dot > 0.05 && best_min_dot <= 1.5 && best_axis.is_finite()) {
+        return None;
     }
-    if min_dot <= 0.05 {
-        return NormalCone::UNCULLABLE;
-    }
+    let min_dot = best_min_dot.min(1.0);
     let cutoff = ((1.0 - min_dot * min_dot).max(0.0).sqrt() + 1e-4).min(1.0);
-    if cutoff >= 0.999 {
+    (cutoff < 0.999).then_some((best_axis, cutoff))
+}
+
+/// Fit the cluster's packed angular bound without computing a perspective apex.
+pub fn compute_packed_normal_cone(
+    tris: &[[[f32; 3]; 3]],
+    vertex_normals: Option<&[[[f32; 3]; 3]]>,
+) -> u32 {
+    if tris.is_empty() {
+        return NormalCone::UNCULLABLE.pack_snorm8x4();
+    }
+    match cone::with_normals(tris, vertex_normals, fit_normal_cone) {
+        Some((axis, cutoff)) => NormalCone::pack_axis_cutoff(axis.to_array(), cutoff),
+        None => NormalCone::UNCULLABLE.pack_snorm8x4(),
+    }
+}
+
+/// Compute a conservative normal cone and apex over triangles on S².
+/// Authored vertex normals override inconsistent triangle winding.
+pub fn compute_normal_cone(
+    tris: &[[[f32; 3]; 3]],
+    vertex_normals: Option<&[[[f32; 3]; 3]]>,
+) -> NormalCone {
+    if tris.is_empty() {
         return NormalCone::UNCULLABLE;
     }
+    cone::with_normals(tris, vertex_normals, |normals| {
+        perspective_cone(tris, normals)
+    })
+}
+
+/// Compute the perspective apex using the nondegenerate face normals in triangle order.
+pub fn perspective_cone(tris: &[[[f32; 3]; 3]], normals: &[[f32; 3]]) -> NormalCone {
+    if tris.is_empty() {
+        return NormalCone::UNCULLABLE;
+    }
+    let Some((best_axis, cutoff)) = fit_normal_cone(normals) else {
+        return NormalCone::UNCULLABLE;
+    };
 
     // Compute exact cone apex behind every triangle plane along `best_axis`.
-    let sphere = compute_sphere_epos14(&pts);
+    let sphere = compute_sphere_epos14(tris.as_flattened());
     let sc = sphere.center_vec();
     let mut min_t = f32::INFINITY;
     let mut n_idx = 0usize;
@@ -768,19 +937,28 @@ pub fn compute_normal_cone(
         let p0 = Vec3::from(t[0]);
         let p1 = Vec3::from(t[1]);
         let p2 = Vec3::from(t[2]);
-        if (p1 - p0).cross(p2 - p0).length_squared() <= 1e-24 {
-            continue;
+        if normals.len() != tris.len() {
+            let len2 = (p1 - p0).cross(p2 - p0).length_squared();
+            if !(len2 > 1e-24 && len2.is_finite()) {
+                continue;
+            }
         }
-        let n = Vec3::from(normals[n_idx]);
+        let Some(&na) = normals.get(n_idx) else {
+            return NormalCone::UNCULLABLE;
+        };
+        let n = Vec3::from(na);
         n_idx += 1;
         let denom = best_axis.dot(n);
-        if denom <= 1e-5 {
+        if denom <= 1e-5 || !denom.is_finite() {
             return NormalCone::UNCULLABLE;
         }
         let plane_t = (p0 - sc).dot(n) * rcp_nr_f32(denom);
         if plane_t < min_t {
             min_t = plane_t;
         }
+    }
+    if !min_t.is_finite() {
+        return NormalCone::UNCULLABLE;
     }
     let apex = sc + best_axis * min_t;
     NormalCone {

@@ -126,9 +126,9 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
     let mut gpu = Vec::with_capacity(expected);
     let mut cpu = Vec::with_capacity(expected);
     // The first run of a build pays for its pipelines and is not counted.
-    let quiet = accepts_no_hud(old)?;
+    let quiet = accepts_no_hud(old)? && accepts_no_hud(new)?;
     run(old, options.frames, quiet)?;
-    run(new, options.frames, accepts_no_hud(new)?)?;
+    run(new, options.frames, quiet)?;
     loop {
         // The order alternates, or the second place itself would look like a difference.
         let (a, b) = if gpu.len() % 2 == 0 {
@@ -159,8 +159,12 @@ fn judge(example: &str, old: &Path, new: &Path, options: &Options) -> Outcome<bo
             slower |= verdict.slower() && (name == "gpu" || verdict.difference > 0.1);
         }
     }
-    if let Some(load) = busy.filter(|load| *load > 10) {
-        println!("unreliable: something else kept the GPU {load} % busy before the runs");
+    if let Some(load) = busy {
+        if load > 10 {
+            println!("unreliable: something else kept the GPU {load} % busy before the runs");
+        } else {
+            println!("GPU load before the runs: {load} %");
+        }
     }
     Ok(slower)
 }
@@ -218,17 +222,45 @@ fn accepts_no_hud(program: &Path) -> Outcome<bool> {
 /// What others do on the GPU, in percent, where the system tells. The counters still show the
 /// runs that just ended, so the least of a few looks counts.
 fn foreign_load() -> Option<u32> {
-    (0..LOOKS)
-        .filter_map(|look| {
-            if look > 0 {
-                thread::sleep(LOOK_PAUSE);
-            }
-            gpu_load()
-        })
-        .min()
+    let mut lowest = gpu_load()?;
+    for _ in 1..LOOKS {
+        thread::sleep(LOOK_PAUSE);
+        if let Some(load) = gpu_load() {
+            lowest = lowest.min(load);
+        }
+    }
+    Some(lowest)
+}
+
+/// AMDGPU exposes the SMU's utilization counter on the DRM device. Only
+/// attribute it to the benchmark when there is a single render node.
+#[cfg(target_os = "linux")]
+fn amdgpu_load() -> Option<u32> {
+    let mut nodes = fs::read_dir("/sys/class/drm")
+        .ok()?
+        .flatten()
+        .filter(|entry| entry.file_name().as_encoded_bytes().starts_with(b"renderD"));
+    let device = nodes.next()?.path().join("device");
+    if nodes.next().is_some()
+        || !fs::read_to_string(device.join("vendor"))
+            .ok()?
+            .trim()
+            .eq_ignore_ascii_case("0x1002")
+    {
+        return None;
+    }
+    fs::read_to_string(device.join("gpu_busy_percent"))
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 fn gpu_load() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    if let Some(load) = amdgpu_load() {
+        return Some(load);
+    }
     let (program, args, key): (_, &[&str], _) = if cfg!(target_os = "macos") {
         (
             "ioreg",
@@ -250,6 +282,9 @@ fn gpu_load() -> Option<u32> {
         .stderr(Stdio::null())
         .output()
         .ok()?;
+    if !output.status.success() {
+        return None;
+    }
     let text = String::from_utf8(output.stdout).ok()?;
     let rest = &text[text.find(key)? + key.len()..];
     let end = rest

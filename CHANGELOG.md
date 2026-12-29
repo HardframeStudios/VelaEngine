@@ -129,6 +129,11 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- Exposure adaptation and sun visibility no longer stall at high frame rates: the
+  1×1 meter target now stores `Rgba32Float` without requiring optional WebGPU
+  features. External half-float `velocity.z` values below `2^-18` fall back to
+  float32 camera-reprojected depth so distant static surfaces keep TAA history
+  without widening the motion texture.
 
 ### Added
 

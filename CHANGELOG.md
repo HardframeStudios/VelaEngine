@@ -138,6 +138,9 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- GPU `Particles` dispatches simulation workgroups in rows so emitters can reach up to
+  `1 << 24` (`16,777,216`) particles when device buffer limits allow, instead of failing
+  with `None` above `4,194,240`.
 
 ### Added
 

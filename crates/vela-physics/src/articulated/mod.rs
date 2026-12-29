@@ -134,6 +134,8 @@ pub struct Link {
     // Derived kinematics (updated by `update_kinematics`)
     pub world_pos: Vec3,
     pub world_rot: Quat,
+    /// Rotation matrix of [`Self::world_rot`], cached in [`ArticulatedBody::update_kinematics`].
+    pub axes: Mat3A,
     pub world_vel: SpatialVec,
     pub x_parent: SpatialTransform,
     pub v_local: SpatialVec,
@@ -177,6 +179,7 @@ impl Link {
             qd: Vec3::ZERO,
             world_pos: Vec3::ZERO,
             world_rot: Quat::IDENTITY,
+            axes: Mat3A::IDENTITY,
             world_vel: SpatialVec::ZERO,
             x_parent: SpatialTransform::IDENTITY,
             v_local: SpatialVec::ZERO,
@@ -419,6 +422,7 @@ impl ArticulatedBody {
                 link.c_local = c_local;
                 link.world_pos = world_pos;
                 link.world_rot = world_rot;
+                link.axes = w_mat;
                 link.world_vel = world_vel;
             } else {
                 let v_local = if self.fixed_base {
@@ -434,6 +438,7 @@ impl ArticulatedBody {
                 link.c_local = SpatialVec::ZERO;
                 link.world_pos = self.root_pos;
                 link.world_rot = root_rot;
+                link.axes = w_mat;
                 link.world_vel = world_vel;
             }
         }
@@ -707,91 +712,6 @@ impl ArticulatedBody {
         }
     }
 
-    /// Exact `O(depth)` velocity change at `world_point` on `link` resulting from a unit world
-    /// impulse along `dir` applied at `world_point` on `link` (non-mutating Featherstone test impulse).
-    pub fn unit_impulse_velocity(&mut self, link: usize, dir: Vec3, world_point: Vec3) -> Vec3 {
-        if link >= self.links.len() {
-            return Vec3::ZERO;
-        }
-        self.chain_scratch.clear();
-        let mut cur = Some(link);
-        while let Some(idx) = cur {
-            self.chain_scratch.push(idx);
-            cur = self.links[idx].parent;
-        }
-        let l0 = &self.links[link];
-        let rot_inv = Mat3A::from_quat(l0.world_rot.conjugate());
-        let f_lin = rot_inv * Vec3A::from(dir);
-        let r_local = rot_inv * Vec3A::from(world_point - l0.world_pos);
-        let mut dp = SpatialVec::new(r_local.cross(f_lin), f_lin).scale(-1.0);
-
-        for k in 0..self.chain_scratch.len() {
-            let idx = self.chain_scratch[k];
-            self.delta_pa_scratch[idx] = dp;
-            if k + 1 < self.chain_scratch.len() {
-                let l = &self.links[idx];
-                let dp_proj = match l.joint {
-                    JointKind::Fixed => dp,
-                    JointKind::Revolute { axis } => {
-                        let s =
-                            SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
-                        dp.plus(l.u1.scale(-s.dot(dp) * l.d_inv_1))
-                    }
-                    JointKind::Spherical => {
-                        let du = l.d_inv_3 * (-dp.ang);
-                        dp.plus(SpatialVec::new(l.u3_ang * du, l.u3_lin * du))
-                    }
-                };
-                dp = l.x_parent.child_to_parent_force(dp_proj);
-            }
-        }
-
-        let root_idx = self.chain_scratch[self.chain_scratch.len() - 1];
-        let mut dv = if self.fixed_base {
-            SpatialVec::ZERO
-        } else {
-            solve_6x6(
-                &self.links[root_idx].ia,
-                self.delta_pa_scratch[root_idx].scale(-1.0),
-            )
-        };
-        for k in (0..self.chain_scratch.len().saturating_sub(1)).rev() {
-            let idx = self.chain_scratch[k];
-            let l = &self.links[idx];
-            let dp_i = self.delta_pa_scratch[idx];
-            let dv_prime = l.x_parent.parent_to_child_motion(dv);
-            dv = match l.joint {
-                JointKind::Fixed => dv_prime,
-                JointKind::Revolute { axis } => {
-                    let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
-                    let dqd = (-s.dot(dp_i) - l.u1.dot(dv_prime)) * l.d_inv_1;
-                    dv_prime.plus(s.scale(dqd))
-                }
-                JointKind::Spherical => {
-                    let u_t_dv =
-                        l.u3_ang.transpose() * dv_prime.ang + l.u3_lin.transpose() * dv_prime.lin;
-                    let dqd = l.d_inv_3 * (-dp_i.ang - u_t_dv);
-                    dv_prime.plus(SpatialVec::new(dqd, Vec3A::ZERO))
-                }
-            };
-        }
-        let w_mat = Mat3A::from_quat(self.links[link].world_rot);
-        let dv_world_lin = w_mat * dv.lin;
-        let dv_world_ang = w_mat * dv.ang;
-        let r_w = Vec3A::from(world_point - self.links[link].world_pos);
-        Vec3::from(dv_world_lin + dv_world_ang.cross(r_w))
-    }
-
-    /// Exact full-tree 3×3 Delassus effective inverse-mass matrix at `world_point` on `link`
-    /// computed via three `O(depth)` unit test impulses.
-    #[inline]
-    pub fn effective_inv_mass_3x3(&mut self, link: usize, world_point: Vec3) -> Mat3 {
-        let cx = self.unit_impulse_velocity(link, Vec3::X, world_point);
-        let cy = self.unit_impulse_velocity(link, Vec3::Y, world_point);
-        let cz = self.unit_impulse_velocity(link, Vec3::Z, world_point);
-        Mat3::from_cols(cx, cy, cz)
-    }
-
     /// Propagate deferred parent delta-velocity into child `idx` using exact Featherstone
     /// joint response (`dqd = -D^-1 U^T (X dv_parent)`), conserving full-tree momentum.
     #[inline]
@@ -826,7 +746,7 @@ impl ArticulatedBody {
             }
         };
         l.v_local = l.v_local.plus(dv);
-        let w_mat = Mat3A::from_quat(l.world_rot);
+        let w_mat = l.axes;
         l.world_vel = SpatialVec::new(w_mat * l.v_local.ang, w_mat * l.v_local.lin);
     }
 
@@ -834,69 +754,59 @@ impl ArticulatedBody {
     /// `world_point` on `link`, propagating exact Featherstone velocity & `qd` changes along
     /// the ancestor chain while deferring untouched sibling/child subtrees via `synced_parent_v`.
     pub fn apply_world_impulse(&mut self, link: usize, impulse: Vec3, world_point: Vec3) {
+        self.apply_impulse::<false>(link, impulse, world_point, None);
+    }
+
+    /// Shared `O(depth)` impulse propagation for real velocities (`PUSH = false`) and split
+    /// penetration impulses (`PUSH = true`), reusing `root` when provided.
+    pub fn apply_impulse<const PUSH: bool>(
+        &mut self,
+        link: usize,
+        impulse: Vec3,
+        world_point: Vec3,
+        root: Option<&RootSolve>,
+    ) {
         if link >= self.links.len() || !impulse.is_finite() {
             return;
         }
-        self.ensure_velocity_fresh(link);
-        self.chain_scratch.clear();
-        let mut cur = Some(link);
-        while let Some(idx) = cur {
-            self.chain_scratch.push(idx);
-            cur = self.links[idx].parent;
+        if PUSH {
+            self.ensure_push_fresh(link);
+        } else {
+            self.ensure_velocity_fresh(link);
         }
-        let l0 = &self.links[link];
-        let rot_inv = Mat3A::from_quat(l0.world_rot.conjugate());
-        let f_lin = rot_inv * Vec3A::from(impulse);
-        let r_local = rot_inv * Vec3A::from(world_point - l0.world_pos);
-        // External impulse J enters ABA as delta_pA = -J_spatial
-        let mut dp = SpatialVec::new(r_local.cross(f_lin), f_lin).scale(-1.0);
-
-        for k in 0..self.chain_scratch.len() {
-            let idx = self.chain_scratch[k];
-            self.delta_pa_scratch[idx] = dp;
-            if k + 1 < self.chain_scratch.len() {
-                let l = &self.links[idx];
-                let dp_proj = match l.joint {
-                    JointKind::Fixed => dp,
-                    JointKind::Revolute { axis } => {
-                        let s =
-                            SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
-                        let u_tau = -s.dot(dp);
-                        dp.plus(l.u1.scale(u_tau * l.d_inv_1))
-                    }
-                    JointKind::Spherical => {
-                        let u_tau = -dp.ang;
-                        let du = l.d_inv_3 * u_tau;
-                        dp.plus(SpatialVec::new(l.u3_ang * du, l.u3_lin * du))
-                    }
-                };
-                dp = l.x_parent.child_to_parent_force(dp_proj);
-            }
-        }
-
-        let root_idx = self.chain_scratch[self.chain_scratch.len() - 1];
+        let (root_idx, dp) = self.project_impulse(link, impulse, world_point);
         let mut dv_parent = if self.fixed_base {
             SpatialVec::ZERO
         } else {
-            let dv0 = solve_6x6(
-                &self.links[root_idx].ia,
-                self.delta_pa_scratch[root_idx].scale(-1.0),
-            );
-            self.root_vel = self.root_vel.plus(dv0);
-            self.links[root_idx].v_local = self.links[root_idx].v_local.plus(dv0);
-            let w_mat = Mat3A::from_quat(self.links[root_idx].world_rot);
-            self.links[root_idx].world_vel = SpatialVec::new(
-                w_mat * self.links[root_idx].v_local.ang,
-                w_mat * self.links[root_idx].v_local.lin,
-            );
+            let rhs = dp.scale(-1.0);
+            let dv0 = match root {
+                Some(factor) => factor.solve(rhs),
+                None => solve_6x6(&self.links[root_idx].ia, rhs),
+            };
+            if PUSH {
+                self.push_root_vel = self.push_root_vel.plus(dv0);
+                self.links[root_idx].push_vel = self.links[root_idx].push_vel.plus(dv0);
+            } else {
+                self.root_vel = self.root_vel.plus(dv0);
+                self.links[root_idx].v_local = self.links[root_idx].v_local.plus(dv0);
+                let w_mat = self.links[root_idx].axes;
+                self.links[root_idx].world_vel = SpatialVec::new(
+                    w_mat * self.links[root_idx].v_local.ang,
+                    w_mat * self.links[root_idx].v_local.lin,
+                );
+            }
             dv0
         };
 
         for k in (0..self.chain_scratch.len().saturating_sub(1)).rev() {
             let idx = self.chain_scratch[k];
-            let p_vel = self.links[idx]
-                .parent
-                .map_or(SpatialVec::ZERO, |p| self.links[p].v_local);
+            let p_vel = self.links[idx].parent.map_or(SpatialVec::ZERO, |p| {
+                if PUSH {
+                    self.links[p].push_vel
+                } else {
+                    self.links[p].v_local
+                }
+            });
             let l = &mut self.links[idx];
             let dp_i = self.delta_pa_scratch[idx];
             let dv_prime = l.x_parent.parent_to_child_motion(dv_parent);
@@ -905,26 +815,44 @@ impl ArticulatedBody {
                 JointKind::Revolute { axis } => {
                     let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
                     let dqd = (-s.dot(dp_i) - l.u1.dot(dv_prime)) * l.d_inv_1;
-                    l.qd.x += dqd;
+                    if PUSH {
+                        self.push_qd[idx].x += dqd;
+                    } else {
+                        l.qd.x += dqd;
+                    }
                     dv_prime.plus(s.scale(dqd))
                 }
                 JointKind::Spherical => {
                     let u_t_dv =
                         l.u3_ang.transpose() * dv_prime.ang + l.u3_lin.transpose() * dv_prime.lin;
                     let dqd = l.d_inv_3 * (-dp_i.ang - u_t_dv);
-                    l.qd += Vec3::from(dqd);
+                    if PUSH {
+                        self.push_qd[idx] += Vec3::from(dqd);
+                    } else {
+                        l.qd += Vec3::from(dqd);
+                    }
                     dv_prime.plus(SpatialVec::new(dqd, Vec3A::ZERO))
                 }
             };
-            l.v_local = l.v_local.plus(dv);
-            let w_mat = Mat3A::from_quat(l.world_rot);
-            l.world_vel = SpatialVec::new(w_mat * l.v_local.ang, w_mat * l.v_local.lin);
-            self.synced_parent_v[idx] = p_vel;
+            if PUSH {
+                l.push_vel = l.push_vel.plus(dv);
+                self.push_synced_parent_v[idx] = p_vel;
+            } else {
+                l.v_local = l.v_local.plus(dv);
+                let w_mat = l.axes;
+                l.world_vel = SpatialVec::new(w_mat * l.v_local.ang, w_mat * l.v_local.lin);
+                self.synced_parent_v[idx] = p_vel;
+            }
             dv_parent = dv;
         }
-        self.dirty.fill(true);
+        let dirty = if PUSH {
+            &mut self.push_dirty
+        } else {
+            &mut self.dirty
+        };
+        dirty.fill(true);
         for &idx in &self.chain_scratch {
-            self.dirty[idx] = false;
+            dirty[idx] = false;
         }
     }
 

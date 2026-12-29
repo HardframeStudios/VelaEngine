@@ -186,5 +186,9 @@ same bytes as before, except with `--profile astc`.
   `from_rgba8` treats the layer as opaque.
 - `vela_texture::mips`: the filtering rules shared by the baker and the loader,
   behind the new `mips` feature (`encode-bc` turns it on).
+- `vela_web::Context::compile_ahead(FrameNeeds)` starts compiling first-frame pipelines in
+  `open` before the first `await` so the browser compiles while assets download;
+  `LightingPipeline::pipelines_for` builds the set from `FrameNeeds` (which adds `glass`,
+  `rough_glass`, `clouds` and `Debug`), and `frame_pipelines` delegates to it.
 - `vela_bake::maps::{compress_sources, bucket_sources, filter_layer, cap_layer}`
   take the alpha mode of each layer.

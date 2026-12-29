@@ -511,3 +511,29 @@ fn height_fog_infinite_ray_with_dark_sun_stays_finite() {
         assert_eq!(dst, [[0.0f32; 8]; 4]);
     }
 }
+
+#[test]
+fn fast_exp_x4_saturates_finitely_and_zeros_nan_consistently() {
+    use vela::lighting::simd_fog::{EXP_MAX_X, fast_exp_x4};
+
+    let hi = fast_exp_x4([88.37, 88.38, 88.722_84, 100.0]);
+    let expected_cap = EXP_MAX_X.exp();
+    for (idx, val) in hi.into_iter().enumerate() {
+        assert!(
+            val.is_finite() && val > 0.0,
+            "non-finite exp at lane {idx}: {val}"
+        );
+        if idx >= 1 {
+            let rel = (val - expected_cap).abs() / expected_cap;
+            assert!(
+                rel < 1e-4,
+                "cap mismatch at lane {idx}: {val} vs {expected_cap}"
+            );
+        }
+    }
+    let special = fast_exp_x4([f32::NAN, f32::NEG_INFINITY, -87.34, f32::INFINITY]);
+    assert_eq!(special[0], 0.0);
+    assert_eq!(special[1], 0.0);
+    assert_eq!(special[2], 0.0);
+    assert!(special[3].is_finite() && special[3] > 0.0);
+}

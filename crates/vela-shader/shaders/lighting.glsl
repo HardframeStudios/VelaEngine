@@ -80,6 +80,56 @@ float ggx_interval(float center, float half_width, float alpha) {
     return clamp(0.5 * (hi / s_hi - lo / s_lo), 0.0, 1.0);
 }
 
+// Projected 2D GGX rectangle integral with independently filtered axes `(alpha.x, alpha.y)`.
+float ggx_rect_integral(vec2 center, vec2 half_size, vec2 alpha) {
+    return ggx_interval(center.x, half_size.x, alpha.x)
+        * ggx_interval(center.y, half_size.y, alpha.y);
+}
+
+// Projected 2D GGX rectangle minus an inner/negative rectangle (e.g. sash rail / mullion bar),
+// intersecting analytically against the outer rectangle before subtraction.
+float ggx_rect_subtract(
+    vec2 outer_center,
+    vec2 outer_half,
+    vec2 inner_center,
+    vec2 inner_half,
+    vec2 alpha
+) {
+    float outer_w = ggx_rect_integral(outer_center, outer_half, alpha);
+    vec2 oh = max(outer_half, vec2(0.0));
+    vec2 ih = max(inner_half, vec2(0.0));
+    vec2 i_min = max(outer_center - oh, inner_center - ih);
+    vec2 i_max = min(outer_center + oh, inner_center + ih);
+    vec2 cut_half = max((i_max - i_min) * 0.5, vec2(0.0));
+    if (cut_half.x <= 0.0 || cut_half.y <= 0.0) {
+        return outer_w;
+    }
+    vec2 cut_center = (i_min + i_max) * 0.5;
+    return max(outer_w - ggx_rect_integral(cut_center, cut_half, alpha), 0.0);
+}
+
+// Anti-aliased signed half-plane coverage `[0, 1]` (`signed_dist > 0` inside) over filter width `fw`
+// (pass `fwidth(signed_dist)` in fragment shaders). Stage-safe: uses no implicit derivatives.
+float signed_coverage(float signed_dist, float filter_width) {
+    float fw = max(filter_width, 1.0e-6);
+    return clamp(0.5 + signed_dist / fw, 0.0, 1.0);
+}
+
+// Exact 1D box-filtered coverage of `[lo_edge, hi_edge]` for subpixel rims, drying fronts, and wet grout.
+float signed_interval_coverage(float signed_dist, float lo_edge, float hi_edge, float filter_width) {
+    float fw = max(filter_width, 1.0e-6);
+    float half_fw = 0.5 * fw;
+    float lo = max(lo_edge, signed_dist - half_fw);
+    float hi = min(hi_edge, signed_dist + half_fw);
+    return max(hi - lo, 0.0) / fw;
+}
+
+// Symmetric subpixel rim / grout line coverage centered at `signed_dist == 0` with width `2 * half_width`.
+float signed_rim_coverage(float signed_dist, float half_width, float filter_width) {
+    float h = max(half_width, 0.0);
+    return signed_interval_coverage(signed_dist, -h, h, filter_width);
+}
+
 // A projected GGX slope has CDF 0.5 * (1 + y / sqrt(y^2 + width^2)).
 // Broaden the horizon with roughness, then approach cosine weighting as
 // the lobe spreads. Horizontal surfaces see exactly one hemisphere.

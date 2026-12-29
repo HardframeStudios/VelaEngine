@@ -1,6 +1,6 @@
 //! Incremental and full synchronization of [`InstanceTable`] when [`InstancedMesh`] components
 //! are present in the scene.
-use super::{InstanceTable, Rows, pack_instance, rebuild_workers, row_bounds};
+use super::{InstanceTable, Rows, pack_instance, rebuild_workers, row_bounds, sides};
 use crate::{
     geometry::{Bounds, Mesh},
     scene::{Graph, Object, Scene},
@@ -24,6 +24,8 @@ pub struct InstancedSpan {
     pub bounds: Bounds,
     /// Whether the mesh has per-instance UV phases.
     pub phased: bool,
+    #[cfg(feature = "instance-materials")]
+    pub has_material_ids: bool,
 }
 
 /// Most rows of an edited [`InstancedMesh`] looked at to guess whether most of them changed.
@@ -43,6 +45,8 @@ impl InstancedSpan {
             phased: im.uv_phases.is_some(),
             #[cfg(not(feature = "instance-uv-phase"))]
             phased: false,
+            #[cfg(feature = "instance-materials")]
+            has_material_ids: im.material_ids.is_some(),
         }
     }
     pub fn rows(&self) -> Range<usize> {
@@ -139,6 +143,7 @@ impl Rows<'_> {
             [cx[i], cy[i], cz[i]] = bounds.center.to_array();
             [hx[i], hy[i], hz[i]] = bounds.half_size.to_array();
             *instance = packed;
+            self.double_sided[i] = sides(&im.mesh, world);
             self.lod_scale[i] = stretch(world.matrix3);
             dirty.push((self.first + i) as u32);
         }
@@ -203,7 +208,7 @@ impl InstanceTable {
     }
 
     /// Rewrite the rows of the edited and moved objects in place. False when an edit needs a
-    /// rebuild: an [`InstancedMesh`] changed its length or gained or lost its UV phases.
+    /// rebuild: an [`InstancedMesh`] changed its length.
     pub fn refresh_with_instanced(
         &mut self,
         graph: &Graph,
@@ -281,7 +286,7 @@ impl InstanceTable {
         let old = *self.instanced_spans.get(im_row)?;
         let (&id, im) = (col.ids.get(im_row)?, col.values.get(im_row)?);
         let mut span = InstancedSpan::new(im, old.start, old.kind);
-        if span.len != old.len || span.phased != old.phased {
+        if span.len != old.len {
             return None;
         }
         if span.len == 0 {
@@ -299,20 +304,20 @@ impl InstanceTable {
             self.any_clustered |= im.mesh.use_clusters && im.mesh.geometry.has_clusters();
             self.any_lod |= im.mesh.has_lod();
             whole |= span.kind != old.kind
-                || self.double_sided[span.start] != u8::from(im.mesh.double_sided);
+                || (self.double_sided[span.start] == 1) != im.mesh.double_sided;
         }
         let first_dirty = self.dirty.len();
         let pose = node_pose(graph, id);
+        self.instanced_spans[im_row] = span;
         if whole || self.mostly_changed(im, &span, pose.0) {
-            self.instanced_spans[im_row] = span;
             self.queue_span(im_row);
             self.dirty.extend(span.start as u32..span.rows().end as u32);
         } else {
             self.refresh_span_rows(im, &span, pose);
         }
-        #[cfg(feature = "instance-uv-phase")]
-        if edited && let Some(phases) = &im.uv_phases {
-            self.refresh_phases(phases, &span, first_dirty);
+        #[cfg(any(feature = "instance-uv-phase", feature = "instance-materials"))]
+        if edited {
+            self.refresh_attributes(im, &old, &span, first_dirty);
         }
         Some(self.dirty.len() > first_dirty && (edited || im.mesh.cast_shadows))
     }
@@ -406,29 +411,67 @@ impl InstanceTable {
         }
     }
 
-    /// Write the UV phases of a span that differ. Rows not yet in `dirty[first_dirty..]`, which
-    /// ascends, are appended to it.
-    #[cfg(feature = "instance-uv-phase")]
-    pub fn refresh_phases(
+    /// Compare both attributes in the same pass. Only the transform edits in
+    /// `dirty[first_dirty..known]` are sorted, so append each changed row once.
+    #[cfg(any(feature = "instance-uv-phase", feature = "instance-materials"))]
+    pub fn refresh_attributes(
         &mut self,
-        phases: &[glam::Vec2],
+        im: &InstancedMesh,
+        old: &InstancedSpan,
         span: &InstancedSpan,
         first_dirty: usize,
     ) {
         let known = self.dirty.len();
         let mut next = first_dirty;
-        let packed = phases
-            .iter()
-            .map(|&phase| crate::simd::pack::pack_uv_phase(phase))
-            .chain(std::iter::repeat(0));
-        for (row, (slot, phase)) in span
-            .rows()
-            .zip(self.uv_phases[span.rows()].iter_mut().zip(packed))
-        {
-            if *slot == phase {
+        #[cfg(feature = "instance-uv-phase")]
+        let phases = old.phased || span.phased;
+        #[cfg(not(feature = "instance-uv-phase"))]
+        let phases = false;
+        #[cfg(feature = "instance-materials")]
+        let materials = old.has_material_ids || span.has_material_ids;
+        #[cfg(not(feature = "instance-materials"))]
+        let materials = false;
+        if !phases && !materials {
+            return;
+        }
+        #[cfg(feature = "instance-uv-phase")]
+        if phases && self.uv_phases.is_empty() {
+            self.uv_phases.resize(self.len(), 0);
+        }
+        #[cfg(feature = "instance-materials")]
+        if materials && self.material_ids.is_empty() {
+            self.material_ids.resize(self.len(), u32::MAX);
+        }
+        for (i, row) in span.rows().enumerate() {
+            let mut changed = false;
+            #[cfg(feature = "instance-uv-phase")]
+            if phases {
+                let phase = im
+                    .uv_phases
+                    .as_ref()
+                    .and_then(|v| v.get(i))
+                    .map_or(0, |&p| crate::simd::pack::pack_uv_phase(p));
+                if self.uv_phases[row] != phase {
+                    self.uv_phases[row] = phase;
+                    changed = true;
+                }
+            }
+            #[cfg(feature = "instance-materials")]
+            if materials {
+                let id = im
+                    .material_ids
+                    .as_ref()
+                    .and_then(|v| v.get(i))
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                if self.material_ids[row] != id {
+                    self.material_ids[row] = id;
+                    changed = true;
+                }
+            }
+            if !changed {
                 continue;
             }
-            *slot = phase;
             let row = row as u32;
             while next < known && self.dirty[next] < row {
                 next += 1;
@@ -436,6 +479,23 @@ impl InstanceTable {
             if next == known || self.dirty[next] != row {
                 self.dirty.push(row);
             }
+        }
+        #[cfg(feature = "instance-uv-phase")]
+        if old.phased
+            && !span.phased
+            && !self.instanced_spans.iter().any(|s| s.len != 0 && s.phased)
+        {
+            self.uv_phases.clear();
+        }
+        #[cfg(feature = "instance-materials")]
+        if old.has_material_ids
+            && !span.has_material_ids
+            && !self
+                .instanced_spans
+                .iter()
+                .any(|s| s.len != 0 && s.has_material_ids)
+        {
+            self.material_ids.clear();
         }
     }
 
@@ -504,6 +564,19 @@ impl InstanceTable {
         } else {
             self.uv_phases.clear();
         }
+        #[cfg(feature = "instance-materials")]
+        let has_material_ids = instanced.is_some_and(|col| {
+            col.values
+                .iter()
+                .any(|im| !im.is_empty() && im.material_ids.is_some())
+        });
+        #[cfg(feature = "instance-materials")]
+        if has_material_ids {
+            self.material_ids.clear();
+            self.material_ids.resize(total, u32::MAX);
+        } else {
+            self.material_ids.clear();
+        }
         let mut cursor = base_rows;
         if let Some(col) = instanced {
             for (im_row, (&id, im)) in col.ids.iter().zip(&col.values).enumerate() {
@@ -519,6 +592,11 @@ impl InstanceTable {
                         &mut self.uv_phases[cursor..cursor + count],
                         &phases[..count],
                     );
+                }
+                #[cfg(feature = "instance-materials")]
+                if has_material_ids && let Some(ids) = &im.material_ids {
+                    let count = im.transforms.len().min(ids.len());
+                    self.material_ids[cursor..cursor + count].copy_from_slice(&ids[..count]);
                 }
                 span.kind = self.kinds.intern(&im.mesh);
                 // All transforms share this kind, including when the base

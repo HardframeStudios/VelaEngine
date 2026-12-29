@@ -2771,6 +2771,100 @@ fn articulated_ragdoll_stack_damping_energy_and_moving_floor() {
     );
 }
 
+#[cfg(feature = "voxel-cache")]
+#[test]
+fn voxel_cache_static_eviction_preserves_dynamic_blocks_in_single_and_batch_queries() {
+    use glam::Vec3A;
+    use vela_physics::{PlanePatchCache, PlanePatchConfig};
+
+    let mut world = SpatialWorld::new(Vec::new());
+    world.dynamic.push(Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::ZERO,
+            half: Vec3::ONE,
+        }),
+    ));
+
+    let cfg = PlanePatchConfig {
+        max_voxels: 16,
+        ..PlanePatchConfig::default()
+    };
+    let mut cache = PlanePatchCache::new(cfg);
+    let filter = Filter::default();
+
+    // Exact Corridor-42 repro: sync world + dynamic, fill 16 distinct negative-Y cells,
+    // then probe above the dynamic unit-half-size box in a 17th cell triggering eviction.
+    cache.sync_world(&world, filter);
+    cache.sync_dynamic(&world, filter);
+    assert!(!cache.dynamic_blocks.is_empty());
+    let cell = cfg.cell_size;
+    for k in 1..=16 {
+        let p = Vec3A::new(0.0, -(k as f32) * cell - 0.5, 0.0);
+        let _ = cache.support_for_sphere_synced(&world, filter, p, 0.1, 0.5);
+    }
+    let support =
+        cache.support_for_sphere_synced(&world, filter, Vec3A::new(0.0, 1.05, 0.0), 0.1, 0.5);
+    let Some((normal, _)) = support else {
+        panic!("static eviction must preserve synced dynamic floor");
+    };
+    assert!(
+        normal.y > 0.9,
+        "expected upward floor normal, got {normal:?}"
+    );
+
+    // Batch queries on a fresh cache + triggering mid-batch static eviction must keep
+    // dynamic blocks alive for the remainder of the batch.
+    let mut batch_cache = PlanePatchCache::new(cfg);
+    let mut pts = Vec::with_capacity(20);
+    for k in 1..=18 {
+        pts.push(Vec3A::new(0.0, -(k as f32) * cell - 0.5, 0.0));
+    }
+    pts.push(Vec3A::new(0.0, 1.05, 0.0));
+    pts.push(Vec3A::new(0.2, 1.05, -0.2));
+    let mut supports = vec![None; pts.len()];
+    batch_cache.support_for_spheres_a(&world, filter, &pts, 0.1, 0.5, &mut supports);
+    assert!(
+        supports[18].is_some(),
+        "batch support lost dynamic floor after eviction"
+    );
+    assert!(
+        supports[19].is_some(),
+        "batch support lost dynamic floor on tail item"
+    );
+
+    let mut resolve_cache = PlanePatchCache::new(cfg);
+    let mut prev = pts.clone();
+    let mut next = pts.clone();
+    prev[18] = Vec3A::new(0.0, 1.25, 0.0);
+    next[18] = Vec3A::new(0.0, 0.95, 0.0);
+    prev[19] = Vec3A::new(0.2, 1.25, -0.2);
+    next[19] = Vec3A::new(0.2, 0.95, -0.2);
+    let mut res_sup = vec![None; pts.len()];
+    let hits = resolve_cache.resolve_spheres_a(
+        &world,
+        filter,
+        &prev,
+        &mut next,
+        &[0.1],
+        Some(&mut res_sup),
+    );
+    assert!(
+        hits >= 2,
+        "batch resolve must keep dynamic floor after eviction, hits={hits}"
+    );
+    assert!(
+        next[18].y >= 1.09,
+        "sphere 18 fell through dynamic box: {}",
+        next[18].y
+    );
+    assert!(
+        next[19].y >= 1.09,
+        "sphere 19 fell through dynamic box: {}",
+        next[19].y
+    );
+}
+
 #[cfg(feature = "articulated")]
 #[path = "suite/slope.rs"]
 pub mod slope;

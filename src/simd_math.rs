@@ -226,6 +226,10 @@ pub fn epos14_extremals_avx2(points: &[[f32; 3]]) -> [usize; 14] {
     out
 }
 
+#[cfg(target_arch = "aarch64")]
+#[path = "simd_bounds_neon.rs"]
+pub mod bounds_neon;
+
 /// EPOS-14 direction scan (7 zero-multiply axes) returning up to 14 extremal point indices.
 pub fn epos14_extremals(points: &[[f32; 3]]) -> [usize; 14] {
     #[cfg(target_arch = "x86_64")]
@@ -233,51 +237,16 @@ pub fn epos14_extremals(points: &[[f32; 3]]) -> [usize; 14] {
         // SAFETY: both the CPU and the index range were checked above.
         return unsafe { epos14_extremals_avx2(points) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if u32::try_from(points.len()).is_ok() {
+        return bounds_neon::epos14_extremals_neon(points);
+    }
     let mut min_v = [f32::INFINITY; 7];
     let mut max_v = [f32::NEG_INFINITY; 7];
     let mut min_i = [0usize; 7];
     let mut max_i = [0usize; 7];
 
     let mut i = 0usize;
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on aarch64; `i + 4 <= points.len()` covers 12 contiguous floats.
-        unsafe {
-            use core::arch::aarch64::{vaddq_f32, vld3q_f32, vst1q_f32, vsubq_f32};
-            while i + 4 <= points.len() {
-                let xyz = vld3q_f32(points.as_ptr().add(i).cast());
-                let (vx, vy, vz) = (xyz.0, xyz.1, xyz.2);
-                let xy_add = vaddq_f32(vx, vy);
-                let xy_sub = vsubq_f32(vx, vy);
-                let d3 = vaddq_f32(xy_add, vz); //  x + y + z
-                let d4 = vsubq_f32(xy_add, vz); //  x + y - z
-                let d5 = vaddq_f32(xy_sub, vz); //  x - y + z
-                let d6 = vsubq_f32(vz, xy_sub); // -x + y + z
-                let mut proj = [[0.0_f32; 4]; 7];
-                vst1q_f32(proj[0].as_mut_ptr(), vx);
-                vst1q_f32(proj[1].as_mut_ptr(), vy);
-                vst1q_f32(proj[2].as_mut_ptr(), vz);
-                vst1q_f32(proj[3].as_mut_ptr(), d3);
-                vst1q_f32(proj[4].as_mut_ptr(), d4);
-                vst1q_f32(proj[5].as_mut_ptr(), d5);
-                vst1q_f32(proj[6].as_mut_ptr(), d6);
-                for a in 0..7 {
-                    for (lane, &v) in proj[a].iter().enumerate() {
-                        let idx = i + lane;
-                        if v < min_v[a] {
-                            min_v[a] = v;
-                            min_i[a] = idx;
-                        }
-                        if v > max_v[a] {
-                            max_v[a] = v;
-                            max_i[a] = idx;
-                        }
-                    }
-                }
-                i += 4;
-            }
-        }
-    }
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is mandatory on x86_64; `i + 4 <= points.len()`.
@@ -729,6 +698,11 @@ pub fn enclosing_radius(points: &[[f32; 3]], center: Vec3, radius_sq: f32) -> f3
     if points.len() >= 48 && crate::simd::avx2() {
         // SAFETY: runtime detection guarantees AVX2.
         let max = unsafe { max_distance_sq_avx2(points, center, radius_sq) };
+        return max.sqrt() * (1.0 + 4.0 * f32::EPSILON);
+    }
+    #[cfg(target_arch = "aarch64")]
+    if points.len() >= 16 {
+        let max = bounds_neon::max_distance_sq_neon(points, center, radius_sq);
         return max.sqrt() * (1.0 + 4.0 * f32::EPSILON);
     }
     let (blocks, tail) = points.as_chunks::<4>();

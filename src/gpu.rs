@@ -702,6 +702,28 @@ pub mod textures;
 #[path = "gpu_pbr.rs"]
 pub mod pbr;
 
+#[cfg(any(feature = "forward-hooks", feature = "forward-transmittance"))]
+#[path = "gpu_pbr_hooks.rs"]
+pub mod pbr_hooks;
+#[cfg(any(feature = "forward-hooks", feature = "forward-transmittance"))]
+pub use pbr_hooks::*;
+
+#[cfg(feature = "forward-ao")]
+#[path = "gpu_ao.rs"]
+pub mod ao;
+#[cfg(feature = "forward-ao")]
+pub use ao::{ForwardAoEncode, ForwardAoOptions, ForwardAoPass};
+
+#[path = "gpu_pass.rs"]
+pub mod pass;
+pub use pass::*;
+
+#[cfg(feature = "texture-render-target")]
+#[path = "gpu_mips.rs"]
+pub mod mips;
+#[cfg(feature = "texture-render-target")]
+pub use mips::{LayerMipGenerator, MipFilter};
+
 #[path = "gpu_refused.rs"]
 pub mod refused;
 pub use refused::*;

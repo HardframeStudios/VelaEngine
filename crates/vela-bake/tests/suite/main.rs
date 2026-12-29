@@ -26,3 +26,5 @@ pub mod texture_wrap;
 pub mod textures;
 #[cfg(feature = "gltf")]
 pub mod vertices;
+#[cfg(feature = "volume")]
+pub mod volume;

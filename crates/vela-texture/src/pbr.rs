@@ -24,6 +24,11 @@ pub struct PbrMaterial {
     pub alpha: AlphaMode,
     /// Parallax occlusion mapping depth scale in UV height units (`0.0` = disabled; height stored in `orm.a`).
     pub parallax_scale: f32,
+    /// Optional back-lit diffuse transmission strength (`0.0..=1.0`, `AlphaMode::Glass` only).
+    /// Zero skips the back-face shadow lookup completely.
+    pub diffuse_transmission: f32,
+    /// Linear RGB tint for `diffuse_transmission` (`[1.0; 3]` by default; multiplies base albedo).
+    pub diffuse_transmission_tint: [f32; 3],
     /// Along U and V, for all maps of the material. The shader turns the coordinate, so it
     /// takes no sampler and materials with [`Wrap::Repeat`] do not pay for it. For a
     /// table whose sampler repeats, as the default one does.
@@ -42,6 +47,8 @@ impl Default for PbrMaterial {
             opacity: 1.,
             alpha: AlphaMode::Opaque,
             parallax_scale: 0.,
+            diffuse_transmission: 0.,
+            diffuse_transmission_tint: [1.; 3],
             wrap: [Wrap::Repeat; 2],
         }
     }
@@ -50,6 +57,13 @@ impl Default for PbrMaterial {
 impl PbrMaterial {
     pub fn with_parallax_scale(mut self, scale: f32) -> Self {
         self.parallax_scale = scale.clamp(0., 0.25);
+        self
+    }
+
+    /// Enable back-lit diffuse transmission for `AlphaMode::Glass` (for frosted or pressed glass).
+    pub fn with_diffuse_transmission(mut self, strength: f32, tint: [f32; 3]) -> Self {
+        self.diffuse_transmission = strength.clamp(0., 1.);
+        self.diffuse_transmission_tint = tint.map(|c| c.clamp(0., 1.));
         self
     }
 
@@ -213,16 +227,27 @@ impl MaterialTable {
             entry.occlusion_strength.clamp(0., 1.).to_bits(),
             entry.opacity.clamp(0., 1.).to_bits(),
             {
+                let low16 = if mode == 3 {
+                    let s = entry.diffuse_transmission.clamp(0., 1.);
+                    if s <= 0. {
+                        0u32
+                    } else {
+                        let r = ((entry.diffuse_transmission_tint[0].clamp(0., 1.) * s) * 31. + 0.5)
+                            as u32;
+                        let g = ((entry.diffuse_transmission_tint[1].clamp(0., 1.) * s) * 63. + 0.5)
+                            as u32;
+                        let b = ((entry.diffuse_transmission_tint[2].clamp(0., 1.) * s) * 31. + 0.5)
+                            as u32;
+                        (r.min(31) << 11) | (g.min(63) << 5) | b.min(31)
+                    }
+                } else {
+                    (cutoff.clamp(0., 1.) * 65535. + 0.5) as u32
+                };
                 #[cfg(feature = "parallax")]
-                {
-                    let c = (cutoff.clamp(0., 1.) * 65535. + 0.5) as u32;
-                    let p = ((entry.parallax_scale.clamp(0., 0.25) * 4.0) * 65535. + 0.5) as u32;
-                    (p << 16) | c
-                }
+                let high16 = ((entry.parallax_scale.clamp(0., 0.25) * 4.0) * 65535. + 0.5) as u32;
                 #[cfg(not(feature = "parallax"))]
-                {
-                    cutoff.to_bits()
-                }
+                let high16 = 0u32;
+                (high16 << 16) | (low16 & 0xffff)
             },
         ]
     }

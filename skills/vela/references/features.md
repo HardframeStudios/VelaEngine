@@ -7,7 +7,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 ## Default-Feature Caveats
 
 - **Pulled by `default` (may surprise lean apps):** `example-sound` (`audio-voices, audio-output` → `cpal`), `pelagia` (`devtools, glsl, spatial, droplet, gpu-liquid, aetherloom, particle-sprites`), `clouds`, `virtual-geometry`. Use `default-features = false` unless you want them.
-- **OFF in `default` (must opt in):** `pbr`, `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `texture-render-target`, `advanced-lighting`, `ibl`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `hdr-transparency`, `parallax`, `baked-light`, `surface-shader`, `decals`, `hdr-water`, `hdr-liquid`, `gpu-crawlers`, `asset`, `asset-compress`, `asset-scene`, `asset-light`, `animation`, `time`, `replay`, `texture-buckets`, `texture-buckets-4`, `profile-bc`, `hud-images`, `ui-editor`.
+- **OFF in `default` (must opt in):** `pbr`, `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `instance-materials`, `texture-render-target`, `forward-ao`, `forward-transmittance`, `forward-hooks`, `shell-clip`, `asset-volume`, `advanced-lighting`, `ibl`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `hdr-transparency`, `parallax`, `baked-light`, `surface-shader`, `decals`, `hdr-water`, `hdr-liquid`, `gpu-crawlers`, `asset`, `asset-compress`, `asset-scene`, `asset-light`, `animation`, `time`, `replay`, `texture-buckets`, `texture-buckets-4`, `profile-bc`, `hud-images`, `ui-editor`.
 
 ## Recipes (`default-features = false`)
 
@@ -16,7 +16,8 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 | Live PNG/comic; H.264 | `devtools-capture` (default); `devtools-video` (`ffmpeg`) |
 | Offscreen HUD + editor | `ui-kit` (+ `devtools`, `input`, `ui-charts` (implies `ui-kit`), opt-in `ui-editor`, opt-in `hud-images`) |
 | Custom passes + TAA | `devtools,taa` (`taa` → `post` → `gpu,hdr`) |
-| Forward PBR RGBA8 (+ POM / Glass / UV phase / renderable arrays) | `devtools,pbr,texture-rgba8` (+ opt-in `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `texture-render-target`; zero `hdr`/`vela-lighting`) |
+| Forward PBR RGBA8 (+ POM / Glass / UV phase / per-instance mats / hooks / AO) | `devtools,pbr,texture-rgba8` (+ opt-in `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `instance-materials`, `texture-render-target`, `forward-ao`, `forward-transmittance`, `forward-hooks`; zero `hdr`/`vela-lighting`) |
+| Shell cutting & `.vela` conforming volumes (CPU-only) | `shell-clip` (runtime clipper); `asset-volume` (`.vela` `VOLUME` stream) + `vela-bake/volume` (offline baker) |
 | Lit scalar / +area & local shadows | `devtools,lighting` / `devtools,lighting,area-lights,local-shadows` |
 | Textured lit + IBL + post | `devtools,lighting,advanced-lighting,texture-rgba8,ibl,post` |
 | Baked V4/V6 glTF scene (BC) | `devtools,asset-scene,texture-buckets,lighting,advanced-lighting,profile-bc,ibl,post` (+ `baked-light` for V6 lightmaps) |
@@ -38,7 +39,9 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 - `pbr` pulls `textures`, **not** `texture-rgba8`; `LightingPipeline::set_materials` requires `advanced-lighting`.
 - `volumetric-fog` and `aerial-perspective` imply `height-fog`; enable standalone `height-fog` when you want `STAGE_HEIGHT_FOG` without `VELA_AERIAL` or froxel shaders.
 - `pbr-parallax` (`pbr`, `vela-texture/parallax`) enables POM in forward `gpu::Renderer` without `advanced-lighting`/`hdr`; `parallax` composes `pbr-parallax` + `advanced-lighting` (`vela-lighting/parallax`). Both compile `VELA_PARALLAX` into lit fragment shaders even when `default_parallax_scale == 0.0` — enable only when using height relief.
-- `pbr-glass` (`pbr`) enables forward `AlphaMode::Glass` sky-hemisphere dielectric reflection via `override FORWARD_GLASS` (zero cost on opaque/mask); `instance-uv-phase` (zero deps) enables per-instance `InstancedMesh` UV phase on CPU and forward `PbrBindings` (zero SSBO when unused); `texture-render-target` (`textures`, `vela-texture/render-target`) enables GPU-renderable `D2Array` allocation.
+- `pbr-glass` (`pbr`) enables forward `AlphaMode::Glass` dielectric reflection + optional back-lit diffuse transmission via `override FORWARD_GLASS` (zero cost on opaque/mask); `texture-render-target` (`textures`, `vela-texture/render-target`) enables renderable `D2Array` allocation and `LayerMipGenerator`.
+- `instance-uv-phase` and `instance-materials` (both zero deps) add opt-in per-instance UV phase and material/array slot overrides on `InstancedMesh` (zero GPU overhead when unused).
+- `forward-ao` (`gpu`), `forward-transmittance` (`pbr`), and `forward-hooks` (`pbr,glsl`) extend `gpu::Renderer` without `hdr`; `shell-clip` (zero deps) and `asset-volume` (`asset`) stay pure CPU.
 - `dag_cull.glsl` compiles under `gpu`; `gpu-driven` gates `MULTI_DRAW_INDIRECT_COUNT` for both whole-instance Hi-Z culling and DAGs.
 - `showcase` = `texture-rgba8, textured-geometry, ibl, hdr-transparency`; `gameplay` = `character, input, events, prefab, navigation, ui`.
 - `water`/`fluid` enable explicit SIMD kernels in `vela-water`/`vela-fluid`.

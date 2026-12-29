@@ -257,13 +257,31 @@ void main() {
             vec2 sigma_step = vec2(ext, 0.0);
             vec2 sigma_sun = vec2(0.0);
             vec2 ratio = vec2(1.0);
+            float y_step = obs_y + ray_dir.y * (ta + ((ray_dir.y < 0.0) ? dt : 0.0));
+            float y_sun = obs_y + ray_dir.y * (ta + dt * jitter);
+            float dy_step = ray_dir.y * dt;
+            bool recur_safe = false;
             if (shared_fog) {
+                vec2 base_d = vec2(fog_u.layer0.x, fog_u.layer1.x);
+                vec2 heights = vec2(fog_u.layer0.y, fog_u.layer1.y);
                 vec2 falloff = vec2(fog_u.layer0.z, fog_u.layer1.z);
-                float dh = abs(ray_dir.y) * dt;
+                float dh = abs(dy_step);
                 step_depth = dt * vec2(phi1_neg(falloff.x * dh), phi1_neg(falloff.y * dh));
-                sigma_step = height_density(obs_y + ray_dir.y * (ta + ((ray_dir.y < 0.0) ? dt : 0.0)));
-                sigma_sun = height_density(obs_y + ray_dir.y * (ta + dt * jitter));
-                ratio = exp(clamp(-falloff * (ray_dir.y * dt), vec2(-85.0), vec2(40.0)));
+                // Check whether both interval endpoints stay inside the un-clamped,
+                // non-underflowing/non-overflowing exponent range for active layers.
+                float y_min = min(obs_y + ray_dir.y * ta, obs_y + ray_dir.y * tb);
+                float y_max = max(obs_y + ray_dir.y * ta, obs_y + ray_dir.y * tb);
+                bvec2 active_l = greaterThan(base_d, vec2(0.0));
+                vec2 e_lo = mix(vec2(0.0), -falloff * (y_max - heights), active_l);
+                vec2 e_hi = mix(vec2(0.0), -falloff * (y_min - heights), active_l);
+                recur_safe = all(greaterThan(e_lo, vec2(-75.0)))
+                    && all(lessThan(e_hi, vec2(35.0)))
+                    && all(lessThan(base_d, vec2(1e20)));
+                if (recur_safe) {
+                    sigma_step = height_density(y_step);
+                    sigma_sun = height_density(y_sun);
+                    ratio = exp(clamp(-falloff * dy_step, vec2(-75.0), vec2(35.0)));
+                }
             }
             float sun_fade = exp(-ext * max_dist);
             for (uint s = 0u; s < steps_c; s = s + 1u) {
@@ -274,11 +292,19 @@ void main() {
                     disk = turn * disk;
                 }
                 float vis = mapped ? volume_shadow(c, uvw + offset, live + offset * live_scale, layers) : 1.0;
+                if (shared_fog && !recur_safe) {
+                    sigma_step = height_density(y_step);
+                    sigma_sun = height_density(y_sun);
+                    y_step += dy_step;
+                    y_sun += dy_step;
+                }
                 float tau = dot(sigma_step, step_depth);
                 if (shared_fog) {
                     sun_fade = exp(-(dot(sigma_sun, sun_scale) + sun_floor));
-                    sigma_step *= ratio;
-                    sigma_sun *= ratio;
+                    if (recur_safe) {
+                        sigma_step *= ratio;
+                        sigma_sun *= ratio;
+                    }
                 }
                 // tau * phi1(-tau) is 1 - exp(-tau): share the exponential with the transmittance.
                 float fade = exp(-tau);

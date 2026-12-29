@@ -1,6 +1,6 @@
 //! `x86_64` AVX2+FMA (8-wide) and SSE2 (4-wide) fog transcendentals.
 
-use super::{CODY_WAITE_C1, CODY_WAITE_C2, LOG2_E};
+use super::{CODY_WAITE_C1, CODY_WAITE_C2, EXP_MAX_X, LOG2_E};
 use crate::volumetric::{
     FogSettings, INV_FOUR_PI, PHASE_CORNETTE_SHANKS, PHASE_DUAL_LOBE_HG, PHASE_HG, PHASE_ISOTROPIC,
     PHASE_RAYLEIGH, PHASE_SCHLICK, PrecomputedPhase, THREE_OVER_SIXTEEN_PI,
@@ -89,7 +89,7 @@ pub unsafe fn erf_slice_avx2(src: &[f32], dst: &mut [f32]) -> usize {
 #[target_feature(enable = "avx2,fma")]
 pub unsafe fn exp_avx2(x: __m256) -> __m256 {
     let min_x = _mm256_set1_ps(-87.336_55);
-    let max_x = _mm256_set1_ps(88.722_84);
+    let max_x = _mm256_set1_ps(EXP_MAX_X);
     let valid = _mm256_cmp_ps::<_CMP_GT_OQ>(x, min_x);
     let xc = _mm256_min_ps(_mm256_max_ps(x, min_x), max_x);
     let fx = _mm256_round_ps::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm256_mul_ps(
@@ -272,7 +272,7 @@ pub unsafe fn exp_sse2(x: __m128) -> __m128 {
     // SAFETY: SSE2 is mandatory on x86_64.
     unsafe {
         let min_x = _mm_set1_ps(-87.336_55);
-        let max_x = _mm_set1_ps(88.722_84);
+        let max_x = _mm_set1_ps(EXP_MAX_X);
         let valid = _mm_cmpgt_ps(x, min_x);
         let xc = _mm_min_ps(_mm_max_ps(x, min_x), max_x);
         let ni = _mm_cvtps_epi32(_mm_mul_ps(xc, _mm_set1_ps(LOG2_E)));

@@ -168,6 +168,57 @@ impl Frame {
     }
 }
 
+/// Pixel layout accepted by [`write_png_bytes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PngColor {
+    Rgb8,
+    Rgba8,
+    GrayAlpha8,
+}
+
+impl PngColor {
+    pub fn channels(self) -> usize {
+        match self {
+            Self::Rgb8 => 3,
+            Self::Rgba8 => 4,
+            Self::GrayAlpha8 => 2,
+        }
+    }
+}
+
+/// Stream tightly packed 8-bit image rows as a PNG directly into `writer` with zero pixel copies
+/// and zero intermediate PNG buffer allocation.
+pub fn write_png_bytes<W: std::io::Write>(
+    writer: W,
+    width: u32,
+    height: u32,
+    color: PngColor,
+    bytes: &[u8],
+) -> std::io::Result<()> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(color.channels()));
+    if width == 0 || height == 0 || expected != Some(bytes.len()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid PNG image dimensions",
+        ));
+    }
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(match color {
+        PngColor::Rgb8 => png::ColorType::Rgb,
+        PngColor::Rgba8 => png::ColorType::Rgba,
+        PngColor::GrayAlpha8 => png::ColorType::GrayscaleAlpha,
+    });
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fastest);
+    let mut png_writer = encoder.write_header().map_err(std::io::Error::other)?;
+    png_writer
+        .write_image_data(bytes)
+        .map_err(std::io::Error::other)?;
+    png_writer.finish().map_err(std::io::Error::other)
+}
+
 /// Stream packed top-down RGB8 bytes as a PNG directly into `writer` with zero pixel copies
 /// and zero intermediate PNG buffer allocation.
 pub fn write_png_rgb<W: std::io::Write>(
@@ -176,22 +227,26 @@ pub fn write_png_rgb<W: std::io::Write>(
     height: u32,
     rgb: &[u8],
 ) -> std::io::Result<()> {
-    let expected = (width as usize)
-        .checked_mul(height as usize)
-        .and_then(|n| n.checked_mul(3));
-    if width == 0 || height == 0 || expected != Some(rgb.len()) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "invalid RGB dimensions",
-        ));
-    }
-    let mut encoder = png::Encoder::new(writer, width, height);
-    encoder.set_color(png::ColorType::Rgb);
-    encoder.set_depth(png::BitDepth::Eight);
-    encoder.set_compression(png::Compression::Fastest);
-    let mut png_writer = encoder.write_header().map_err(std::io::Error::other)?;
-    png_writer
-        .write_image_data(rgb)
-        .map_err(std::io::Error::other)?;
-    png_writer.finish().map_err(std::io::Error::other)
+    write_png_bytes(writer, width, height, PngColor::Rgb8, rgb)
+}
+
+/// Stream packed top-down RGBA8 bytes as a PNG directly into `writer` preserving all four channels.
+pub fn write_png_rgba<W: std::io::Write>(
+    writer: W,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> std::io::Result<()> {
+    write_png_bytes(writer, width, height, PngColor::Rgba8, rgba)
+}
+
+/// Stream packed top-down 8-bit Grayscale+Alpha bytes (2 bytes/pixel: `[gray, alpha]`) as a PNG
+/// directly into `writer`, preserving both luminance and alpha channels (e.g. Blender OBJ `map_d`).
+pub fn write_png_gray_alpha<W: std::io::Write>(
+    writer: W,
+    width: u32,
+    height: u32,
+    gray_alpha: &[u8],
+) -> std::io::Result<()> {
+    write_png_bytes(writer, width, height, PngColor::GrayAlpha8, gray_alpha)
 }

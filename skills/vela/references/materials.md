@@ -23,7 +23,8 @@ Features: `textures`, `texture-rgba8`/`profile-{bc,astc,etc2}`, `pbr`, `pbr-para
 ```rust
 // Requires a format feature such as `texture-rgba8`.
 // PbrMaterial { base_map: None, normal_map: None, orm_map: None, emissive_map: None,
-//   normal_scale: 1., occlusion_strength: 1., parallax_scale: 0., wrap: [Wrap::Repeat; 2],
+//   normal_scale: 1., occlusion_strength: 1., parallax_scale: 0.,
+//   diffuse_transmission: 0., diffuse_transmission_tint: [1.; 3], wrap: [Wrap::Repeat; 2],
 //   opacity: 1., alpha: AlphaMode::Opaque /* | Mask(f32) | Blend | Glass */ }
 // MaterialTable { base: Texture, normal, orm, emissive: Option<Texture>,
 //   #[cfg(texture-buckets)] buckets: [Option<Texture>; 4],
@@ -46,3 +47,9 @@ if let Some(m) = scene.get_mut::<Mesh>(cube) { m.material.color = Vec3::ONE; m.m
 - `material_id` wins over `base_map`; invalid IDs fall back to scalar `Material`.
 - `SurfaceDetail::{Foliage, Bark, WeatheredStone, Soil}` applies only to dielectrics (`metalness == 0`) when `settings.surface_grain > 0`; `SurfaceDetail::App(u8)` routes opaque pixels to a custom `surface-shader`.
 - Forward `gpu::Renderer`: update single entries with `PbrBindings::set_material(queue, id, entry)`.
+
+- **Back-lit glass diffuse transmission (`pbr-glass`):** `PbrMaterial::with_diffuse_transmission(strength, tint)` adds a shadow-tested back-facing diffuse transmission term `(tint * strength * albedo / PI) * back_irrad` to closed `AlphaMode::Glass` blocks (`strength == 0.0` skips the shadow tap).
+- **Prewarm PBR pipelines without texture allocation:** build `PbrPipelines::with_options(&device, format, PbrPipelineOptions { wraps, warm_blend, warm_uv_phase })` upfront, then pass to `Renderer::with_materials_and_pipelines` or upgrade an existing renderer in place with `renderer.attach_materials(table, pipelines)?`.
+- **Forward RGB sun transmittance & GLSL hooks (`forward-transmittance`, `forward-hooks`):**
+  - Zero-GLSL planar atlas projector (`forward-transmittance`): `SunTransmittanceProjector::from_texture(&device, SunTransmittanceSpec { origin, u_axis, v_axis, strength, max_distance, outside_rgb }, &atlas)?` → `renderer.set_sun_transmittance(Some(&proj))` filters direct `light_irrad` only (preserves hemisphere fill & specular).
+  - Runtime GLSL hooks (`forward-hooks`, Group 2 bindings `0` `app_params`, `1` `app_maps`, `2` `app_sampler`): `ForwardPbrShader::compile(&ForwardHookSource { helpers, surface_body, sun_transmittance_body, lighting_body })?` → `renderer.set_forward_hook(Some((&shader, &layout, group2)))` exposes pre-BRDF `app_forward_surface(inout ForwardSurface s)` (modifies albedo/roughness/metallic/normal/ao/emission before highlights), `app_sun_transmittance(p, n, l, vis) -> vec3`, and post-BRDF `app_forward_lighting(...)`.

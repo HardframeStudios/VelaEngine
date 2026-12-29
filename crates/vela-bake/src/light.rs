@@ -324,6 +324,7 @@ pub fn weld(
         colors: expand(source.colors, &kept),
         tangents: expand(source.tangents, &kept),
         light_uvs: expand(source.light_uvs, &kept),
+        ..Default::default()
     };
     Ok(Geometry::new_with_attributes(
         vertices, indices, attributes,

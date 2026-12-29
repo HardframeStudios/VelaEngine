@@ -1,6 +1,6 @@
 # Bake & Load Assets (`.vela`, `.vanim`, `.vaud`, `.ktx2`, `.obj`)
 
-Features: `asset`, `asset-compress` (compact geometry decoder), `asset-scene` (V4), `asset-light` (V6 data), `baked-light` (V6 rendering), `texture-buckets`, `texture-buckets-4`, `profile-{bc,astc,etc2,plain}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`. `vela-bake` opt-in features: `scene`, `animation`, `audio` (WAV/QOA only), `vorbis`, `opus`, `flac`, `baked-light`, `basis`, `texture-buckets`, `texture-buckets-4`, `profile-{astc,etc2}`.
+Features: `asset`, `asset-compress` (compact geometry decoder), `asset-volume` (optional `.vela` `VOLUME` stream), `asset-scene` (V4), `asset-light` (V6 data), `baked-light` (V6 rendering), `texture-buckets`, `texture-buckets-4`, `profile-{bc,astc,etc2,plain}`, `obj`, `ktx2`, `zstd`, `asset-cache`, `async-asset`. `vela-bake` opt-in features: `scene`, `animation`, `volume` (offline conforming tetrahedralizer: `build_paired_shell_volume`, `build_closed_mesh_volume`), `audio` (WAV/QOA only), `vorbis`, `opus`, `flac`, `baked-light`, `basis`, `texture-buckets`, `texture-buckets-4`, `profile-{astc,etc2}`.
 
 ## Contents
 
@@ -32,6 +32,9 @@ Features: `asset`, `asset-compress` (compact geometry decoder), `asset-scene` (V
 - **Streaming budget note:** `ResidencyManager::prepare_view` charges DAG hierarchy, feedback, residency, and pinned cut for GPU-only clustered batches (CPU/mixed batches also charge indexed data); retry `Ok(false)` next frame, raise budget on `BufferTooLarge`.
 
 ## Bake & Load
+
+- Enable `volume` alone for `vela_bake::volume`. Pass mesh vertex indices to `build_paired_shell_volume(&mesh, &outer_tris, &inner_of_outer, options)?`. Supply a mapping slot for every vertex and a valid partner for every outer index used.
+  Side triangles determine diagonals after position quantization. Conflicting or cyclic choices return `Err`. Preserve the same diagonal on both sides of each shared quad.
 
 ```sh
 # audio = WAV/QOA only; add vorbis,opus,flac as needed; omit texture-buckets* for WebGPU 16-texture builds
@@ -92,3 +95,5 @@ let bytes = import_with_options(&glb, None, &opts)?.encode()?;
 - **Runtime containers:** `.ktx2` → `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; `.obj` → `vela::obj::decode_groups(&bytes)?`.
 - **Levels by node name (`asset::lod::plan`):** `X_LOD1`, `X.LOD1`, `LOD1/X` fold into `X`, else `X_LOD0`, else finest rank present (closest common parent first). Parts match by material (or order on equal count) with matching rotation, size, and local offset. `LodInstantiation::plan` reports `folds`, `hidden` (unmatched carrier), and `stray` (duplicate rank). Plain `instantiate` folds nothing.
 - **LOD bias (`LodInstantiateOptions`):** `bias` and per-tier `tier_biases` divide projected error (`base_err / (bias * tier_bias)`), so `> 1.0` switches coarser earlier and `< 1.0` holds finer longer. `upload_materials_with_extra` / `combine_resident_with_extra` share `SamplerCache` samplers across buckets.
+
+- **Strict LOD instantiation (`asset`):** `AssetData::instantiate_with_lod_options_strict(&mut scene, opts)` (or `LodInstantiateOptions::strict_error = true`) validates thresholds, biases, and per-base rank-ordered monotonicity **before** mutating `scene`, returning structured `LodInstantiateError::Attach(LodAttachError { node, mesh, tier, cause: LodAttachCause })`.

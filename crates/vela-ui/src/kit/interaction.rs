@@ -226,8 +226,8 @@ impl<M: Copy + Eq> Surface<M> {
         self.ui.buttons.clear();
         self.stops.clear();
         self.clip_stack.clear();
-        self.has_scroll = false;
         column(view).mount(&mut self.tree);
+        self.has_scroll = self.tree.has_scroll;
         let nodes = &mut self.tree.nodes;
         let [mw, mh] = nodes[0].size;
         self.origin = [x, y];
@@ -279,6 +279,13 @@ impl<M: Copy + Eq> Surface<M> {
             self.dialog = dismiss.map(|id| (id, restore));
         }
         let active = scope.map_or(0..self.tree.nodes.len(), |(_, range, _)| range);
+        #[cfg(feature = "editor")]
+        if let Some((popup_idx, _, _)) = self.tree.popup {
+            let popup = &self.tree.nodes[popup_idx];
+            if active.start == popup_idx + 1 && active.end == popup.end {
+                self.clip_stack.push((popup.end, inner_rect(popup)));
+            }
+        }
         let mut group_end = 0;
         let mut group_start = 0;
         for index in active {
@@ -287,7 +294,6 @@ impl<M: Copy + Eq> Surface<M> {
             }
             let node = &self.tree.nodes[index];
             if is_scroll_role(node.role) {
-                self.has_scroll = true;
                 let inner = inner_rect(node);
                 let clipped = match self.clip_stack.last() {
                     Some(&(_, parent)) => intersect_rect(parent, inner),
@@ -793,7 +799,11 @@ impl<M: Copy + Eq> Surface<M> {
             zoom: self.zoom,
             origin: self.origin,
         };
-        if !self.has_scroll {
+        #[cfg(feature = "editor")]
+        let has_popup = self.tree.popup.is_some();
+        #[cfg(not(feature = "editor"))]
+        let has_popup = false;
+        if !self.has_scroll && !has_popup {
             for node in &self.tree.nodes {
                 self.paint_node(&mut scaled, node);
                 if let Role::Canvas(key) = node.role {
@@ -802,14 +812,15 @@ impl<M: Copy + Eq> Surface<M> {
             }
             return;
         }
-        // Stack-allocated clip stack (zero heap allocations) for nested scroll viewports.
-        let mut stack: [(usize, Rect, Rect, f32, f32); 8] = [(0, [0.; 4], [0.; 4], 0., 0.); 8];
+        // Stack-allocated clip stack (zero heap allocations) for nested scroll & popup viewports.
+        type ClipEntry = (usize, Rect, Option<(Rect, f32, f32)>);
+        let mut stack: [ClipEntry; 8] = [(0, [0.; 4], None); 8];
         let mut depth = 0usize;
         let mut clip_active = false;
         for (i, node) in self.tree.nodes.iter().enumerate() {
             while depth > 0 && stack[depth - 1].0 <= i {
                 depth -= 1;
-                let (_, _, bar_rect, offset, content_h) = stack[depth];
+                let (_, _, bar) = stack[depth];
                 let restored = if depth > 0 {
                     Some(stack[depth - 1].1)
                 } else {
@@ -817,7 +828,9 @@ impl<M: Copy + Eq> Surface<M> {
                 };
                 scaled.set_clip(restored);
                 clip_active = restored.is_some();
-                self.paint_scrollbar(&mut scaled, bar_rect, offset, content_h);
+                if let Some((bar_rect, offset, content_h)) = bar {
+                    self.paint_scrollbar(&mut scaled, bar_rect, offset, content_h);
+                }
             }
             if depth > 0 && node.end == i + 1 {
                 let clip = stack[depth - 1].1;
@@ -829,6 +842,10 @@ impl<M: Copy + Eq> Surface<M> {
             if let Role::Canvas(key) = node.role {
                 draw(key, &mut scaled, node.rect);
             }
+            #[cfg(feature = "editor")]
+            let is_popup = matches!(node.role, Role::Popup { .. });
+            #[cfg(not(feature = "editor"))]
+            let is_popup = false;
             if let Some((offset, content_h, _)) = scroll_metrics(node)
                 && depth < stack.len()
             {
@@ -838,7 +855,18 @@ impl<M: Copy + Eq> Surface<M> {
                 } else {
                     inner
                 };
-                stack[depth] = (node.end, clipped, node.rect, offset, content_h);
+                stack[depth] = (node.end, clipped, Some((node.rect, offset, content_h)));
+                depth += 1;
+                scaled.set_clip(Some(clipped));
+                clip_active = true;
+            } else if is_popup && depth < stack.len() {
+                let inner = inner_rect(node);
+                let clipped = if depth > 0 {
+                    intersect_rect(stack[depth - 1].1, inner)
+                } else {
+                    inner
+                };
+                stack[depth] = (node.end, clipped, None);
                 depth += 1;
                 scaled.set_clip(Some(clipped));
                 clip_active = true;
@@ -846,7 +874,7 @@ impl<M: Copy + Eq> Surface<M> {
         }
         while depth > 0 {
             depth -= 1;
-            let (_, _, bar_rect, offset, content_h) = stack[depth];
+            let (_, _, bar) = stack[depth];
             let restored = if depth > 0 {
                 Some(stack[depth - 1].1)
             } else {
@@ -854,7 +882,9 @@ impl<M: Copy + Eq> Surface<M> {
             };
             scaled.set_clip(restored);
             clip_active = restored.is_some();
-            self.paint_scrollbar(&mut scaled, bar_rect, offset, content_h);
+            if let Some((bar_rect, offset, content_h)) = bar {
+                self.paint_scrollbar(&mut scaled, bar_rect, offset, content_h);
+            }
         }
         if clip_active {
             scaled.set_clip(None);

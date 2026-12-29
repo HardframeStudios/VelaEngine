@@ -182,6 +182,20 @@ pub fn eval_height_fog_paths<const SIMD: bool>(
         .min(rays.dir_z.len())
         .min(out_inscatter.len())
         .min(out_transmittance.len());
+    #[cfg(target_arch = "aarch64")]
+    if SIMD {
+        // SAFETY: NEON is mandatory on all aarch64 targets.
+        unsafe {
+            super::neon_height::eval_height_fog_paths_neon(
+                ctx,
+                rays,
+                paths,
+                out_inscatter,
+                out_transmittance,
+            );
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if SIMD && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         // SAFETY: AVX2 and FMA were detected at runtime above.

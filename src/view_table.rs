@@ -127,6 +127,10 @@ pub struct InstanceTable {
     /// defines per-instance UV phases.
     #[cfg(feature = "instance-uv-phase")]
     pub uv_phases: Vec<u32>,
+    /// Per-row material/array slot overrides (`u32::MAX` = inherit mesh material). Stays empty
+    /// (zero bytes) when no `InstancedMesh` defines per-instance material indices.
+    #[cfg(feature = "instance-materials")]
+    pub material_ids: Vec<u32>,
     /// Per-row sides: `1` = two-sided (default), `0` = single-sided with backface culling,
     /// [`MIRRORED`] = single-sided under a transform that turns the winding over.
     pub double_sided: Vec<u8>,
@@ -190,6 +194,8 @@ impl InstanceTable {
             instances: Vec::with_capacity(rows),
             #[cfg(feature = "instance-uv-phase")]
             uv_phases: Vec::new(),
+            #[cfg(feature = "instance-materials")]
+            material_ids: Vec::new(),
             double_sided: Vec::with_capacity(rows),
             kind: Vec::with_capacity(rows),
             lod_scale: Vec::with_capacity(rows),
@@ -348,6 +354,52 @@ impl InstanceTable {
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
     }
+
+    /// Return the 0-based index within the owning [`InstancedMesh::transforms`] slice for `row`
+    /// (`0` for single-mesh rows).
+    #[inline]
+    pub fn local_instance_index(&self, row: usize) -> Option<usize> {
+        if row >= self.instances.len() {
+            return None;
+        }
+        if row < self.base_mesh_rows {
+            Some(0)
+        } else {
+            let &(_, col_row) = self.instanced_meta.get(row - self.base_mesh_rows)?;
+            let start = self.instanced_spans.get(col_row)?.start;
+            row.checked_sub(start)
+        }
+    }
+
+    /// Return the GPU-packed (`unorm16x2`) UV phase translation decoded to `[0.0, 1.0]` for `row`.
+    /// Returns `Vec2::ZERO` when no mesh uses UV phases.
+    #[cfg(feature = "instance-uv-phase")]
+    #[inline]
+    pub fn uv_phase_at(&self, row: usize) -> glam::Vec2 {
+        self.uv_phases
+            .get(row)
+            .copied()
+            .map_or(glam::Vec2::ZERO, crate::simd::pack::unpack_uv_phase)
+    }
+    /// Per-instance material slot override for `row`, if set by an [`InstancedMesh`].
+    #[inline]
+    pub fn instance_material_id_at(&self, row: usize) -> Option<u32> {
+        #[cfg(feature = "instance-materials")]
+        if let Some(&id) = self.material_ids.get(row)
+            && id != u32::MAX
+        {
+            return Some(id);
+        }
+        let _ = row;
+        None
+    }
+    /// Effective PBR material ID for `row` (per-instance override if set, else mesh `material_id`).
+    #[cfg(feature = "pbr")]
+    #[inline]
+    pub fn material_id_of(&self, row: usize) -> Option<u32> {
+        self.instance_material_id_at(row)
+            .or_else(|| self.kind_of(row).key.material_id)
+    }
     /// True when `row` is two-sided (default `true` for unknown rows).
     #[inline]
     pub fn is_double_sided(&self, row: u32) -> bool {
@@ -398,7 +450,7 @@ impl InstanceTable {
             .components
             .get::<InstancedMesh>()
             .filter(|c| !c.ids.is_empty());
-        if instanced.is_some() || !self.instanced_meta.is_empty() {
+        if instanced.is_some() || !self.instanced_spans.is_empty() {
             return self.sync_with_instanced(scene, meshes, instanced);
         }
         let Some(meshes) = meshes else {
@@ -413,6 +465,8 @@ impl InstanceTable {
             self.instanced_epoch = 0;
             #[cfg(feature = "instance-uv-phase")]
             self.uv_phases.clear();
+            #[cfg(feature = "instance-materials")]
+            self.material_ids.clear();
             self.any_clustered = false;
             self.any_lod = false;
             self.incremental_move_sync = false;
@@ -477,6 +531,8 @@ impl InstanceTable {
         self.instanced_epoch = 0;
         #[cfg(feature = "instance-uv-phase")]
         self.uv_phases.clear();
+        #[cfg(feature = "instance-materials")]
+        self.material_ids.clear();
         self.stamp(scene, meshes.epoch);
         self.refreshed
     }

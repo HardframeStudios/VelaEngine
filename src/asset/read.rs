@@ -21,6 +21,11 @@ pub const KNOWN_ATTRIBUTES: u32 = UV
         COMPRESSED
     } else {
         0
+    }
+    | if cfg!(feature = "asset-volume") {
+        VOLUME
+    } else {
+        0
     };
 
 /// Image slots a file of `version` may use, or an error when this build cannot read it.
@@ -99,7 +104,7 @@ impl<'a> Reader<'a> {
                 ch,
                 packed,
                 min_decoded,
-                h.attributes & DAG == 0,
+                h.attributes & (DAG | VOLUME) == 0,
                 max_decoded,
             )?;
             let mut sub = Reader(&decoded);
@@ -122,6 +127,20 @@ impl<'a> Reader<'a> {
         }) {
             return Err(BadMesh);
         }
+        #[cfg(feature = "asset-volume")]
+        let mut attributes = VertexAttributes {
+            uvs: self.attribute(n, h.attributes & UV != 0)?,
+            colors: self.attribute(n, h.attributes & COLOR != 0)?,
+            tangents: self.attribute(n, h.attributes & TANGENT != 0)?,
+            #[cfg(feature = "asset-light")]
+            light_uvs: if h.attributes & LIGHT_UV == 0 {
+                None
+            } else {
+                Some(self.shared(n)?)
+            },
+            volume: None,
+        };
+        #[cfg(not(feature = "asset-volume"))]
         let attributes = VertexAttributes {
             uvs: self.attribute(n, h.attributes & UV != 0)?,
             colors: self.attribute(n, h.attributes & COLOR != 0)?,
@@ -132,6 +151,8 @@ impl<'a> Reader<'a> {
             } else {
                 Some(self.shared(n)?)
             },
+            #[cfg(feature = "shell-clip")]
+            volume: None,
         };
         let descriptors = self.array::<GpuClusterDesc>(h.clusters)?;
         let verts = self.array::<u32>(h.local_vertices)?;
@@ -196,6 +217,21 @@ impl<'a> Reader<'a> {
         c.source_triangles = Some(source);
         if h.attributes & DAG != 0 {
             c.dag = Some(Arc::new(self.dag(h.attributes & LIGHT_UV != 0)?));
+        }
+        #[cfg(feature = "asset-volume")]
+        if h.attributes & VOLUME != 0 {
+            let vh: VolumeHeader = self.pod()?;
+            if vh.tetrahedra == 0 || vh.flags != 0 || vh.reserved != 0 {
+                return Err(BadMesh);
+            }
+            let extra_positions = self.array::<[f32; 3]>(vh.extra_vertices)?;
+            let tetrahedra = self.array::<[u32; 4]>(vh.tetrahedra)?;
+            let volume = crate::geometry::TetraVolume {
+                extra_positions,
+                tetrahedra,
+            };
+            volume.validate(&vertices).map_err(|_| BadMesh)?;
+            attributes.volume = Some(Arc::new(volume));
         }
         Ok(Geometry(Arc::new(Data {
             #[cfg(feature = "gpu-skinning")]

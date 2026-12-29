@@ -45,6 +45,8 @@ pub const ROOT_SWITCHES: &[Switch] = &[
     ),
     ("VELA_PARALLAX", cfg!(feature = "pbr-parallax"), None),
     ("VELA_FORWARD_GLASS", cfg!(feature = "pbr-glass"), None),
+    ("VELA_FORWARD_TRANSMITTANCE", false, None),
+    ("VELA_FORWARD_HOOK", false, None),
     ("VELA_UV_PHASE", cfg!(feature = "instance-uv-phase"), None),
     ("VELA_MORPHS", cfg!(feature = "morph-targets"), None),
     ("VELA_PANELS", cfg!(feature = "ui-kit"), None),

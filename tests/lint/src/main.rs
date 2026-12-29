@@ -20,19 +20,37 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 /// Package and features, without the default ones. Each set has broken before. One costs
 /// a few seconds: add the one that breaks next.
-const REDUCED: [(&str, &str); 7] = [
+const REDUCED: [(&str, &str); 14] = [
     // Shadows without HDR: no visibility buffer, no prepass, no resolve.
     ("vela-engine", "gpu csm clouds"),
     // HDR without any of the passes that ask whether it is on.
     ("vela-engine", "gpu hdr"),
     // Transparency without baked light: its own branch of the blended pass.
     ("vela-engine", "hdr-transparency"),
-    // Forward PBR parallax, thin glass, and per-instance UV phase without HDR or vela-lighting.
+    // Forward PBR parallax, thin glass, per-instance UV phase & material IDs without HDR.
     (
         "vela-engine",
-        "pbr-parallax pbr-glass instance-uv-phase texture-rgba8",
+        "pbr-parallax pbr-glass instance-uv-phase instance-materials texture-rgba8",
     ),
+    // Textured path UV phase & dirty-layer GPU mip generation without PBR or HDR.
+    (
+        "vela-engine",
+        "textures texture-render-target instance-uv-phase instance-materials texture-rgba8",
+    ),
+    // Opt-in forward screen-space AO without PBR or lighting.
+    ("vela-engine", "forward-ao"),
+    // Forward planar RGB transmittance projector and runtime GLSL hooks without HDR.
+    (
+        "vela-engine",
+        "forward-transmittance pbr-glass texture-rgba8",
+    ),
+    ("vela-engine", "forward-hooks pbr-glass texture-rgba8"),
+    // Pure CPU shell clipping and asset volume stream without GPU.
+    ("vela-engine", "shell-clip"),
+    ("vela-engine", "asset-volume"),
     ("vela-engine", "asset-compress"),
+    // Offline tetrahedral volume baker without glTF/image codecs.
+    ("vela-bake", "volume"),
     // One user of a file that several features share.
     ("vela-engine", "gpu-liquid"),
     // Alone: in the workspace it gets what its neighbours ask of a shared crate.
@@ -102,7 +120,13 @@ fn sets(sets: impl IntoIterator<Item = (&'static str, String)>) -> Result<(), St
     let mut failed = String::new();
     for (package, features) in sets {
         let start = Instant::now();
-        let library = ["-p", package, "--lib", "--no-default-features"];
+        // The volume integration tests import the public module without glTF.
+        let target = if package == "vela-bake" && features == "volume" {
+            "--tests"
+        } else {
+            "--lib"
+        };
+        let library = ["-p", package, target, "--no-default-features"];
         let outcome = clippy(&[&library[..], &["--features", &features]].concat());
         let took = start.elapsed().as_secs_f32();
         let said = if outcome.is_ok() { "ok" } else { "FAILED" };

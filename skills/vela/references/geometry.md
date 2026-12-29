@@ -42,7 +42,8 @@ let mut inst = InstancedMesh::new(g.clone(), Material::metal(Vec3::splat(0.8), 0
 inst.set_matrix_at(0, Affine3A::from_translation(Vec3::X)); // returns bool (false if out of range)
 inst.set_color_at(0, Vec3::ONE);                            // returns bool; renders in Canvas, gpu::Renderer, LightingPipeline, Raycaster
 // Feature `instance-uv-phase`: per-instance UV offset (CPU + forward `PbrBindings`, zero SSBO when unused):
-inst.set_uv_phase_at(0, Vec2::new(0.25, 0.5));              // wraps to [0, 1); read via uv_phase_at / effective_uv_phase_at / packed_uv_phase_at
+inst.set_uv_phase_at(0, Vec2::new(0.25, 0.5));              // uv_phase_at / effective_uv_phase_at keep the input. packed_uv_phase_at / quantized_uv_phase_at wrap before quantization.
+inst.set_material_id_at(0, Some(1));                        // `instance-materials`: per-instance material/array slot override (or set_material_ids(&[u32])); read via material_id_at / effective_material_id_at
 let mesh = Mesh::new(fine, mat).with_lod(coarse, 0.05)?.with_max_distance(120.).with_min_screen_pixels(4.).with_lod_bias(1.0); // or `mesh.add_levels([(coarse1, e1), (coarse2, e2)])?` for batch insertion
 let dag = terrain.virtualized_fast(128)?; // fast QEM-only, or .virtualized(128)? (FEM+Hausdorff), or .clustered(128)?
 // Node-switching LODs with distinct materials/lights/cull-out:
@@ -53,3 +54,7 @@ let dag = terrain.virtualized_fast(128)?; // fast QEM-only, or .virtualized(128)
 
 - **Hi-Z occlusion culling:** enabled by default on GPU-cull adapters; manually opt in with `pipe.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device))` (needs HDR prepass; shares the Hi-Z depth pyramid with volumetrics).
 - **Packed streams (`packed-vertices`):** `vela::geometry::packed::{pack_positions /*Uint16x4 8B*/, pack_normals /*Snorm8x4 4B*/, pack_uvs /*Float16x2 4B*/}`. `SphereCloud`/`CloudSphere` (`prelude::Sphere`) = analytic sphere clouds.
+
+- **Indexed shell clipping (`shell-clip`):** `IndexedSurface::{from_geometry, from_submeshes, to_geometries, to_merged_geometry}` + `IndexedSurfaceClipper::with_capacity(v, t)` → `clip_plane` / `clip_planes(&surface, geom.volume(), &planes, |ctx: CutCapContext| CutCapMaterial { material_id, uvs: ctx.planar_uvs(1.) })` (`ClipPlane::from_point_normal`).
+  - Preserves inner/outer `SurfaceSubmesh` boundaries and UV seams (edge crossings cached per vertex-index pair); optional `TetraVolume` (`asset-volume`, positive `orient3d_f64 > 0` tetrahedra via `geom.with_volume(vol)?` / `geom.volume()`) emits watertight cross-section caps on concave thin-walled shells.
+  - Pass normalized planes from `ClipPlane::new`. Exact duplicates use the first `CutCapContext::plane_index`. Without surface UVs the first cap creates a UV stream with `[0., 0.]` for existing vertices.

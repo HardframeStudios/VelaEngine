@@ -77,3 +77,78 @@ fn ortho_scratch_counts_both_sides_of_the_fade() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn orthographic_cut_bound_saturates_malformed_cut_events() {
+    use vela::dag::{ClusterDag, CutEvent};
+
+    let mut dag = ClusterDag {
+        leaf_clusters: 2,
+        leaf_triangles: 10,
+        cut_events: vec![
+            CutEvent {
+                error: 1.0,
+                stored: [100, 500],
+                generated: [1, 5],
+            },
+            CutEvent {
+                error: 2.0,
+                stored: [100, 500],
+                generated: [u32::MAX, u32::MAX],
+            },
+        ],
+        ..ClusterDag::default()
+    };
+    assert_eq!(dag.orthographic_cut_bound(1.0, 1.0, true), (0, 0));
+    assert_eq!(
+        dag.orthographic_cut_bound(0.5, 2.0, true),
+        (u32::MAX, u32::MAX)
+    );
+    dag.leaf_clusters = u32::MAX;
+    dag.leaf_triangles = u32::MAX;
+    assert_eq!(
+        dag.orthographic_cut_bound(1.0, 2.0, true),
+        (u32::MAX - 100, u32::MAX - 500)
+    );
+}
+
+#[test]
+fn cut_subtracts_retired_triangles_before_clamping() {
+    use vela::dag::{ClusterDag, CutEvent};
+
+    let dag = ClusterDag {
+        leaf_clusters: 40_000_000,
+        leaf_triangles: 3_000_000_000,
+        cut_events: vec![CutEvent {
+            error: 1.,
+            stored: [30_000_000, 2_500_000_000],
+            generated: [18_000_000, 1_500_000_000],
+        }],
+        ..ClusterDag::default()
+    };
+    assert_eq!(dag.orthographic_cut_bound(1., 1., true).1, 2_000_000_000);
+}
+
+#[test]
+fn cut_recovers_a_saturated_storage_prefix() {
+    use vela::dag::{ClusterDag, CutEvent, DagGroup};
+
+    let dag = ClusterDag {
+        leaf_triangles: 3_000_000_000,
+        groups: vec![
+            DagGroup {
+                error: 1.,
+                tri_count: 2_250_000_000,
+                ..Default::default()
+            };
+            2
+        ],
+        cut_events: vec![CutEvent {
+            error: 1.,
+            stored: [0, u32::MAX],
+            generated: [0, 2_000_000_000],
+        }],
+        ..ClusterDag::default()
+    };
+    assert_eq!(dag.orthographic_cut_bound(1., 1., true).1, 500_000_000);
+}

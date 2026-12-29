@@ -38,16 +38,29 @@ impl CloudPipelines {
     }
 }
 
-pub fn create_cloud_pipelines(
+/// Create cloud pipelines without a motion target.
+///
+/// # Safety
+/// Both sources must satisfy the shader requirements of [`cloud_pipelines`]
+/// with `motion = false` (validated WGSL, bounded accesses and terminating loops).
+pub unsafe fn create_cloud_pipelines(
     device: &w::Device,
     format: w::TextureFormat,
     comp_src: &str,
     rend_src: &str,
 ) -> CloudPipelines {
-    cloud_pipelines(device, format, comp_src, rend_src, false)
+    // SAFETY: The caller guarantees the same invariants for the single color target.
+    unsafe { cloud_pipelines(device, format, comp_src, rend_src, false) }
 }
 
-pub fn cloud_pipelines(
+/// Create cloud pipelines with unchecked shader execution.
+///
+/// # Safety
+/// Both WGSL sources must be Naga-validated and match the cloud bindings,
+/// entry points and selected targets. For every dispatch and draw, all buffer
+/// and texture accesses must stay in bounds and all loops must terminate.
+/// Runtime bounds and loop checks are disabled.
+pub unsafe fn cloud_pipelines(
     device: &w::Device,
     format: w::TextureFormat,
     comp_src: &str,
@@ -58,9 +71,10 @@ pub fn cloud_pipelines(
     let visibility = motion.then(|| w::ColorTargetState::from(w::TextureFormat::Rg32Uint));
     let count = 1 + usize::from(motion);
     let opaque = [Some(format.into()), visibility];
-    // SAFETY: Build-time Naga-validated `cloud_compute.glsl` and `cloud_render.glsl` matching their contracts.
+    // SAFETY: The caller guarantees validated compute WGSL, bounded accesses and finite loops.
     let comp_mod =
         unsafe { create_trusted_shader_module(device, Some("vela cloud compute"), comp_src) };
+    // SAFETY: The caller guarantees the same for the render stages.
     let rend_mod =
         unsafe { create_trusted_shader_module(device, Some("vela cloud render"), rend_src) };
 

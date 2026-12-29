@@ -116,7 +116,7 @@ pub fn instance_scatter_contract() -> ShaderContract {
 #[cfg(feature = "clouds")]
 pub fn cloud_compute_contract() -> ShaderContract {
     ShaderContract::new("cloud_compute")
-        .uniform_dynamic(0, 0, "frame", StageMask::COMPUTE, 304)
+        .uniform_dynamic(0, 0, "frame", StageMask::COMPUTE, 320)
         .storage_ro(0, 1, "template_spheres", StageMask::COMPUTE, Some(32))
         .storage_ro(0, 2, "instances", StageMask::COMPUTE, Some(32))
         .storage_atomic(0, 3, "state", StageMask::COMPUTE)
@@ -135,7 +135,7 @@ pub fn cloud_compute_contract() -> ShaderContract {
 #[cfg(feature = "clouds")]
 pub fn cloud_render_contract() -> ShaderContract {
     let contract = ShaderContract::new("cloud_render")
-        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(304))
+        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(320))
         .storage_ro(0, 1, "macro_spheres", StageMask::VERTEX_FRAGMENT, Some(32))
         .storage_ro(0, 2, "micro_vis", StageMask::FRAGMENT, Some(4))
         .storage_ro(

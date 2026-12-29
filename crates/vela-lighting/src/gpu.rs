@@ -42,15 +42,18 @@ pub struct OpticalShadows {
     pub casters: [[[f32; 4]; 4]; 16],
 }
 
-/// Patterns that lie in the world start anew after this many metres of shifts on an axis.
-/// Further out `f32` would show in the finest grain.
-pub const PATTERN_SPAN: f64 = 8192.;
+/// World-space tile span in metres for `frame.origin` wrapping on each axis.
+/// Divides 256 m power-of-two tiles and all `SurfaceDetail::{Soil, WeatheredStone}` noise
+/// frequencies (`2.4`, `17`, `108` -> exact integer cell periods `3072`, `21760`, `138240`),
+/// so soil and stone tile seamlessly without any jump at any distance while keeping full `f32`
+/// precision on the finest grain.
+pub const PATTERN_SPAN: f64 = 1280.;
 
 /// Multi-stage GPU renderer implementing Stages 1-6 via additive Cargo features.
 pub struct LitRenderer {
     pub device: w::Device,
     /// Origin of the scene in the world. Patterns that lie in the world, such as soil and
-    /// stone, stay in place when it shifts. [`PATTERN_SPAN`] says how far.
+    /// stone, stay in place when it shifts; `frame.origin` wraps modulo [`PATTERN_SPAN`].
     pub origin: [f64; 3],
     pub surface_format: w::TextureFormat,
     pub shadow_targets: ShadowTargets,

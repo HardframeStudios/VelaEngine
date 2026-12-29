@@ -35,9 +35,9 @@ vec3 surface_color(Surface i, vec3 n, float rough, float dist, vec3 base) {
     }
     if (kind == WEATHERED_STONE || kind == SOIL) {
         p = i.p + frame.origin.xyz;
-        float broad = grain_noise(p * 2.4);
-        float chips = grain_noise(p * 17.0 + vec3(broad));
-        float grit = grain_noise(p * 108.0);
+        float broad = grain_noise_tiled(p * 2.4, 3072.0);
+        float chips = grain_noise_tiled(p * 17.0 + vec3(broad), 21760.0);
+        float grit = grain_noise_tiled(p * 108.0, 138240.0);
         float patch = broad * 0.52 + chips * 0.32 + grit * 0.16;
         vec3 color = base * (0.14 + 0.72 * chips + 0.89 * grit);
         if (kind == WEATHERED_STONE) {

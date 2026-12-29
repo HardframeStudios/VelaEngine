@@ -601,6 +601,40 @@ float grain_noise(vec3 p) {
     return mix(m.x, m.y, u.z);
 }
 
+float grain_hash_a(vec3 a) {
+    vec3 b = a + dot(a, a.yzx + vec3(33.33));
+    return fract((b.x + b.y) * b.z);
+}
+
+// Periodic lattice noise centred on [-period/2, period/2): matches grain_noise bit-for-bit
+// inside the central span and tiles seamlessly across PATTERN_SPAN origin wraps.
+float grain_noise_tiled(vec3 p, float period) {
+    vec3 cell = floor(p);
+    vec3 u = smoothstep(vec3(0.0), vec3(1.0), fract(p));
+    vec3 c0 = cell - floor(cell * (1.0 / period) + 0.5) * period;
+    vec3 c1 = c0 + 1.0 - step(0.5 * period, c0 + 1.0) * period;
+    const vec3 k = vec3(0.1031, 0.1030, 0.0973);
+    vec3 a0 = fract(c0 * k);
+    vec3 a1 = fract(c1 * k);
+    vec4 l = mix(
+        vec4(
+            grain_hash_a(a0),
+            grain_hash_a(vec3(a0.x, a1.y, a0.z)),
+            grain_hash_a(vec3(a0.x, a0.y, a1.z)),
+            grain_hash_a(vec3(a0.x, a1.y, a1.z))
+        ),
+        vec4(
+            grain_hash_a(vec3(a1.x, a0.y, a0.z)),
+            grain_hash_a(vec3(a1.x, a1.y, a0.z)),
+            grain_hash_a(vec3(a1.x, a0.y, a1.z)),
+            grain_hash_a(a1)
+        ),
+        u.x
+    );
+    vec2 m = mix(l.xz, l.yw, u.y);
+    return mix(m.x, m.y, u.z);
+}
+
 struct Surface {
     vec3 object_p;
     vec3 p;

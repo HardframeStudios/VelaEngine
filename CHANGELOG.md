@@ -408,6 +408,10 @@ same bytes as before.
   sets `LitRenderer::origin`. `LitFrame` in `lit_group0.glsl` ends with a new `origin`.
 - `Underwater::caustics` keep their place too when the origin shifts. With a `PostProcessor` of
   your own set `PostProcessor::origin`.
+- `SurfaceDetail::Soil` and `WeatheredStone` keep their pattern in place seamlessly when
+  `Scene::rebase_origin` shifts the scene across any distance (tiled periodically over
+  `PATTERN_SPAN` = 1280 m with no seam). A renderer of your own sets `LitRenderer::origin`.
+  `LitFrame` in `lit_group0.glsl` ends with a new `origin`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Bloom of a light of one pixel keeps its strength while it moves through a picture with an odd
   width or height. It changed up to four times from pixel to pixel.

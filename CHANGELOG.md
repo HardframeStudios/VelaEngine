@@ -470,6 +470,9 @@ same bytes as before.
 - `LightingPipeline::render_captured_with_effects` submits what its first hook encoded even
   if the frame then fails. A character that was skinned in such a frame and then held still
   kept the pose before it.
+- Cross-link impulses in `ArticulatedBody` no longer truncate chains past 64 links:
+  `ArticulatedBody::q_chain_scratch` replaces the fixed stack array with zero per-step
+  allocations and bitwise identical results on shorter chains.
 
 ### Added
 

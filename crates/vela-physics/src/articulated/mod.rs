@@ -316,6 +316,7 @@ pub struct ArticulatedBody {
     /// Index in [`Self::touched`] of the last triangle of every link.
     pub last_touched: Vec<Option<usize>>,
     pub chain_scratch: Vec<usize>,
+    pub q_chain_scratch: Vec<usize>,
     pub delta_pa_scratch: Vec<SpatialVec>,
     pub dirty: Vec<bool>,
     /// Parent local velocity last propagated into each link for exact `O(depth)` lazy updates.
@@ -380,6 +381,7 @@ impl ArticulatedBody {
             touched: Vec::with_capacity(n * 4),
             last_touched: vec![None; n],
             chain_scratch: Vec::with_capacity(n),
+            q_chain_scratch: Vec::with_capacity(n),
             delta_pa_scratch: vec![SpatialVec::ZERO; n],
             dirty: vec![false; n],
             synced_parent_v: vec![SpatialVec::ZERO; n],

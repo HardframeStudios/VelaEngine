@@ -24,6 +24,7 @@ Features: `collision`, `spatial`, `character`, `dynamics`, `voxel-cache` (`Plane
 - **`Aabb::move_and_slide(&obstacles, delta)`:** crosses flush box seams, rests on faces (`rest_on`), and rejects far boxes (`visit_swept`). No skin or step height: tops differing by more than rounding act as ledges (place tiles from one height `top - half.y`, don't accumulate `+=`; use `Character` for `skin` + `step_height`). In custom `sweep_face` loops, snap the hit axis with `rest_on(obstacle, axis, sign)` so `center += delta * fraction` does not creep inward by rounding error.
 - **Ragdolls on triangles:** links stay on the side of a `Shape::Triangle` they came from (`from_shapes`), also when the floor moves between ticks, by `rebuild` or in `SpatialWorld::dynamic` (same `Collider.id`, less than half the shortest edge of a triangle per tick); the speed of the floor is not known to contacts. A body whose `root_pos` or `root_rot` was set by hand starts anew where it was put; after turning a joint through a wall by hand set `last_root = None`.
 - **`Character::step(space, motion_xz, jump, dt)`:** `motion` is **XZ displacement** (Y ignored); does not continuously sweep rotating obstacles. **`Dynamics`:** swept spheres + `Distance` links only (no rotation, no body-body).
+- **Articulated cross-link impulses:** `ArticulatedBody::{unit_impulse_cross_velocity, cross_inv_mass_3x3}` support arbitrary chain depth with zero per-step allocations via `q_chain_scratch` (preallocated by `ArticulatedBody::new`).
 
 ## Public API Cheat-Sheet
 

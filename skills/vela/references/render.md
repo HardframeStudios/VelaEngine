@@ -18,7 +18,7 @@ Features: `software` (`Canvas`), `gpu` (`gpu::Renderer`), `gpu`+(`csm|hdr`) (`li
 use vela::gpu::{self, wgpu as w};
 // `gpu::block_on` is #[cfg(not(target_arch = "wasm32"))].
 let instance = w::Instance::new(gpu::instance_descriptor());
-let adapter = gpu::block_on(instance.request_adapter(&Default::default()))?;
+let adapter = gpu::block_on(gpu::request_adapter(&instance, &Default::default()))?; // passes over cards Vela cannot draw with
 let (device, queue) = gpu::block_on(gpu::request_device(&adapter))?;
 let format = w::TextureFormat::Rgba8UnormSrgb;
 let output = device.create_texture(&w::TextureDescriptor {

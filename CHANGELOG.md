@@ -138,6 +138,13 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- `gpu::request_adapter` gives an adapter that Vela can draw with. Without a Vulkan driver
+  `wgpu` often offers OpenGL 3.3, where the first pipeline of the engine panicked. Now such an
+  adapter is passed over for the next one that fits. If there is none, the error `gpu::NoAdapter`
+  names each one found and what it lacks. Desktop OpenGL needs version 4.3, or 4.2 without the
+  Cargo features `csm` and `hdr`. The previews and the examples use it. Applications that call
+  `instance.request_adapter` get a warning from `gpu::request_device`; replace the call with
+  `gpu::request_adapter(&instance, &options)`. `gpu::check_fit` checks one adapter.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

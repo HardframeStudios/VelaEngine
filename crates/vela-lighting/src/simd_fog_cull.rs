@@ -13,6 +13,12 @@ use glam::{Affine3A, Mat4, Vec3, Vec4};
 
 /// Maximum active sorted Local Fog Volumes tracked per frame (`4 * 64 = 256` bitset bits).
 pub const MAX_LOCAL_FOG_VOLUMES: usize = 256;
+/// Low bits of a tile header, for the number of volumes. The offset of the list in words takes
+/// the other 23. `forward_lit.glsl` and `froxel_scatter.glsl` read the same layout.
+pub const TILE_COUNT_BITS: u32 = 9;
+/// The farthest word where a list can start.
+pub const MAX_TILE_OFFSET: usize = (1 << (32 - TILE_COUNT_BITS)) - 1;
+const _: () = assert!(MAX_LOCAL_FOG_VOLUMES < 1 << TILE_COUNT_BITS);
 
 /// Extracted Local Fog Volume entry ready for SIMD tile culling and GPU packing.
 #[derive(Clone, Copy, Debug)]
@@ -69,7 +75,7 @@ impl ExtractedFogVolume {
 
 /// Preallocated SIMD local fog volume culler (`Z/frustum -> Y -> X-span`).
 ///
-/// Packs all tile headers `(offset << 16) | count` followed by packed `u16` volume indices
+/// Packs all tile headers `(offset << 9) | count` followed by packed `u16` volume indices
 /// into a single `packed_tiles: Vec<u32>` storage buffer with horizontal RLE and vertical
 /// Y-neighbor (`tile - tiles_x`) record deduplication.
 #[derive(Default)]
@@ -90,10 +96,13 @@ pub struct FogVolumeTileCuller {
     pub view_r: Vec<f32>,
     /// Per-tile 256-bit visibility masks (`[u64; 4]`) reused across frames.
     pub tile_masks: Vec<[u64; 4]>,
-    /// Single compact GPU buffer: `packed_tiles[0..tiles_x*tiles_y]` = `(offset << 16) | count`,
+    /// Single compact GPU buffer: `packed_tiles[0..tiles_x*tiles_y]` = `(offset << 9) | count`,
     /// followed by packed `u16` indices (two per `u32`).
     pub packed_tiles: Vec<u32>,
     pub dedup_hits: u32,
+    /// Lists beyond [`MAX_TILE_OFFSET`], replaced by one of all volumes in view: the picture is
+    /// the same, the tiles cost more. Always zero up to 8K with tiles of 32 px.
+    pub shared_lists: u32,
 }
 
 impl FogVolumeTileCuller {
@@ -112,6 +121,7 @@ impl FogVolumeTileCuller {
             tile_masks: Vec::with_capacity(4096),
             packed_tiles: Vec::with_capacity(8192),
             dedup_hits: 0,
+            shared_lists: 0,
         }
     }
 
@@ -150,6 +160,22 @@ impl FogVolumeTileCuller {
         let total_tiles = (self.tiles_x as usize) * (self.tiles_y as usize);
         self.tile_masks.clear();
         self.tile_masks.resize(total_tiles, [0u64; 4]);
+    }
+
+    /// Whether the bounding sphere of `volume` reaches into the view given to
+    /// [`Self::prepare_frustum`].
+    pub fn in_view(&self, camera: &CameraSliceInput, volume: &ExtractedFogVolume) -> bool {
+        let c = camera.view.transform_point3(volume.center_world);
+        let r = volume.bounding_radius;
+        let near = camera.near.max(1e-4);
+        let far = camera.far.max(near + 1.0);
+        // The planes point right and down: the first of each bounds from below, the last from above.
+        let [x, y] = [&self.planes_x, &self.planes_y].map(|planes| {
+            let side = |p: &Vec4| c.dot(p.truncate()) + p.w;
+            planes.first().is_none_or(|p| side(p) >= -r)
+                && planes.last().is_none_or(|p| side(p) <= r)
+        });
+        x && y && -c.z + r >= near && -c.z - r <= far
     }
 
     /// Transform sorted volumes into SoA view-space spheres (`<= MAX_LOCAL_FOG_VOLUMES`).
@@ -309,16 +335,18 @@ impl FogVolumeTileCuller {
     }
 
     /// Deduplicate tile records across horizontal runs and adjacent rows.
-    /// Packs `headers[0..total_tiles]` (`(word_offset << 16) | count`) + `u16` pairs into `packed_tiles`.
+    /// Packs `headers[0..total_tiles]` (`(word_offset << 9) | count`) + `u16` pairs into `packed_tiles`.
     pub fn pack_with_2d_dedup(&mut self) {
         let nx = self.tiles_x as usize;
         let total_tiles = (self.tiles_x as usize) * (self.tiles_y as usize);
         self.packed_tiles.clear();
         self.packed_tiles.resize(total_tiles.max(1), 0u32);
         self.dedup_hits = 0;
+        self.shared_lists = 0;
 
         let mut prev_mask = &[0u64; 4];
         let mut prev_header = 0u32;
+        let mut shared_header = 0u32;
 
         for (tile_idx, mask) in self.tile_masks[..total_tiles].iter().enumerate() {
             if *mask == [0u64; 4] {
@@ -343,14 +371,24 @@ impl FogVolumeTileCuller {
             }
 
             let word_offset = self.packed_tiles.len();
-            if word_offset > u16::MAX as usize {
-                self.packed_tiles[tile_idx] = 0;
-                continue;
+            let mut list = *mask;
+            // Keep room for one more full list before the offsets run out.
+            if word_offset + MAX_LOCAL_FOG_VOLUMES / 2 > MAX_TILE_OFFSET {
+                self.shared_lists += 1;
+                if shared_header != 0 {
+                    self.packed_tiles[tile_idx] = shared_header;
+                    prev_mask = mask;
+                    prev_header = shared_header;
+                    continue;
+                }
+                for tile in &self.tile_masks {
+                    list = std::array::from_fn(|i| list[i] | tile[i]);
+                }
             }
             let mut count = 0u32;
             let mut half_buf = 0u32;
             let mut have_low = false;
-            for (w_idx, &bits_raw) in mask.iter().enumerate() {
+            for (w_idx, &bits_raw) in list.iter().enumerate() {
                 let mut bits = bits_raw;
                 while bits != 0 {
                     let tz = bits.trailing_zeros();
@@ -371,8 +409,11 @@ impl FogVolumeTileCuller {
             if have_low {
                 self.packed_tiles.push(half_buf);
             }
-            let header = ((word_offset as u32) << 16) | (count & 0xFFFF);
+            let header = ((word_offset as u32) << TILE_COUNT_BITS) | count;
             self.packed_tiles[tile_idx] = header;
+            if self.shared_lists > 0 {
+                shared_header = header;
+            }
             prev_mask = mask;
             prev_header = header;
         }
@@ -388,8 +429,8 @@ impl FogVolumeTileCuller {
         let Some(&header) = self.packed_tiles.get(tile_idx) else {
             return;
         };
-        let count = (header & 0xFFFF) as usize;
-        let word_offset = (header >> 16) as usize;
+        let count = (header & ((1 << TILE_COUNT_BITS) - 1)) as usize;
+        let word_offset = (header >> TILE_COUNT_BITS) as usize;
         for k in 0..count {
             let Some(&word) = self.packed_tiles.get(word_offset + (k >> 1)) else {
                 break;

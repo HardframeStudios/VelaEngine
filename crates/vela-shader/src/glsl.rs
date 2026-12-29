@@ -5,8 +5,11 @@ use crate::{
     contract::{CompiledShader, ShaderContract, Stage},
     error::ShaderError,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
+    ir_atomic_parts::split_atomic_accesses,
     ir_calls::lower_partial_pointer_arguments,
+    ir_interface::{reject_hidden_names, reject_repeated_names},
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
+    ir_std140::reject_misplaced_std140,
 };
 use std::{
     borrow::Cow,
@@ -391,6 +394,44 @@ pub const fn naga_stage(stage: Stage) -> naga::ShaderStage {
     }
 }
 
+/// GLSL that the front end (`naga` 30) takes and that does not reach the WGSL, with a way around:
+/// a declared `gl_ClipDistance` became a plain output at location 0, `early_fragment_tests` was gone.
+pub const LOST_GLSL: [(&str, &str); 3] = [
+    (
+        "gl_ClipDistance",
+        "pass the distance to the fragment shader and `discard` by it, or write WGSL with `@builtin(clip_distances)`",
+    ),
+    (
+        "gl_CullDistance",
+        "move the vertices of the primitive out of view; WGSL has nothing like it",
+    ),
+    (
+        "early_fragment_tests",
+        "leave it out if the shader has no side effects, or write WGSL with `@early_depth_test(force)`",
+    ),
+];
+
+/// Refuse [`LOST_GLSL`] in an entry point of a source that the front end has accepted.
+pub fn reject_lost_glsl(
+    source: &str,
+    defines: &naga::FastHashMap<String, String>,
+    contract: &str,
+    entry: &str,
+) -> Result<(), ShaderError> {
+    if !LOST_GLSL.iter().any(|(name, _)| source.contains(name)) {
+        return Ok(());
+    }
+    let lost = glsl_tokens(source, defines).find_map(|token| match token.value {
+        pp_rs::token::TokenValue::Ident(word) => LOST_GLSL.iter().find(|(name, _)| *name == word),
+        _ => None,
+    });
+    lost.map_or(Ok(()), |(name, instead)| {
+        Err(ShaderError::Validation(format!(
+            "contract `{contract}`, entry point `{entry}`: `{name}` cannot be translated to WGSL; {instead}"
+        )))
+    })
+}
+
 /// Compile a GLSL `#version 450` file against `contract` into a validated, compacted WGSL [`CompiledShader`].
 pub fn compile_glsl_file(
     path: impl AsRef<Path>,
@@ -408,6 +449,21 @@ pub fn compile_glsl_str(
 ) -> Result<CompiledShader, ShaderError> {
     let pp = preprocess_str(source, includes)?;
     compile_preprocessed(pp, contract)
+}
+
+/// Tokens of a source that the front end has accepted, after macros and `#if`.
+pub fn glsl_tokens<'a>(
+    source: &'a str,
+    defines: &naga::FastHashMap<String, String>,
+) -> impl Iterator<Item = pp_rs::token::Token> + 'a {
+    let mut tokens = pp_rs::pp::Preprocessor::new(source);
+    for (name, value) in defines {
+        // A definition with an error has already failed in the front end.
+        if tokens.add_define(name, value).is_err() {
+            break;
+        }
+    }
+    tokens.map_while(Result::ok)
 }
 
 /// Compile an already-preprocessed GLSL source for every entry point declared in `contract`,
@@ -439,22 +495,21 @@ pub fn compile_preprocessed(
             opts.defines.insert(k, v);
         }
 
-        let mut module =
-            frontend
-                .parse(&opts, &source)
-                .map_err(|errors| ShaderError::GlslParse {
-                    entry: ep_spec.name.to_string(),
-                    errors: if pp.included_files.is_empty() {
-                        errors.emit_to_string(&source)
-                    } else {
-                        format!(
-                            "expanded from {:?}:\n{}",
-                            pp.included_files,
-                            errors.emit_to_string(&source)
-                        )
-                    },
-                })?;
+        let refused = |errors: naga::front::glsl::ParseErrors| ShaderError::GlslParse {
+            entry: ep_spec.name.to_string(),
+            errors: if pp.included_files.is_empty() {
+                errors.emit_to_string(&source)
+            } else {
+                format!(
+                    "expanded from {:?}:\n{}",
+                    pp.included_files,
+                    errors.emit_to_string(&source)
+                )
+            },
+        };
+        let mut module = frontend.parse(&opts, &source).map_err(refused)?;
 
+        reject_lost_glsl(&source, &opts.defines, &contract.name, &ep_spec.name)?;
         if module.entry_points.is_empty() {
             return Err(ShaderError::ContractMismatch(format!(
                 "GLSL source for contract `{}` produced no entry point for `{}`",
@@ -462,7 +517,11 @@ pub fn compile_preprocessed(
             )));
         }
 
+        module = crate::ir_globals::store_initial_values(module).map_err(refused)?;
         module.entry_points[0].name = ep_spec.name.to_string();
+        module = reject_repeated_names(module)
+            .and_then(reject_hidden_names)
+            .map_err(refused)?;
         if let Stage::Compute(wg) = ep_spec.stage {
             let parsed_wg = module.entry_points[0].workgroup_size;
             if parsed_wg != wg {
@@ -473,10 +532,13 @@ pub fn compile_preprocessed(
             }
         }
 
+        crate::ir_shadow::reject_shadow_levels(&module, &source, &opts.defines)?;
         lower_glsl_atomic_stubs(&mut module)?;
         upgrade_glsl_atomics(&mut module, &contract)?;
+        split_atomic_accesses(&mut module)?;
         lower_partial_pointer_arguments(&mut module);
         normalize_glsl_ir(&mut module, ep_spec, &contract)?;
+        reject_misplaced_std140(&module, &source, &opts.defines)?;
         parsed.push((ep_spec, module));
     }
 

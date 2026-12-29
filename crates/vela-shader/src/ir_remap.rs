@@ -3,9 +3,9 @@
 
 use crate::error::ShaderError;
 use naga::{
-    Arena, Block, Constant, EntryPoint, Expression, Function, FunctionArgument, FunctionResult,
-    GlobalVariable, Handle, LocalVariable, Module, Override, Range, Span, Statement, StructMember,
-    SwitchCase, Type, TypeInner,
+    AddressSpace, Arena, Block, Constant, EntryPoint, Expression, Function, FunctionArgument,
+    FunctionResult, GlobalVariable, Handle, LocalVariable, Module, Override, Range,
+    ResourceBinding, Span, Statement, StorageAccess, StructMember, SwitchCase, Type, TypeInner,
 };
 use std::collections::HashMap;
 
@@ -479,10 +479,67 @@ pub fn remap_entry_point(ep: &EntryPoint, remap: &ModuleRemap) -> Result<EntryPo
     })
 }
 
+/// The functions in arena order, except that a callee declared by a prototype and defined below
+/// its caller moves in front of it: Naga accepts calls of earlier functions only.
+pub fn callees_first(functions: &Arena<Function>) -> Result<Vec<Handle<Function>>, ShaderError> {
+    let name = |h: Handle<Function>| functions[h].name.as_deref().unwrap_or("?");
+    let mut calls = Vec::with_capacity(functions.len());
+    for (_, function) in functions.iter() {
+        let mut callees = Vec::with_capacity(8);
+        collect_calls(&function.body, &mut callees);
+        calls.push(callees.into_iter());
+    }
+    let mut seen = vec![false; functions.len()];
+    let mut open = Vec::with_capacity(functions.len());
+    let mut order = Vec::with_capacity(functions.len());
+    for (root, _) in functions.iter() {
+        if std::mem::replace(&mut seen[root.index()], true) {
+            continue;
+        }
+        open.push(root);
+        while let Some(&caller) = open.last() {
+            let Some(callee) = calls[caller.index()].next() else {
+                order.push(caller);
+                open.pop();
+                continue;
+            };
+            if !std::mem::replace(&mut seen[callee.index()], true) {
+                open.push(callee);
+            } else if open.contains(&callee) {
+                return Err(ShaderError::IrLink(format!(
+                    "function `{}` is recursive, which GLSL and WGSL forbid",
+                    name(callee)
+                )));
+            }
+        }
+    }
+    Ok(order)
+}
+
 /// Re-index `Range<Expression>` spans (helper kept for potential expression compaction).
 #[inline]
 pub fn identity_range(range: Range<Expression>) -> Range<Expression> {
     range
+}
+
+/// Give all storage buffers of one binding the union of their accesses: `wgpu` compares the access
+/// of each variable with the one bind group layout they share.
+pub fn share_storage_access(globals: &mut Arena<GlobalVariable>, slot: ResourceBinding) {
+    let mut all = StorageAccess::empty();
+    for (_, global) in globals.iter() {
+        if let AddressSpace::Storage { access } = global.space
+            && global.binding == Some(slot)
+        {
+            all |= access;
+        }
+    }
+    for (_, global) in globals.iter_mut() {
+        if let AddressSpace::Storage { access } = &mut global.space
+            && global.binding == Some(slot)
+        {
+            *access = all;
+        }
+    }
 }
 
 /// Remap `global_expressions` and insert them into `dst.global_expressions`.
@@ -500,8 +557,36 @@ pub fn append_global_expressions(
     Ok(())
 }
 
+/// Collect the functions that `block` calls, in order and with repeats.
+pub fn collect_calls(block: &Block, out: &mut Vec<Handle<Function>>) {
+    for statement in block {
+        match statement {
+            Statement::Call { function, .. } => out.push(*function),
+            Statement::Block(b) => collect_calls(b, out),
+            Statement::If { accept, reject, .. } => {
+                collect_calls(accept, out);
+                collect_calls(reject, out);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    collect_calls(&case.body, out);
+                }
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                collect_calls(body, out);
+                collect_calls(continuing, out);
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Remap `types`, `overrides`, `constants`, `global_expressions`, and `global_variables` from `src`
-/// into `dst`, deduplicating bindings by `ResourceBinding` and workgroup vars by `(name, ty)`.
+/// into `dst`, sharing overrides by id, bindings by `ResourceBinding` and type, and workgroup vars
+/// by `(name, ty)`. `binding_map` holds the first variable of each binding: entries that declare
+/// other types there get variables of their own.
 pub fn merge_module_declarations(
     ep_name: &str,
     src: &Module,
@@ -540,6 +625,7 @@ pub fn merge_module_declarations(
         let dummy_expr = dst
             .global_expressions
             .append(Expression::Literal(naga::Literal::U32(0)), Span::UNDEFINED);
+        let known = dst.overrides.len();
         for (h, ov) in src.overrides.iter() {
             // Entries compiled from one source declare the same pipeline constant.
             let shared = dst
@@ -581,7 +667,20 @@ pub fn merge_module_declarations(
         }
         for (idx, (_, ov)) in src.overrides.iter().enumerate() {
             let target_h = remap.overrides[idx];
-            dst.overrides[target_h].init = ov.init.map(|e| remap.global_expr(e)).transpose()?;
+            let init = ov.init.map(|e| remap.global_expr(e)).transpose()?;
+            if target_h.index() >= known {
+                dst.overrides[target_h].init = init;
+                continue;
+            }
+            // WGSL has one declaration for all entries. Literals of other types differ as well.
+            let value = |init: Option<Handle<Expression>>| init.map(|e| &dst.global_expressions[e]);
+            if value(dst.overrides[target_h].init) != value(init) {
+                return Err(ShaderError::IrLink(format!(
+                    "entry `{ep_name}` declares constant_id {} `{}` with another type or default value than an earlier entry",
+                    ov.id.unwrap_or_default(),
+                    ov.name.as_deref().unwrap_or("?")
+                )));
+            }
         }
     }
 
@@ -592,17 +691,32 @@ pub fn merge_module_declarations(
         let mapped_init = gv.init.map(|e| remap.global_expr(e)).transpose()?;
 
         if let Some(rb) = gv.binding {
-            let key = (rb.group, rb.binding);
-            if let Some(&existing) = binding_map.get(&key) {
-                // Reconcile storage access (e.g. one entry reads, another writes).
-                if let (
-                    naga::AddressSpace::Storage { access: dst_acc },
-                    naga::AddressSpace::Storage { access: src_acc },
-                ) = (&mut dst.global_variables[existing].space, gv.space)
-                {
-                    *dst_acc |= src_acc;
+            // Accesses name members by number, so an entry needs the very type it was compiled with.
+            let same = |g: &GlobalVariable| {
+                g.binding == Some(rb)
+                    && g.ty == mapped_ty
+                    && std::mem::discriminant(&g.space) == std::mem::discriminant(&gv.space)
+            };
+            let first = binding_map.get(&(rb.group, rb.binding)).copied();
+            let shared = first.and_then(|first| {
+                if same(&dst.global_variables[first]) {
+                    return Some(first);
                 }
-                remap.globals.push(existing);
+                let mut globals = dst.global_variables.iter();
+                globals.find(|(_, g)| same(g)).map(|(handle, _)| handle)
+            });
+            if let Some(shared) = shared {
+                // One entry reads, another writes.
+                if let (
+                    AddressSpace::Storage { access: known },
+                    AddressSpace::Storage { access: new },
+                ) = (&mut dst.global_variables[shared].space, gv.space)
+                    && !known.contains(new)
+                {
+                    *known |= new;
+                    share_storage_access(&mut dst.global_variables, rb);
+                }
+                remap.globals.push(shared);
                 continue;
             }
             let new_h = dst.global_variables.append(
@@ -616,12 +730,16 @@ pub fn merge_module_declarations(
                 },
                 span,
             );
-            binding_map.insert(key, new_h);
+            if first.is_some() {
+                share_storage_access(&mut dst.global_variables, rb);
+            } else {
+                binding_map.insert((rb.group, rb.binding), new_h);
+            }
             remap.globals.push(new_h);
             continue;
         }
 
-        if gv.space == naga::AddressSpace::WorkGroup {
+        if gv.space == AddressSpace::WorkGroup {
             let wg_name = gv
                 .name
                 .clone()
@@ -668,15 +786,20 @@ pub fn merge_module_declarations(
     }
 
     // 4. Functions: prefix helper names with entry name so multi-entry modules never collide.
-    for (h, func) in src.functions.iter() {
+    // Reserve the handles first: a prototype may stand anywhere among the functions.
+    let order = callees_first(&src.functions)?;
+    remap.functions.clone_from(&order);
+    for &h in &order {
         let span = src.functions.get_span(h);
+        remap.functions[h.index()] = dst.functions.append(Function::default(), span);
+    }
+    for h in order {
+        let func = &src.functions[h];
         let new_name = match func.name.as_deref() {
             Some("main") | None => format!("{ep_name}_body"),
             Some(raw) => format!("{ep_name}_{raw}"),
         };
-        let mapped_fn = remap_function(func, Some(new_name), &remap)?;
-        let new_h = dst.functions.append(mapped_fn, span);
-        remap.functions.push(new_h);
+        dst.functions[remap.func(h)?] = remap_function(func, Some(new_name), &remap)?;
     }
 
     // 5. Entry points.

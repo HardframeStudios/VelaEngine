@@ -13,10 +13,15 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 
 - **Author custom GPU shaders in GLSL `#version 450` (or TSL) via `ShaderContract`, not raw WGSL.** `LightingPipeline` allows one opaque function (`surface-shader`), not arbitrary per-mesh shaders — use `render_captured_with_effects` or `gpu::Renderer::with_glsl` for full custom passes.
 - **Naga strictness:** cast `uint i = uint(gl_VertexIndex);` + `1u`/`2u` before bitwise ops (mixed `int`/`uint` fails validation); use `gl_VertexIndex`/`gl_InstanceIndex` (not `ID`); lowercase `inversesqrt`, `clamp(x, 0.0, 1.0)` (no `saturate`); avoid identifiers `near`, `far`, `packed`.
+- **Global names:** one entry point may declare a global name once (compile error otherwise), whether it is an `in`, `out`, `const`, variable, buffer or member of a block without an instance name; other stages, `ENTRY_*` branches, locals and parameters may use it again. A global that is used must not share its name with a member of a **later** block with an instance name (`in vec4 x; uniform A { vec4 x; } a;`, compile error): rename one or declare the block first.
 - **Depth binding rule:** `.depth_texture_2d` rewrites to `Depth` (pair with `.comparison_sampler` + `texture(sampler2DShadow(t, s), vec3(uv, ref))`, rewritten to `textureSampleCompareLevel` at LOD `0`). For raw `texelFetch(depth_tex, px, 0).r` use `.texture_2d(..., false)`; for uint buffers use `utexture2D` + `.utexture_2d(...)`.
+- **Storage blocks:** write `std430`. A `std140` `buffer` with `float[]`, or with a struct whose size is not a multiple of 16 bytes, is a compile error.
 - **Unit-test runtime shaders:** `compile_glsl_str` is unchecked by `cargo check`; add a `#[test]` calling `compile_glsl_str` for every runtime shader.
+- **Global initial values:** `vec4 y = i;` outside a function may use inputs, buffers, earlier globals and functions; it runs before `main` in source order. Assign in `main` instead (compile error otherwise) if the value has `?:`, `++`, an assignment, an `out` argument, an atomic, a `const` array with a changing index, or is a bare `constant_id` constant. With a `constant_id` constant of the same type in the shader, a value that is one built-in call (`float y = sin(i.x);`) is refused too.
 - **Shadow hazard & dynamic offsets:** do not bind a depth target as sampled in the pass writing it; pass one offset per dynamic binding in ascending binding order (including `0`).
+- **Not in GLSL here:** `gl_ClipDistance`, `gl_CullDistance` and `early_fragment_tests` are a compile error, they cannot be translated. `discard` by a distance of your own, or write WGSL.
 - **Runtime compile cost (`glsl` enabled):** `NodeMaterial::compile()` and `CompiledShader::from_wgsl()` reuse the single WGSL parse from `ShaderContract::validate_wgsl_module` to populate `CompiledShader::layouts` — still prefer `build.rs` or caching compiled shaders outside hot loops.
+- **Shadow map levels:** `textureLod` of a `sampler2DShadow` takes the constant level `0.0` only and `textureGrad` only `vec2(0.0)` twice, anything else is a compile error: WGSL compares depth at level 0 alone.
 
 ## `ShaderContract` Surface & Runtime Example
 
@@ -78,10 +83,13 @@ pass.set_bind_group(0, &group, &[u32::try_from(index * stride)?]); // 1 offset p
 ## Reflection, `switch`, `parallax.glsl`, `ggx_interval` & Material Previews
 
 - **GLSL `switch` with `return`:** terminating cases (`case 0u: return 1u; ... default: return 0u;`) are normalized automatically for WGSL across all Naga backends. Validation and WGSL writer errors include contract name, entry points, and source path when compiled from file.
+- **Entries of one GLSL source** may declare different blocks at one binding, each reads its own; `block(group, binding)` is the block of the first entry, `layouts` has all.
 - **Reflected member layout (`CompiledShader::layouts`):** `compiled.block(group, binding)`, `compiled.member_offset(group, binding, "field")`, `compiled.member_size(group, binding, "field")`, `compiled.assert_member_offsets(group, binding, &[("a", 0), ("b", 16)])?` (swapped equal-sized lanes), `compiled.assert_member_layouts(group, binding, &[("a", 0, 16), ("b", 16, 16)])?` (also catches narrowed std140 `vec4`→`vec3` lanes at identical offsets/span; mirrored on `ReflectedBlock`), and `block.generate_offsets_rs("MAT")` in `build.rs`.
+- **Atomics in structs:** `atomicAdd(t.p, 1u)` works on members of `buffer` and `shared` structs, and `S c = t;` copies member by member, not as one step. Pass members, not such a struct, to a function.
 - **Binding-free parallax & finite-window GGX helpers:**
   - Include or splice `vela::shader::PARALLAX_GLSL` (`#include "parallax.glsl"` via `vela_shader` built-in headers) for `height_ray_span`, `height_ray_depth`, `height_ray_march` (returns `vec3(hit_uv, depth)`), and `height_ray_shadow` taking any `(texture2D, sampler, vec4 channel, uv, dFdx(uv), dFdy(uv), ...)`.
   - `lighting.glsl` (re-exported via `common.glsl` and mirrored on CPU under feature `software` as `vela::lighting::software::{ggx_cdf, ggx_interval}`) provides cancellation-free `ggx_interval(center, half_width, alpha)` matching `specular_sky_weight`.
+- **Pipeline constants:** a `constant_id` needs the same type and default value in every entry of a GLSL source (compile error otherwise).
 - **Fullscreen procedural material preview (no scene bindings):** pass `&[vela::lighting::shader_include_dir()]` to `preprocess_str_with_includes` / `preprocess_file_with_includes` and `#include "common.glsl"` to reuse `brdf_energy`, `eval_pbr_split`, `ao_multibounce`, `ggx_interval`, and `tonemap`:
 
 ```glsl

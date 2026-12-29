@@ -454,6 +454,9 @@ pub struct LightingTelemetry {
     pub local_shadow_cache_hits: u32,
     pub grid_cells: u32,
     pub visible_fog_volumes: u32,
+    /// Local fog volumes in view beyond the 256 that a frame draws: the farthest of the lowest
+    /// priority are left out.
+    pub lost_fog_volumes: u32,
     pub active_froxels: u32,
 }
 

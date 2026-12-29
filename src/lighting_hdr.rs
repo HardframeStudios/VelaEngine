@@ -421,6 +421,7 @@ impl LightingPipeline {
                     delta_seconds: self.post_delta_seconds,
                 };
                 // Keep extraction/cascade fitting stable. Only rasterization gets jitter.
+                self.renderer.volumetric.history_projection = Some(frame.projection);
                 list.projection = crate::post::jitter_projection(frame.projection, frame.jitter_uv);
                 list.clip = list.projection * frame.view;
                 post_frame = Some(frame);

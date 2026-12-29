@@ -48,7 +48,7 @@ pipe.settings.csm.shadow_size = 1024;
 scene.add("sun").at(4., 7., 3.).with(DirectionalLight::new(Vec3::new(1.,0.94,0.84), 3.2).with_target(Vec3::ZERO).with_shadows(true));
 scene.add("spot").at(-3., 4., 2.).with(SpotLight::new(Vec3::ONE, 30., 12., 0.5, 0.3).with_target(Vec3::ZERO).with_shadows(true));
 pipe.render(&queue, &mut scene, camera, &target)?;
-let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, local_shadow_slots, local_shadow_renders, local_shadow_cache_hits
+let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, local_shadow_slots, local_shadow_renders, local_shadow_cache_hits, lost_fog_volumes (more than 256 `LocalFogVolume`s in view)
 ```
 
 - **Diagnose:** `pipe.settings.debug_view = DebugView::{Lit, Cascades, CacheStatus, DirectOnly, IndirectOnly, Gtao, BentNormals, ContactShadows, LightClusters, GeometryClusters, FogTransmittance, VolumetricInscatter, LocalFogTiles}`. Return to `Lit` before tuning post-processing.
@@ -83,7 +83,7 @@ scene.get_mut::<BakedGroup>(group).ok_or("group")?.set_weight(1, 0.4);
 - `pipe.baked.options: BakedLightOptions { map_places: 5, spare_layers: 1 }` (read on first load / buffer growth). Cross-fade: load B, activate `(A, 1.), (B, 0.)`, ramp weights, drop A. New maps reuse a free slot, then the oldest unused slot from the prior frame, else `LightMapError::Full`. Changing map size/format/mips/encoding requires `unload_maps()` first.
 - `prepare`/`render` return `RenderError::BakedLight(..)` (`NeedsHdr`, `Map`, `Geometry`, `Surfaces`, `Layers`, `Group`) rather than drawing invalid lighting.
 - Levels of one mesh must be all-map or all-vertex (`None` = live light). `gpu::Renderer` and `Canvas` ignore baked light.
-- **Virtual geometry:** build with `virtualized_lit` (baked `.vela` files include it) and attach normally. Per-vertex light pages load/evict per group (`max_resident_bytes` counts `4 B * light_verts * active_planes + 12 B/cluster`; weight-0 layers still consume memory). Inspect `pipe.extractor.baked.paged_levels` and `pipe.baked.page_writes`.
+- **Virtual geometry:** build with `virtualized_lit` (baked `.vela` files include it) and attach normally. Per-vertex light pages load/evict per group (`max_resident_bytes` counts `4 B * light_verts * active_planes + 12 B/cluster`; weight-0 layers still consume memory). Inspect `pipe.extractor.baked.paged_levels` and `pipe.baked.page_writes`. If the 12 B/cluster do not fit the device's buffer limit, frames go on with live light on objects drawn from pages, and `pipe.baked.pages_full` is `Some` with the error (report it once); baked light comes by itself once geometry is freed.
 - **`AlphaMode::{Blend, Glass}`** (`hdr-transparency`) draw the source mesh with baked light (with or without `ssr`), no screen AO/contact shadows, and keep the full mesh + light resident.
 - **Cost & precompile:** zero binding overhead until a baked surface enters view (`pipe.baked.{visible, rebuilds, group_writes, planes.written_bytes}`). Attach the first `BakedLight` before `frame_pipelines(&scene)` so baked-light pipelines compile in place of live-light ones.
 

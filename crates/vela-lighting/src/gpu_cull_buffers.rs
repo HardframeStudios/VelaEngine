@@ -148,6 +148,15 @@ pub struct CullCamera {
 }
 
 impl CullCamera {
+    /// `clip` for triangle compaction, which tells front from back by the winding in clip
+    /// space. A mirrored view turns it over for every instance, so its X is mirrored back.
+    pub fn compact_clip(&self) -> [[f32; 4]; 4] {
+        let view = glam::Mat3::from_mat4(self.view).determinant();
+        let x = (view * self.proj.x_axis.x * self.proj.y_axis.y).signum();
+        self.clip
+            .to_cols_array_2d()
+            .map(|[a, b, c, d]| [a * x, b, c, d])
+    }
     /// Restrict flat and DAG cluster rejection, not the projection used by
     /// triangle compaction: subpixel tests must use the original texel grid.
     pub fn planes(&self) -> [[f32; 4]; 6] {
@@ -753,9 +762,7 @@ impl WholeInstSlotBuffers {
                 w::BufferUsages::COPY_DST,
             ),
             #[cfg(feature = "gpu-driven")]
-            counted: device
-                .features()
-                .contains(w::Features::MULTI_DRAW_INDIRECT_COUNT),
+            counted: crate::gpu_passes::counted_draws(device),
             batches_cap: init_b,
             early_draws: storage(
                 "vela whole draws early",

@@ -1,6 +1,9 @@
 //! Contact collection (`SpatialWorld::query_batch`), 3×3 Coulomb friction PGS solver,
 //! and pose integration for [`super::ArticulatedBody`].
-use super::{ArticulatedBody, ArticulatedContact, JointKind, JointLimits, SpatialMat, SpatialVec};
+use super::{
+    ArticulatedBody, ArticulatedContact, JointKind, JointLimits, LinkWay, SpatialMat, SpatialVec,
+    joined_bounds, last_place, same_pose, shape_core,
+};
 use crate::{Aabb, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
 
@@ -16,6 +19,9 @@ impl ArticulatedBody {
             return;
         }
         let n = self.links.len();
+        // What the last tick found is where the links come from.
+        core::mem::swap(&mut self.shape_scratch, &mut self.from_shapes);
+        core::mem::swap(&mut self.aabb_scratch, &mut self.from_bounds);
         self.aabb_scratch.resize(
             n,
             Aabb {
@@ -32,7 +38,14 @@ impl ArticulatedBody {
         self.push_synced_parent_v.resize(n, SpatialVec::ZERO);
         self.push_dirty.resize(n, false);
 
-        // 1. Forward kinematics + world shapes + AABBs
+        self.crossed.clear();
+        core::mem::swap(&mut self.floors, &mut self.last_floors);
+        self.floors.clear();
+        let moving = world.epoch != self.last_epoch || !world.dynamic.is_empty();
+        self.last_epoch = world.epoch;
+
+        // 1. Forward kinematics + world shapes + AABBs. The query covers the whole way of a link,
+        // or a fast one would jump over a triangle.
         self.update_kinematics();
         for i in 0..n {
             let l = &self.links[i];
@@ -46,17 +59,65 @@ impl ArticulatedBody {
                 Shape::bounds,
             );
         }
+        let went_on = self.from_shapes.len() == n
+            && self.from_bounds.len() == n
+            && (self.last_root).is_some_and(|last| same_pose(last, (self.root_pos, self.root_rot)));
+        if !went_on {
+            self.from_shapes.clone_from(&self.shape_scratch);
+            self.from_bounds.clone_from(&self.aabb_scratch);
+            self.last_floors.clear();
+        }
+        self.sweep_scratch.clear();
+        self.sweep_scratch.extend(
+            (self.from_bounds.iter().zip(&self.aabb_scratch))
+                .map(|(&from, &to)| joined_bounds(from, to)),
+        );
 
         // 2. Single batched SIMD BVH query for all links + self-collisions
         self.contacts.clear();
         let contacts = &mut self.contacts;
         let shapes = &self.shape_scratch;
         let links = &self.links;
-        world.query_batch(&self.aabb_scratch, filter, |li, col, _leaf_bounds| {
+        let from_shapes = &self.from_shapes;
+        let crossed = &mut self.crossed;
+        let floors = &mut self.floors;
+        let last_floors = &self.last_floors;
+        let mut way: (usize, Option<LinkWay>) = (usize::MAX, None);
+        world.query_batch(&self.sweep_scratch, filter, |li, col, _leaf_bounds| {
             let Some(link_shape) = shapes[li] else {
                 return;
             };
-            if let Some((ct, pt)) = shape_contact_point(link_shape, col.shape)
+            let contact = if let Shape::Triangle(triangle) = col.shape {
+                if way.0 != li {
+                    let from = from_shapes[li].unwrap_or(link_shape);
+                    way = (li, LinkWay::new(from, link_shape));
+                }
+                let Some(mut way) = way.1 else {
+                    return;
+                };
+                if moving
+                    && let Some(last) = last_place(last_floors, col.id, triangle)
+                    && last != triangle
+                {
+                    way = way.carried(last, triangle);
+                }
+                way.contact(triangle).map(|(ct, pt, through)| {
+                    if ct.depth > 0.0 {
+                        floors.push((col.id, triangle));
+                    }
+                    if through {
+                        let from = Shape::OrientedCapsule(way.from);
+                        match crossed.iter_mut().find(|(link, _)| *link == li) {
+                            Some(link) => link.1 = from,
+                            None => crossed.push((li, from)),
+                        }
+                    }
+                    (ct, pt)
+                })
+            } else {
+                shape_contact_point(link_shape, col.shape)
+            };
+            if let Some((ct, pt)) = contact
                 && ct.depth > 0.0
             {
                 let (t1, t2) = orthonormal_basis(ct.normal);
@@ -73,6 +134,7 @@ impl ArticulatedBody {
                     tangent_impulse: [0.0; 2],
                     push_impulse: 0.0,
                     restitution_bias: 0.0,
+                    push_bias: 0.0,
                     inv_mass_n: 0.0,
                     inv_mass_t1: 0.0,
                     inv_mass_t2: 0.0,
@@ -107,6 +169,7 @@ impl ArticulatedBody {
                     tangent_impulse: [0.0; 2],
                     push_impulse: 0.0,
                     restitution_bias: 0.0,
+                    push_bias: 0.0,
                     inv_mass_n: 0.0,
                     inv_mass_t1: 0.0,
                     inv_mass_t2: 0.0,
@@ -116,10 +179,19 @@ impl ArticulatedBody {
             }
         }
 
+        // Speed of approach, before the forces of this tick change it.
+        for c in 0..self.contacts.len() {
+            self.contacts[c].restitution_bias = self.contact_speed(c);
+        }
+
         // 3. Featherstone ABA forward dynamics (implicit joint damping) -> unconstrained velocity update
         self.compute_aba_with_dt(dt);
         if !self.fixed_base {
+            // `a_local` is the change as seen from the turning axes of the root. Until the pose
+            // moves, `root_vel` stays in the axes of the start of the tick, so add the turn back.
+            let turn = self.root_vel.ang.cross(self.root_vel.lin);
             self.root_vel = self.root_vel.plus(self.links[0].a_local.scale(dt));
+            self.root_vel.lin += turn * dt;
         }
         for l in self.links.iter_mut().skip(1) {
             l.qd += l.qdd * dt;
@@ -127,13 +199,8 @@ impl ArticulatedBody {
         self.update_kinematics();
 
         // 4. Precompute 3×3 Delassus effective inverse masses & initial restitution bias once.
-        let mut needs_push = false;
-        let slop = self.config.slop;
         for c in 0..self.contacts.len() {
             let ct = self.contacts[c];
-            if ct.depth > slop {
-                needs_push = true;
-            }
             let mut k = self.effective_inv_mass_3x3(ct.link_a, ct.point);
             if let Some(lb) = ct.link_b {
                 let k_bb = self.effective_inv_mass_3x3(lb, ct.point);
@@ -147,13 +214,12 @@ impl ArticulatedBody {
             self.contacts[c].inv_mass_n = if kn > 1e-8 { kn.recip() } else { 0.0 };
             self.contacts[c].inv_mass_t1 = if kt1 > 1e-8 { kt1.recip() } else { 0.0 };
             self.contacts[c].inv_mass_t2 = if kt2 > 1e-8 { kt2.recip() } else { 0.0 };
-            let mut v0 = self.point_velocity(ct.link_a, ct.point);
-            if let Some(lb) = ct.link_b {
-                v0 -= self.point_velocity(lb, ct.point);
-            }
-            let vn0 = v0.dot(ct.normal);
-            self.contacts[c].restitution_bias = if vn0 < -0.5 {
-                -ct.restitution * vn0
+            // The body stands where the tick began, so the bounce turns the speed it had there.
+            // What pulls it back acts on the way out. Turning that as well would add energy.
+            let approach = ct.restitution_bias;
+            self.contacts[c].restitution_bias = if approach < -0.5 {
+                let pull = (self.contact_speed(c) - approach).min(0.0);
+                (pull - ct.restitution * approach).max(0.0)
             } else {
                 0.0
             };
@@ -227,12 +293,35 @@ impl ArticulatedBody {
         for l in &mut self.links {
             l.push_vel = SpatialVec::ZERO;
         }
+        // A bounce that keeps the share `e` of the speed keeps `e * e` of the height, measured from
+        // the surface: that share of the depth stays and the rest goes at once.
+        let inv_dt = dt.recip();
+        let baumgarte = self.config.baumgarte.max(0.0);
+        let slop = self.config.slop;
+        let mut needs_push = false;
+        let gravity = Vec3::from_array(self.config.gravity);
+        let up = -gravity.normalize_or_zero();
+        let mut support_up = 0.0_f32;
+        for ct in &mut self.contacts {
+            let share = if ct.restitution_bias > 0.0 {
+                1.0 - ct.restitution * ct.restitution
+            } else {
+                baumgarte
+            };
+            ct.push_bias = ((ct.depth - slop) * share).max(0.0) * inv_dt;
+            needs_push |= ct.push_bias > 0.0;
+            if ct.link_b.is_none() && ct.normal_impulse > 0.0 && ct.restitution_bias <= 0.0 {
+                let impulse = ct.normal * ct.normal_impulse
+                    + ct.t1 * ct.tangent_impulse[0]
+                    + ct.t2 * ct.tangent_impulse[1];
+                support_up += impulse.dot(up);
+            }
+        }
         if needs_push {
-            let baumgarte_inv_dt = self.config.baumgarte.max(0.0) * dt.recip();
             for _ in 0..iters {
                 for c in 0..self.contacts.len() {
                     let ct = self.contacts[c];
-                    let target_push = (ct.depth - slop).max(0.0) * baumgarte_inv_dt;
+                    let target_push = ct.push_bias;
                     if target_push <= 0.0 && ct.push_impulse <= 0.0 {
                         continue;
                     }
@@ -284,8 +373,25 @@ impl ArticulatedBody {
             let w_mat = Mat3A::from_quat(self.root_rot);
             let v_world_lin = Vec3::from(w_mat * total_root.lin);
             let v_world_ang = Vec3::from(w_mat * total_root.ang);
-            self.root_pos += v_world_lin * dt;
+            // The mean velocity of a fall is half a step of gravity behind the final one. Only the
+            // share of gravity impulse not cancelled by external contacts counts.
+            let weight = if support_up > 0.0 {
+                let mass: f32 = self.links.iter().map(|l| l.inertia.mass).sum();
+                mass * gravity.length() * dt
+            } else {
+                0.0
+            };
+            let free_fall = if weight > 1e-12 {
+                (1.0 - support_up / weight).clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let half_step = gravity * (0.5 * dt * free_fall);
+            self.root_pos += (v_world_lin - half_step) * dt;
             self.root_rot = (Quat::from_scaled_axis(v_world_ang * dt) * self.root_rot).normalize();
+            // The velocity does not turn with the body: express it in the new axes.
+            let turn = Mat3A::from_quat(self.root_rot).transpose() * w_mat;
+            self.root_vel = SpatialVec::new(turn * self.root_vel.ang, turn * self.root_vel.lin);
         }
         for i in 1..n {
             let push_qd = self.push_qd[i];
@@ -355,6 +461,22 @@ impl ArticulatedBody {
             }
         }
         self.update_kinematics();
+        for &(i, from) in &self.crossed {
+            self.shape_scratch[i] = Some(from);
+            self.aabb_scratch[i] = from.bounds();
+        }
+        self.last_root = Some((self.root_pos, self.root_rot));
+    }
+
+    /// Speed at which the two sides of a contact move apart, negative while they approach.
+    #[inline]
+    pub fn contact_speed(&self, contact: usize) -> f32 {
+        let ct = &self.contacts[contact];
+        let mut velocity = self.point_velocity(ct.link_a, ct.point);
+        if let Some(other) = ct.link_b {
+            velocity -= self.point_velocity(other, ct.point);
+        }
+        velocity.dot(ct.normal)
     }
 
     /// Exact `O(depth)` cross-link velocity change at `world_point` on `query_link` caused by a
@@ -631,8 +753,8 @@ pub fn shape_contact_point(a: Shape, b: Shape) -> Option<(crate::Contact, Vec3)>
         Shape::Sphere(sp) => OrientedCapsule::from(sp).contact_point(b),
         Shape::Capsule(cap) => OrientedCapsule::from(cap).contact_point(b),
         Shape::OrientedBox(obb) => {
-            // Represent OBB contact via longest-axis oriented capsule approximation against triangles/shapes,
-            // or exact sphere/box flip when `b` is a sphere/capsule.
+            // A capsule along the longest side stands for the box (`shape_core`), except against
+            // a sphere or an oriented capsule, which know their contact with a box: flip it.
             match b {
                 Shape::Sphere(s) => {
                     let mut ct = s.contact_oriented_box(obb)?;
@@ -645,20 +767,7 @@ pub fn shape_contact_point(a: Shape, b: Shape) -> Option<(crate::Contact, Vec3)>
                     ct.normal = -ct.normal;
                     Some((ct, pt))
                 }
-                _ => {
-                    let r = obb.half.min_element();
-                    let h = (obb.half - Vec3::splat(r)).max(Vec3::ZERO);
-                    let axis = if h.x >= h.y && h.x >= h.z {
-                        Vec3::X * h.x
-                    } else if h.y >= h.z {
-                        Vec3::Y * h.y
-                    } else {
-                        Vec3::Z * h.z
-                    };
-                    let half = obb.rotation.normalize() * axis;
-                    OrientedCapsule::new(obb.center - half, obb.center + half, r.max(1e-4))
-                        .contact_point(b)
-                }
+                _ => shape_core(a)?.contact_point(b),
             }
         }
         Shape::Box(ab) => shape_contact_point(
@@ -698,15 +807,37 @@ pub fn orthonormal_basis(n: Vec3) -> (Vec3, Vec3) {
     (t1, t2)
 }
 
+/// Inverse of a symmetric matrix with no negative eigenvalue, of any scale: links of a gram work
+/// like links of a ton. Directions that rounding made flat are held up a little, and a matrix of
+/// zeros gives zeros, so nothing moves along it.
 #[inline]
 pub fn safe_inv_mat3a(m: Mat3A) -> Mat3A {
-    let det = m.determinant();
-    if det.abs() > 1e-12 && det.is_finite() {
-        m.inverse()
+    /// Determinant over the cube of the mean eigenvalue below which a matrix is flat.
+    const FLAT: f32 = 1e-7;
+    /// Smallest determinant whose terms are far from the end of the range of `f32`.
+    const SMALL: f32 = 1e-30;
+    let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis);
+    let xy = x.cross(y);
+    let det = z.dot(xy);
+    let mean = (x.x + y.y + z.z) / 3.0;
+    if det > (FLAT * mean * mean * mean).max(SMALL) && det.is_finite() {
+        let scale = det.recip();
+        Mat3A::from_cols(y.cross(z) * scale, z.cross(x) * scale, xy * scale).transpose()
     } else {
-        let reg = m + Mat3A::from_diagonal(Vec3::splat(1e-4));
-        reg.inverse()
+        lifted_inverse(m, mean)
     }
+}
+
+/// [`safe_inv_mat3a`] of a tiny or flat matrix with the mean eigenvalue `mean`.
+#[cold]
+pub fn lifted_inverse(m: Mat3A, mean: f32) -> Mat3A {
+    /// What is added to the diagonal of the matrix scaled to a mean eigenvalue of 1.
+    const LIFT: f32 = 1e-6;
+    if !(mean > f32::MIN_POSITIVE && mean.is_finite()) {
+        return Mat3A::ZERO;
+    }
+    let scale = mean.recip();
+    (m * scale + Mat3A::from_diagonal(Vec3::splat(LIFT))).inverse() * scale
 }
 
 /// Solve symmetric 6×6 positive-definite linear system `I * x = rhs` via block Schur complement.

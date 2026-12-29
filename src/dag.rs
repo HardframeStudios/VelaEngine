@@ -744,13 +744,13 @@ pub fn pack_meshlet_attributes(
         light.extend(ordered.flat_map(|&v| values.packed_light(v as usize)));
     }
     let pad = if quantize { lattice.quantum } else { 0.0 };
-    let center = (m.aabb_min + m.aabb_max) * 0.5;
-    let half = (m.aabb_max - m.aabb_min) * 0.5 + Vec3::splat(pad);
+    let bounds = Bounds::from_min_max(m.aabb_min, m.aabb_max);
+    let half = bounds.half_size + Vec3::splat(pad);
     let mut sphere = m.sphere;
     sphere.radius += pad;
 
     DagCluster {
-        center: center.to_array(),
+        center: bounds.center.to_array(),
         radius: m.box_radius + pad,
         half: half.to_array(),
         sphere,
@@ -854,8 +854,10 @@ pub fn pack_dag_cluster_data(
         aabb_min = Vec3::ZERO;
         aabb_max = Vec3::ZERO;
     }
-    let center = (aabb_min + aabb_max) * 0.5;
-    let half = (aabb_max - aabb_min) * 0.5;
+    let Bounds {
+        center,
+        half_size: half,
+    } = Bounds::from_min_max(aabb_min, aabb_max);
     let mut box_r2 = 0.0_f32;
     for &p in &pts {
         box_r2 = box_r2.max((Vec3::from(p) - center).length_squared());

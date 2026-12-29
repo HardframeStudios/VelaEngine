@@ -23,6 +23,9 @@ pub const MATERIAL_MAPS_GLSL: &str = include_str!("../shaders/material_maps.glsl
 #[cfg(feature = "glsl")]
 pub const PARALLAX_GLSL: &str = include_str!("../shaders/parallax.glsl");
 
+#[cfg(feature = "glsl")]
+pub mod ir_shadow;
+
 pub mod background;
 pub mod contract;
 pub mod error;
@@ -32,11 +35,17 @@ pub mod glsl;
 #[cfg(feature = "glsl")]
 pub mod ir_atomic;
 #[cfg(feature = "glsl")]
+pub mod ir_atomic_parts;
+#[cfg(feature = "glsl")]
 pub mod ir_calls;
+#[cfg(feature = "glsl")]
+pub mod ir_interface;
 #[cfg(feature = "glsl")]
 pub mod ir_link;
 #[cfg(feature = "glsl")]
 pub mod ir_remap;
+#[cfg(feature = "glsl")]
+pub mod ir_std140;
 pub mod material;
 #[cfg(feature = "wgpu")]
 pub mod pipeline;
@@ -49,6 +58,9 @@ pub mod tsl_ops;
 pub mod tsl_wgsl;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_ext;
+
+#[cfg(feature = "glsl")]
+pub mod ir_globals;
 
 pub use background::Background;
 pub use contract::{

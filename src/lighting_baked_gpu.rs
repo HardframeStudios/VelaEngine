@@ -5,7 +5,7 @@
 //! light writes into that room and creates nothing.
 use super::{
     BakedLightSettings, LightingSettings, STAGE_HDR,
-    baked::{BakedLightError, BakedScene, LevelLight, LitGroup},
+    baked::{BakedLightError, BakedScene, LevelLight, LitGroup, LitLevel},
     gpu::{BakedInputs, LitRenderer},
     gpu_baked::{GROUP, HEADER, LEVEL, MAPPED, NO_LIGHT, PAGED_SHIFT, header},
 };
@@ -22,7 +22,7 @@ use std::sync::Arc;
 pub mod pages;
 #[path = "lighting_baked_planes.rs"]
 pub mod planes;
-pub use pages::{PAGE, PagedLevel};
+pub use pages::{PAGE, PagedLevel, PagesFull, PoolContent};
 pub use planes::{HeldPlane, Plane, PlanePool};
 
 /// Room for baked light on the GPU.
@@ -136,6 +136,9 @@ pub struct BakedLighting {
     pub pages_seen: u64,
     /// [`BakedScene::version`] that the pool knows the planes of.
     pub pages_scene: Option<u64>,
+    /// Why the pages have no light now. Until there is room, objects drawn from pages take the
+    /// live light, and frames are drawn as usual.
+    pub pages_full: Option<PagesFull>,
     /// How often all records were written, how often only the groups, and how many groups of
     /// clusters got or lost their light in place.
     pub rebuilds: u64,
@@ -296,7 +299,9 @@ impl BakedLighting {
         self.paged.clear();
         self.pages_seen = pool.streamer.light.change_count;
         let assets: KeyMap<_> = pool.streamer.assets.iter().map(|a| (a.key, a)).collect();
-        for level in &scene.levels {
+        // Refused in `prepare_pages`: the shader would take other words of a page for its light.
+        let dark = |level: &LitLevel| level.paged && !pool.streamer.light.enabled;
+        for level in scene.levels.iter().filter(|level| !dark(level)) {
             if level.whole(pool) {
                 match &level.light {
                     LevelLight::Mapped { light_uvs, .. } => {
@@ -337,6 +342,9 @@ impl BakedLighting {
         for record in &scene.records {
             let at = words.len();
             let levels = &scene.levels[record.levels.clone()];
+            if levels.iter().any(dark) {
+                continue;
+            }
             // Interpolated places are stored in 16 bits: relative to what the levels cover.
             let rects = levels.iter().filter_map(|level| match level.light {
                 LevelLight::Mapped { rect, .. } => Some(rect),
@@ -420,9 +428,13 @@ impl BakedLighting {
     }
 
     pub fn upload(&mut self, device: &w::Device, queue: &w::Queue) -> Result<(), BufferTooLarge> {
-        let Some(vertices) = &self.planes.buffer else {
-            return Ok(());
-        };
+        let planes = &mut self.planes;
+        let vertices = planes.buffer.get_or_insert_with(|| {
+            // Clusters lit by map alone have nothing in it, but it is bound with the records.
+            planes.capacity = 4;
+            planes.buffers_created += 1;
+            GeometryPool::storage_buffer(device, "vela baked vertices", 4 * planes.capacity)
+        });
         let bytes: &[u8] = bytemuck::cast_slice(&self.words);
         let required = bytes.len() as u64;
         let held = self.inputs.as_ref().map(|inputs| inputs.records.clone());

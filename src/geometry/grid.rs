@@ -7,8 +7,13 @@ use std::{mem::MaybeUninit, sync::Arc};
 
 /// Fill `u * v * 6` quad indices (`[a, a + 1, b, b, a + 1, b + 1]` per quad) for a `(u+1)×(v+1)`
 /// vertex grid starting at `base` using 4-wide SIMD where available and scalar tail fallback.
+///
+/// # Panics
+/// When the indices do not fit into memory.
 pub fn push_grid_indices_simd(out: &mut Vec<u32>, base: u32, u: u32, v: u32) {
-    let total = (u as usize) * (v as usize) * 6;
+    // A product that wraps reserves too little room for the raw writes below, `reserve` refuses
+    // one that saturates.
+    let total = (u as usize).saturating_mul(v as usize).saturating_mul(6);
     if total == 0 {
         return;
     }

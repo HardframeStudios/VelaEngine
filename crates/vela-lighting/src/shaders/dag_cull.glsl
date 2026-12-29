@@ -5,6 +5,7 @@
 // single-sided normal-cone backface culling, and two-phase 1-RCP Mara-McGuire Hi-Z.
 
 #include "common.glsl"
+#include "dispatch.glsl"
 
 layout(std140, set = 0, binding = 0) uniform DagCullParams {
     mat4 clip;
@@ -61,7 +62,8 @@ layout(std430, set = 0, binding = 3) readonly buffer ClusterMetaBuf {
 };
 // 2 uvec4 per DAG instance job:
 //   jobs[2*j]     = (instance_row, tile_offset_vec4, tile_count, tile_prefix_end)
-//   jobs[2*j + 1] = (group_offset_vec4, residency_offset, group_count, flags: bit0=double_sided, bit1=cutout)
+//   jobs[2*j + 1] = (group_offset_vec4, residency_offset, group_count, flags:
+//                    bit 1 = cutout, bit 28 / 31 = drop triangles of positive / negative winding)
 layout(std430, set = 0, binding = 4) readonly buffer JobsBuf {
     uvec4 jobs[];
 };
@@ -330,7 +332,8 @@ bool hidden_sphere_hiz(vec3 world_center, float r_world) {
         level = level + 1u;
     }
     int ilevel = int(level);
-    uvec2 edge = uvec2(textureSize(pyramid, ilevel)) - uvec2(1u);
+    // Not `textureSize`: Mesa's llvmpipe before 25.3 gives every invocation the size of one level.
+    uvec2 edge = max(uvec2(size) >> uvec2(level + 1u), uvec2(1u)) - uvec2(1u);
     ivec2 t0 = ivec2(min(p0 >> uvec2(level + 1u), edge));
     ivec2 t1 = ivec2(min(p1 >> uvec2(level + 1u), edge));
     float farthest = min(
@@ -405,7 +408,7 @@ void cut_group(uint invocation, bool late) {
     }
 
     uint c_pool_base = (res >> 1u) & 0x3FFFFFFFu;
-    bool double_sided = (job1.w & 1u) != 0u;
+    bool single_sided = (job1.w & 0x80000000u) != 0u;
     uint flags = params.state.z;
     bool test_hiz = (flags & 2u) != 0u;
     bool record_stats = (flags & 4u) != 0u;
@@ -442,7 +445,7 @@ void cut_group(uint invocation, bool late) {
             continue;
         }
         vec3 wc = transform_point(inst, cmeta.center_radius.xyz);
-        if (!double_sided && is_backface_cone(inst, wc, cmeta.center_radius.w, cmeta.cone)) {
+        if (single_sided && is_backface_cone(inst, wc, cmeta.center_radius.w, cmeta.cone)) {
             continue;
         }
         if (record_stats) {
@@ -455,8 +458,8 @@ void cut_group(uint invocation, bool late) {
                 if (!late) {
                     uint rslot = atomicAdd(ctrl[31], 1u);
                     if (rslot < params.stream_info.z) {
-                        uint cluster_ds = c_idx | (double_sided ? 0x80000000u : 0u) | ((job1.w & 2u) << 29u);
-                        work_queues[params.stream_info.w + rslot] = uvec2(cluster_ds, job0.x);
+                        uint tagged = c_idx | (job1.w & 0x90000000u) | ((job1.w & 2u) << 29u);
+                        work_queues[params.stream_info.w + rslot] = uvec2(tagged, job0.x);
                     }
                 }
                 continue;
@@ -468,7 +471,7 @@ void cut_group(uint invocation, bool late) {
             vis_clusters[vslot] = uvec4(
                 job0.x,
                 cmeta.vert_offset,
-                cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job1.w & 2u) << 28u),
+                cmeta.tri_offset | (job1.w & 0x90000000u) | ((job1.w & 2u) << 28u),
                 (cmeta.half_z_tris_flags >> 16u) | coverage
             );
         }
@@ -591,12 +594,13 @@ void main() {
     uint gcount = min(ctrl[27], params.stream_info.y);
     ctrl[27] = gcount;
     // 8 threads per group => 8 groups per 64-thread workgroup.
-    ctrl[28] = (gcount + 7u) / 8u;
-    ctrl[29] = 1u;
-    ctrl[30] = 1u;
-    dispatch_args[28] = ctrl[28];
-    dispatch_args[29] = 1u;
-    dispatch_args[30] = 1u;
+    uvec3 rows = dispatch_rows((gcount + 7u) / 8u);
+    ctrl[28] = rows.x;
+    ctrl[29] = rows.y;
+    ctrl[30] = rows.z;
+    dispatch_args[28] = rows.x;
+    dispatch_args[29] = rows.y;
+    dispatch_args[30] = rows.z;
 }
 #endif
 
@@ -604,7 +608,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    cut_group(gl_GlobalInvocationID.x, false);
+    cut_group(row_thread(gl_GlobalInvocationID), false);
 }
 #endif
 
@@ -628,9 +632,10 @@ void main() {
 
     uint dag_rc = min(ctrl[31], params.stream_info.z);
     ctrl[31] = dag_rc;
-    ctrl[32] = (dag_rc + 63u) / 64u;
-    ctrl[33] = 1u;
-    ctrl[34] = 1u;
+    uvec3 dag_rows = dispatch_rows((dag_rc + 63u) / 64u);
+    ctrl[32] = dag_rows.x;
+    ctrl[33] = dag_rows.y;
+    ctrl[34] = dag_rows.z;
 
     uint tile_rc = min(ctrl[35], params.tile_reject_info.y);
     ctrl[35] = tile_rc;
@@ -643,9 +648,9 @@ void main() {
     dispatch_args[4] = ctrl[4];
     dispatch_args[5] = 1u;
     dispatch_args[6] = 1u;
-    dispatch_args[32] = ctrl[32];
-    dispatch_args[33] = 1u;
-    dispatch_args[34] = 1u;
+    dispatch_args[32] = dag_rows.x;
+    dispatch_args[33] = dag_rows.y;
+    dispatch_args[34] = dag_rows.z;
     dispatch_args[40] = ctrl[40];
     dispatch_args[41] = 1u;
     dispatch_args[42] = 1u;
@@ -697,12 +702,13 @@ layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 void main() {
     uint gcount = min(ctrl[43], params.stream_info.y);
     ctrl[43] = gcount;
-    ctrl[44] = (gcount + 7u) / 8u;
-    ctrl[45] = 1u;
-    ctrl[46] = 1u;
-    dispatch_args[44] = ctrl[44];
-    dispatch_args[45] = 1u;
-    dispatch_args[46] = 1u;
+    uvec3 rows = dispatch_rows((gcount + 7u) / 8u);
+    ctrl[44] = rows.x;
+    ctrl[45] = rows.y;
+    ctrl[46] = rows.z;
+    dispatch_args[44] = rows.x;
+    dispatch_args[45] = rows.y;
+    dispatch_args[46] = rows.z;
 }
 #endif
 
@@ -710,7 +716,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    cut_group(gl_GlobalInvocationID.x, true);
+    cut_group(row_thread(gl_GlobalInvocationID), true);
 }
 #endif
 
@@ -718,15 +724,14 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = row_thread(gl_GlobalInvocationID);
     uint rcount = min(ctrl[31], params.stream_info.z);
     if (r >= rcount) {
         return;
     }
     uvec2 item = work_queues[params.stream_info.w + r];
-    GpuClusterMeta cmeta = cluster_meta[item.x & 0x3FFFFFFFu];
+    GpuClusterMeta cmeta = cluster_meta[item.x & 0x0FFFFFFFu];
     uint inst_row = item.y;
-    bool double_sided = (item.x & 0x80000000u) != 0u;
     Instance inst = instances[instance_row(inst_row)];
     float stretch = instance_stretch(inst);
     vec3 wc = transform_point(inst, cmeta.center_radius.xyz);
@@ -739,7 +744,7 @@ void main() {
         vis_clusters[vslot] = uvec4(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((item.x & 0x40000000u) >> 1u),
+            cmeta.tri_offset | (item.x & 0x90000000u) | ((item.x & 0x40000000u) >> 1u),
             cmeta.half_z_tris_flags >> 16u
         );
     }

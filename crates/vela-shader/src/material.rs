@@ -282,6 +282,8 @@ impl NodeMaterial {
                     front.dot(v).lt(float(0.0)),
                 );
                 let oriented_n = select(flip, -front, front);
+                // The whole twos are the mesh's environment, see `Instance::roughness`.
+                let stored = glow_in.w().abs();
 
                 let ctx = MaterialContext {
                     position_local: local_p,
@@ -291,7 +293,7 @@ impl NodeMaterial {
                     sun_dir: sun.xyz(),
                     base_color: base_in.rgb(),
                     metalness: base_in.w().max(float(0.0)),
-                    roughness: glow_in.w().abs(),
+                    roughness: stored - (stored * 0.5).floor() * 2.0,
                     emissive: glow_in.rgb(),
                     time: eye.w(),
                     frag_coord: frag_pos,
@@ -317,10 +319,12 @@ impl NodeMaterial {
                     Some(hook) => hook(ctx).clamp(float(0.0), float(1.0)),
                     None => ctx.metalness,
                 };
+                // `scene.glsl` has the same floor, and `directional_albedo` is fitted from it up.
                 let rough = match &self.roughness_hook {
-                    Some(hook) => hook(ctx).clamp(float(0.08), float(1.0)),
+                    Some(hook) => hook(ctx),
                     None => ctx.roughness,
-                };
+                }
+                .clamp(float(0.08), float(1.0));
                 let emissive = match &self.emissive_hook {
                     Some(hook) => hook(ctx),
                     None => ctx.emissive,

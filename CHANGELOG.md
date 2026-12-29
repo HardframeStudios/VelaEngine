@@ -26,34 +26,75 @@ same bytes as before, except with `--profile astc`.
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,
   `vela-compare` reports GPU load before each comparison.
+- Single-sided meshes with clusters or a DAG stay in view of a camera that mirrors, with a
+  negative scale or a projection that flips one axis.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.
+- The shadow of a lamp follows a movable mesh that becomes a cutout, or solid again. It kept
+  the old one until something moved.
 - `LightingSettings::split_cutouts`, off by default, does the same for the prepass. On an Apple
   GPU a few pixels then differ from the exact picture and may flicker.
+- Point lights let no light through a closed box along the edges of their shadow cube. Each
+  face covers a little more than 90 degrees now, so a shadow texel is 1.5 % larger at 512.
 - In a browser the first frame waits for the shaders of cutouts alone, where there are any, and
   the others come while it runs (`LightingPipeline::splits_cutouts`, `splits_shadow_cutouts`).
   Pipelines come in pairs: `prepass_pipeline.solid` and `.cutout`, `shadow_virtual` and
   `shadow_virtual_masked`.
+- SIMD culling keeps exactly the boxes that `simd::box_in_planes` keeps: that test and
+  `box_inside_planes` add in the order of the vectors now, and fuse on aarch64 as NEON does.
+  Before, a box that touches a plane could get another answer. It still can between aarch64
+  and x86-64.
 - `SurfaceDetail` has a variant with a field, so `as u8` is now `code()`.
+- A cluster hierarchy whose pages have no room for baked light no longer costs a frame, nor its
+  light for good. `LightingPipeline` draws what comes from pages with live light, says why in
+  `pipe.baked.pages_full`, and shows the baked light once there is room.
 - `asset::Surface::double_sided` is a `u16`: the upper half of its word is now `wrap`. Files
   baked before read as they did. An older engine refuses a file with a mirrored or clamped
   material. In `material_maps.glsl` the `*_sample` functions take the mode after the layer,
   and `layers.z` and `layers.w` carry it: read them with `mat_orm` and `mat_emissive`.
+- Single-sided meshes with clusters or a cluster tree are drawn under a mirroring transform,
+  and cast a shadow. Their front faces were dropped. `InstanceTable::double_sided` holds 2
+  for such a row. A pool takes at most 2^28 clusters and 2^28 cluster triangles, more is
+  `BufferTooLarge`.
 - `scene_pipeline`, `create_prepass_pipeline`, `shadow_depth_pipeline` and the other functions
   that make a pipeline with `material_maps.glsl` take the options of its fragment stage. Pass
   `WRAP_PIPELINE_OPTIONS` if the table mirrors or clamps, else `FAST_PIPELINE_OPTIONS`.
+- `ArticulatedBody` without damping flies and bounces the same at any `dt`. At 30 Hz a throw at
+  6 m/s fell 10 cm short, a ball with restitution 1 came back 20 % too high, and a body that
+  spun gained speed in the air. A fall along a smooth wall was 16 cm too long after a second:
+  midpoint gravity integration now uses the share of gravity impulse not cancelled by external
+  non-bouncing contacts, so free fall, smooth walls and elastic bounces stay exact while smooth
+  slopes, floor edges and frictionless ditches do not lift zero-restitution links.
+  - A doll with loose joints can still gain energy when it lands, at 60 Hz and restitution 0.5
+    20 J/kg on average, 470 before.
+  - A doll at rest at 30 Hz lies up to 7 mm deeper in the floor.
+  - `ArticulatedContact` has a new field, `push_bias`; `ArticulatedBody::contact_speed` is new.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
+- A view draws more than 524,280 groups of virtual geometry. One more, and the device
+  skipped the whole pass without an error: nothing of the virtual geometry was drawn.
+- More than 4,194,240 hidden clusters of virtual geometry are drawn in the frame that
+  uncovers them. Before, the device skipped the pass that tests them again, and they were
+  missing for that frame.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
+- A header in `FogVolumeTileCuller::packed_tiles` is `(offset << 9) | count`, before
+  `(offset << 16) | count`: a shader of the application that reads the tiles has to follow.
+  Local fog of many large volumes no longer ends in a stair of squares above the lower part
+  of a large picture.
+- A cloud whose frame was refused with `BufferTooLarge` while the frame size changed draws whole
+  again in the frames after it. Its small spheres were missing or in the wrong places.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a
   device with the 16 sampled textures WebGPU guarantees this refuses
   `texture-buckets-4`. `texture-buckets` with `ibl` now fits, and so does everything
   else together without `texture-buckets`.
+- A GLSL global that shares its name with a member of a later block is an error that names the line,
+  if the shader uses it: after `in vec4 x; uniform A { vec4 x; } a;` the compiler takes `x` for
+  `a.x`. Rename one of them, or declare the block first.
 - `spot-cookies` work in a browser: Chrome refused the lighting shader and the frame stayed
   black. The mip level of a cookie follows from the plane of the surface, so it is right at
   the edges of objects and at a reduced resolution, where it was too coarse.
@@ -62,20 +103,43 @@ same bytes as before, except with `--profile astc`.
   and contact shadows of what is behind them, which they never read. Draw with
   `LitRenderer::blend_pipeline` after binding `prepare_blend()` in place of `lit_bg`.
   `passes::blend_contract` replaces `blend_ssr_contract` and exists without `ssr` too.
+- Froxel fog keeps its history under TAA. The jitter of the projection looked like another
+  camera, so every frame began anew. Pictures with both change a little.
 - The shadow maps of the sun are one array: layers `0..4` are drawn every frame, layers
   `4..8` hold the static cache. `ShadowTargets` has `texture` and `array_view` in place
   of the `active_*` and `static_*` pairs, `LitBindInputs` has no `static_shadow_array`.
   In `lit_group0.glsl` bindings 9 and 17 are gone and binding 16 is `shadow_blockers`:
   build your own shaders of group 0 again.
+- `gpu::Renderer` casts no shadow from a mesh with `layers = 0`, as `LightingPipeline` does.
 - In a browser `LightingPipeline::new` no longer compiles every pipeline before the
   first frame. Wait for `frame_pipelines(&scene).compile()` before it and spawn
   `pipelines().compile_each()` behind it; what is left out is built at its first use,
   and the picture stops for it. Native programs still build all of them in `new`.
+- GLSL functions declared by prototypes compile in any order of the prototypes.
 - Pipeline fields of `LitRenderer`, `GpuClusterCuller`, `DagCullPipelines`,
   `Occlusion`, `DepthPyramid`, `VolumetricGpuState` and `VisResolveState` are
   `LazyPipeline` handles that dereference to the `wgpu` pipeline, and
   `filtered_pipeline` is no `Option` any more. `VisResolveState::with_pipeline` is
   gone, and `draw_shadow_stream` takes the handles.
+- Links of an `ArticulatedBody` no longer fall through a floor of triangles. The side of a
+  triangle was taken from where the link stood, so one that ended a tick past it was pushed on
+  through, and a fast one jumped over it. A body now keeps where its links were a tick ago, and
+  they go back to the side they came from. Of dolls without motors dropped at 30 Hz, 62 % fell
+  through, now none.
+  - A floor of triangles that moves takes the way of the links along, from the first tick and in
+    `SpatialWorld::dynamic` too. The body finds where a triangle was by the id of its collider
+    and by its corners: one that moves farther than half its shortest edge in a tick counts as
+    standing still. On a floor that rises at 1.5 m/s at 60 Hz all dolls ended up under it, now
+    2 %; at 4 m/s they still do.
+  - A fast link may be past a triangle for a while before it is back: up to 0.4 s at 30 Hz and
+    0.23 s at 60 Hz in drops at 2 to 30 m/s.
+  - A link that a joint turned by hand moves through a triangle goes back to the side it came
+    from. If it is meant to be there, set `last_root = None` before the step: the way of all
+    links then starts anew. Setting `root_pos` or `root_rot` does that by itself.
+  - New fields, to be filled by who builds the body as a literal and not with `new`:
+    `from_shapes`, `from_bounds`, `sweep_scratch`, `crossed`, `floors`, `last_floors` (empty
+    vectors will do), `last_root` (`None`) and `last_epoch` (0). `new` makes 17 allocations for
+    a doll of 5 links, not 11; a step makes none, as before.
 - The same goes for the post chain, glass, water, liquid, decals, crawlers, clouds,
   particles, HUD, debug lines, skinning and sparse instance updates. In a browser their
   constructors build no pipeline; `LightingPipeline::frame_pipelines` includes the post
@@ -90,11 +154,18 @@ same bytes as before, except with `--profile astc`.
   `gpu::Renderer` still builds its own in `new`.
 - `optics::gpu::Renderer` keeps its pipelines in `pipelines`, and so does `CloudRenderer`.
   Custom tone mapping and display transforms of the post chain are `LazyRender`.
+- `textureLod` of a shadow sampler with a level other than the constant 0 is an error, and so is
+  `textureGrad` with gradients other than constant zeros: WGSL compares depth at level 0 only, and
+  the level was dropped.
 - `--max-texture-size` averages colour in linear light. Capped textures are no
   longer darker than the original: a black and white checker becomes 188, not 128.
+- A call of a GLSL function that has a prototype and no body is an error. It did nothing, without
+  a word, if the function returns no value.
 - Base maps of `BLEND` materials weight colour by alpha, and so do those of `MASK`
   materials when capped. The dark fringe around soft edges in the distance is
   gone. The colour of `OPAQUE` materials ignores alpha, as glTF asks.
+- Two default values of one `constant_id` in the entries of a GLSL shader are an error. The value
+  of the last entry counted for all of them.
 - Cut-out textures keep their coverage in the distance as closely as each mip
   allows, also when a texture is stretched to share an array with a larger one.
   Dense foliage no longer closes into solid cards; sparse foliage still does not
@@ -107,22 +178,40 @@ same bytes as before, except with `--profile astc`.
   `generate_mips_rgba8`) change without a rebake: normals stay unit length, so
   bumps no longer flatten with distance, and `generate_mips_rgba8(.., srgb: true)`
   weights colour by alpha.
+- GPU particles of `ParticleBlendMode::AlphaLit` fade out in place of turning black.
+- Dead GPU particles are not rasterized, and an emitter that is off costs no compute and no draw
+  while none of its particles lives (`Particles::all_dead`). `Particles` has a new field, `idle`.
 - Roughness takes over twice as much of the variance of the normals it averages.
   Bumpy surfaces look rougher in the distance, and their highlights are no longer
   about twice too bright. This is an approximation for small bumps, which leaves
   highlights about 20 % too bright. `--toksvig 0.5` gives the old strength.
 
+- `NodeMaterial` took the environment of a mesh for part of its roughness: with
+  `Mesh::environment` other than 0 its highlights and reflections were wrong.
+- `NodeMaterial` draws roughness below 0.08 as 0.08, like the built-in shader: smoother meshes
+  had a smaller highlight and too little reflection.
 - glTF cameras without `zfar` see 2000 km, not 1000 times their near
   distance. Set `BakeOptions::open_far` to choose another one.
+- The streak of a particle sprite ends where the particle was when the exposure began. One that
+  flew at the camera drew it across the screen, one that flew away drew it too short.
 
+- One mesh above the streaming budget no longer keeps others from loading:
+  `ResidencyManager::prepare_geometry`, `prepare_meshes` and `prepare_view` return
+  `BufferTooLarge` once everything else is resident, and evict no pages for a mesh that
+  cannot fit. `examples/baked.rs` and `examples/large_world.rs` report it once and go on
+  drawing.
 - `vela_devtools::Hub::send`, `Stream::next_frame` and `Hub::comic` of future frames
   answer with an error in a browser, which cannot wait for its host, instead of
   panicking. `Hub::await_fresh` and the HTTP server (`vela_devtools::web`) are not
   built there.
+- Occlusion culling without fog no longer keeps the depth pyramid of the old frame size in
+  memory after a resize.
 - Bindings 18 and 19 of the lighting group are an array of cubes and an array of 16 records.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
+- TSL writes float literals with the suffix `f`, so literals among themselves are computed with
+  32 bits like everything else: `float(16777216.0) + float(1.0) - float(16777216.0)` is 0, not 1.
 
 ### Fixed
 
@@ -143,20 +232,96 @@ same bytes as before, except with `--profile astc`.
   calls in one encoder keep their own options.
 - `vela-bake` exposes `volume` without `gltf`. The paths
   `gpu::renderer::{begin_pass, pipeline}` remain available.
+- A static caster that moves after another object was removed or added leaves no shadow behind
+  in the cascades it stood in. They could keep it since 0.1.15, until something else redrew them.
+- Light maps on clustered meshes show when nothing else in the scene has baked light. Until then
+  such a scene was drawn without it.
+- `Liquid` drops follow their parabola at any `dt`; at 30 Hz a drop thrown at 4 m/s rose 0.75 m
+  in place of 0.82. `step` and `step_with_parcel` now ask for the acceleration half a step ahead:
+  `Parcel::position` in the callback is there, not where the last step left it. The velocity of
+  water that lies still reads about `g * dt / 2` downwards, though it does not move: raise a
+  threshold that tells still water by it. The picture of the `pelagia` example changes slightly.
+- A cluster hierarchy that does not fit into the buffers of the device gives back what it took.
+  Trying again every frame used to fill them until no other one fitted.
+- Boxes of meshes, clusters, tiles and sphere clouds hold all of their content far from the
+  origin too, where the centre is rounded. Build or bake hierarchies again to get such boxes.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
+- Triangle colliders of a mirrored mesh face outwards: a sphere no longer falls through such a
+  floor in `PlanePatchCache`. `Geometry::contact_sphere` with the centre on a face and the
+  normal of a pick in DevTools point outwards too.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
+- Local fog volumes behind the camera no longer take the place of visible ones in a scene of more
+  than 256. `LightingTelemetry::lost_fog_volumes` tells how many in view were left out.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
+- `gl_ClipDistance`, `gl_CullDistance` and `early_fragment_tests` in GLSL are an error. The first
+  two became a plain output at location 0 and the third was dropped, without a word. In place of
+  - `gl_ClipDistance`: pass the distance to the fragment shader and `discard` by it, or write WGSL
+    with `@builtin(clip_distances)` for a device with that feature;
+  - `gl_CullDistance`: move the vertices of the primitive out of view;
+  - `early_fragment_tests`: leave it out if the shader has no side effects, or write WGSL with
+    `@early_depth_test(force)` for a device with that feature.
+- Joints of light links swing at the right period: a spherical joint with a link of 20 g took
+  0.89 s in place of 0.35. `SpatialMat::point_inverse_mass_3x3` answers for light links too.
+- A light link between heavy ones keeps its own inertia on a spherical joint, where rounding of
+  the heavy ones used to drown it: of 40 000 chains with links of 1 to 100 g between links of 1
+  to 100 kg, 32 218 had a joint acceleration off by more than 10 %, now none. On `Revolute`
+  joints with parallel axes 5046 are left of 12 192: a link about a million times easier to turn
+  than its neighbours turns too slowly.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
+- A global name that one GLSL entry point declares twice is an error that names the line: inputs,
+  outputs, constants, variables, buffers and members of a block without an instance name. The later
+  declaration hid the earlier one, so a shader could read an output that nothing had written. Entry
+  points and stages may still use one name for different things.
+- `crawlers::Colony::step` read past the end of `is_head`, `worm_of` or `worms` when a program
+  had changed one of these lists alone. It now panics and says which ones do not match.
+- `SphereGrid::project` and `separate` read and wrote outside of the grid, or never returned, when
+  `size`, `heads` or `occupied` had been changed, and `crawlers::Field::mask` read outside of a
+  shortened `cells`. They panic now, also inside `Colony::step`.
+- `spatial_hash::hash_positions_a` wrote past the end of output slices that are shorter than the
+  positions, and `SpatialHash3D::scan_pure_range` and `scan_mixed_range` read past the particles.
+  They now panic, and so does a hash whose public tables were changed to sizes that do not fit.
 - `KHR_texture_transform` rotates textures in the right direction.
+- A GLSL global takes an initial value that is not constant: `vec4 y = i;` for an input, a buffer,
+  another variable or a function. It stayed zero without a word, and so did a few constant values
+  such as `mix(1.0, 2.0, 0.5)`. The values are computed before `main`, in the order of the source.
+  Some are an error that names the line: a choice with `?:`, `++`, an assignment, an `out` argument,
+  a constant array with a changing index, and a specialization constant on its own.
+- Bloom of a light of one pixel keeps its strength while it moves through a picture with an odd
+  width or height. It changed up to four times from pixel to pixel.
+- A pixel of NaN or infinity in the linear picture no longer spoils the whole frame through
+  TAA and bloom, nor its neighbors through TAA alone. An infinite one glows like the largest
+  value.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
+- A GLSL `buffer` block in `std140` whose struct member is not a multiple of 16 bytes is an error:
+  it read other bytes than GLSL says. Declare it `std430`, or pad the struct.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
+- An atomic function in GLSL makes atomic only the member it is applied to, not the whole
+  buffer, so a counter in front of an array works without `storage_atomic`.
+- Entries of one GLSL shader that declare different blocks at one binding read their own block.
+  All of them read by the layout of the first entry, without an error, or did not compile in
+  another order.
 - Node matrices with a zero axis are imported.
+- On Mesa's software Vulkan driver (llvmpipe) occlusion culling no longer drops objects that show
+  through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
+- `geometry::grid::push_grid_indices_simd` wrote past the end of its list when `u * v * 6` did not
+  fit into `usize`. It panics now, as `Vec` does when its capacity overflows.
+- `Liquid::step` wrote to its working rows through a pointer no longer valid by the rules of
+  Rust. No wrong result is known, but a compiler was free to make one.
+- `Liquid::step` and `refresh_neighbors` read and wrote outside of the `csr_*` tables when a
+  program had changed them. They start the tables anew, or panic if parcels are missing.
+- `liquid::scan_liquid_pure` read past the end of its slices when the range did not fit them. It
+  panics now; `scan_liquid_pure_unchecked` is the same without the check, and `unsafe`.
+- An `OcclusionCacheConfig::ray_budget` of 1 to 4 never checked a source with a radius, and
+  under any limited budget a source could wait forever when cheaper ones overtook it or the
+  command queue was full on every call. The next call now resumes at the first that waited.
+  A budget is never exceeded: a source that needs 5 rays takes what is left and goes on in the
+  next call (`Binding::occlusion_probe`).
 
 ### Added
 
@@ -213,6 +378,8 @@ same bytes as before, except with `--profile astc`.
   `examples/web` uses it, `cargo run -p vela-web-tests -- serve` shows it.
 - `CachedAsset::{upload_materials, upload_environment}` and `SharedImage::image`: an asset
   that owns its bytes uploads its textures at once, like a borrowed `Asset`.
+- A `shared` struct with an atomic member compiles in GLSL, and so do copies of a struct or an
+  array with an atomic inside, one member at a time. As the argument of a function it is an error.
 - `vela_time::Instant` (`vela::time::Instant`): `std::time::Instant`, or
   `Performance.now()` in a browser.
 - `vela_devtools::Hub::submit` queues a command without waiting for its reply.

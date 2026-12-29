@@ -213,6 +213,8 @@ same bytes as before, except with `--profile astc`.
   distance. Set `BakeOptions::open_far` to choose another one.
 - The streak of a particle sprite ends where the particle was when the exposure began. One that
   flew at the camera drew it across the screen, one that flew away drew it too short.
+- TAA and motion blur follow a turning object far from the origin. The place it came from was off
+  by 0.6 pixels at 16 km, 0.05 at 1 km, for one 5 m from the camera; now by 0.0001.
 
 - One mesh above the streaming budget no longer keeps others from loading:
   `ResidencyManager::prepare_geometry`, `prepare_meshes` and `prepare_view` return

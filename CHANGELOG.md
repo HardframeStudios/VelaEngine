@@ -129,6 +129,11 @@ same bytes as before, except with `--profile astc`.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
 - Node matrices with a zero axis are imported.
+- Wide directional soft-shadow penumbras (`radius > 4` texels) now sample two outer
+  equal-area rings (8 taps) first with light-space texel rotation and exit early when
+  all outer taps and the center blocker agree (full umbra or lit), sampling the two
+  inner rings (16 taps total) only inside true penumbras. Narrow contact shadows keep
+  the 8-tap path.
 
 ### Added
 

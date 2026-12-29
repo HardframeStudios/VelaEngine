@@ -357,7 +357,10 @@ void request_group_stream(uint res_idx, Instance inst, float stretch, vec4 spher
         float nearest = distance(center, params.eye_lod.xyz) - sphere.w * stretch;
         excess /= max(nearest, max(params.hiz_near_ortho.z, 1e-5));
     }
-    uint prio = uint(clamp(excess * 64.0, 1.0, 65535.0));
+    // Camera views (state.z bit 4) occupy the upper priority band (bit 15 = 1)
+    // so shadow views cannot displace visible camera detail under tight budgets.
+    uint band = (params.state.z & 16u) << 11u;
+    uint prio = band | uint(clamp(excess * 32.0, 1.0, 32767.0));
     uint word = params.stream_info.x + res_idx;
     if (group_residency[word] < prio) {
         atomicMax(group_residency[word], prio);

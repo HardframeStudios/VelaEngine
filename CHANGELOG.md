@@ -22,6 +22,8 @@ same bytes as before, except with `--profile astc`.
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.
 - `LightingSettings::split_cutouts`, off by default, does the same for the prepass. On an Apple
   GPU a few pixels then differ from the exact picture and may flicker.
+- Point lights let no light through a closed box along the edges of their shadow cube. Each
+  face covers a little more than 90 degrees now, so a shadow texel is 1.5 % larger at 512.
 - In a browser the first frame waits for the shaders of cutouts alone, where there are any, and
   the others come while it runs (`LightingPipeline::splits_cutouts`, `splits_shadow_cutouts`).
   Pipelines come in pairs: `prepass_pipeline.solid` and `.cutout`, `shadow_virtual` and

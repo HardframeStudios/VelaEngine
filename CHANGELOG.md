@@ -234,6 +234,10 @@ same bytes as before, except with `--profile astc`.
   both live and `baked-light` passes, with the area-light variant prewarmed in the background),
   and streaming polygon integration eliminates local polygon arrays in the rect-light path (with
   a direct four-edge fast path when all corners lie above both horizons).
+- `Mesh::add_levels` appends many detail levels in `O(k log k + m)` time instead of
+  repeated `O(n²)` insertions, keeping equal-error order and bounding volumes identical to
+  repeated `Mesh::add_level` calls. `AssetData::instantiate_with_lod_options` and
+  `Lod::into_mesh` use it for multi-level meshes.
 
 - `NodeMaterial` took the environment of a mesh for part of its roughness: with
   `Mesh::environment` other than 0 its highlights and reflections were wrong.

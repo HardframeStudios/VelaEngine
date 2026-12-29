@@ -363,6 +363,9 @@ same bytes as before, except with `--profile astc`.
   panics now; `scan_liquid_pure_unchecked` is the same without the check, and `unsafe`.
 - `geometry::grid::push_grid_indices_simd` wrote past the end of its list when `u * v * 6` did not
   fit into `usize`. It panics now, as `Vec` does when its capacity overflows.
+- `Scene::rebase_origin` left `DirectionalLight::target` and `SpotLight::target` in place, so a
+  light anchored with `WorldPos`, or below such a node, turned away. The targets move along now.
+  An application that moved them itself after a shift must stop, or they move twice.
 
 ### Added
 

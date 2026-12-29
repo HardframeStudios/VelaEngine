@@ -648,7 +648,7 @@ impl ArticulatedBody {
                 JointKind::Revolute { axis } => {
                     let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
                     let u = l.ia.mul_vec(s);
-                    let d = (s.dot(u) + kd_dt).max(1e-6);
+                    let d = (s.dot(u).max(l.ia.least_turn()) + kd_dt).max(f32::MIN_POSITIVE);
                     let d_inv = d.recip();
                     let u_tau = tau.x - s.dot(l.pa);
                     l.u1 = u;
@@ -673,10 +673,12 @@ impl ArticulatedBody {
                     l.u3_ang = u_ang;
                     l.u3_lin = u_lin;
                     l.d_inv_3 = d_inv;
-                    let ia_c = l.ia.sub_outer_3(u_ang, u_lin, d_inv);
+                    let ia_c = l.ia.past_ball(d_inv, kd_dt);
                     let du = d_inv * u_tau;
-                    let u_du = SpatialVec::new(u_ang * du, u_lin * du);
-                    let pa_c = l.pa.plus(ia_c.mul_vec(l.c_local)).plus(u_du);
+                    // `pa.ang + I_A.a * du` without the difference of large torques.
+                    let pa_c =
+                        SpatialVec::new(Vec3A::from(tau) - du * kd_dt, l.pa.lin + u_lin * du)
+                            .plus(ia_c.mul_vec(l.c_local));
                     (ia_c, pa_c)
                 }
             };

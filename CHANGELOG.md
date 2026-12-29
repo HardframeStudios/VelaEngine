@@ -270,6 +270,8 @@ same bytes as before, except with `--profile astc`.
 - Triangle colliders of a mirrored mesh face outwards: a sphere no longer falls through such a
   floor in `PlanePatchCache`. `Geometry::contact_sphere` with the centre on a face and the
   normal of a pick in DevTools point outwards too.
+- A pool of small `Liquid` parcels no longer blows up when a clamp stacks parcels in a corner of
+  its box, as 0.05 m ones did at 60 Hz. A step too long for the depth squeezes the water.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Local fog volumes behind the camera no longer take the place of visible ones in a scene of more
   than 256. `LightingTelemetry::lost_fog_volumes` tells how many in view were left out.

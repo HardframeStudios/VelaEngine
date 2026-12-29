@@ -9,6 +9,9 @@ pub static NEXT_SCREEN_GEN: AtomicU64 = AtomicU64::new(1);
 pub static NEXT_HDR_GEN: AtomicU64 = AtomicU64::new(1);
 
 pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
+/// Default number of idle frames to retain transient stage targets before freeing them,
+/// avoiding per-frame reallocation when an application toggles a stage frequently.
+pub const IDLE_KEEP_FRAMES: u32 = 60;
 #[cfg(feature = "materials")]
 pub const SURFACE_FORMAT: w::TextureFormat = w::TextureFormat::Rgba32Uint;
 pub const VIS_FORMAT: w::TextureFormat = w::TextureFormat::Rg32Uint;
@@ -307,10 +310,50 @@ impl ScreenTargets {
         }
     }
 
-    pub fn new(device: &w::Device, width: u32, height: u32, gtao_downsample: u32) -> Self {
+    /// Give the textures of ambient occlusion their size, one texel where the stage is off.
+    /// Returns true if the bind groups need the new views.
+    #[cfg(feature = "gtao")]
+    pub fn set_gtao(&mut self, device: &w::Device, enabled: bool, downsample: u32) -> bool {
+        let (raw, full) = if enabled {
+            let ds = downsample.clamp(1, 2);
+            let raw = [self.width.div_ceil(ds), self.height.div_ceil(ds)];
+            (raw, [self.width, self.height])
+        } else {
+            ([1, 1], [1, 1])
+        };
+        let filtered = &self.gtao_filtered_texture;
+        if [self.gtao_width, self.gtao_height] == raw
+            && [filtered.width(), filtered.height()] == full
+        {
+            return false;
+        }
+        [self.gtao_width, self.gtao_height] = raw;
+        (self.gtao_raw_texture, self.gtao_raw_view) =
+            occlusion_target(device, "vela-lighting gtao raw", raw);
+        (self.gtao_filtered_texture, self.gtao_filtered_view) =
+            occlusion_target(device, "vela-lighting gtao filtered", full);
+        true
+    }
+
+    /// [`Self::set_gtao`] for contact shadows.
+    #[cfg(feature = "contact-shadows")]
+    pub fn set_contact(&mut self, device: &w::Device, enabled: bool) -> bool {
+        let size = if enabled {
+            [self.width, self.height]
+        } else {
+            [1, 1]
+        };
+        if [self.contact_texture.width(), self.contact_texture.height()] == size {
+            return false;
+        }
+        (self.contact_texture, self.contact_view) =
+            occlusion_target(device, "vela-lighting contact shadows", size);
+        true
+    }
+
+    pub fn new(device: &w::Device, width: u32, height: u32, _gtao_downsample: u32) -> Self {
         let width = width.max(1);
         let height = height.max(1);
-        let _ = gtao_downsample;
 
         let depth_texture = create_2d(
             device,
@@ -343,46 +386,18 @@ impl ScreenTargets {
             (vt, vv, ht, hv, hpv)
         };
 
+        // Their first frame gives the two their size, see `set_gtao` and `set_contact`.
         #[cfg(feature = "gtao")]
-        let (
-            gtao_width,
-            gtao_height,
-            gtao_raw_texture,
-            gtao_raw_view,
-            gtao_filtered_texture,
-            gtao_filtered_view,
-        ) = {
-            let ds = gtao_downsample.clamp(1, 2);
-            let gw = width.div_ceil(ds).max(1);
-            let gh = height.div_ceil(ds).max(1);
-            let usage = w::TextureUsages::STORAGE_BINDING | w::TextureUsages::TEXTURE_BINDING;
-            let raw = create_2d(device, "vela-lighting gtao raw", gw, gh, AO_FORMAT, usage);
-            let raw_v = raw.create_view(&Default::default());
-            let flt = create_2d(
-                device,
-                "vela-lighting gtao filtered",
-                width,
-                height,
-                AO_FORMAT,
-                usage,
-            );
-            let flt_v = flt.create_view(&Default::default());
-            (gw, gh, raw, raw_v, flt, flt_v)
-        };
-
+        let [
+            (gtao_raw_texture, gtao_raw_view),
+            (gtao_filtered_texture, gtao_filtered_view),
+        ] = [
+            occlusion_target(device, "vela-lighting gtao raw", [1, 1]),
+            occlusion_target(device, "vela-lighting gtao filtered", [1, 1]),
+        ];
         #[cfg(feature = "contact-shadows")]
-        let (contact_texture, contact_view) = {
-            let ct = create_2d(
-                device,
-                "vela-lighting contact shadows",
-                width,
-                height,
-                AO_FORMAT,
-                w::TextureUsages::STORAGE_BINDING | w::TextureUsages::TEXTURE_BINDING,
-            );
-            let cv = ct.create_view(&Default::default());
-            (ct, cv)
-        };
+        let (contact_texture, contact_view) =
+            occlusion_target(device, "vela-lighting contact shadows", [1, 1]);
 
         Self {
             width,
@@ -419,9 +434,9 @@ impl ScreenTargets {
             #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
             hdr_snapshot_generation: 0,
             #[cfg(feature = "gtao")]
-            gtao_width,
+            gtao_width: 1,
             #[cfg(feature = "gtao")]
-            gtao_height,
+            gtao_height: 1,
             #[cfg(feature = "gtao")]
             gtao_raw_texture,
             #[cfg(feature = "gtao")]
@@ -436,6 +451,19 @@ impl ScreenTargets {
             contact_view,
         }
     }
+}
+
+/// A texture that ambient occlusion or contact shadows compute.
+#[cfg(any(feature = "gtao", feature = "contact-shadows"))]
+pub fn occlusion_target(
+    device: &w::Device,
+    label: &str,
+    [width, height]: [u32; 2],
+) -> (w::Texture, w::TextureView) {
+    let usage = w::TextureUsages::STORAGE_BINDING | w::TextureUsages::TEXTURE_BINDING;
+    let texture = create_2d(device, label, width, height, AO_FORMAT, usage);
+    let view = texture.create_view(&Default::default());
+    (texture, view)
 }
 
 /// Neutral 1x1 fallback textures & minimal dummy buffers for disabled stages.

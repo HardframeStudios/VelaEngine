@@ -61,7 +61,8 @@ layout(std430, set = 0, binding = 3) readonly buffer ClusterMetaBuf {
 };
 // 2 uvec4 per DAG instance job:
 //   jobs[2*j]     = (instance_row, tile_offset_vec4, tile_count, tile_prefix_end)
-//   jobs[2*j + 1] = (group_offset_vec4, residency_offset, group_count, flags: bit0=double_sided, bit1=cutout)
+//   jobs[2*j + 1] = (group_offset_vec4, residency_offset, group_count, flags:
+//                    bit 1 = cutout, bit 28 / 31 = drop triangles of positive / negative winding)
 layout(std430, set = 0, binding = 4) readonly buffer JobsBuf {
     uvec4 jobs[];
 };
@@ -406,7 +407,7 @@ void cut_group(uint invocation, bool late) {
     }
 
     uint c_pool_base = (res >> 1u) & 0x3FFFFFFFu;
-    bool double_sided = (job1.w & 1u) != 0u;
+    bool single_sided = (job1.w & 0x80000000u) != 0u;
     uint flags = params.state.z;
     bool test_hiz = (flags & 2u) != 0u;
     bool record_stats = (flags & 4u) != 0u;
@@ -443,7 +444,7 @@ void cut_group(uint invocation, bool late) {
             continue;
         }
         vec3 wc = transform_point(inst, cmeta.center_radius.xyz);
-        if (!double_sided && is_backface_cone(inst, wc, cmeta.center_radius.w, cmeta.cone)) {
+        if (single_sided && is_backface_cone(inst, wc, cmeta.center_radius.w, cmeta.cone)) {
             continue;
         }
         if (record_stats) {
@@ -456,8 +457,8 @@ void cut_group(uint invocation, bool late) {
                 if (!late) {
                     uint rslot = atomicAdd(ctrl[31], 1u);
                     if (rslot < params.stream_info.z) {
-                        uint cluster_ds = c_idx | (double_sided ? 0x80000000u : 0u) | ((job1.w & 2u) << 29u);
-                        work_queues[params.stream_info.w + rslot] = uvec2(cluster_ds, job0.x);
+                        uint tagged = c_idx | (job1.w & 0x90000000u) | ((job1.w & 2u) << 29u);
+                        work_queues[params.stream_info.w + rslot] = uvec2(tagged, job0.x);
                     }
                 }
                 continue;
@@ -469,7 +470,7 @@ void cut_group(uint invocation, bool late) {
             vis_clusters[vslot] = uvec4(
                 job0.x,
                 cmeta.vert_offset,
-                cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job1.w & 2u) << 28u),
+                cmeta.tri_offset | (job1.w & 0x90000000u) | ((job1.w & 2u) << 28u),
                 (cmeta.half_z_tris_flags >> 16u) | coverage
             );
         }
@@ -725,9 +726,8 @@ void main() {
         return;
     }
     uvec2 item = work_queues[params.stream_info.w + r];
-    GpuClusterMeta cmeta = cluster_meta[item.x & 0x3FFFFFFFu];
+    GpuClusterMeta cmeta = cluster_meta[item.x & 0x0FFFFFFFu];
     uint inst_row = item.y;
-    bool double_sided = (item.x & 0x80000000u) != 0u;
     Instance inst = instances[instance_row(inst_row)];
     float stretch = instance_stretch(inst);
     vec3 wc = transform_point(inst, cmeta.center_radius.xyz);
@@ -740,7 +740,7 @@ void main() {
         vis_clusters[vslot] = uvec4(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((item.x & 0x40000000u) >> 1u),
+            cmeta.tri_offset | (item.x & 0x90000000u) | ((item.x & 0x40000000u) >> 1u),
             cmeta.half_z_tris_flags >> 16u
         );
     }

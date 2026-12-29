@@ -210,6 +210,18 @@ pub fn transform_instance_point(inst: &Instance, p: Vec3) -> Vec3 {
     )
 }
 
+/// Flags of a cluster job: which winding in clip space `cluster_compact.glsl` leaves out.
+/// Neither for a two-sided mesh, the positive one where a mirroring transform turned the
+/// front faces over. `sides` is a value of
+/// [`InstanceTable::double_sided`](crate::view::InstanceTable::double_sided).
+pub const fn winding_drops(sides: Option<u8>) -> u32 {
+    match sides {
+        Some(0) => 1 << 31,
+        Some(crate::view::table::MIRRORED) => 1 << 28,
+        _ => 0,
+    }
+}
+
 /// One view's draw calls and its row stream: a `u32` instance row per drawn instance.
 #[derive(Default)]
 pub struct Stream {
@@ -377,8 +389,9 @@ impl Stream {
     pub fn resolve_clusters(&mut self, device: &w::Device, queue: &w::Queue, pool: &GeometryPool) {
         self.resolve_clusters_with(device, queue, pool, &[]);
     }
-    /// Like [`Stream::resolve_clusters`], supplying per-row `double_sided` flags (`1` = two-sided)
-    /// so Stage 3 DAG culling can enable normal-cone backface culling on single-sided meshes.
+    /// Like [`Stream::resolve_clusters`], supplying the per-row flags of
+    /// [`InstanceTable::double_sided`](crate::view::InstanceTable::double_sided) so single-sided
+    /// meshes lose their back faces, by cluster and by triangle.
     pub fn resolve_clusters_with(
         &mut self,
         device: &w::Device,
@@ -432,8 +445,7 @@ impl Stream {
                     continue;
                 };
                 if slot.dag_group_count > 0 && slot.dag_tile_count > 0 {
-                    let ds_bit =
-                        u32::from(double_sided.get(row as usize).copied().unwrap_or(1) != 0);
+                    let drops = winding_drops(double_sided.get(row as usize).copied());
                     self.total_dag_tiles = self.total_dag_tiles.saturating_add(slot.dag_tile_count);
                     self.total_dag_groups =
                         self.total_dag_groups.saturating_add(slot.dag_group_count);
@@ -527,18 +539,17 @@ impl Stream {
                         slot.dag_group_offset,
                         slot.residency_offset,
                         slot.dag_group_count,
-                        ds_bit,
+                        drops,
                     ]);
                 } else if slot.cluster_count > 0 {
-                    let ds_bit =
-                        u32::from(double_sided.get(row as usize).copied().unwrap_or(1) != 0);
+                    let drops = winding_drops(double_sided.get(row as usize).copied());
                     self.total_gpu_clusters =
                         self.total_gpu_clusters.saturating_add(slot.cluster_count);
                     self.total_gpu_tris =
                         self.total_gpu_tris.saturating_add(slot.cluster_tri_count);
                     self.cluster_jobs.push([
                         encoded,
-                        slot.cluster_offset | (ds_bit << 31),
+                        slot.cluster_offset | drops,
                         slot.cluster_count,
                         self.total_gpu_clusters,
                     ]);

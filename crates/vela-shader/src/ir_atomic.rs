@@ -244,83 +244,69 @@ pub struct AtomicTarget {
     pub whole: bool,
     /// Upgrade specific struct member indices inside an array-of-struct (or top-level struct) to `Atomic`.
     pub fields: HashSet<u32>,
+    /// What atomic operations reach: struct member indices from the global down to the scalar,
+    /// without the array indices on the way.
+    pub paths: Vec<Vec<u32>>,
 }
 
-/// Trace a pointer expression back to `(GlobalVariable, optional struct member index)`.
+impl AtomicTarget {
+    /// The part of this target inside member `index`. The block around a storage buffer is no
+    /// element struct, so there `fields` stay for the structs below it.
+    pub fn member(&self, index: u32, in_ssbo_wrapper: bool) -> Self {
+        Self {
+            whole: self.whole || !in_ssbo_wrapper && self.fields.contains(&index),
+            fields: if in_ssbo_wrapper {
+                self.fields.clone()
+            } else {
+                HashSet::new()
+            },
+            paths: self
+                .paths
+                .iter()
+                .filter(|path| path.first() == Some(&index))
+                .map(|path| path[1..].to_vec())
+                .collect(),
+        }
+    }
+}
+
+/// Trace a pointer expression back to its `GlobalVariable` and the path of struct members that
+/// leads from there to the target ([`AtomicTarget::paths`]).
 pub fn trace_pointer_target(
     exprs: &naga::Arena<Expression>,
     mut ptr: Handle<Expression>,
     types: &naga::UniqueArena<Type>,
     globals: &naga::Arena<GlobalVariable>,
-) -> Option<(Handle<GlobalVariable>, Option<u32>)> {
-    let mut member_chain: Vec<u32> = Vec::with_capacity(4);
-    loop {
+) -> Option<(Handle<GlobalVariable>, Vec<u32>)> {
+    // Every access from the target up, with the number of the constant ones.
+    let mut accesses = Vec::with_capacity(4);
+    let global = loop {
         match &exprs[ptr] {
-            Expression::GlobalVariable(gv) => {
-                let target_field =
-                    resolve_inner_struct_field(globals[*gv].ty, &member_chain, types);
-                return Some((*gv, target_field));
-            }
+            Expression::GlobalVariable(global) => break *global,
             Expression::Access { base, .. } => {
+                accesses.push(None);
                 ptr = *base;
             }
             Expression::AccessIndex { base, index } => {
-                member_chain.push(*index);
+                accesses.push(Some(*index));
                 ptr = *base;
             }
             _ => return None,
         }
-    }
-}
-
-/// Given a `GlobalVariable`'s type and reversed `AccessIndex` chain, determine whether the atomic
-/// targets a specific struct field inside an element struct (`Some(field_idx)`) or the whole buffer (`None`).
-pub fn resolve_inner_struct_field(
-    root_ty: Handle<Type>,
-    rev_indices: &[u32],
-    types: &naga::UniqueArena<Type>,
-) -> Option<u32> {
-    let mut ty = root_ty;
-    let mut depth_structs = 0usize;
-    let mut last_struct_field = None;
-    for &idx in rev_indices.iter().rev() {
-        match &types[ty].inner {
-            TypeInner::Struct { members, .. } => {
-                depth_structs += 1;
-                if depth_structs >= 2 {
-                    last_struct_field = Some(idx);
-                }
-                if let Some(m) = members.get(idx as usize) {
-                    ty = m.ty;
-                } else {
-                    break;
-                }
+    };
+    let mut ty = globals[global].ty;
+    let mut path = Vec::with_capacity(accesses.len());
+    for access in accesses.into_iter().rev() {
+        ty = match (&types[ty].inner, access) {
+            (TypeInner::Struct { members, .. }, Some(index)) => {
+                path.push(index);
+                members.get(index as usize)?.ty
             }
-            TypeInner::Array { base, .. } => {
-                ty = *base;
-            }
+            (TypeInner::Array { base, .. }, _) => *base,
             _ => break,
-        }
+        };
     }
-    if let TypeInner::Struct { members, .. } = &types[root_ty].inner
-        && let Some(first_idx) = rev_indices.last().copied()
-        && let Some(m) = members.get(first_idx as usize)
-        && let TypeInner::Array { base, .. } = &types[m.ty].inner
-        && let TypeInner::Struct { .. } = &types[*base].inner
-    {
-        return last_struct_field;
-    }
-    if depth_structs == 1
-        && matches!(&types[root_ty].inner, TypeInner::Struct { .. })
-        && let Some(first_idx) = rev_indices.last().copied()
-        && let TypeInner::Struct { members, .. } = &types[root_ty].inner
-        && let Some(m) = members.get(first_idx as usize)
-        && matches!(&types[m.ty].inner, TypeInner::Scalar(_))
-        && members.len() > 1
-    {
-        return Some(first_idx);
-    }
-    None
+    Some((global, path))
 }
 
 /// Recursively scan a `Block` for `Statement::Atomic` and record global targets.
@@ -334,15 +320,12 @@ pub fn collect_block_atomics(
     for stmt in block {
         match stmt {
             Statement::Atomic { pointer, .. } => {
-                if let Some((gv, field)) =
+                if let Some((gv, path)) =
                     trace_pointer_target(&func.expressions, *pointer, types, globals)
                 {
-                    let entry = out.entry(gv).or_default();
-                    match field {
-                        Some(f) => {
-                            entry.fields.insert(f);
-                        }
-                        None => entry.whole = true,
+                    let paths = &mut out.entry(gv).or_default().paths;
+                    if !paths.contains(&path) {
+                        paths.push(path);
                     }
                 }
             }
@@ -376,8 +359,9 @@ pub fn upgrade_type_to_atomic(
 ) -> Handle<Type> {
     let span = types.get_span(ty);
     let cloned = types[ty].clone();
+    let reached = target.whole || target.paths.iter().any(Vec::is_empty);
     match cloned.inner {
-        TypeInner::Scalar(s) if target.whole => types.insert(
+        TypeInner::Scalar(s) if reached => types.insert(
             Type {
                 name: None,
                 inner: TypeInner::Atomic(s),
@@ -406,17 +390,8 @@ pub fn upgrade_type_to_atomic(
             let mut new_members = Vec::with_capacity(members.len());
             let mut changed = false;
             for (idx, m) in members.into_iter().enumerate() {
-                let new_ty = if in_ssbo_wrapper {
-                    upgrade_type_to_atomic(m.ty, target, false, types)
-                } else if target.whole || target.fields.contains(&(idx as u32)) {
-                    let sub_target = AtomicTarget {
-                        whole: true,
-                        fields: HashSet::new(),
-                    };
-                    upgrade_type_to_atomic(m.ty, &sub_target, false, types)
-                } else {
-                    m.ty
-                };
+                let inside = target.member(idx as u32, in_ssbo_wrapper);
+                let new_ty = upgrade_type_to_atomic(m.ty, &inside, false, types);
                 if new_ty != m.ty {
                     changed = true;
                 }

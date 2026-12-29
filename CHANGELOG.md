@@ -424,6 +424,9 @@ same bytes as before, except with `--profile astc`.
   of failing the frame with a work-tile byte error; oversized clouds now render whenever the
   device's storage buffer fits them, or report the actual sphere buffer size in `BufferTooLarge`.
   `CloudFrame` gains `tile_u` (320 bytes) and `CloudDispatch` gains `tiles`.
+- GPU `Particles` dispatches simulation workgroups in rows so emitters can reach up to
+  `1 << 24` (`16,777,216`) particles when device buffer limits allow, instead of failing
+  with `None` above `4,194,240`.
 
 ### Added
 

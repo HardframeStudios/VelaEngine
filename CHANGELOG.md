@@ -135,6 +135,9 @@ same bytes as before, except with `--profile astc`.
   left side decides. `continue` in a `do … while` goes to the condition instead of past it, and
   `d[k++] += 3`, `atomicAdd(d[k++], v)` and an `out` argument `d[k++]` evaluate the index once.
   Where a call cannot be put right, as `f(k, d[k++])`, it is an error that names the call.
+- `float a[2][3]` in GLSL is two arrays of three, as the language says, and no longer three of
+  two. In a buffer or a uniform block this moves the elements: a program that wrote its data
+  the other way round to match has to change. `float a[2], b;` no longer makes `b` an array.
 - Roughness picks up normal map detail when the ORM map is smaller than the normal
   map, and detail that `--max-texture-size` removed. Such surfaces get rougher and
   sparkle less.

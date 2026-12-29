@@ -318,6 +318,9 @@ same bytes as before, except with `--profile astc`.
   outputs, constants, variables, buffers and members of a block without an instance name. The later
   declaration hid the earlier one, so a shader could read an output that nothing had written. Entry
   points and stages may still use one name for different things.
+- `SurfaceDetail::Soil` and `WeatheredStone` keep their pattern in place when
+  `Scene::rebase_origin` shifts the scene; it starts anew once in 8192 m. A renderer of your own
+  sets `LitRenderer::origin`. `LitFrame` in `lit_group0.glsl` ends with a new `origin`.
 - `KHR_texture_transform` rotates textures in the right direction.
 - Bloom of a light of one pixel keeps its strength while it moves through a picture with an odd
   width or height. It changed up to four times from pixel to pixel.

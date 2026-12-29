@@ -185,6 +185,7 @@ pub struct LitFrameUniform {
     pub ssr_range: [f32; 4],
     #[cfg(feature = "transmission-shadows")]
     pub shadows: crate::gpu::OpticalShadows,
+    pub origin: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]

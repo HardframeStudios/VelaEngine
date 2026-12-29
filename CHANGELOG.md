@@ -102,6 +102,8 @@ same bytes as before, except with `--profile astc`.
   black. The mip level of a cookie follows from the plane of the surface, so it is right at
   the edges of objects and at a reduced resolution, where it was too coarse.
   `eval_clustered_local_lights` in GLSL takes the geometric normal after the shading normal.
+- `Mixer::render_with_sends` clears both buses to their ends. With buses of different lengths
+  the longer one kept the sound of the block before.
 - Transparent surfaces of `LightingPipeline` have a group 0 without the ambient occlusion
   and contact shadows of what is behind them, which they never read. Draw with
   `LitRenderer::blend_pipeline` after binding `prepare_blend()` in place of `lit_bg`.

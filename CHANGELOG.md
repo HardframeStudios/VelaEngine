@@ -98,6 +98,7 @@ same bytes as before, except with `--profile astc`.
   of the `active_*` and `static_*` pairs, `LitBindInputs` has no `static_shadow_array`.
   In `lit_group0.glsl` bindings 9 and 17 are gone and binding 16 is `shadow_blockers`:
   build your own shaders of group 0 again.
+- `gpu::Renderer` casts no shadow from a mesh with `layers = 0`, as `LightingPipeline` does.
 - In a browser `LightingPipeline::new` no longer compiles every pipeline before the
   first frame. Wait for `frame_pipelines(&scene).compile()` before it and spawn
   `pipelines().compile_each()` behind it; what is left out is built at its first use,

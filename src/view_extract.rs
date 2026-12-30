@@ -339,8 +339,7 @@ impl RenderList {
         simd::for_each_bit(&mask, |row| {
             // The blank kind of an unwritten row casts nothing, nor does a mesh on no layer.
             let kind = &table.kinds.kinds[table.kind[row] as usize];
-            let casts = kind.cast_shadows && kind.layers != 0;
-            let Some(level) = kind.levels.first().filter(|_| casts) else {
+            let Some(level) = kind.levels.first().filter(|_| kind.casts_shadow()) else {
                 return;
             };
             let g = &level.geometry;

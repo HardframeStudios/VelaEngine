@@ -5,9 +5,9 @@ use crate::{
     geometry::Vertex,
     scene::Scene,
     shader::{FAST_PIPELINE_OPTIONS, bind_group_layout_from_contract, scene_contract},
-    view::{Camera, RenderList},
+    view::{Camera, InstanceTable, RenderList},
 };
-use glam::{Affine3A, Mat4, Vec3};
+use glam::{Affine3A, Mat4, Vec3, Vec4};
 
 /// Computed orthographic shadow frustum for [`build_auto_shadow_view`] and [`ShadowCache`].
 #[derive(Clone, Copy, Debug)]
@@ -165,6 +165,116 @@ impl AutoShadowFrustum {
     }
 }
 
+/// World bounds of shadow casters and receivers in one pass.
+/// Without a mix of kinds there is no need to look up each row's kind.
+#[inline]
+pub fn shadow_bounds<const MIXED: bool>(table: &InstanceTable) -> [(Vec3, Vec3); 2] {
+    let mut lo = [[Vec4::splat(f32::INFINITY); 3]; 2];
+    let mut hi = [[Vec4::splat(f32::NEG_INFINITY); 3]; 2];
+    // One sign per lane. Zero excludes unwritten rows and objects on no layer.
+    let classify = |kind: u32| {
+        let kind = &table.kinds.kinds[kind as usize];
+        if kind.casts_shadow() {
+            1.
+        } else if kind.layers != 0 {
+            -1.
+        } else {
+            0.
+        }
+    };
+    // Keep the common kinds in one KiB. Four scattered MeshKind lookups
+    // per packet dominate the bounds calculation on interleaved meshes.
+    let mut flags = [0.; 256];
+    if MIXED && table.kinds.kinds.len() <= flags.len() {
+        for (i, flag) in flags.iter_mut().enumerate().take(table.kinds.kinds.len()) {
+            *flag = classify(i as u32);
+        }
+    }
+    let n = table.len();
+    let end = n - n % 4;
+    for i in (0..end).step_by(4) {
+        let load = |column: &[f32]| Vec4::from_slice(&column[i..]);
+        let mut centers = [load(&table.cx), load(&table.cy), load(&table.cz)];
+        let halves = [load(&table.hx), load(&table.hy), load(&table.hz)];
+        let finite = centers[0].abs().cmplt(Vec4::splat(f32::INFINITY));
+        if !finite.all() {
+            centers = centers.map(|v| Vec4::select(finite, v, Vec4::ZERO));
+        }
+        let classes = if MIXED {
+            let ids = table.kind.as_chunks::<4>().0[i / 4];
+            if table.kinds.kinds.len() <= flags.len() {
+                Vec4::from_array(ids.map(|id| flags[id as u8 as usize]))
+            } else {
+                Vec4::from_array(ids.map(classify))
+            }
+        } else {
+            Vec4::ONE
+        };
+        let masks = [
+            finite & classes.cmpgt(Vec4::ZERO),
+            finite & classes.cmplt(Vec4::ZERO),
+        ];
+        for (index, mask) in masks.into_iter().enumerate() {
+            if !mask.any() {
+                continue;
+            }
+            for axis in 0..3 {
+                let (low, high) = (&mut lo[index][axis], &mut hi[index][axis]);
+                let c = centers[axis];
+                // An excluded lane contributes (+infinity, -infinity).
+                let h = Vec4::select(mask, halves[axis], Vec4::splat(f32::NEG_INFINITY));
+                *low = low.min(c - h);
+                *high = high.max(c + h);
+            }
+        }
+    }
+    let mut bounds = std::array::from_fn(|i| {
+        (
+            Vec3::from_array(lo[i].map(Vec4::min_element)),
+            Vec3::from_array(hi[i].map(Vec4::max_element)),
+        )
+    });
+    for i in end..n {
+        let b = table.bounds(i);
+        let class = if MIXED { classify(table.kind[i]) } else { 1. };
+        if b.center.x.is_finite() && class != 0. {
+            let (low, high) = &mut bounds[usize::from(class < 0.)];
+            *low = low.min(b.center - b.half_size);
+            *high = high.max(b.center + b.half_size);
+        }
+    }
+    bounds
+}
+
+/// Farthest possible shadow receiver inside the column below the map.
+pub fn shadow_reach(
+    (lo, hi): (Vec3, Vec3),
+    center: Vec3,
+    radius: f32,
+    [right, up, dir]: [Vec3; 3],
+) -> Option<f32> {
+    // Points under the shadow map are `center - t * dir` give or take `side`. Every axis
+    // bounds `t` as it does for a ray against a box.
+    let side = radius * (right.abs() + up.abs());
+    let (mut first, mut last) = (0.0_f32, f32::INFINITY);
+    for axis in 0..3 {
+        let (near, far) = (
+            center[axis] - side[axis] - hi[axis],
+            center[axis] + side[axis] - lo[axis],
+        );
+        if dir[axis].abs() < 1e-6 {
+            if near > 0.0 || far < 0.0 {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = (near / dir[axis], far / dir[axis]);
+        first = first.max(a.min(b));
+        last = last.min(a.max(b));
+    }
+    (first <= last && last.is_finite()).then_some(last)
+}
+
 /// Compute a texel-snapped orthographic shadow frustum around `main_list.table`
 /// without extracting casters.
 pub fn compute_auto_shadow_frustum(
@@ -174,21 +284,19 @@ pub fn compute_auto_shadow_frustum(
     shadow_size: u32,
 ) -> Option<AutoShadowFrustum> {
     let table = &main_list.table;
-    let mut min_pt = Vec3::splat(f32::INFINITY);
-    let mut max_pt = Vec3::splat(f32::NEG_INFINITY);
-    let mut any = false;
-    for i in 0..table.len() {
-        let cx = table.cx[i];
-        if !cx.is_finite() {
-            continue;
-        }
-        let c = Vec3::new(cx, table.cy[i], table.cz[i]);
-        let h = Vec3::new(table.hx[i], table.hy[i], table.hz[i]);
-        min_pt = min_pt.min(c - h);
-        max_pt = max_pt.max(c + h);
-        any = true;
-    }
-    if !any || !min_pt.is_finite() || !max_pt.is_finite() {
+    // The first kind is blank. Avoid a per-row kind lookup in all-caster scenes.
+    let mixed = table
+        .kinds
+        .kinds
+        .iter()
+        .skip(1)
+        .any(|k| k.rows > 0 && !k.casts_shadow());
+    let [(min_pt, max_pt), receivers] = if mixed {
+        shadow_bounds::<true>(table)
+    } else {
+        shadow_bounds::<false>(table)
+    };
+    if !min_pt.is_finite() || !max_pt.is_finite() {
         return None;
     }
     let center = 0.5 * (min_pt + max_pt);
@@ -206,8 +314,16 @@ pub fn compute_auto_shadow_frustum(
         + up * ((center.dot(up) / texel).round() * texel)
         + dir * center.dot(dir);
     let near = 0.1_f32;
-    let far = (radius * 4.0 + 2.0).max(1.0);
-    let eye = snapped_center + dir * (radius * 2.0 + 1.0);
+    let above = radius * 2.0 + 1.0;
+    // A receiver may extend the map down the sun axis, never sideways.
+    let mut below = above;
+    if receivers.0.is_finite()
+        && let Some(reach) = shadow_reach(receivers, snapped_center, radius, [right, up, dir])
+    {
+        below = below.max(reach + 0.1 * radius);
+    }
+    let far = above + below;
+    let eye = snapped_center + dir * above;
     let light_world = Affine3A::from_cols(right.into(), up.into(), dir.into(), eye.into());
     let projection = Camera::orthographic(radius * 2.0, near, far)
         .projection_matrix(1.0)

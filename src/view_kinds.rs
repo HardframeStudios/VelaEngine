@@ -158,6 +158,10 @@ pub struct MeshKinds {
     pub live_slots: u32,
 }
 impl MeshKind {
+    pub fn casts_shadow(&self) -> bool {
+        self.cast_shadows && self.layers != 0
+    }
+
     pub fn blank() -> Self {
         Self {
             key: KindKey::default(),

@@ -8,6 +8,84 @@ use super::{
 use crate::{Aabb, Filter, OrientedBox, OrientedCapsule, Shape, SpatialWorld};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
 
+/// Whether contacts that push with the impulse `push`, and hold with up to `grip` of friction, can
+/// carry a body: it slides down a steeper slope, and a wall or a ceiling carries nothing.
+#[inline]
+pub fn carries(push: Vec3, grip: f32, up: Vec3) -> bool {
+    /// Slope that counts as level even without friction, for rounding.
+    const LEVEL: f32 = 1e-3;
+    let height = push.dot(up);
+    let aside = (push - up * height).length();
+    height > 0.0 && aside <= height * (grip / push.length() + LEVEL)
+}
+
+impl super::Link {
+    /// World velocity of a point of the link.
+    pub fn velocity_at(&self, world_point: Vec3) -> Vec3 {
+        let r = glam::Vec3A::from(world_point - self.world_pos);
+        Vec3::from(self.world_vel.lin + self.world_vel.ang.cross(r))
+    }
+}
+
+impl ArticulatedContact {
+    /// A contact of the links `pair`, or of one with the world, before it is solved. `rub` is the
+    /// friction and the restitution.
+    pub fn new(
+        (link_a, link_b): (usize, Option<usize>),
+        contact: crate::Contact,
+        point: Vec3,
+        (friction, restitution): (f32, f32),
+        surface: u32,
+    ) -> Self {
+        let (t1, t2) = orthonormal_basis(contact.normal);
+        Self {
+            link_a,
+            link_b,
+            point,
+            normal: contact.normal,
+            depth: contact.depth,
+            friction,
+            restitution,
+            surface,
+            normal_impulse: 0.0,
+            tangent_impulse: [0.0; 2],
+            push_impulse: 0.0,
+            restitution_bias: 0.0,
+            push_bias: 0.0,
+            inv_mass_n: 0.0,
+            inv_mass_t1: 0.0,
+            inv_mass_t2: 0.0,
+            t1,
+            t2,
+            floor_velocity: Vec3::ZERO,
+        }
+    }
+}
+
+/// Add a point where a link lies on a flat face. Of the points on one plane only the outermost two
+/// stay: a floor of many triangles then holds a link as one face does.
+pub fn add_resting(contacts: &mut Vec<ArticulatedContact>, new: ArticulatedContact) {
+    /// Farthest a point may be off the plane, and smallest cosine between the normals.
+    const PLANE: (f32, f32) = (1e-4, 0.999_99);
+    let mut same = contacts.iter_mut().filter(|old| {
+        (old.link_a, old.link_b, old.surface) == (new.link_a, None, new.surface)
+            && old.normal.dot(new.normal) > PLANE.1
+            && (old.point - new.point).dot(new.normal).abs() < PLANE.0
+    });
+    if let (Some(one), Some(two)) = (same.next(), same.next()) {
+        let length = one.point.distance_squared(two.point);
+        let (near, far) = (
+            new.point.distance_squared(one.point),
+            new.point.distance_squared(two.point),
+        );
+        if near.max(far) > length {
+            *(if near < far { one } else { two }) = new;
+        }
+    } else {
+        contacts.push(new);
+    }
+}
+
 impl ArticulatedBody {
     /// One batched query. In a still world no link needs a transformation into floor axes.
     pub fn gather_contacts<const MOVING: bool>(
@@ -331,6 +409,26 @@ impl ArticulatedBody {
                 .extend(gone.map(|floor| floor.followed(self.root_pos)));
         }
 
+        // Near floors tell how they move before a link touches them, in a world where they may.
+        let ahead = if changes {
+            (self.links.iter().zip(&self.aabb_scratch))
+                .filter(|(link, bounds)| bounds.half.x >= 0.0 && (loose || is_fast(link)))
+                .map(|(link, &bounds)| look_ahead(link, bounds, loose, dt))
+                .reduce(|(a, far), (b, other)| (joined_bounds(a, b), far.max(other)))
+        } else {
+            None
+        };
+        let known = (self.root_pos, &self.last_floors[..], self.looked);
+        self.looked =
+            ahead.is_some_and(|ahead| note_near(world, filter, ahead, known, &mut self.floors));
+
+        // A body that hopped off a moving floor meets it again.
+        if self.contacts.is_empty() && self.floors.is_empty() {
+            let gone = self.last_floors.iter().filter(|floor| floor.moved());
+            self.floors
+                .extend(gone.map(|floor| floor.followed(self.root_pos)));
+        }
+
         for &(a_u16, b_u16) in &self.self_pairs {
             let a = a_u16 as usize;
             let b = b_u16 as usize;
@@ -366,7 +464,11 @@ impl ArticulatedBody {
             self.rebound(iters);
         }
         if !self.fixed_base {
+            // `a_local` is the change as seen from the turning axes of the root. Until the pose
+            // moves, `root_vel` stays in the axes of the start of the tick, so add the turn back.
+            let turn = self.root_vel.ang.cross(self.root_vel.lin);
             self.root_vel = self.root_vel.plus(self.links[0].a_local.scale(dt));
+            self.root_vel.lin += turn * dt;
         }
         for l in self.links.iter_mut().skip(1) {
             l.qd += l.qdd * dt;
@@ -427,6 +529,34 @@ impl ArticulatedBody {
                 }
             }
         }
+        // A bounce that keeps the share `e` of the speed keeps `e * e` of the height, measured from
+        // the surface: that share of the depth stays and the rest goes at once.
+        let inv_dt = dt.recip();
+        let baumgarte = self.config.baumgarte.max(0.0);
+        let slop = self.config.slop;
+        let mut needs_push = false;
+        // A body that stands on something does not fall in this tick. One contact may carry it, or
+        // all of them together, as the walls of a ditch do.
+        let mut stands = false;
+        let up = -Vec3::from_array(self.config.gravity).normalize_or_zero();
+        let (mut support, mut grip) = (Vec3::ZERO, 0.0);
+        for ct in &mut self.contacts {
+            let share = if ct.restitution_bias > 0.0 {
+                1.0 - ct.restitution * ct.restitution
+            } else {
+                baumgarte
+            };
+            ct.push_bias = ((ct.depth - slop) * share).max(0.0) * inv_dt;
+            needs_push |= ct.push_bias > 0.0;
+            if ct.link_b.is_none() && ct.normal_impulse > 0.0 && ct.restitution_bias <= 0.0 {
+                let push = ct.normal * ct.normal_impulse;
+                let hold = ct.friction * ct.normal_impulse;
+                stands |= carries(push, hold, up);
+                support += push;
+                grip += hold;
+            }
+        }
+        stands |= carries(support, grip, up);
         if needs_push {
             self.solve_pushes(iters);
         }

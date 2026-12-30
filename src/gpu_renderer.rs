@@ -113,8 +113,11 @@ impl Renderer {
         shadow_size: u32,
         scene_gpu: SharedGpuScene,
     ) -> Self {
-        let renderer =
-            Self::with_trusted_shader_and_scene(device, format, shadow_size, SHADER, scene_gpu);
+        // SAFETY: `SHADER` is built from `scene.glsl` against `scene_contract()`, accesses only
+        // in-bounds instance/vertex indices, and has no unbounded loops.
+        let renderer = unsafe {
+            Self::with_trusted_shader_and_scene(device, format, shadow_size, SHADER, scene_gpu)
+        };
         #[cfg(feature = "vertex-colors")]
         let renderer = renderer.with_builtin_colors();
         renderer
@@ -199,20 +202,26 @@ impl Renderer {
         let shader = create_checked_shader_module(device, Some("vela scene"), source);
         Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
     }
-    /// Use the unchecked fast path only for the engine's build-time validated `scene.glsl`.
-    /// Other WGSL gets the same runtime checks as [`Self::with_shader_and_scene`].
-    pub fn with_trusted_shader_and_scene(
+    /// Build a renderer from a pre-validated WGSL shader without `wgpu` runtime bounds or
+    /// loop checks (`ShaderRuntimeChecks::unchecked()`).
+    ///
+    /// Prefer [`Self::with_shader_and_scene`] or [`Self::with_compiled_shader`] for custom shaders.
+    ///
+    /// # Safety
+    /// The caller must guarantee that `source`:
+    /// 1. Is valid WGSL matching [`crate::shader::scene_contract`] (for example, compiled at
+    ///    build time via `vela-shader`).
+    /// 2. Keeps every buffer, storage, and texture index within the bounds of the bound resources.
+    /// 3. Terminates in every loop so no out-of-bounds GPU access or infinite loop can occur.
+    pub unsafe fn with_trusted_shader_and_scene(
         device: &w::Device,
         format: w::TextureFormat,
         shadow_size: u32,
         source: &str,
         scene_gpu: SharedGpuScene,
     ) -> Self {
-        if source != SHADER {
-            return Self::with_shader_and_scene(device, format, shadow_size, source, scene_gpu);
-        }
-        // SAFETY: Only the engine's exact build-time validated shader reaches this path.
-        let shader = unsafe { create_trusted_shader_module(device, Some("vela scene"), SHADER) };
+        // SAFETY: Caller upholds all `create_trusted_shader_module` invariants documented above.
+        let shader = unsafe { create_trusted_shader_module(device, Some("vela scene"), source) };
         Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
     }
     /// Shared constructor wiring pipelines, uniforms, shadow resources, and bind groups for `shader`.

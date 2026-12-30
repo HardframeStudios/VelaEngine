@@ -35,7 +35,7 @@ pub mod quantized;
 pub mod read;
 #[path = "gltf_uv.rs"]
 pub mod uv;
-pub use node::{node_rotation, node_transform};
+pub use node::{node_rotation, node_transform, node_transform_with_warnings};
 use read::column;
 pub use uv::{MapKind, MaterialMaps, MaterialUv, material_uv_transform};
 
@@ -84,6 +84,9 @@ pub fn import_with_options(bytes: &[u8], root: Option<&Path>, opts: &BakeOptions
 }
 
 pub type Buffers<'a> = Vec<Cow<'a, [u8]>>;
+
+/// [`document_with_options`] with the default ones. It does not tell of unsupported extensions
+/// either: ask [`unsupported_extensions`].
 pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, Buffers<'a>)> {
     document_with_options(bytes, root, &BakeOptions::default())
 }
@@ -92,6 +95,10 @@ pub fn document<'a>(bytes: &'a [u8], root: Option<&Path>) -> Result<(Document, B
 ///
 /// Compressed buffer views come out decoded: the document points to the decoded
 /// data, and extensions with nothing left to read are gone from the required ones.
+///
+/// So are the [`is_dispensable`] ones, and this function says nothing of them: an importer of
+/// your own asks [`unsupported_extensions`] with the document. Animation channels that are left
+/// out are told only by [`document_with_warnings`].
 pub fn document_with_options<'a>(
     bytes: &'a [u8],
     root: Option<&Path>,
@@ -140,10 +147,19 @@ pub fn document_with_warnings<'a>(
         );
     }
     for ext in &model.extensions_required {
-        ensure!(supported(ext), "unsupported required extension: {ext}");
+        ensure!(
+            supported(ext) || is_dispensable(ext),
+            "unsupported required extension: {ext}"
+        );
+        // The warning about it comes from the used ones, where a file may have forgotten it.
+        if !supported(ext) && !model.extensions_used.contains(ext) {
+            model.extensions_used.push(ext.clone());
+        }
     }
     // The gltf crate rejects the ones it does not read itself.
-    model.extensions_required.retain(|ext| !is_unpacked(ext));
+    model
+        .extensions_required
+        .retain(|ext| !is_unpacked(ext) && !is_dispensable(ext));
     #[cfg(feature = "meshopt")]
     let packed = meshopt::Streams::detach(&mut model, opts.max_decompressed_size)?;
     let doc = Document::from_json(model)?;
@@ -200,6 +216,21 @@ pub fn is_unpacked(extension: &str) -> bool {
             ))
 }
 
+/// Extensions that change only the look of a material, such as `KHR_materials_unlit`, by their
+/// names. The geometry and the basic material can be read without them.
+pub fn is_material_look(extension: &str) -> bool {
+    !supported(extension)
+        && extension
+            .split_once('_')
+            .is_some_and(|(_, name)| name.starts_with("materials_"))
+}
+
+/// Unsupported extensions without which the whole model can still be read: a warning even where the
+/// file requires them. The channels of `KHR_animation_pointer` are left out, see [`channels`].
+pub fn is_dispensable(extension: &str) -> bool {
+    is_material_look(extension) || matches!(extension, "KHR_animation_pointer" | "KHR_xmp_json_ld")
+}
+
 pub fn supported(extension: &str) -> bool {
     is_unpacked(extension)
         || matches!(
@@ -209,7 +240,7 @@ pub fn supported(extension: &str) -> bool {
         || (cfg!(feature = "scene") && extension == "KHR_lights_punctual")
 }
 
-/// Optional extensions the import ignores.
+/// Extensions the import ignores: optional ones and [`is_dispensable`].
 pub fn unsupported_extensions(doc: &Document) -> impl Iterator<Item = Warning> {
     doc.extensions_used().filter(|e| !supported(e)).map(|e| {
         Warning::new(
@@ -422,8 +453,8 @@ pub fn static_scene_with_options(
             "cycle or shared child node"
         );
         ensure!(n.skin().is_none(), "skinning requires a static pose export");
-        let (translation, rot, scale) =
-            node_transform(&n).with_context(|| format!("node {}", n.index()))?;
+        let (translation, rot, scale) = node_transform_with_warnings(&n, &mut bake.warnings)
+            .with_context(|| format!("node {}", n.index()))?;
         let mut node = Node {
             parent,
             translation: translation.to_array(),

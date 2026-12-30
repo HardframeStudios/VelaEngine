@@ -98,7 +98,8 @@ pub fn import_with_warnings(
     while let Some((node, parent)) = stack.pop() {
         let id = u32::try_from(joints.len())?;
         let (translation, rotation, scale) =
-            crate::gltf::node_transform(&node).with_context(|| format!("node {}", node.index()))?;
+            crate::gltf::node_transform_with_warnings(&node, warnings)
+                .with_context(|| format!("node {}", node.index()))?;
         joints.push(Joint {
             name: node.name().unwrap_or_default().into(),
             parent,
@@ -120,11 +121,22 @@ pub fn import_with_warnings(
                 .max()
                 .context("empty mesh")?;
             if let Some(defaults) = node.weights().or_else(|| mesh.weights()) {
+                let place = || format!("node {}", node.index());
                 ensure!(
-                    defaults.len() == binding.count && defaults.iter().all(|v| v.is_finite()),
-                    "invalid default weights"
+                    defaults.iter().all(|v| v.is_finite()),
+                    "{}: default weights that are no finite numbers",
+                    place()
                 );
-                weights.extend_from_slice(defaults);
+                if defaults.len() != binding.count {
+                    let detail = format!(
+                        "{} default weights for {} morph targets, the others count as 0",
+                        defaults.len(),
+                        binding.count
+                    );
+                    warnings.push(Warning::new(WarningKind::Animation, place(), detail));
+                }
+                let all = defaults.iter().copied().chain(std::iter::repeat(0.));
+                weights.extend(all.take(binding.count));
             } else {
                 weights.resize(weights.len() + binding.count, 0.);
             }
@@ -137,7 +149,27 @@ pub fn import_with_warnings(
                     ));
                     continue;
                 }
-                meshes.push(primitive(&p, &buffers, binding, node.skin())?);
+                let place = || {
+                    let mesh = mesh.index();
+                    format!("node {} mesh {mesh} primitive {}", node.index(), p.index())
+                };
+                let known = warnings.len();
+                let bound = p
+                    .attributes()
+                    .any(|(s, _)| matches!(s, Semantic::Joints(_) | Semantic::Weights(_)));
+                let skin = node.skin().filter(|_| bound);
+                if node.skin().is_some() && !bound {
+                    warnings.push(Warning::new(
+                        WarningKind::Animation,
+                        "",
+                        "without JOINTS_0 and WEIGHTS_0 it follows its node, not the skin",
+                    ));
+                }
+                let stored = primitive_with_warnings(&p, &buffers, binding, skin, warnings);
+                meshes.push(stored.with_context(place)?);
+                for warning in &mut warnings[known..] {
+                    warning.place = place();
+                }
             }
         }
         bindings[node.index()] = binding;
@@ -264,9 +296,7 @@ pub fn append_channel(
     let valid = match channel.target().property() {
         Property::Translation | Property::Scale => float && output.dimensions() == Dim::Vec3,
         Property::Rotation => numeric && output.dimensions() == Dim::Vec4,
-        Property::MorphTargetWeights => {
-            numeric && output.dimensions() == Dim::Scalar && binding.count > 0
-        }
+        Property::MorphTargetWeights => numeric && output.dimensions() == Dim::Scalar,
     };
     ensure!(valid, "invalid animation output");
     let reader = channel.reader(|b| Some(&buffers[b.index()]));
@@ -285,10 +315,14 @@ pub fn append_channel(
         ),
         ReadOutputs::Rotations(it) => (Channel::Rotation, it.into_f32().map(Vec4::from).collect()),
         ReadOutputs::MorphTargetWeights(it) => {
+            ensure!(
+                binding.count != 0,
+                UnplayableKeys("the mesh of its node has no morph targets")
+            );
             let weights: Vec<_> = it.into_f32().collect();
             ensure!(
                 weights.len().is_multiple_of(binding.count),
-                "invalid morph channel"
+                UnplayableKeys("its values do not fit the number of morph targets")
             );
             tracks.reserve(binding.count);
             let mut values = Vec::with_capacity(weights.len() / binding.count);
@@ -299,7 +333,7 @@ pub fn append_channel(
                         .chunks_exact(binding.count)
                         .map(|row| Vec4::X * row[i]),
                 );
-                tracks.push(AnimationTrack::compress(
+                tracks.push(track(
                     Channel::Weight,
                     binding.offset + u32::try_from(i)?,
                     kind,
@@ -310,13 +344,7 @@ pub fn append_channel(
             return Ok(());
         }
     };
-    tracks.push(AnimationTrack::compress(
-        channel,
-        binding.node,
-        kind,
-        &times,
-        &values,
-    )?);
+    tracks.push(track(channel, binding.node, kind, &times, &values)?);
     Ok(())
 }
 
@@ -337,11 +365,49 @@ impl Offsets<'_> {
     }
 }
 
+/// Influences that [`Influence::normalized`] refuses, but whose meaning is clear, and whether
+/// weights changed: a weight below 0 counts as 0, a joint without weight as any, and a vertex
+/// without weights follows its first joint, as in three.js.
+pub fn repair(raw: Influence, joint_count: usize) -> Option<(Influence, bool)> {
+    if !raw.weights.iter().all(|w| w.is_finite()) {
+        return None;
+    }
+    let mut out = Influence {
+        joints: raw.joints,
+        weights: raw.weights.map(|w| w.max(0.)),
+    };
+    for (joint, _) in out
+        .joints
+        .iter_mut()
+        .zip(out.weights)
+        .filter(|(joint, weight)| *weight == 0. && usize::from(**joint) >= joint_count)
+    {
+        *joint = 0;
+    }
+    if out.weights == [0.; 4] {
+        out.weights[0] = 1.;
+    }
+    let changed = out.weights != raw.weights;
+    Some((out.normalized(joint_count).ok()?, changed))
+}
+
+/// [`primitive_with_warnings`] for callers who do not ask what was changed.
 pub fn primitive(
     p: &gltf::Primitive<'_>,
     buffers: &[Cow<'_, [u8]>],
     binding: Binding,
     skin: Option<gltf::Skin<'_>>,
+) -> Result<Primitive> {
+    primitive_with_warnings(p, buffers, binding, skin, &mut Vec::new())
+}
+
+/// One triangle primitive of the mesh of a node.
+pub fn primitive_with_warnings(
+    p: &gltf::Primitive<'_>,
+    buffers: &[Cow<'_, [u8]>],
+    binding: Binding,
+    skin: Option<gltf::Skin<'_>>,
+    warnings: &mut Vec<Warning>,
 ) -> Result<Primitive> {
     let n = p
         .get(&Semantic::Positions)
@@ -452,22 +518,38 @@ pub fn primitive(
                     joints[slot] = j;
                     weights[slot] = w;
                 }
+                if merged.is_empty() {
+                    (joints, weights) = (sets[0].0[v], sets[0].1[v]);
+                }
                 push(Influence { joints, weights });
             }
         }
         influences.extend((0..vertices.len()).map(|i| original[source(i)]));
         if bad {
             // Normalizing again changes no verdict: a bad element was kept raw.
-            for influence in &influences {
-                influence.normalized(joint_count)?;
+            let mut changed = false;
+            for influence in &mut influences {
+                if influence.normalized(joint_count).is_err() {
+                    let (repaired, lost) = repair(*influence, joint_count).context(
+                        "a vertex has a weight that is no number or a joint outside its skin",
+                    )?;
+                    *influence = repaired;
+                    changed |= lost;
+                }
+            }
+            if changed {
+                warnings.push(Warning::new(
+                    WarningKind::Animation,
+                    format!("primitive {}", p.index()),
+                    "skin weights below 0 count as 0, and vertices without weights follow their \
+                     first joint",
+                ));
             }
         }
     }
     let target_count = p.morph_targets().len();
-    ensure!(
-        target_count == 0 || target_count == binding.count,
-        "inconsistent morph count"
-    );
+    // Fewer than another primitive of the mesh has is fine: they take the first weights.
+    ensure!(target_count <= binding.count, "inconsistent morph count");
     // Missing base normals split each triangle into three independent corners.
     // Rebuild the face at unit morph weight in that same order.
     let face_offsets = |moved: Option<&[[f32; 3]]>| -> Vec<[f32; 3]> {

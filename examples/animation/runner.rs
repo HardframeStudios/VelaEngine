@@ -1,5 +1,6 @@
 //! A single procedural rig. The mover is not the pelvis; feet can drive the
 //! controller without sending head bob or the suit hose motion into it.
+use super::super::skin_errors::SkinErrors;
 use anyhow::Result;
 use std::{f32::consts::TAU, sync::Arc};
 use vela::{
@@ -18,6 +19,7 @@ pub struct Runner {
     pub parts: Vec<(Object, GpuSkin)>,
     pub skin: Skin,
     pub palette: BonePalette,
+    pub errors: SkinErrors,
     pub speed: f32,
     pub distance: f32,
 }
@@ -395,6 +397,7 @@ impl Runner {
             parts,
             skin,
             palette: BonePalette::new(18),
+            errors: SkinErrors::default(),
             speed: 0.,
             distance: 0.,
         })
@@ -423,12 +426,15 @@ impl Runner {
     }
     pub fn prepare(&mut self, scene: &mut Scene) -> Result<()> {
         let pose = &self.graph.mixer.pose;
-        self.palette
-            .update(&self.skin, Some(pose), Mat4::IDENTITY)?;
+        let mut posed = (self.palette).update(&self.skin, Some(pose), Mat4::IDENTITY);
         for (id, gpu) in &mut self.parts {
             scene.transform_mut(*id)?.position = self.controller.feet();
-            gpu.prepare(scene, &[*id], &self.palette, &pose.weights[..gpu.targets])?;
+            posed = posed.and_then(|()| {
+                gpu.prepare(scene, &[*id], &self.palette, &pose.weights[..gpu.targets])
+                    .map(|_| ())
+            });
         }
+        self.errors.note("the cosmonaut", posed);
         Ok(())
     }
 }

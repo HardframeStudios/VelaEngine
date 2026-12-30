@@ -160,12 +160,13 @@ pub fn run(save: bool) -> Result<()> {
         black_box(&image);
     });
     results.push(("draw", image.len(), p50, p95));
-    let date = report::utc_date_fallback();
+    let source = report::probe_source();
     let cpu = report::probe_cpu();
-    let commit =
-        report::cmd_stdout("git", &["rev-parse", "HEAD"]).unwrap_or_else(|| "nogit00".into());
     let mut md = format!(
-        "# Audio / {cpu}\n\n{date} · {commit} · 48 kHz, 256 stereo frames per block, 301 runs. Room: one 288 x 144 step. Draw: full display at tick 950, excluding presentation.\n\n| Work | Voices, cells or pixels | p50 ns | p95 ns |\n|---|---:|---:|---:|\n"
+        "# Audio / {cpu}\n\n{} · {}{} · 48 kHz, 256 stereo frames per block, 301 runs. Room: one 288 x 144 step. Draw: full display at tick 950, excluding presentation.\n\n| Work | Voices, cells or pixels | p50 ns | p95 ns |\n|---|---:|---:|---:|\n",
+        source.date,
+        source.commit_full,
+        if source.dirty { " (dirty)" } else { "" }
     );
     for (name, n, p50, p95) in &results {
         md.push_str(&format!("| {name} | {n} | {p50} | {p95} |\n"));
@@ -173,17 +174,24 @@ pub fn run(save: bool) -> Result<()> {
     println!("{md}");
     if save {
         let stem = format!(
-            "benchmarks/{date}_{}_{}-audio",
-            &commit[..commit.len().min(7)],
+            "benchmarks/{}_{}_{}-audio",
+            source.date,
+            source.commit_tag,
             report::slugify(&cpu)
         );
         let rows = results
             .iter()
             .map(|&(name, n, p50, p95)| json!({"name":name,"count":n,"p50_ns":p50,"p95_ns":p95}))
             .collect::<Vec<_>>();
-        let text = serde_json::to_string_pretty(
-            &json!({"cpu":cpu,"date":date,"commit":commit,"rate":48000,"block":256,"runs":301,"audio":rows}),
-        )?;
+        let text = serde_json::to_string_pretty(&json!({
+            "cpu": cpu,
+            "date": source.date,
+            "commit": source.commit_full,
+            "rate": 48000,
+            "block": 256,
+            "runs": 301,
+            "audio": rows
+        }))?;
         report::publish(&format!("{stem}.json"), Some(&format!("{stem}.md")), |_| {
             Ok((text, Some(md)))
         })?;

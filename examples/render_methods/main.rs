@@ -12,6 +12,7 @@
 pub mod assets;
 pub mod bench;
 pub mod metrics;
+pub mod report;
 pub mod scenes;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -38,6 +39,7 @@ use vela::{
 pub const DEFAULT_RES: [u32; 2] = [1280, 720];
 pub const DEFAULT_FRAMES: u32 = 60;
 pub const DEFAULT_WARMUP: u32 = 15;
+pub const DEFAULT_ROUNDS: u32 = 6;
 pub const DEFAULT_LIGHTS: usize = 256;
 
 /// Parsed CLI options for interactive, headless capture, benchmark, and switch stress modes.
@@ -54,6 +56,7 @@ pub struct Options {
     pub frames: u32,
     pub frames_explicit: bool,
     pub warmup: u32,
+    pub rounds: u32,
     pub moving: bool,
     pub output: Option<String>,
     pub json: Option<String>,
@@ -76,6 +79,7 @@ impl Default for Options {
             frames: DEFAULT_FRAMES,
             frames_explicit: false,
             warmup: DEFAULT_WARMUP,
+            rounds: DEFAULT_ROUNDS,
             moving: false,
             output: None,
             json: None,
@@ -165,6 +169,7 @@ impl Options {
                     opts.frames_explicit = true;
                 }
                 "--warmup" => opts.warmup = value("--warmup")?.parse()?,
+                "--rounds" => opts.rounds = value("--rounds")?.parse::<u32>()?.max(1),
                 "--moving" => opts.moving = true,
                 "--output" => opts.output = Some(value("--output")?),
                 "--json" => opts.json = Some(value("--json")?),
@@ -197,6 +202,7 @@ pub fn print_help() {
            --lights <N>               Local light count for many-lights (default 256)\n\
            --frames <N>               Measured frames per variant (default 60)\n\
            --warmup <N>               Warmup frames per variant (default 15)\n\
+           --rounds <N>               Turns the frames of a variant are split into (default 6)\n\
            --moving                   Orbit camera during benchmark\n\
            --output <path.ppm|.png>   Save headless rendered frame\n\
            --json <path.json>         Export structured benchmark JSON report\n\
@@ -678,6 +684,7 @@ pub fn main() -> Result<()> {
             },
             warmup: opts.warmup,
             frames: opts.frames,
+            rounds: opts.rounds,
             moving: opts.moving,
             run_switch_test: true,
             json_path: opts.json,
@@ -701,7 +708,7 @@ pub fn main() -> Result<()> {
             },
             opts.resolution,
         )?;
-        bench::print_switch_result(&res);
+        report::print_switch_result(&res);
         return Ok(());
     }
 

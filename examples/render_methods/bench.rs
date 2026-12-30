@@ -1,16 +1,19 @@
 //! Multi-scenario x multi-method x multi-resolution headless benchmark runner,
-//! real-time method switching stress test, Markdown tables, Pareto summary, and JSON export.
+//! and real-time method switching stress test.
 
 use crate::{
     metrics::{ImageQuality, ReadbackScratch, Stats, compute_image_quality, median_opt},
+    report::{
+        print_cross_scenario_summary, print_slice_tables, print_switch_result, write_json_report,
+    },
     scenes::{BuiltScenario, ScenarioConfig, ScenarioId, build_scenario, set_orbit_camera},
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use vela::{
-    devtools::{Value, json, serde_json},
     gpu::wgpu as w,
     lighting::{
         LightingPipeline, PassTimings, RenderMethod, RenderMethodConfig, RenderMethodStats,
+        STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS, STAGE_GTAO,
     },
     time::Instant,
 };
@@ -46,6 +49,16 @@ pub struct MethodVariant {
     pub tier: QualityTier,
     pub method: RenderMethod,
     pub config: RenderMethodConfig,
+    /// Draws no GTAO and no contact shadows. Such a variant is held against the reference
+    /// that skips them too, or its speed would be that of the missing effects.
+    pub without_screen_space: bool,
+}
+
+impl MethodVariant {
+    /// The variant others are compared with: the default method with the same effects.
+    pub fn is_reference(&self) -> bool {
+        self.tier == QualityTier::Reference
+    }
 }
 
 /// Build the full ordered list of compiled benchmark variants, optionally filtered to `only`.
@@ -60,6 +73,13 @@ pub fn build_variants(only: Option<RenderMethod>) -> Vec<MethodVariant> {
             tier,
             method,
             config,
+            // Neither has the normals that the two effects read.
+            without_screen_space: match method {
+                RenderMethod::ForwardLdr => true,
+                #[cfg(feature = "render-forward-plus")]
+                RenderMethod::ForwardPlus => true,
+                _ => false,
+            },
         });
     };
 
@@ -195,7 +215,18 @@ pub fn build_variants(only: Option<RenderMethod>) -> Vec<MethodVariant> {
     }
 
     if let Some(filter) = only {
-        all.retain(|v| v.tier == QualityTier::Reference || v.method == filter);
+        all.retain(|v| v.is_reference() || v.method == filter);
+    }
+    if let Some(reference) = all.first().cloned() {
+        all.insert(
+            1,
+            MethodVariant {
+                key: "vis-prepass-plain".into(),
+                label: "VisPrepass (Ref, no AO/contact)".into(),
+                without_screen_space: true,
+                ..reference
+            },
+        );
     }
     all
 }
@@ -209,6 +240,9 @@ pub struct BenchConfig {
     pub scenario_cfg: ScenarioConfig,
     pub warmup: u32,
     pub frames: u32,
+    /// Turns the frames of a variant are split into. The variants alternate, so that a change
+    /// of the GPU clock or another program on it meets all of them.
+    pub rounds: u32,
     pub moving: bool,
     pub run_switch_test: bool,
     pub json_path: Option<String>,
@@ -235,6 +269,10 @@ pub struct VariantRow {
     pub cpu: Stats,
     pub frame: Stats,
     pub gpu_total_p50: Option<f64>,
+    /// Difference between the slowest and the fastest round, in percent of the median GPU time.
+    pub spread: Option<f64>,
+    /// Median GPU time of every round.
+    pub gpu_rounds: Vec<f64>,
     pub stages: StageBreakdownP50,
     pub wall_fps: f64,
     pub stats: RenderMethodStats,
@@ -290,6 +328,9 @@ pub struct TimingSamples {
     pub rays: Vec<f64>,
     pub lit: Vec<f64>,
     pub aa: Vec<f64>,
+    /// Median GPU time of every round.
+    pub rounds: Vec<f64>,
+    pub wall_seconds: f64,
 }
 
 impl TimingSamples {
@@ -306,24 +347,8 @@ impl TimingSamples {
             rays: Vec::with_capacity(cap),
             lit: Vec::with_capacity(cap),
             aa: Vec::with_capacity(cap),
-        }
-    }
-
-    pub fn clear(&mut self) {
-        for buf in [
-            &mut self.cpu,
-            &mut self.frame,
-            &mut self.total,
-            &mut self.shd,
-            &mut self.pre,
-            &mut self.grid,
-            &mut self.ao,
-            &mut self.cnt,
-            &mut self.rays,
-            &mut self.lit,
-            &mut self.aa,
-        ] {
-            buf.clear();
+            rounds: Vec::with_capacity(16),
+            wall_seconds: 0.0,
         }
     }
 
@@ -408,18 +433,23 @@ pub fn create_offscreen_target(
 
 /// Reusable scratch buffers shared across all variants of a benchmark slice.
 pub struct BenchScratch {
-    pub samples: TimingSamples,
     pub readback: ReadbackScratch,
-    pub ref_rgba: Vec<u8>,
+    /// Pictures of the reference with GTAO and contact shadows, and of the one without.
+    pub ref_rgba: [Vec<u8>; 2],
     pub cand_rgba: Vec<u8>,
 }
 
+impl Default for BenchScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl BenchScratch {
-    pub fn new(frames: u32) -> Self {
+    pub fn new() -> Self {
         Self {
-            samples: TimingSamples::with_capacity(frames as usize),
             readback: ReadbackScratch::default(),
-            ref_rgba: Vec::new(),
+            ref_rgba: [Vec::new(), Vec::new()],
             cand_rgba: Vec::new(),
         }
     }
@@ -439,7 +469,7 @@ pub fn run_suite(adapter: &w::Adapter, gpu: GpuCtx<'_>, cfg: &BenchConfig) -> Re
     let variants = build_variants(cfg.method_filter);
     ensure!(!variants.is_empty(), "no rendering variants selected");
 
-    let mut scratch = BenchScratch::new(cfg.frames);
+    let mut scratch = BenchScratch::new();
     let mut slices = Vec::with_capacity(cfg.scenarios.len() * cfg.resolutions.len());
 
     println!("# Vela Render Methods Benchmark");
@@ -519,12 +549,11 @@ pub fn run_slice(
 ) -> Result<SliceReport> {
     let (target_tex, target_view) = create_offscreen_target(gpu.device, gpu.format, res);
     let mut rows = Vec::with_capacity(variants.len());
-    scratch.ref_rgba.clear();
+    scratch.ref_rgba.iter_mut().for_each(Vec::clear);
 
     // Stabilize GPU boost clocks and shadow-cache pages before measuring the first row.
     if let Some(first) = variants.first() {
-        pipe.settings.render_method = first.method;
-        pipe.settings.render_config = first.config;
+        select_variant(pipe, built, first);
         set_orbit_camera(
             &mut built.scene,
             built.camera,
@@ -537,14 +566,39 @@ pub fn run_slice(
         }
     }
 
-    for variant in variants {
-        rows.push(measure_variant(
+    let rounds = cfg.rounds.clamp(1, cfg.frames);
+    let per_round = cfg.frames.div_ceil(rounds);
+    let mut samples: Vec<TimingSamples> = variants
+        .iter()
+        .map(|_| TimingSamples::with_capacity((per_round * rounds) as usize))
+        .collect();
+    for round in 0..rounds {
+        // Back and forth: no variant always follows the same neighbour.
+        for turn in 0..variants.len() {
+            let i = if round % 2 == 0 {
+                turn
+            } else {
+                variants.len() - 1 - turn
+            };
+            measure_round(
+                gpu,
+                pipe,
+                built,
+                &target_view,
+                &variants[i],
+                (cfg, round, per_round),
+                &mut samples[i],
+            )?;
+        }
+    }
+    for (variant, samples) in variants.iter().zip(&mut samples) {
+        rows.push(finish_variant(
             gpu,
             pipe,
             built,
             (&target_tex, &target_view, res),
             variant,
-            cfg,
+            samples,
             scratch,
         )?);
     }
@@ -562,34 +616,50 @@ pub fn run_slice(
     })
 }
 
-/// Execute warmup + timed frames + RGBA8 quality parity check for one `MethodVariant`.
-pub fn measure_variant(
+/// Set the method of `variant` and the effects it is measured with.
+pub fn select_variant(pipe: &mut LightingPipeline, built: &BuiltScenario, variant: &MethodVariant) {
+    pipe.settings.render_method = variant.method;
+    pipe.settings.render_config = variant.config;
+    pipe.settings.stages = if variant.without_screen_space {
+        built.settings.stages & !(STAGE_GTAO | STAGE_BENT_NORMAL | STAGE_CONTACT_SHADOWS)
+    } else {
+        built.settings.stages
+    };
+    pipe.renderer.temporal_jitter = false;
+}
+
+/// One round of warmup and timed frames for one `MethodVariant`.
+pub fn measure_round(
     gpu: GpuCtx<'_>,
     pipe: &mut LightingPipeline,
     built: &mut BuiltScenario,
-    (target_tex, target_view, res): (&w::Texture, &w::TextureView, [u32; 2]),
+    target_view: &w::TextureView,
     variant: &MethodVariant,
-    cfg: &BenchConfig,
-    scratch: &mut BenchScratch,
-) -> Result<VariantRow> {
-    pipe.settings.render_method = variant.method;
-    pipe.settings.render_config = variant.config;
-    pipe.renderer.temporal_jitter = false;
-    scratch.samples.clear();
-
-    let mut angle = built.orbit.initial_angle;
+    (cfg, round, frames): (&BenchConfig, u32, u32),
+    samples: &mut TimingSamples,
+) -> Result<()> {
+    select_variant(pipe, built, variant);
+    // A moving camera goes on from where the last round of this variant left it.
+    let step_angle = built.orbit.speed * (1.0 / 60.0);
+    let mut angle = built.orbit.initial_angle + step_angle * (round * frames) as f32;
     set_orbit_camera(&mut built.scene, built.camera, &built.orbit, angle)?;
 
+    // Later rounds find every pipeline and texture in place, but the timings of the last
+    // frames of the previous variant are still on their way.
+    let warmup = if round == 0 {
+        cfg.warmup.max(8)
+    } else {
+        cfg.warmup.clamp(4, 8)
+    };
+    let gpu_before = samples.total.len();
     let mut prev_seq = pipe.renderer.poll_timings().sample_seq;
-    let total_steps = cfg.warmup + cfg.frames;
     let mut wall_start = Instant::now();
-
-    for step in 0..total_steps {
-        if step == cfg.warmup {
+    for step in 0..warmup + frames {
+        if step == warmup {
             wall_start = Instant::now();
         }
-        if cfg.moving {
-            angle += built.orbit.speed * (1.0 / 60.0);
+        if cfg.moving && step >= warmup {
+            angle += step_angle;
             set_orbit_camera(&mut built.scene, built.camera, &built.orbit, angle)?;
         }
         let t0 = Instant::now();
@@ -599,56 +669,70 @@ pub fn measure_variant(
         let frame_ms = t0.elapsed().as_secs_f64() * 1000.0;
         let timings = pipe.renderer.poll_timings();
 
-        if step >= cfg.warmup {
-            scratch.samples.cpu.push(cpu_ms);
-            scratch.samples.frame.push(frame_ms);
+        if step >= warmup {
+            samples.cpu.push(cpu_ms);
+            samples.frame.push(frame_ms);
             if timings.sample_seq != prev_seq && !timings.reallocated {
-                scratch.samples.push_pass_timings(&timings);
+                samples.push_pass_timings(&timings);
             }
         }
         prev_seq = timings.sample_seq;
     }
+    samples.wall_seconds += wall_start.elapsed().as_secs_f64();
+    let mut round_gpu = samples.total[gpu_before..].to_vec();
+    samples.rounds.extend(median_opt(&mut round_gpu));
+    Ok(())
+}
 
-    let wall_fps = f64::from(cfg.frames) / wall_start.elapsed().as_secs_f64().max(1e-9);
-    let render_stats = pipe.renderer.render_stats;
-
-    if cfg.moving {
-        set_orbit_camera(
-            &mut built.scene,
-            built.camera,
-            &built.orbit,
-            built.orbit.initial_angle,
-        )?;
-        for _ in 0..2 {
-            pipe.render(gpu.queue, &mut built.scene, built.camera, target_view)?;
-            gpu.device.poll(w::PollType::wait_indefinitely())?;
-        }
+/// Draw the picture of `variant`, compare it with its reference and sum up its rounds.
+pub fn finish_variant(
+    gpu: GpuCtx<'_>,
+    pipe: &mut LightingPipeline,
+    built: &mut BuiltScenario,
+    (target_tex, target_view, res): (&w::Texture, &w::TextureView, [u32; 2]),
+    variant: &MethodVariant,
+    samples: &mut TimingSamples,
+    scratch: &mut BenchScratch,
+) -> Result<VariantRow> {
+    select_variant(pipe, built, variant);
+    let angle = built.orbit.initial_angle;
+    set_orbit_camera(&mut built.scene, built.camera, &built.orbit, angle)?;
+    // Culling against the depth of the last frame settles in two.
+    for _ in 0..4 {
+        pipe.render(gpu.queue, &mut built.scene, built.camera, target_view)?;
+        gpu.device.poll(w::PollType::wait_indefinitely())?;
     }
-
+    let render_stats = pipe.renderer.render_stats;
     let (rw, rh) =
         scratch
             .readback
             .read_rgba8(gpu.device, gpu.queue, target_tex, &mut scratch.cand_rgba)?;
     ensure!(rw == res[0] && rh == res[1], "readback extent mismatch");
 
-    let quality = if variant.tier == QualityTier::Reference {
-        scratch.ref_rgba.clear();
-        scratch.ref_rgba.extend_from_slice(&scratch.cand_rgba);
+    let reference = &mut scratch.ref_rgba[usize::from(variant.without_screen_space)];
+    let quality = if variant.is_reference() {
+        reference.clear();
+        reference.extend_from_slice(&scratch.cand_rgba);
         ImageQuality::identical()
-    } else if !scratch.ref_rgba.is_empty() {
-        compute_image_quality(&scratch.ref_rgba, &scratch.cand_rgba, rw, rh)?
     } else {
-        ImageQuality::identical()
+        ensure!(!reference.is_empty(), "the reference is drawn first");
+        compute_image_quality(reference, &scratch.cand_rgba, rw, rh)?
     };
 
-    let cpu = Stats::compute(&mut scratch.samples.cpu);
-    let frame = Stats::compute(&mut scratch.samples.frame);
-    let stages = scratch.samples.compute_stages();
+    let wall_fps = samples.frame.len() as f64 / samples.wall_seconds.max(1e-9);
+    let cpu = Stats::compute(&mut samples.cpu);
+    let frame = Stats::compute(&mut samples.frame);
+    let stages = samples.compute_stages();
+    let by_round = Stats::compute(&mut samples.rounds.clone());
     Ok(VariantRow {
         variant: variant.clone(),
         cpu,
         frame,
         gpu_total_p50: stages.total,
+        spread: stages
+            .total
+            .map(|ms| (by_round.max - by_round.min) / ms.max(1e-6) * 100.0),
+        gpu_rounds: std::mem::take(&mut samples.rounds),
         stages,
         wall_fps,
         stats: render_stats,
@@ -723,265 +807,4 @@ pub fn run_switch_stress_test(
         mean_frame_ms: sum_frame_ms / f64::from(frames_executed.max(1)),
         passed: true,
     })
-}
-
-pub fn fmt_opt_ms(v: Option<f64>) -> String {
-    v.map_or_else(|| "  --".into(), |ms| format!("{ms:5.2}"))
-}
-
-/// End-to-end synchronized frame p50 (ms) used for fair apples-to-apples Pareto ranking
-/// across fragment-resolve and compute-resolve methods on all GPU backends.
-pub fn speed_metric_ms(row: &VariantRow) -> f64 {
-    row.frame.p50
-}
-
-/// Find the fastest non-legacy variant meeting minimum `(psnr_db, ssim)` thresholds.
-pub fn tier_winner(rows: &[VariantRow], min_psnr: f64, min_ssim: f64) -> Option<&VariantRow> {
-    rows.iter()
-        .filter(|r| {
-            r.variant.tier != QualityTier::Legacy
-                && r.quality.psnr_db >= min_psnr
-                && r.quality.ssim >= min_ssim
-        })
-        .min_by(|a, b| speed_metric_ms(a).total_cmp(&speed_metric_ms(b)))
-}
-
-/// Print clean Markdown performance, quality, stage breakdown, and Pareto winner tables.
-pub fn print_slice_tables(slice: &SliceReport) {
-    println!(
-        "## Scenario: `{}` ({}) @ {}x{}",
-        slice.scenario.key(),
-        slice.scenario.label(),
-        slice.resolution[0],
-        slice.resolution[1]
-    );
-    println!(
-        "Meshes: {} | Triangles: {} | Local lights: {} | DAG groups: {} | PBR table: {} | Build: {:.1} ms\n",
-        slice.mesh_count,
-        slice.triangle_count,
-        slice.local_light_count,
-        slice.dag_groups,
-        if slice.has_material_table {
-            "yes"
-        } else {
-            "no"
-        },
-        slice.build_ms
-    );
-    println!(
-        "| Method | Tier | CPU p50 | Frame p50 | Frame p95 | GPU p50 | Wall FPS | Est. B/px | PSNR dB | SSIM | Mean/Max | >2/255% | EdgeErr |"
-    );
-    println!(
-        "| :--- | :---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
-    );
-    for row in &slice.rows {
-        let gpu_str = row
-            .gpu_total_p50
-            .map_or_else(|| "--".into(), |ms| format!("{ms:.2}ms"));
-        let psnr_str = if row.variant.tier == QualityTier::Reference {
-            "REF".into()
-        } else {
-            format!("{:.2}", row.quality.psnr_db)
-        };
-        let ssim_str = if row.variant.tier == QualityTier::Reference {
-            "1.0000".into()
-        } else {
-            format!("{:.4}", row.quality.ssim)
-        };
-        println!(
-            "| {} | {} | {:.2}ms | {:.2}ms | {:.2}ms | {} | {:.1} | {} | {} | {} | {:.2}/{} | {:.2}% | {:.2} |",
-            row.variant.label,
-            row.variant.tier.label(),
-            row.cpu.p50,
-            row.frame.p50,
-            row.frame.p95,
-            gpu_str,
-            row.wall_fps,
-            row.stats.gbuffer_bytes_per_px,
-            psnr_str,
-            ssim_str,
-            row.quality.mean_abs_diff,
-            row.quality.max_channel_diff,
-            row.quality.pct_over_2,
-            row.quality.edge_mean_abs_diff,
-        );
-    }
-
-    println!(
-        "\n### GPU Stage Breakdown (p50 ms) — `Shd / Pre / Grid / AO / Cnt / Rays / Lit / AA`"
-    );
-    println!("| Method | Shd | Pre | Grid | AO | Cnt | Rays | Lit | AA | Total |");
-    println!("| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
-    for row in &slice.rows {
-        let s = &row.stages;
-        println!(
-            "| {} | {} | {} | {} | {} | {} | {} | {} | {} | {} |",
-            row.variant.label,
-            fmt_opt_ms(s.shd),
-            fmt_opt_ms(s.pre),
-            fmt_opt_ms(s.grid),
-            fmt_opt_ms(s.ao),
-            fmt_opt_ms(s.cnt),
-            fmt_opt_ms(s.rays),
-            fmt_opt_ms(s.lit),
-            fmt_opt_ms(s.aa),
-            fmt_opt_ms(s.total),
-        );
-    }
-
-    let base = slice
-        .rows
-        .iter()
-        .find(|r| r.variant.tier == QualityTier::Reference)
-        .map(speed_metric_ms)
-        .unwrap_or(1.0)
-        .max(1e-6);
-    println!();
-    if let Some(w) = tier_winner(&slice.rows, 45.0, 0.998) {
-        let ms = speed_metric_ms(w);
-        println!(
-            "- **Exact Tier Winner** (PSNR >= 45 dB, SSIM >= 0.998): **{}** — Frame p50 {:.2} ms ({:.2}x vs VisPrepass, PSNR {:.2} dB, SSIM {:.4})",
-            w.variant.label,
-            ms,
-            base / ms.max(1e-6),
-            w.quality.psnr_db,
-            w.quality.ssim
-        );
-    }
-    if let Some(w) = tier_winner(&slice.rows, 35.0, 0.985) {
-        let ms = speed_metric_ms(w);
-        println!(
-            "- **Balanced Tier Winner** (PSNR >= 35 dB, SSIM >= 0.985): **{}** — Frame p50 {:.2} ms ({:.2}x vs VisPrepass, PSNR {:.2} dB, SSIM {:.4})",
-            w.variant.label,
-            ms,
-            base / ms.max(1e-6),
-            w.quality.psnr_db,
-            w.quality.ssim
-        );
-    }
-    println!();
-}
-
-pub fn print_switch_result(res: &SwitchStressResult) {
-    println!(
-        "## Real-Time Switching Stress Test\n- Status: **{}** (`{}` @ {}x{}): {} methods x {} loops = {} frames, 0 errors, all timings finite (mean {:.2} ms, max {:.2} ms)\n",
-        if res.passed { "PASS" } else { "FAIL" },
-        res.scenario.key(),
-        res.resolution[0],
-        res.resolution[1],
-        res.methods_tested,
-        res.loops,
-        res.frames_executed,
-        res.mean_frame_ms,
-        res.max_frame_ms,
-    );
-}
-
-pub fn print_cross_scenario_summary(slices: &[SliceReport]) {
-    if slices.len() <= 1 {
-        return;
-    }
-    println!("## Cross-Scenario Pareto Summary");
-    println!(
-        "| Scenario | Resolution | Exact Winner (PSNR>=45dB) | Speedup | Balanced Winner (PSNR>=35dB) | Speedup |"
-    );
-    println!("| :--- | :---: | :--- | ---: | :--- | ---: |");
-    for slice in slices {
-        let base = slice
-            .rows
-            .iter()
-            .find(|r| r.variant.tier == QualityTier::Reference)
-            .map(speed_metric_ms)
-            .unwrap_or(1.0)
-            .max(1e-6);
-        let (ex_name, ex_sp) = tier_winner(&slice.rows, 45.0, 0.998).map_or(("--", 1.0), |r| {
-            (
-                r.variant.label.as_str(),
-                base / speed_metric_ms(r).max(1e-6),
-            )
-        });
-        let (bl_name, bl_sp) = tier_winner(&slice.rows, 35.0, 0.985).map_or(("--", 1.0), |r| {
-            (
-                r.variant.label.as_str(),
-                base / speed_metric_ms(r).max(1e-6),
-            )
-        });
-        println!(
-            "| {} | {}x{} | {} | {:.2}x | {} | {:.2}x |",
-            slice.scenario.key(),
-            slice.resolution[0],
-            slice.resolution[1],
-            ex_name,
-            ex_sp,
-            bl_name,
-            bl_sp,
-        );
-    }
-    println!();
-}
-
-/// Serialize the complete `SuiteReport` to a pretty-printed JSON file.
-pub fn write_json_report(path: &str, report: &SuiteReport) -> Result<()> {
-    let slices_json: Vec<Value> = report
-        .slices
-        .iter()
-        .map(|s| {
-            let rows_json: Vec<Value> = s
-                .rows
-                .iter()
-                .map(|r| {
-                    json!({
-                        "key": r.variant.key, "label": r.variant.label,
-                        "method": r.variant.method.key(), "tier": r.variant.tier.label(),
-                        "cpu_p50_ms": r.cpu.p50, "cpu_p95_ms": r.cpu.p95,
-                        "frame_p50_ms": r.frame.p50, "frame_p95_ms": r.frame.p95,
-                        "gpu_total_p50_ms": r.gpu_total_p50, "wall_fps": r.wall_fps,
-                        "est_gbuffer_bytes_per_px": r.stats.gbuffer_bytes_per_px,
-                        "msaa_samples": r.stats.msaa_samples,
-                        "stages_ms": {
-                            "shd": r.stages.shd, "pre": r.stages.pre, "grid": r.stages.grid,
-                            "ao": r.stages.ao, "cnt": r.stages.cnt, "rays": r.stages.rays,
-                            "lit": r.stages.lit, "aa": r.stages.aa, "total": r.stages.total,
-                        },
-                        "quality": {
-                            "psnr_db": r.quality.psnr_db, "ssim": r.quality.ssim,
-                            "mean_abs_diff": r.quality.mean_abs_diff,
-                            "max_channel_diff": r.quality.max_channel_diff,
-                            "pct_over_2": r.quality.pct_over_2,
-                            "edge_mean_abs_diff": r.quality.edge_mean_abs_diff,
-                        }
-                    })
-                })
-                .collect();
-            json!({
-                "scenario": s.scenario.key(), "label": s.scenario.label(),
-                "resolution": s.resolution, "mesh_count": s.mesh_count,
-                "triangle_count": s.triangle_count, "local_light_count": s.local_light_count,
-                "dag_groups": s.dag_groups, "has_material_table": s.has_material_table,
-                "build_ms": s.build_ms, "rows": rows_json,
-            })
-        })
-        .collect();
-
-    let switch_json = report.switch_test.as_ref().map(|sw| {
-        json!({
-            "passed": sw.passed, "scenario": sw.scenario.key(), "resolution": sw.resolution,
-            "loops": sw.loops, "methods_tested": sw.methods_tested,
-            "frames_executed": sw.frames_executed,
-            "mean_frame_ms": sw.mean_frame_ms, "max_frame_ms": sw.max_frame_ms,
-        })
-    });
-    let doc = json!({
-        "adapter": report.adapter_name,
-        "backend": report.adapter_backend,
-        "compiled_methods": RenderMethod::all_available().iter().map(|m| m.key()).collect::<Vec<_>>(),
-        "slices": slices_json,
-        "switch_test": switch_json,
-    });
-    std::fs::write(
-        path,
-        serde_json::to_string_pretty(&doc).context("serialize JSON")?,
-    )
-    .with_context(|| format!("write {path}"))?;
-    Ok(())
 }

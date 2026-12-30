@@ -586,14 +586,24 @@ impl LitRenderer {
         } else {
             state.prepare_bg_early.as_ref()
         };
+        let timer_slot = if late {
+            SLOT_PREPASS_LATE
+        } else {
+            SLOT_PREPASS
+        };
         if let (Some(cbg), Some(sbg), Some(pbg)) = (compact_bg, compute_bg, prepare_bg) {
+            // Rasterizing here is work of the prepass: without its time the method looks free.
+            let ts = self
+                .timers
+                .as_mut()
+                .and_then(|t| t.compute_writes(timer_slot));
             let mut cpass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
                 label: Some(if late {
                     "vela-lighting sw raster late"
                 } else {
                     "vela-lighting sw raster"
                 }),
-                timestamp_writes: None,
+                timestamp_writes: ts,
             });
             cpass.set_bind_group(0, cbg, &[]);
             cpass.set_bind_group(1, sbg, &[]);
@@ -617,11 +627,6 @@ impl LitRenderer {
         }
 
         // Single render pass: HW whole meshes + HW-routed clusters + tight-bbox indirect SW merge.
-        let timer_slot = if late {
-            SLOT_PREPASS_LATE
-        } else {
-            SLOT_PREPASS
-        };
         let ts = self
             .timers
             .as_mut()

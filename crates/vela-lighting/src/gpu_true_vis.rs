@@ -664,6 +664,7 @@ impl TrueVisState {
         whole: &WholeInstSlotBuffers,
         cl: &ClusterSlotBuffers,
         flags: (usize, bool, bool),
+        ts: Option<w::ComputePassTimestampWrites<'_>>,
     ) {
         let (ph, occ_w, draw_v) = flags;
         if !occ_w && !draw_v {
@@ -672,7 +673,7 @@ impl TrueVisState {
         let lbl = ["tv prep", "tv prep late"][ph];
         let mut cp = enc.begin_compute_pass(&w::ComputePassDescriptor {
             label: Some(lbl),
-            timestamp_writes: None,
+            timestamp_writes: ts,
         });
         let (bgl, dum, dums) = (
             &self.layouts.compact_bgl,
@@ -790,9 +791,15 @@ impl LitRenderer {
             st.sync_virt_idx_bg(&dev, ph, [&cl.indices_early, &cl.indices_late][ph]);
         }
         let d_bg = &self.vis_resolve.dummy_instances_bg;
-        st.encode_prep_pass(&dev, enc, d_bg, whole, cl, (ph, occ_w, draw_v));
-
         let slot = [SLOT_PREPASS, SLOT_PREPASS_LATE][ph];
+        // No span for a pass that is not recorded: its timestamps would never be written.
+        let ts = self
+            .timers
+            .as_mut()
+            .filter(|_| occ_w || draw_v)
+            .and_then(|t| t.compute_writes(slot));
+        st.encode_prep_pass(&dev, enc, d_bg, whole, cl, (ph, occ_w, draw_v), ts);
+
         let ts = self.timers.as_mut().and_then(|t| t.render_writes(slot));
         let Some(st) = self.true_vis.as_ref() else {
             return;
@@ -872,9 +879,14 @@ impl LitRenderer {
         });
 
         if st.ran_whole.iter().any(|&x| x) || st.ran_virt.iter().any(|&x| x) {
+            // Decoding is the price of the thin prepass, so it counts as part of it.
+            let ts = self
+                .timers
+                .as_mut()
+                .and_then(|t| t.compute_writes(SLOT_PREPASS));
             let mut cp = enc.begin_compute_pass(&w::ComputePassDescriptor {
                 label: Some("tv barycentric decode"),
-                timestamp_writes: None,
+                timestamp_writes: ts,
             });
             let cl = &self.culler.main_clusters;
             let cbgs = [cl.compact_bg_early.as_ref(), cl.compact_bg_late.as_ref()];
@@ -912,9 +924,13 @@ impl LitRenderer {
         let colors = self
             .screen
             .prepass_colors(w::LoadOp::Clear(w::Color::TRANSPARENT), None);
+        let ts = self
+            .timers
+            .as_mut()
+            .and_then(|t| t.render_writes(SLOT_PREPASS));
         let mut pass = enc.begin_render_pass(&w::RenderPassDescriptor {
             label: Some("tv decode output"),
-            timestamp_writes: None,
+            timestamp_writes: ts,
             color_attachments: &colors,
             depth_stencil_attachment: depth_att,
             ..Default::default()

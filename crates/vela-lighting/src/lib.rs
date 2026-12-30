@@ -162,6 +162,8 @@ pub mod gpu_passes;
 pub mod gpu_occlusion;
 
 #[cfg(feature = "gpu")]
+pub mod gpu_method_prewarm;
+#[cfg(feature = "gpu")]
 pub mod gpu_prewarm;
 
 #[cfg(feature = "gpu")]

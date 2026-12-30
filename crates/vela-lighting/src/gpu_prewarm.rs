@@ -411,6 +411,7 @@ impl LitRenderer {
         let set = {
             let mut set = set;
             set.add(&self.vis_resolve.filtered_pipeline);
+            self.add_method_pipelines(&mut set);
             #[cfg(feature = "baked-light")]
             if let Some(baked) = self.baked.get() {
                 baked.add_pipelines(&mut set);

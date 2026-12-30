@@ -6,7 +6,7 @@ use anyhow::{Result, ensure};
 use std::sync::{Arc, Mutex, PoisonError};
 use vela::{
     gpu::{self, wgpu as w},
-    lighting::{LightingPipeline, passes::all_pass_contracts},
+    lighting::{LightingPipeline, RenderMethod, passes::all_pass_contracts},
     shader::{ShaderContract, StageResources},
 };
 
@@ -29,7 +29,10 @@ fn errors(lease: &support::Lease, need: StageResources) -> Result<Vec<String>> {
             .unwrap_or_else(PoisonError::into_inner)
             .push(error.to_string());
     }));
-    let pipe = LightingPipeline::new(&device, &queue, FORMAT, 64, 64, 64);
+    let mut pipe = LightingPipeline::new(&device, &queue, FORMAT, 64, 64, 64);
+    for &method in RenderMethod::all_available() {
+        pipe.renderer.prepare_method(method);
+    }
     // Made with the first lit surface. From then on it is one of `pipelines`.
     #[cfg(feature = "baked-light")]
     pipe.renderer.baked_light();

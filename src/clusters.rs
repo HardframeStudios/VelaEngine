@@ -198,7 +198,10 @@ impl<'a> ClusterPackState<'a> {
             }
         };
         let cone = compute_packed_normal_cone(&self.scratch_tris, Some(&self.scratch_vns));
-        let (center, half) = (min * 0.5 + max * 0.5, max * 0.5 - min * 0.5);
+        let Bounds {
+            center,
+            half_size: half,
+        } = Bounds::from_min_max(min, max);
         let box_radius = simd::enclosing_radius(pts, center, 0.);
         clusters.gpu_clusters.push(GpuClusterDesc {
             center: center.to_array(),
@@ -271,7 +274,8 @@ impl Geometry {
                     include(&pack.scratch_pts);
                 }
                 cone = simd::NormalCone::UNCULLABLE.pack_snorm8x4();
-                (min * 0.5 + max * 0.5, max * 0.5 - min * 0.5)
+                let bounds = Bounds::from_min_max(min, max);
+                (bounds.center, bounds.half_size)
             };
             clusters.cx.push(center.x);
             clusters.cy.push(center.y);

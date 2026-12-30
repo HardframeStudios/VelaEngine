@@ -23,6 +23,9 @@ pub const MATERIAL_MAPS_GLSL: &str = include_str!("../shaders/material_maps.glsl
 #[cfg(feature = "glsl")]
 pub const PARALLAX_GLSL: &str = include_str!("../shaders/parallax.glsl");
 
+#[cfg(feature = "glsl")]
+pub mod ir_shadow;
+
 pub mod background;
 pub mod contract;
 pub mod error;

@@ -348,6 +348,9 @@ void main() {
             uint rslot = atomicAdd(ctrl[15], 1u);
             if (rslot < params.state.w) {
                 reject_clusters[rslot] = idx;
+            } else {
+                // The late phase will not see it, shown or not.
+                atomicAdd(ctrl[39], ((cmeta.half_z_tris_flags >> 16u) & 127u) + 1u);
             }
             return;
         }

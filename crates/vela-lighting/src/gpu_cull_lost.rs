@@ -26,6 +26,15 @@ pub enum ShadowLayers {
     Combined = 8,
 }
 
+// More cascades need more slots, or the counts of two layers would share one.
+#[cfg(feature = "csm")]
+const _: () = {
+    use crate::csm::MAX_CASCADES;
+    assert!(ShadowLayers::Movable as usize == MAX_CASCADES);
+    assert!(ShadowLayers::Combined as usize == 2 * MAX_CASCADES);
+    assert!(SHADOW_SLOTS == 3 * MAX_CASCADES);
+};
+
 /// What each layer on screen lost, and which counts are still on their way.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct LostReadback {
@@ -74,8 +83,11 @@ impl LostReadback {
 
 impl ClusterSlotBuffers {
     /// Remember whether the view may draw more than the buffers of this slot hold.
-    pub fn note_bound(&mut self, clusters: u32, tris: u32, over_budget: bool) {
-        self.may_overflow = over_budget || clusters > self.vis_cap || tris > self.indices_cap / 3;
+    pub fn note_bound(&mut self, clusters: u32, tris: u32, groups: u32, over_budget: bool) {
+        self.may_overflow = over_budget
+            || clusters > self.vis_cap
+            || tris > self.indices_cap / 3
+            || groups > self.dag_cand_cap;
     }
 }
 

@@ -171,6 +171,7 @@ impl LitRenderer {
             self.encode_main_legacy_into(encoder, target, main_stream, clear, hdr_on);
             self.culler.finish_stats(encoder);
         }
+        self.submission = None;
     }
 
     /// A full pyramid built by this frame's early pass remains conservative:

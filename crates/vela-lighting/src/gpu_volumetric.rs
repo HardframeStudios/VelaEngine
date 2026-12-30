@@ -5,7 +5,7 @@ use crate::{
     STAGE_CLUSTERED_LIGHTS, STAGE_CSM, STAGE_FROXEL_FOG, STAGE_GOD_RAYS, STAGE_SHADOW_CACHE,
     STAGE_VOLUMETRICS,
     gpu::LitRenderer,
-    gpu_fog_targets::{FogTargets, FroxelTargets, GodRayTarget},
+    gpu_fog_targets::{FogTargets, FroxelPast, FroxelTargets, GodRayTarget},
     gpu_layouts::{FrameInputs, LitFrameUniform, uniform_buffer},
     gpu_pyramid::halved,
     volumetric::PrecomputedPhase,
@@ -20,6 +20,8 @@ use std::num::NonZeroU32;
 #[cfg(feature = "volumetric-fog")]
 use vela_shader::LazyCompute;
 use vela_shader::Retired;
+#[cfg(feature = "volumetric-fog")]
+use vela_shader::{LazyCompute, Submission};
 use wgpu as w;
 
 #[cfg(feature = "volumetric-fog")]
@@ -120,6 +122,7 @@ pub fn create_vol_storage_buf(device: &w::Device, label: &str, bytes: u64) -> w:
 
 /// Only reuse a compatible grid. Reprojection handles small motions; a cut,
 /// projection change, or change to the volume model starts a fresh sequence.
+#[derive(Clone, Copy, Debug)]
 pub struct FroxelHistoryKey {
     pub camera: crate::CameraSliceInput,
     pub fog: crate::volumetric::FogSettings,
@@ -621,6 +624,12 @@ impl LitRenderer {
         if (vol_mask & STAGE_FROXEL_FOG) != 0
             && let Some(froxels) = &mut self.screen.fog.froxels
         {
+            froxels.undo_dropped();
+            froxels.before = FroxelPast {
+                clip: froxels.prev_clip,
+                key: froxels.history_key,
+                valid: froxels.history_valid,
+            };
             let jitter = froxel_jitter(self.frame_index);
             let levels = self.screen.pyramid.as_ref().map_or(0, |p| p.levels.len());
             let hiz_mip = (froxel_dims[3].saturating_sub(1)).min(levels.saturating_sub(1) as u32);

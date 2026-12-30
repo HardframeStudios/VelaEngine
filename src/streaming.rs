@@ -7,10 +7,8 @@ use crate::{
     geometry::Data,
     gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, RangeFreeList, wgpu as w},
 };
-use std::sync::{
-    Arc, Weak,
-    mpsc::{self, Receiver, SyncSender},
-};
+use std::sync::{Arc, Weak};
+use vela_shader::Readback;
 
 #[path = "streaming_light.rs"]
 pub mod light;
@@ -254,9 +252,7 @@ pub struct VirtualStreamer {
     pub assets: Vec<StreamedAsset>,
     pub staging: Option<w::Buffer>,
     pub staging_cap: u32,
-    pub readback_tx: SyncSender<bool>,
-    pub readback_rx: Receiver<bool>,
-    pub readback_pending: bool,
+    pub readback: Readback,
     pub readback_len: u32,
     pub readback_stamp: u32,
     pub frame_stamp: u32,
@@ -297,14 +293,11 @@ pub const SHADOW_WAITS: u32 = 7;
 
 impl VirtualStreamer {
     pub fn new() -> Self {
-        let (readback_tx, readback_rx) = mpsc::sync_channel(1);
         Self {
             assets: Vec::with_capacity(16),
             staging: None,
             staging_cap: 0,
-            readback_tx,
-            readback_rx,
-            readback_pending: false,
+            readback: Readback::default(),
             readback_len: 0,
             readback_stamp: 1,
             frame_stamp: 1,
@@ -480,7 +473,7 @@ impl VirtualStreamer {
     ) {
         if !matches!(policy, StreamingPolicy::Budgeted { .. })
             || residency_len == 0
-            || self.readback_pending
+            || self.readback.is_pending()
         {
             return;
         }
@@ -504,13 +497,9 @@ impl VirtualStreamer {
         let feedback = residency_buf.size() / 2;
         encoder.copy_buffer_to_buffer(residency_buf, feedback, staging, 0, bytes);
         encoder.clear_buffer(residency_buf, feedback, Some(bytes));
-        let tx = self.readback_tx.clone();
-        encoder.map_buffer_on_submit(staging, w::MapMode::Read, 0..bytes, move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
+        self.readback.map(encoder, staging, 0..bytes);
         self.readback_len = residency_len;
         self.readback_stamp = frame_stamp;
-        self.readback_pending = true;
     }
 
     /// Verify the strict Stage 4 top-down DAG residency invariant across all tracked assets:

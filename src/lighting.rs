@@ -104,6 +104,9 @@ pub struct LightingPipeline {
     pub movable_layer_nonempty: [bool; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub movable_target_gen: u64,
+    /// Movable layers that the frames still on their way draw.
+    #[cfg(feature = "csm")]
+    pub movable_frames: vela_shader::Journal<u8>,
     #[cfg(feature = "csm")]
     pub movable_update_mask: u8,
     #[cfg(feature = "csm")]
@@ -241,6 +244,8 @@ impl LightingPipeline {
             movable_layer_nonempty: [false; csm::MAX_CASCADES],
             #[cfg(feature = "csm")]
             movable_target_gen: 0,
+            #[cfg(feature = "csm")]
+            movable_frames: Default::default(),
             #[cfg(feature = "csm")]
             movable_update_mask: 0x0F,
             #[cfg(feature = "csm")]
@@ -932,19 +937,7 @@ impl LightingPipeline {
         drop(gpu);
 
         #[cfg(feature = "csm")]
-        {
-            let target_gen = self.renderer.shadow_targets.generation;
-            self.movable_target_gen = target_gen;
-            let count = extracted
-                .cascades
-                .map_or(0, |c| c.count.min(csm::MAX_CASCADES));
-            for i in 0..count {
-                if (self.movable_update_mask & (1u8 << i)) != 0 {
-                    self.movable_layer_valid[i] = true;
-                }
-            }
-            extracted.confirm_shadows_rendered(target_gen);
-        }
+        self.confirm_layers(extracted, &submission);
     }
 }
 

@@ -30,7 +30,7 @@ use crate::{gpu_targets::HDR_FORMAT, gpu_vis::VisResolveState};
     feature = "clustered-lights"
 ))]
 use vela_shader::LazyCompute;
-use vela_shader::{LazyPipeline, LazyRender, Retired};
+use vela_shader::{LazyPipeline, LazyRender, Retired, Submission};
 use wgpu as w;
 
 /// World-to-unit spheres in light space; last column carries optical depth
@@ -224,6 +224,8 @@ pub struct LitRenderer {
     pub surface: Option<crate::gpu_surface::SurfaceState>,
     /// Takes what others replace, see [`Self::free_replaced`].
     pub retired: Retired,
+    /// Of the encoder that the next frame is recorded into, if somebody watches it already.
+    pub submission: Option<Submission>,
 }
 
 impl LitRenderer {
@@ -901,6 +903,7 @@ impl LitRenderer {
             #[cfg(feature = "surface-shader")]
             surface: None,
             retired: Retired::default(),
+            submission: None,
         }
     }
 

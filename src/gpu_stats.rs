@@ -1,5 +1,5 @@
 use super::{Renderer, w};
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use vela_shader::Readback;
 
 /// Buffer capacities in bytes. These are not a driver or VRAM estimate.
 #[derive(Default, Debug, Copy, Clone)]
@@ -32,10 +32,8 @@ pub struct PassTimer {
     pub queries: w::QuerySet,
     pub resolve: w::Buffer,
     pub staging: w::Buffer,
-    pub tx: SyncSender<bool>,
-    pub rx: Receiver<bool>,
-    /// A readback is in flight; `writes` and `resolve` skip until `take_ms` sees it.
-    pub pending: bool,
+    /// While it is pending, `writes` and `resolve` skip until `take_ms` sees it.
+    pub readback: Readback,
     pub has_compute: bool,
     pub pending_compute: bool,
     pub ms_per_tick: f64,
@@ -58,22 +56,19 @@ impl PassTimer {
                 mapped_at_creation: false,
             })
         };
-        let (tx, rx) = mpsc::sync_channel(1);
         Some(Self {
             queries,
             resolve: buffer(w::BufferUsages::QUERY_RESOLVE | w::BufferUsages::COPY_SRC),
             staging: buffer(w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ),
-            pending: false,
+            readback: Readback::default(),
             has_compute: false,
             pending_compute: false,
-            tx,
-            rx,
             ms_per_tick: f64::from(queue.get_timestamp_period()) * 1e-6,
         })
     }
     /// Pass the result to `RenderPassDescriptor::timestamp_writes`.
     pub fn writes(&self) -> Option<w::RenderPassTimestampWrites<'_>> {
-        (!self.pending).then_some(w::RenderPassTimestampWrites {
+        (!self.readback.is_pending()).then_some(w::RenderPassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: Some(0),
             end_of_pass_write_index: Some(1),
@@ -86,7 +81,7 @@ impl PassTimer {
         Option<w::ComputePassTimestampWrites<'_>>,
         Option<w::ComputePassTimestampWrites<'_>>,
     ) {
-        if self.pending {
+        if self.readback.is_pending() {
             return (None, None);
         }
         self.has_compute = true;
@@ -105,7 +100,7 @@ impl PassTimer {
     }
     /// Mark the start of a multi-pass compute span (`beginning_of_pass = 2`).
     pub fn compute_begin(&mut self) -> Option<w::ComputePassTimestampWrites<'_>> {
-        if self.pending {
+        if self.readback.is_pending() {
             return None;
         }
         self.has_compute = true;
@@ -117,7 +112,7 @@ impl PassTimer {
     }
     /// Mark the end of a multi-pass compute span (`end_of_pass = 3`).
     pub fn compute_end(&self) -> Option<w::ComputePassTimestampWrites<'_>> {
-        (!self.pending && self.has_compute).then_some(w::ComputePassTimestampWrites {
+        (!self.readback.is_pending() && self.has_compute).then_some(w::ComputePassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: None,
             end_of_pass_write_index: Some(3),
@@ -125,7 +120,7 @@ impl PassTimer {
     }
     /// Instrument a single compute pass (`beginning = 2, end = 3`).
     pub fn compute_writes(&mut self) -> Option<w::ComputePassTimestampWrites<'_>> {
-        if self.pending {
+        if self.readback.is_pending() {
             return None;
         }
         self.has_compute = true;
@@ -137,25 +132,20 @@ impl PassTimer {
     }
     /// Call after all instrumented passes on the same encoder, before submission.
     pub fn resolve(&mut self, encoder: &mut w::CommandEncoder) {
-        if self.pending {
+        if self.readback.is_pending() {
             return;
         }
         let count = if self.has_compute { 4u32 } else { 2u32 };
         encoder.resolve_query_set(&self.queries, 0..count, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, u64::from(count) * 8);
-        let tx = self.tx.clone();
-        encoder.map_buffer_on_submit(&self.staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
-        self.pending = true;
+        self.readback.map(encoder, &self.staging, ..);
         self.pending_compute = self.has_compute;
         self.has_compute = false;
     }
     /// Consume a completed sample as `(compute_ms, render_ms)`.
     pub fn take_breakdown_ms(&mut self) -> Option<(f64, f64)> {
-        let mapped = self.rx.try_recv().ok()?;
+        let mapped = self.readback.take()?;
         let had_compute = self.pending_compute;
-        self.pending = false;
         self.pending_compute = false;
         if !mapped {
             return None;

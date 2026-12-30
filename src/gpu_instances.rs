@@ -119,6 +119,8 @@ pub struct InstanceScatterState {
     pub bound_dst_gen: u64,
     pub scratch: Vec<u8>,
     pub pending_count: u32,
+    /// Frames on their way that scatter rows.
+    pub frames: Journal<()>,
 }
 
 impl InstanceScatterState {
@@ -144,6 +146,7 @@ impl InstanceScatterState {
             bound_dst_gen: u64::MAX,
             scratch: Vec::with_capacity(Self::staged_bytes(initial_cap) as usize),
             pending_count: 0,
+            frames: Journal::default(),
         }
     }
 

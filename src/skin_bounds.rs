@@ -178,6 +178,7 @@ impl GpuSkin {
             mesh.radius = b.half_size.length();
             mesh.sphere = crate::simd::BoundingSphere::new(b.center, mesh.radius);
         }
+        self.redo_dropped();
         // Retain the actual prior displayed pose, not the previous simulation
         // tick (there may be several ticks per render, or none).
         let (bones, morphs) = self.staging[1..].split_at_mut(self.bones * 6);

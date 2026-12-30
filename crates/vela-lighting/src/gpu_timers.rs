@@ -4,7 +4,7 @@
 //! query resolution to the next command submission.
 
 use crate::PassTimings;
-use std::sync::mpsc::{self, Receiver, SyncSender};
+use vela_shader::{Readback, Submission};
 use wgpu as w;
 
 pub const TIMER_RING: usize = 4;
@@ -59,8 +59,9 @@ pub struct TimerSlot {
     pub queries: w::QuerySet,
     pub resolve: w::Buffer,
     pub staging: w::Buffer,
-    pub tx: SyncSender<bool>,
-    pub rx: Receiver<bool>,
+    pub readback: Readback,
+    /// Of the frame that wrote the queries, while the state is one of the deferred ones.
+    pub submission: Submission,
     pub state: SlotState,
     pub inflight_mask: u32,
     pub inflight_slots: [u8; MAX_TIMER_SPANS],
@@ -86,7 +87,6 @@ impl TimerSlot {
                 mapped_at_creation: false,
             })
         };
-        let (tx, rx) = mpsc::sync_channel(1);
         Self {
             queries,
             resolve: make_buf(
@@ -97,8 +97,8 @@ impl TimerSlot {
                 "vela-lighting ts staging",
                 w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
             ),
-            tx,
-            rx,
+            readback: Readback::default(),
+            submission: Submission::default(),
             state: SlotState::Idle,
             inflight_mask: 0,
             inflight_slots: [INVALID_SPAN; MAX_TIMER_SPANS],
@@ -115,10 +115,7 @@ impl TimerSlot {
         encoder.resolve_query_set(&self.queries, 0..queries_used, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, BUFFER_BYTES);
         self.state = SlotState::Mapping;
-        let tx = self.tx.clone();
-        encoder.map_buffer_on_submit(&self.staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
+        self.readback.map(encoder, &self.staging, ..);
     }
 }
 
@@ -241,7 +238,7 @@ impl StageTimers {
                 }
                 break;
             }
-            let Ok(mapped) = self.ring[idx].rx.try_recv() else {
+            let Some(mapped) = self.ring[idx].readback.take() else {
                 break;
             };
             let slot_ref = &mut self.ring[idx];
@@ -477,6 +474,12 @@ impl StageTimers {
     pub fn resolve_deferred(&mut self, encoder: &mut w::CommandEncoder) {
         for slot in &mut self.ring {
             match slot.state {
+                // Nobody wrote the queries: a copy of them can wait for ever.
+                SlotState::DeferredWait | SlotState::DeferredResolve
+                    if slot.submission.is_dropped() =>
+                {
+                    slot.state = SlotState::Idle;
+                }
                 SlotState::DeferredResolve => slot.resolve_and_map(encoder),
                 SlotState::DeferredWait => slot.state = SlotState::DeferredResolve,
                 SlotState::Idle | SlotState::Mapping => {}
@@ -529,6 +532,7 @@ impl StageTimers {
             // reserved and copy it in the next submission while another ring
             // slot records the next frame at full cadence.
             slot.state = SlotState::DeferredWait;
+            slot.submission = Submission::of(encoder);
             return;
         }
         slot.resolve_and_map(encoder);

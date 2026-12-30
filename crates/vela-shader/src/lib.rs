@@ -65,6 +65,8 @@ pub mod pipeline_web;
 pub mod reflect;
 #[cfg(feature = "wgpu")]
 pub mod retire;
+#[cfg(feature = "wgpu")]
+pub mod submission;
 pub mod tsl;
 pub mod tsl_ctrl;
 pub mod tsl_ops;
@@ -100,6 +102,8 @@ pub use pipeline::{AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineK
 pub use reflect::{ReflectedBlock, ReflectedMember};
 #[cfg(feature = "wgpu")]
 pub use retire::{Hold, Renew, Retired, first_generation, when_done};
+#[cfg(feature = "wgpu")]
+pub use submission::{Journal, Readback, Submission};
 #[cfg(feature = "wgpu")]
 pub use wgpu_ext::{
     FAST_PIPELINE_OPTIONS, WRAP_PIPELINE_OPTIONS, create_checked_shader_module,

@@ -18,11 +18,9 @@ use std::{
     collections::HashMap,
     num::NonZeroU64,
     ops::Range,
-    sync::{
-        Arc, Weak,
-        mpsc::{self, Receiver, SyncSender},
-    },
+    sync::{Arc, Weak},
 };
+use vela_shader::Readback;
 
 pub const CLOUD_COMPUTE_SHADER: &str =
     include_str!(concat!(env!("OUT_DIR"), "/cloud_compute.wgsl"));
@@ -171,12 +169,11 @@ pub struct CloudRenderer {
     /// Whether the most recently encoded cloud frame enabled the fog shader variants.
     pub active_fog: bool,
     pub active_batches: u32,
-    /// Clouds with more spheres than one pass or buffer takes. They are not drawn.
+    /// Clouds with more spheres than one pass or buffer takes, or all of them when a buffer that
+    /// they share is too small. They are not drawn.
     pub refused: Refusals<CloudData, ()>,
     pub stat_staging: w::Buffer,
-    pub stat_tx: SyncSender<bool>,
-    pub stat_rx: Receiver<bool>,
-    pub stat_pending: bool,
+    pub stat_readback: Readback,
     pub stats: CloudStats,
 }
 
@@ -250,7 +247,6 @@ impl CloudRenderer {
             usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
             mapped_at_creation: false,
         });
-        let (stat_tx, stat_rx) = mpsc::sync_channel(1);
 
         Self {
             device: device.clone(),
@@ -287,9 +283,7 @@ impl CloudRenderer {
             active_batches: 0,
             refused: Refusals::default(),
             stat_staging,
-            stat_tx,
-            stat_rx,
-            stat_pending: false,
+            stat_readback: Readback::default(),
             stats: CloudStats::default(),
         }
     }
@@ -614,8 +608,23 @@ impl CloudRenderer {
         Ok(limit)
     }
 
+    /// Leave out every cloud that has a dispatch: a buffer that all of them share is too small.
+    pub fn refuse_planned(&mut self, batches: &[CloudBatch], error: BufferTooLarge) {
+        for dispatch in &self.dispatches {
+            let cloud = &batches[dispatch.batch].cloud;
+            let (key, len) = (cloud.key(), cloud.spheres().len());
+            let what = Refused::Cloud(NoRoom { key, len, error });
+            self.refused.add(key, &cloud.data, what, ());
+        }
+        self.dispatches.clear();
+    }
+
     /// Upload visible `CloudInstance` transforms, sync any newly changed `Arc<CloudData>`
     /// templates, and encode the QAVR v3 indirect compute pipeline.
+    ///
+    /// Clouds that do not fit into the buffers of the GPU are left out and get an entry in
+    /// [`Self::refused`]. That is all of them when there is no room for the pixels of the screen
+    /// or for [`Self::max_tiles`], [`Self::max_macro`] or [`Self::max_orbital`].
     pub fn encode(
         &mut self,
         queue: &w::Queue,
@@ -681,12 +690,11 @@ impl CloudRenderer {
         if self.dispatches.is_empty() {
             return Ok(());
         }
-        self.ensure_resources(
-            pass.width,
-            pass.height,
-            instances.len() as u32,
-            self.dispatches.len() as u32,
-        )?;
+        let counts = (instances.len() as u32, self.dispatches.len() as u32);
+        if let Err(error) = self.ensure_resources(pass.width, pass.height, counts.0, counts.1) {
+            self.refuse_planned(batches, error);
+            return Ok(());
+        }
         self.ensure_render_bg();
         queue.write_buffer(&self.instance_buffer, 0, bytemuck::cast_slice(instances));
 
@@ -706,12 +714,13 @@ impl CloudRenderer {
             [-proj.z_axis.x, -proj.z_axis.y]
         };
 
-        for b in batches {
-            if self.refused.map.contains_key(&b.cloud.key()) {
-                continue;
-            }
-            self.ensure_template(queue, b.cloud.key(), &b.cloud.data)?;
+        let dispatches = std::mem::take(&mut self.dispatches);
+        for drawn in dispatches.chunk_by(|a, b| a.batch == b.batch) {
+            let cloud = &batches[drawn[0].batch].cloud;
+            self.refused.lift(cloud.key());
+            self.ensure_template(queue, cloud.key(), &cloud.data)?;
         }
+        self.dispatches = dispatches;
         for (bi, dispatch) in self.dispatches.iter().enumerate() {
             let b = &batches[dispatch.batch];
             let bounds = b.cloud.bounds();
@@ -894,39 +903,32 @@ impl CloudRenderer {
 
     /// Schedule a non-blocking 96-byte counter copy after `encode`.
     pub fn request_stats(&mut self, encoder: &mut w::CommandEncoder) {
-        if self.stat_pending || self.active_batches == 0 {
+        if self.stat_readback.is_pending() || self.active_batches == 0 {
             return;
         }
         encoder.copy_buffer_to_buffer(&self.state, 0, &self.stat_staging, 0, STATE_BYTES);
-        let tx = self.stat_tx.clone();
-        encoder.map_buffer_on_submit(&self.stat_staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
-        self.stat_pending = true;
+        self.stat_readback.map(encoder, &self.stat_staging, ..);
     }
 
     /// Consume any completed async counter readback without blocking.
     pub fn poll_stats(&mut self) -> CloudStats {
-        if let Ok(mapped) = self.stat_rx.try_recv() {
-            self.stat_pending = false;
-            if mapped {
-                if let Ok(bytes) = self.stat_staging.get_mapped_range(..) {
-                    let st = bytemuck::pod_read_unaligned::<[u32; 28]>(&bytes);
-                    self.stats = CloudStats {
-                        instances_visible: st[14],
-                        instances_culled: st[15],
-                        particles_scheduled: st[16],
-                        macro_spheres: st[1].min(self.allocated_macro),
-                        micro_splats: st[13],
-                        work_tiles: st[17],
-                        macro_overflow: st[19],
-                        orbital_spheres: st[21].min(self.allocated_orbital),
-                        orbital_overflow: st[18],
-                        tile_overflow: st[24],
-                    };
-                }
-                self.stat_staging.unmap();
+        if self.stat_readback.take() == Some(true) {
+            if let Ok(bytes) = self.stat_staging.get_mapped_range(..) {
+                let st = bytemuck::pod_read_unaligned::<[u32; 28]>(&bytes);
+                self.stats = CloudStats {
+                    instances_visible: st[14],
+                    instances_culled: st[15],
+                    particles_scheduled: st[16],
+                    macro_spheres: st[1].min(self.allocated_macro),
+                    micro_splats: st[13],
+                    work_tiles: st[17],
+                    macro_overflow: st[19],
+                    orbital_spheres: st[21].min(self.allocated_orbital),
+                    orbital_overflow: st[18],
+                    tile_overflow: st[24],
+                };
             }
+            self.stat_staging.unmap();
         }
         self.stats
     }

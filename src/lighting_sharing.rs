@@ -9,7 +9,7 @@
 //! bind groups anew whenever a generation changes.
 use super::LightingPipeline;
 use crate::gpu::{GeometryPool, GpuScene, SharedGpuScene, wgpu as w};
-use vela_shader::{Hold, when_done};
+use vela_shader::{Hold, Submission};
 
 /// Of the geometry pool, and of the renderer.
 pub type Holds = [Option<Hold>; 2];
@@ -55,14 +55,18 @@ impl LightingPipeline {
         [pool.retired.hold(), self.renderer.retired.hold()]
     }
 
-    /// Hand the holds of the prepared frame to the encoder that draws it.
-    pub fn end_holds(&mut self, pool: &GeometryPool, encoder: &w::CommandEncoder) {
+    /// Hand the holds of the prepared frame to the encoder that draws it, and watch what
+    /// becomes of it. One callback does both: each costs a promise in a browser.
+    pub fn end_holds(&mut self, pool: &GeometryPool, encoder: &w::CommandEncoder) -> Submission {
         let mut holds = std::mem::take(&mut self.prepared);
         if holds.iter().all(Option::is_none) {
             holds = self.holds(pool);
         }
-        if let Some(done) = when_done(holds) {
-            encoder.on_submitted_work_done(done);
-        }
+        let (submission, done) = Submission::watch();
+        encoder.on_submitted_work_done(move || {
+            done();
+            drop(holds);
+        });
+        submission
     }
 }

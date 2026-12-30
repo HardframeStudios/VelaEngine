@@ -147,7 +147,8 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 23] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 24] = [
+    ("sand", cfg!(feature = "gpu-sand")),
     ("cloud_compute", cfg!(feature = "clouds")),
     ("cloud_render", cfg!(feature = "clouds")),
     ("hud", cfg!(feature = "hud")),

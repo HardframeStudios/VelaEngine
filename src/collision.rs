@@ -59,14 +59,28 @@ impl Geometry {
                 if normal.length_squared() == 0. {
                     continue;
                 }
-                let (point, _) = crate::geometry::closest_point_on_triangle(sphere.center, a, b, c);
+                let (point, weights) =
+                    crate::geometry::closest_point_on_triangle(sphere.center, a, b, c);
                 let delta = sphere.center - point;
                 let d2 = delta.length_squared();
                 if d2 <= distance {
                     distance = d2;
+                    // In the face interior the displacement is perpendicular. Normalizing
+                    // barycentric roundoff at zero distance can instead give a tangent.
+                    let direction = if weights.into_iter().all(|w| w > 0.) {
+                        if (sphere.center - a).dot(normal) < 0. {
+                            -normal
+                        } else {
+                            normal
+                        }
+                    } else {
+                        delta
+                    };
                     best = Some(MeshContact {
                         contact: Contact {
-                            normal: delta.try_normalize().unwrap_or_else(|| normal.normalize()),
+                            normal: direction
+                                .try_normalize()
+                                .unwrap_or_else(|| normal.normalize()),
                             depth: sphere.radius - d2.sqrt(),
                         },
                         point,

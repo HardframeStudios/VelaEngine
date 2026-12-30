@@ -308,9 +308,7 @@ impl AudioScene {
         {
             self.occlusion_cursor = row;
         }
-        if res.is_ok() {
-            self.occlusion_stats = stats;
-        }
+        self.occlusion_stats = stats;
         res
     }
 

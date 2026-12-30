@@ -30,6 +30,8 @@ pub mod report;
 #[cfg(all(feature = "devtools", any(unix, windows)))]
 pub mod reports;
 pub mod rows;
+#[cfg(feature = "sand")]
+pub mod sand;
 #[path = "../shared/scene.rs"]
 pub mod scene;
 pub mod shadow_settle;

@@ -1,9 +1,9 @@
 //! Data-parallel culling kernels over structure-of-arrays boxes.
 //!
 //! Each test is written once as a generic kernel and instantiated for SSE2 and
-//! AVX2 (`x86_64`), NEON (`aarch64`) and plain scalar code. There is no fused
-//! multiply-add and the evaluation order is fixed, so every path returns the
-//! same bits as the scalar reference on every CPU. A NaN coordinate fails every
+//! AVX2 (`x86_64`), NEON (`aarch64`) and plain scalar code. Box tests use
+//! the same evaluation order as the scalar reference on that CPU, including
+//! fused multiply-add on NEON. A NaN coordinate fails every
 //! test: retained tables use a NaN center for rows that must never draw.
 use glam::{Affine3A, Vec3, Vec4};
 

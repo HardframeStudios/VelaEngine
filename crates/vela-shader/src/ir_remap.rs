@@ -672,9 +672,10 @@ pub fn merge_module_declarations(
                 dst.overrides[target_h].init = init;
                 continue;
             }
-            // WGSL has one declaration for all entries. Literals of other types differ as well.
+            // WGSL has one declaration for all entries, including overrides without defaults.
+            let previous = &dst.overrides[target_h];
             let value = |init: Option<Handle<Expression>>| init.map(|e| &dst.global_expressions[e]);
-            if value(dst.overrides[target_h].init) != value(init) {
+            if previous.ty != remap.ty(ov.ty)? || value(previous.init) != value(init) {
                 return Err(ShaderError::IrLink(format!(
                     "entry `{ep_name}` declares constant_id {} `{}` with another type or default value than an earlier entry",
                     ov.id.unwrap_or_default(),

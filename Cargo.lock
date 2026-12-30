@@ -2658,6 +2658,7 @@ dependencies = [
  "vela-particles",
  "vela-physics",
  "vela-post",
+ "vela-sand",
  "vela-shader",
  "vela-texture",
  "vela-time",
@@ -2742,6 +2743,13 @@ dependencies = [
  "serde",
  "vela-shader",
  "wgpu",
+]
+
+[[package]]
+name = "vela-sand"
+version = "0.1.0"
+dependencies = [
+ "glam",
 ]
 
 [[package]]

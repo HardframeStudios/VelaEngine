@@ -196,17 +196,13 @@ impl CloudRenderer {
         format: w::TextureFormat,
         linear_output: bool,
     ) -> CloudPipelines {
-        // SAFETY: The built-in cloud shaders are validated at build time. Their
-        // bounded accesses and loops rely on the matching cloud buffer layouts.
-        unsafe {
-            crate::gpu::cloud_layouts::cloud_pipelines(
-                device,
-                format,
-                CLOUD_COMPUTE_SHADER,
-                CLOUD_RENDER_SHADER,
-                linear_output,
-            )
-        }
+        crate::gpu::cloud_layouts::cloud_pipelines(
+            device,
+            format,
+            CLOUD_COMPUTE_SHADER,
+            CLOUD_RENDER_SHADER,
+            linear_output,
+        )
     }
 
     /// `linear_output` must be what the pipelines were created for.

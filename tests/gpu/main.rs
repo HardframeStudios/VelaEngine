@@ -1,6 +1,15 @@
 //! Every test of the GPU path. One binary, because each one links the engine, wgpu and naga.
 pub mod advanced_lighting;
 pub mod animation_gpu;
+#[cfg(all(
+    feature = "gpu-sand",
+    feature = "preview",
+    feature = "glsl",
+    feature = "devtools",
+    not(target_arch = "wasm32")
+))]
+#[path = "../../examples/arakis/main.rs"]
+pub mod arakis;
 pub mod baked_light;
 pub mod baked_virtual;
 #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
@@ -29,6 +38,8 @@ pub mod post;
 pub mod prewarm;
 pub mod prewarm_scene;
 pub mod renderer;
+#[cfg(all(feature = "gpu-sand", not(target_arch = "wasm32")))]
+pub mod sand;
 pub mod shader_backends;
 pub mod shaders;
 pub mod shadow_projection;

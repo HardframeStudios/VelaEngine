@@ -236,10 +236,59 @@ fn unpack_rgb565(c: u16) -> [f32; 3] {
     ]
 }
 
+/// Adjacent endpoint codes for a constant channel. Prefer the closest of the
+/// four BC1 palette levels instead of rounding every texel to a 565 endpoint.
+pub const fn bc1_solid_pairs(bits: u32) -> [[u16; 2]; 256] {
+    assert!(
+        bits == 5 || bits == 6,
+        "BC1 stores five or six bits per channel"
+    );
+    let mut pairs = [[0; 2]; 256];
+    let mut i = 0u16;
+    while i < (1 << bits) - 1 {
+        let a = (i << (8 - bits)) | (i >> (bits * 2 - 8));
+        let b = ((i + 1) << (8 - bits)) | ((i + 1) >> (bits * 2 - 8));
+        let mut v = a;
+        while v <= b {
+            pairs[v as usize] = match (3 * (v - a) + (b - a) / 2) / (b - a) {
+                0 => [i, i],
+                1 => [i, i + 1],
+                2 => [i + 1, i],
+                _ => [i + 1, i + 1],
+            };
+            v += 1;
+        }
+        i += 1;
+    }
+    pairs
+}
+
+#[inline]
+pub fn encode_bc1_solid([r, g, b, _]: [u8; 4]) -> [u8; 8] {
+    const RB: [[u16; 2]; 256] = bc1_solid_pairs(5);
+    const G: [[u16; 2]; 256] = bc1_solid_pairs(6);
+    let ends = [0, 1]
+        .map(|i| RB[usize::from(r)][i] << 11 | G[usize::from(g)][i] << 5 | RB[usize::from(b)][i]);
+    let [mut a, mut b] = ends;
+    // Colour 2 gives A twice the weight of B. Swap to colour 3 to keep four-colour mode.
+    let mask = if a < b {
+        std::mem::swap(&mut a, &mut b);
+        0xff
+    } else {
+        0xaa
+    };
+    let [lo, hi] = a.to_le_bytes();
+    let [x, y] = b.to_le_bytes();
+    [lo, hi, x, y, mask, mask, mask, mask]
+}
+
 /// Encode one opaque 4x4 RGBA block into 8-byte BC1 using principal-axis endpoints.
 #[cfg_attr(target_arch = "x86_64", inline(always))]
 #[cfg_attr(not(target_arch = "x86_64"), inline)]
 pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
+    if px[1..].iter().all(|p| p == &px[0]) {
+        return encode_bc1_solid(px[0]);
+    }
     let mut mean = [0.0f32; 3];
     for p in px {
         mean[0] += f32::from(p[0]);

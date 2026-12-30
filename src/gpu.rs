@@ -19,6 +19,9 @@ pub mod effects;
 #[cfg(feature = "gpu-liquid")]
 #[path = "gpu_liquid.rs"]
 pub mod liquid;
+#[cfg(feature = "gpu-sand")]
+#[path = "gpu_sand.rs"]
+pub mod sand;
 #[cfg(feature = "gpu-skinning")]
 #[path = "gpu_skinning.rs"]
 pub mod skinning;

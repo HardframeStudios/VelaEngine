@@ -104,13 +104,7 @@ pub fn fast_exp2_x4(x: [f32; 4]) -> [f32; 4] {
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        x.map(|v| {
-            if !(v > -126.0) {
-                0.0
-            } else {
-                v.min(127.0).exp2()
-            }
-        })
+        x.map(|v| if v > -126.0 { v.min(127.0).exp2() } else { 0.0 })
     }
 }
 
@@ -139,10 +133,10 @@ pub fn fast_exp_x4(x: [f32; 4]) -> [f32; 4] {
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
         x.map(|v| {
-            if !(v > -87.336_55) {
-                0.0
-            } else {
+            if v > -87.336_55 {
                 v.min(EXP_MAX_X).exp()
+            } else {
+                0.0
             }
         })
     }

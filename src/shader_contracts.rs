@@ -298,6 +298,30 @@ pub fn sprites_contract() -> ShaderContract {
         .fragment_entry("fragment_alpha_lit")
 }
 
+#[cfg(feature = "gpu-sand")]
+pub const SAND_FRAME_BYTES: u64 = (16 + 2 * 8) * 16;
+
+#[cfg(feature = "gpu-sand")]
+pub fn sand_contract() -> ShaderContract {
+    ShaderContract::new("sand")
+        .uniform(
+            0,
+            0,
+            "frame",
+            StageMask::VERTEX_FRAGMENT | StageMask::COMPUTE,
+            Some(SAND_FRAME_BYTES),
+        )
+        .utexture_2d(0, 1, "cells", StageMask::VERTEX | StageMask::COMPUTE)
+        .storage_ro(0, 2, "packets", StageMask::VERTEX, Some(32))
+        .storage_ro(0, 3, "facets", StageMask::VERTEX, Some(4))
+        .storage_rw(0, 4, "baked", StageMask::COMPUTE, Some(4))
+        .compute_entry("bake", [8, 8, 1])
+        .vertex_entry("surface_vs")
+        .fragment_entry("surface_fs")
+        .vertex_entry("grain_vs")
+        .fragment_entry("grain_fs")
+}
+
 #[cfg(feature = "gpu-liquid")]
 pub fn liquid_contract() -> ShaderContract {
     ShaderContract::new("liquid")
@@ -514,6 +538,8 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         water_contract(),
         #[cfg(feature = "gpu-liquid")]
         liquid_contract(),
+        #[cfg(feature = "gpu-sand")]
+        sand_contract(),
         #[cfg(feature = "particle-sprites")]
         sprites_contract(),
         #[cfg(feature = "textures")]

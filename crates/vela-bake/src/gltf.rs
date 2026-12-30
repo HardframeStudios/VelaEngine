@@ -20,6 +20,8 @@ use vela::{
     glam::Vec3,
 };
 
+#[path = "gltf_channels.rs"]
+pub mod channels;
 #[path = "gltf_materials.rs"]
 pub mod materials;
 #[cfg(feature = "meshopt")]
@@ -95,6 +97,16 @@ pub fn document_with_options<'a>(
     root: Option<&Path>,
     opts: &BakeOptions,
 ) -> Result<(Document, Buffers<'a>)> {
+    document_with_warnings(bytes, root, opts, &mut Vec::new())
+}
+
+/// [`document_with_options`] that adds the animation channels it leaves out to `warnings`.
+pub fn document_with_warnings<'a>(
+    bytes: &'a [u8],
+    root: Option<&Path>,
+    opts: &BakeOptions,
+    warnings: &mut Vec<Warning>,
+) -> Result<(Document, Buffers<'a>)> {
     // Preserve the borrowed BIN chunk. Gltf::from_slice otherwise duplicates
     // the entire binary payload just to attach it to the owned document.
     let (json, mut blob) = if bytes.starts_with(b"glTF") {
@@ -108,7 +120,7 @@ pub fn document_with_options<'a>(
     } else {
         (Cow::Borrowed(bytes), None)
     };
-    let mut model: gltf::json::Root = gltf::json::deserialize::from_slice(&json)?;
+    let mut model = channels::parse(&json, warnings)?;
     // gltf-json's POSITION validator indexes the accessor table itself.
     for primitive in model.meshes.iter().flat_map(|m| &m.primitives) {
         ensure!(

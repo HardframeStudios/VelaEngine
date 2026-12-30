@@ -11,7 +11,7 @@ pub enum WarningKind {
     Extension,
     /// Scenes other than the baked one.
     Scene,
-    /// Animations in a file baked to a static scene.
+    /// Animations in a file baked to a static scene, or a channel that `.vanim` cannot play.
     Animation,
     /// Points or lines.
     Topology,

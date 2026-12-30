@@ -1,6 +1,15 @@
-# Particles, Velocity Sprites, Aetherloom & GPU Particles
+# Particles, Granular Flow, Velocity Sprites, Aetherloom & GPU Particles
 
 Features: `particles` (CPU `Pool`), `particle-sprites` (`gpu::effects::{Sprites, Stream, SpriteMode, SpriteLight, SpriteSpot}`), `aetherloom` (`vela::aetherloom`, inside `vela-particles`), `gpu-particles` (`particles::{Pipeline, Particles, Emitter, ParticleBlendMode}`).
+
+## Granular surfaces (`sand`, `gpu-sand`)
+
+- `vela::sand::StaticSand::new(grid, |xz| (metres, Kind::Sand.grain(shade_u8)))` builds a heightfield, one packed `i32` per column (1/1024 pitch elevation quantum). `Grid::default()` is closed; `Grid::globe(even_columns, radius)` wraps longitude. `Topology::Sector { meridians, datum, chart }` makes a closed, finer window with heights packed relative to `datum`. Use `Chart::Geographic` normally, `Chart::Polar` near the poles and `grid.reproject(xz, target_chart)` between them. `sample(xz)` interpolates triangles. Single-valued relief, not overhangs or buried strata.
+- `DynamicSand::new(bed, Mixture::default())` adds a mobile layer. Configure each `mix[kind]` by diameter range (metres; aggregates for soil), cohesion, repose/sliding angles, albedo and glint. Share that mixture with the renderer. `deposit` returns accepted integer units (`grid.unit_volume()` m³ each on the unrolled grid); `land` also routes excess downhill. Call `step(visit_budget, |slide| …)` on fixed ticks until `frontier.is_empty()`. `freeze()` consumes the solver and keeps its surface without copying.
+- `Rain::with_capacity(n)` coalesces flight into volume parcels. Call `emit(grid, &mut pour, dt)` then `advance(&mut field, dt, callback)` with the same seconds. `advance` returns rejected ceiling overflow, not landed mass.
+- `vela::gpu::sand::SandPass`: capacity 0 for static; `prepare` before the reverse-Z pass with `SandFrame { dirty: field.take_dirty(), … }` (unchanged `Patch::default()`), then `draw`. Light cache updates on changed patches or key-light motion. For a replacement surface invalidate `cached_light`. `GrainPacket` seeds expand on the GPU, independently of physical mass.
+- `pass.layer(device, grid)` reuses pipelines and the packet buffer for another surface; only one shared pass may have a non-empty stream per submission. `Spray.shutter` (seconds) stretches flying grains along their projected motion. For wind ripples, set `SandStyle.wind` and a positive `ripple_pitch` (metres). `SandStyle.mip_bias` controls procedural detail filtering in octaves (+1 doubles the pixel footprint); it requires no post-process or extra textures.
+- The globe culls invisible strips and morphs to a coarser grid as the projected pitch falls below `SandStyle.cell_pixels` (0 keeps full resolution). This affects neither the simulation nor the cached surface. Local sectors cull at native resolution. For a moving sector over a parent surface, `SandStyle.skirt` lowers its border continuously; subtract `SectorSkirt::displacement(xz)` from probe heights to match.
 
 ## Invariants & Structs
 

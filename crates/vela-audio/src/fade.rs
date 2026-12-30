@@ -65,13 +65,19 @@ impl Voice {
         if frames == 0 {
             self.finish();
         } else if self.fade_out_left == 0 || frames < self.fade_out_left {
-            self.fade_out_start = if self.fade_out_left == 0 {
-                1.
-            } else {
-                (f64::from(self.fade_out_left) * self.fade_step()) as f32
-            };
+            self.fade_out_start = self.fade_gain();
             self.fade_out_total = frames;
             self.fade_out_left = frames;
+        }
+    }
+
+    /// Gain of the next sample in a stop fade, 1 without one.
+    #[inline]
+    pub fn fade_gain(&self) -> f32 {
+        if self.fade_out_left == 0 {
+            1.
+        } else {
+            (f64::from(self.fade_out_left) * self.fade_step()) as f32
         }
     }
 

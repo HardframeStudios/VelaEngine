@@ -5,15 +5,30 @@ use super::{Bounds, Data, Geometry, GeometryError, Vertex, VertexAttributes};
 use glam::Vec3;
 use std::{mem::MaybeUninit, sync::Arc};
 
+/// Number of indices, checking the last vertex before reserving or writing any output.
+#[inline]
+pub fn grid_index_count(base: u32, u: u32, v: u32) -> usize {
+    if u == 0 || v == 0 {
+        return 0;
+    }
+    let (u, v) = (u64::from(u), u64::from(v));
+    let quads = u * v;
+    // (u + 1) * (v + 1) - 1, rearranged to fit even for two u32::MAX dimensions.
+    assert!(
+        quads + u + v <= u64::from(u32::MAX - base),
+        "grid vertex index overflow"
+    );
+    // Quads fit u32 now. On wasm32 a saturated length is rejected by Vec::reserve.
+    (quads as usize).saturating_mul(6)
+}
+
 /// Fill `u * v * 6` quad indices (`[a, a + 1, b, b, a + 1, b + 1]` per quad) for a `(u+1)×(v+1)`
 /// vertex grid starting at `base` using 4-wide SIMD where available and scalar tail fallback.
 ///
 /// # Panics
-/// When the indices do not fit into memory.
+/// If an index would exceed `u32::MAX` or the output would exceed `Vec`'s capacity limit.
 pub fn push_grid_indices_simd(out: &mut Vec<u32>, base: u32, u: u32, v: u32) {
-    // A product that wraps reserves too little room for the raw writes below, `reserve` refuses
-    // one that saturates.
-    let total = (u as usize).saturating_mul(v as usize).saturating_mul(6);
+    let total = grid_index_count(base, u, v);
     if total == 0 {
         return;
     }
@@ -181,8 +196,12 @@ pub fn push_grid_indices_simd(out: &mut Vec<u32>, base: u32, u: u32, v: u32) {
 
 /// Scalar reference for [`push_grid_indices_simd`].
 pub fn push_grid_indices_scalar(out: &mut Vec<u32>, base: u32, u: u32, v: u32) {
+    let total = grid_index_count(base, u, v);
+    if total == 0 {
+        return;
+    }
     let stride = u + 1;
-    out.reserve((u as usize) * (v as usize) * 6);
+    out.reserve(total);
     for y in 0..v {
         let row_base = base + y * stride;
         for x in 0..u {

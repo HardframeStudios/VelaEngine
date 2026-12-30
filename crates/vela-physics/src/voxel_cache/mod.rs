@@ -70,6 +70,7 @@ impl PlanePatchCache {
         }
     }
 
+    /// Evict static patches without discarding the dynamic packets of an ongoing batch.
     pub fn clear_static(&mut self) {
         self.occupied.fill(0);
         self.occupied_count = 0;
@@ -98,7 +99,7 @@ impl PlanePatchCache {
             || self.filter_layers != filter.layers
             || self.filter_ignore != filter.ignore
         {
-            self.clear_static();
+            self.clear();
             self.world_epoch = world.epoch;
             self.filter_layers = filter.layers;
             self.filter_ignore = filter.ignore;
@@ -573,6 +574,9 @@ impl PlanePatchCache {
         bmin: Vec3,
         bmax: Vec3,
     ) {
+        // Bind the epoch and filter before packing. The first static lookup must not
+        // invalidate the packets just prepared for this batch.
+        self.sync_world(world, filter);
         self.dynamic_blocks.clear();
         if world.dynamic.is_empty() {
             return;
@@ -771,7 +775,6 @@ impl PlanePatchCache {
         if n == 0 {
             return 0;
         }
-        self.sync_world(world, filter);
         if !world.dynamic.is_empty() {
             let mut bmin = Vec3A::splat(f32::INFINITY);
             let mut bmax = Vec3A::splat(f32::NEG_INFINITY);
@@ -840,7 +843,6 @@ impl PlanePatchCache {
         if n == 0 {
             return;
         }
-        self.sync_world(world, filter);
         if !world.dynamic.is_empty() && skin > 0. && skin.is_finite() {
             let mut bmin = Vec3A::splat(f32::INFINITY);
             let mut bmax = Vec3A::splat(f32::NEG_INFINITY);

@@ -487,6 +487,44 @@ impl GeometryPool {
         None
     }
 
+    #[cfg(feature = "virtual-geometry")]
+    /// Allocate `[clusters, vertex words, triangles]`, all of them or none.
+    pub fn alloc_payload(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        [clusters, verts, tris]: [u64; 3],
+    ) -> Result<[u64; 3], BufferTooLarge> {
+        let c = self.alloc_cluster_range(device, queue, clusters)?;
+        let v = self
+            .alloc_cluster_vert_range(device, queue, verts)
+            .inspect_err(|_| self.free_payload([c, 0, 0], [clusters, 0, 0]))?;
+        let t = self
+            .alloc_cluster_tri_range(device, queue, tris)
+            .inspect_err(|_| self.free_payload([c, v, 0], [clusters, verts, 0]))?;
+        Ok([c, v, t])
+    }
+
+    #[cfg(feature = "virtual-geometry")]
+    /// Give back what [`Self::alloc_payload`] took.
+    pub fn free_payload(&mut self, offsets: [u64; 3], lens: [u64; 3]) {
+        self.free_clusters.free(offsets[0], lens[0]);
+        self.free_clusters.trim_tail(&mut self.cluster_len);
+        self.free_cluster_verts.free(offsets[1], lens[1]);
+        self.free_cluster_verts
+            .trim_tail(&mut self.cluster_vert_len);
+        self.free_cluster_tris.free(offsets[2], lens[2]);
+        self.free_cluster_tris.trim_tail(&mut self.cluster_tri_len);
+    }
+
+    /// Give back the vertices and indices of a mesh that did not fit as a whole.
+    pub fn free_base(&mut self, offsets: [u64; 2], lens: [u64; 2]) {
+        self.free_vertices.free(offsets[0], lens[0]);
+        self.free_vertices.trim_tail(&mut self.vertex_len);
+        self.free_indices.free(offsets[1], lens[1]);
+        self.free_indices.trim_tail(&mut self.index_len);
+    }
+
     /// Growing for a newly visible mesh LOD must not reset unrelated streamed
     /// cuts to their roots. Keep offsets (including flat cluster references)
     /// intact. Fall back to compaction if only packing can fit the new data.
@@ -708,32 +746,8 @@ impl GeometryPool {
         .ok_or(BufferTooLarge {
             required: (self.index_len + i_len) * 4,
             limit,
-        })?;
-
-        if let Some((encoder, old, offset)) = pose {
-            encoder.copy_buffer_to_buffer(
-                old,
-                u64::from(offset) * Self::VERTEX_BYTES,
-                &self.vertices,
-                base_vertex * Self::VERTEX_BYTES,
-                v_len * Self::VERTEX_BYTES,
-            );
-        } else {
-            queue.write_buffer(
-                &self.vertices,
-                base_vertex * Self::VERTEX_BYTES,
-                bytemuck::cast_slice(g.vertices()),
-            );
-        }
-        queue.write_buffer(
-            &self.indices,
-            first_index * 4,
-            bytemuck::cast_slice(g.indices()),
-        );
-        #[cfg(feature = "textures")]
-        if let Some(uvs) = &self.uvs {
-            Self::write_uvs(queue, uvs, base_vertex, g);
-        }
+        })
+        .inspect_err(|_| self.free_base([base_vertex, 0], [v_len, 0]))?;
 
         #[cfg(not(feature = "virtual-geometry"))]
         let (c_off, c_cnt, cv_off, cv_cnt, ct_off, ct_cnt) = (0u32, 0u32, 0u32, 0u32, 0u32, 0u32);
@@ -745,13 +759,10 @@ impl GeometryPool {
             && clusters.dag.is_none()
             && !clusters.gpu_clusters.is_empty()
         {
-            let cn = clusters.gpu_clusters.len() as u64;
-            let cvn = clusters.local_verts.len() as u64;
-            let ctn = clusters.local_tris.len() as u64;
-            let co = self.alloc_cluster_range(device, queue, cn)?;
-            let cvo = self.alloc_cluster_vert_range(device, queue, cvn)?;
-            let cto = self.alloc_cluster_tri_range(device, queue, ctn)?;
-
+            let [_, _, cn, cvn, ctn] = Self::base_need(g);
+            let [co, cvo, cto] = self
+                .alloc_payload(device, queue, [cn, cvn, ctn])
+                .inspect_err(|_| self.free_base([base_vertex, first_index], [v_len, i_len]))?;
             self.scratch_meta.clear();
             self.scratch_meta.reserve(clusters.gpu_clusters.len());
             for desc in &clusters.gpu_clusters {
@@ -798,6 +809,31 @@ impl GeometryPool {
             (c_off, c_cnt) = (co as u32, cn as u32);
             (cv_off, cv_cnt) = (cvo as u32, cvn as u32);
             (ct_off, ct_cnt) = (cto as u32, ctn as u32);
+        }
+
+        if let Some((encoder, old, offset)) = pose {
+            encoder.copy_buffer_to_buffer(
+                old,
+                u64::from(offset) * Self::VERTEX_BYTES,
+                &self.vertices,
+                base_vertex * Self::VERTEX_BYTES,
+                v_len * Self::VERTEX_BYTES,
+            );
+        } else {
+            queue.write_buffer(
+                &self.vertices,
+                base_vertex * Self::VERTEX_BYTES,
+                bytemuck::cast_slice(g.vertices()),
+            );
+        }
+        queue.write_buffer(
+            &self.indices,
+            first_index * 4,
+            bytemuck::cast_slice(g.indices()),
+        );
+        #[cfg(feature = "textures")]
+        if let Some(uvs) = &self.uvs {
+            Self::write_uvs(queue, uvs, base_vertex, g);
         }
 
         // A repack during capacity checks may have moved this DAG. Update the

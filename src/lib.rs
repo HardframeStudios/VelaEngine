@@ -32,6 +32,8 @@ pub use vela_optics as optics;
 pub use vela_particles as particles;
 #[cfg(feature = "aetherloom")]
 pub use vela_particles::aetherloom;
+#[cfg(feature = "sand")]
+pub use vela_sand as sand;
 #[cfg(feature = "ui")]
 pub use vela_ui as ui;
 #[cfg(feature = "water")]

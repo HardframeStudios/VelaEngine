@@ -193,12 +193,6 @@ impl GeometryPool {
     /// Leave the two high bits of every cluster vertex offset available for format tags.
     #[cfg(feature = "virtual-geometry")]
     pub const MAX_CLUSTER_VERT_WORDS: u64 = crate::dag::FULL_VERT_FLAG as u64;
-    /// Jobs and visible-cluster records keep flags in the four high bits of the offsets of
-    /// clusters and of their triangles.
-    #[cfg(feature = "virtual-geometry")]
-    pub const MAX_CLUSTERS: u64 = 1 << 28;
-    #[cfg(feature = "virtual-geometry")]
-    pub const MAX_CLUSTER_TRIS: u64 = 1 << 28;
 
     pub fn new(device: &w::Device) -> Self {
         Self::with_capacity(device, 4096, 16_384)

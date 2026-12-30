@@ -384,7 +384,7 @@ pub fn evaluate(tokens: &[Token], start: usize, end: usize) -> Option<f64> {
     text.push_str("#version 450\n");
     let append = |s: &mut String, seq: &[Token]| {
         for t in seq {
-            s.push_str(&crate::glsl_arrays::word(t));
+            s.push_str(&token_text(t));
             s.push(' ');
         }
     };
@@ -483,4 +483,77 @@ pub fn folded_argument(module: &Module, tokens: &[Token], start: usize, end: usi
         }
     }
     found
+}
+
+/// A token as text. Directives are lines of their own and start with `\n`.
+pub fn token_text(token: &Token) -> String {
+    let directive = |name: &str, tokens: &[Token]| {
+        let mut line = format!("\n#{name}");
+        for token in tokens {
+            line.push(' ');
+            line.push_str(&token_text(token));
+        }
+        line.push('\n');
+        line
+    };
+    match &token.value {
+        TokenValue::Ident(name) => name.clone(),
+        TokenValue::Integer(integer) if integer.signed => integer.value.to_string(),
+        TokenValue::Integer(integer) => format!("{}u", integer.value),
+        TokenValue::Float(float) => format!("{:?}", float.value),
+        TokenValue::Punct(punct) => punct_text(*punct).to_owned(),
+        TokenValue::Version(version) => directive("version", &version.tokens),
+        TokenValue::Extension(extension) => directive("extension", &extension.tokens),
+        TokenValue::Pragma(pragma) => directive("pragma", &pragma.tokens),
+    }
+}
+
+pub fn punct_text(punct: Punct) -> &'static str {
+    match punct {
+        Punct::AddAssign => "+=",
+        Punct::SubAssign => "-=",
+        Punct::MulAssign => "*=",
+        Punct::DivAssign => "/=",
+        Punct::ModAssign => "%=",
+        Punct::LeftShiftAssign => "<<=",
+        Punct::RightShiftAssign => ">>=",
+        Punct::AndAssign => "&=",
+        Punct::XorAssign => "^=",
+        Punct::OrAssign => "|=",
+        Punct::Increment => "++",
+        Punct::Decrement => "--",
+        Punct::LogicalAnd => "&&",
+        Punct::LogicalOr => "||",
+        Punct::LogicalXor => "^^",
+        Punct::LessEqual => "<=",
+        Punct::GreaterEqual => ">=",
+        Punct::EqualEqual => "==",
+        Punct::NotEqual => "!=",
+        Punct::LeftShift => "<<",
+        Punct::RightShift => ">>",
+        Punct::LeftBrace => "{",
+        Punct::RightBrace => "}",
+        Punct::LeftParen => "(",
+        Punct::RightParen => ")",
+        Punct::LeftBracket => "[",
+        Punct::RightBracket => "]",
+        Punct::LeftAngle => "<",
+        Punct::RightAngle => ">",
+        Punct::Semicolon => ";",
+        Punct::Comma => ",",
+        Punct::Colon => ":",
+        Punct::Dot => ".",
+        Punct::Equal => "=",
+        Punct::Bang => "!",
+        Punct::Minus => "-",
+        Punct::Tilde => "~",
+        Punct::Plus => "+",
+        Punct::Star => "*",
+        Punct::Slash => "/",
+        Punct::Percent => "%",
+        Punct::Pipe => "|",
+        Punct::Caret => "^",
+        Punct::Ampersand => "&",
+        Punct::Question => "?",
+    }
 }

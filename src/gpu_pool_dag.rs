@@ -92,6 +92,11 @@ impl SlabGrowth<'_> {
 }
 
 impl GeometryPool {
+    /// Jobs and visible-cluster records keep flags in the four high bits of the offsets of
+    /// clusters and of their triangles.
+    pub const MAX_CLUSTERS: u64 = 1 << 28;
+    pub const MAX_CLUSTER_TRIS: u64 = 1 << 28;
+
     /// How [`Self::clusters`] is allocated.
     pub fn cluster_slab(&mut self) -> SlabGrowth<'_> {
         SlabGrowth {

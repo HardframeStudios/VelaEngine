@@ -256,6 +256,8 @@ miniz_oxide = { version = "0.9", optional = true, default-features = false, feat
 
 [dev-dependencies]
 anyhow = "1"
+# f64 reference math of the audit PoCs.
+glam = { version = "0.34.3", default-features = false, features = ["std", "f64"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 winapi-util = "0.1"

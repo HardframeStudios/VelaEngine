@@ -155,6 +155,9 @@ same bytes as before, except with `--profile astc`.
   `generate_mips_rgba8`) change without a rebake: normals stay unit length, so
   bumps no longer flatten with distance, and `generate_mips_rgba8(.., srgb: true)`
   weights colour by alpha.
+- GPU particles of `ParticleBlendMode::AlphaLit` fade out in place of turning black.
+- Dead GPU particles are not rasterized, and an emitter that is off costs no compute and no draw
+  while none of its particles lives (`Particles::all_dead`). `Particles` has a new field, `idle`.
 - Roughness takes over twice as much of the variance of the normals it averages.
   Bumpy surfaces look rougher in the distance, and their highlights are no longer
   about twice too bright. This is an approximation for small bumps, which leaves

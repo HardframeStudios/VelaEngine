@@ -272,4 +272,4 @@ These are preflight source reviews grouped by branch ancestry. Lines saying a ca
 | Tables | 7 | 12 | [Tables.md](file:///tmp/vela-branch-review/Tables.md) | [Tables.scope](file:///tmp/vela-branch-review/Tables.scope) |
 | Integration | 4 | 15 | [Integration.md](file:///tmp/vela-branch-review/Integration.md) | [Integration.scope](file:///tmp/vela-branch-review/Integration.scope) |
 
-**Removal note: Delete this file (`report.md`) once all fixes are complete and verified.**
+**Required cleanup:** Once all fixes are complete and verified, remove all research and audit artifacts from the repository, including every proof of concept (PoC), standalone reproducer, audit report, experimental harness, temporary script, diagnostic log, benchmark dump, generated fixture and capture. Keep only verified production changes and permanent project tests. Delete this file (`report.md`) last.

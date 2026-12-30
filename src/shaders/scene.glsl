@@ -241,7 +241,13 @@ void main() {
 #endif
     uint wrap = mat_wrap(mat);
     vec4 color = base_sample_uv(mat.layers.x, wrap, pbr_uv, dx, dy);
-    float opacity = coverage_alpha(mat, color.a);
+    float cover = coverage_alpha(mat, color.a);
+    float opacity = 1.0;
+    if ((mat.layers.x >> 30u) == 3u) {
+        // Glass: its opacity does not dim what it reflects, the alpha of the map does.
+        cover = color.a;
+        opacity = mat.factors.z;
+    }
     base_color *= color.rgb;
 #else
     vec3 raw_ng = cross(dFdx(v_p), dFdy(v_p));

@@ -699,17 +699,20 @@ impl GeometryPool {
                             score,
                         };
                         // Keep drawing the parent if nothing less wanted makes room.
-                        let Some(evicted) = (!hopeless)
-                            .then(|| self.make_room(queue, limits, request))
-                            .flatten()
-                        else {
+                        if hopeless || !self.find_room(limits, request) {
                             if !hopeless {
                                 refused = Some((score, need, missing));
                             }
                             no_room = true;
                             continue;
-                        };
-                        evicted_count += evicted;
+                        }
+                        if !late {
+                            evicted_count += self.evict_victims(queue);
+                        }
+                    }
+                    if late {
+                        self.streamer.deferred_bytes = need_bytes;
+                        break;
                     }
                     let dag = Arc::clone(&self.streamer.assets[ai].dag);
                     let res_off = self.streamer.assets[ai].residency_offset;
@@ -907,8 +910,17 @@ impl GeometryPool {
         &mut self,
         queue: &w::Queue,
         limits: [u64; 3],
-        mut request: PageRequest<'_>,
+        request: PageRequest<'_>,
     ) -> Option<u32> {
+        self.find_room(limits, request)
+            .then(|| self.evict_victims(queue))
+    }
+
+    /// Whether the leaves of the last ranking that a request may displace are enough for it.
+    /// They are then in [`VirtualStreamer::victims`], for [`Self::evict_victims`].
+    ///
+    /// [`VirtualStreamer::victims`]: crate::streaming::VirtualStreamer::victims
+    pub fn find_room(&mut self, limits: [u64; 3], mut request: PageRequest<'_>) -> bool {
         let mut room = std::mem::take(&mut self.streamer.room_scratch);
         if self.payload_fits(limits, request.need) {
             // Only the budget is in the way: any leaves will do.
@@ -922,11 +934,16 @@ impl GeometryPool {
         }
         let found = self.streamer.plan_room(request, &mut room);
         self.streamer.room_scratch = room;
+        found
+    }
+
+    /// Evict what [`Self::find_room`] chose. Returns how many leaves left.
+    pub fn evict_victims(&mut self, queue: &w::Queue) -> u32 {
         let count = self.streamer.victims.len() as u32;
         while let Some((ai, gid)) = self.streamer.victims.pop() {
             self.evict_leaf(queue, ai, gid);
         }
-        found.then_some(count)
+        count
     }
 
     /// Release a resident non-root leaf, updating its parents and shadow dependencies.

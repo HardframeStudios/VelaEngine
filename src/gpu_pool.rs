@@ -169,7 +169,9 @@ pub struct GeometryPool {
     /// Stage 4 LOD streaming policy, per-frame streamer, and slab byte cap.
     #[cfg(feature = "virtual-geometry")]
     pub policy: StreamingPolicy,
-    /// Enforce the shared frame allowance even for the first DAG page.
+    /// The policy's upload budget is what other uploads left of the frame: the first DAG page has
+    /// to fit too, unless it is larger than a whole frame's allowance and nothing else was sent.
+    /// Set by `ResidencyManager::begin_frame`.
     #[cfg(feature = "texture-streaming")]
     pub strict_budget: bool,
     #[cfg(feature = "virtual-geometry")]

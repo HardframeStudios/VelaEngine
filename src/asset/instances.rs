@@ -114,7 +114,7 @@ impl ResidencyManager {
             failed,
         } = stream;
         let size = *page_bytes;
-        let limit = self.remaining_upload().min(allowance);
+        let limit = self.divisible_upload().min(allowance);
         let mut remaining = limit;
         active.clear();
         order.clear();

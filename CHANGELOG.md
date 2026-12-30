@@ -32,6 +32,9 @@ same bytes as before, except with `--profile astc`.
   Pipelines come in pairs: `prepass_pipeline.solid` and `.cutout`, `shadow_virtual` and
   `shadow_virtual_masked`.
 - `SurfaceDetail` has a variant with a field, so `as u8` is now `code()`.
+- A cluster hierarchy whose pages have no room for baked light no longer costs a frame, nor its
+  light for good. `LightingPipeline` draws what comes from pages with live light, says why in
+  `pipe.baked.pages_full`, and shows the baked light once there is room.
 - `asset::Surface::double_sided` is a `u16`: the upper half of its word is now `wrap`. Files
   baked before read as they did. An older engine refuses a file with a mirrored or clamped
   material. In `material_maps.glsl` the `*_sample` functions take the mode after the layer,

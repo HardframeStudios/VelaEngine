@@ -7,6 +7,7 @@ use crate::{
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
     ir_calls::lower_partial_pointer_arguments,
     ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
+    ir_std140::reject_misplaced_std140,
 };
 use std::{
     borrow::Cow,
@@ -410,6 +411,21 @@ pub fn compile_glsl_str(
     compile_preprocessed(pp, contract)
 }
 
+/// Tokens of a source that the front end has accepted, after macros and `#if`.
+pub fn glsl_tokens<'a>(
+    source: &'a str,
+    defines: &naga::FastHashMap<String, String>,
+) -> impl Iterator<Item = pp_rs::token::Token> + 'a {
+    let mut tokens = pp_rs::pp::Preprocessor::new(source);
+    for (name, value) in defines {
+        // A definition with an error has already failed in the front end.
+        if tokens.add_define(name, value).is_err() {
+            break;
+        }
+    }
+    tokens.map_while(Result::ok)
+}
+
 /// Compile an already-preprocessed GLSL source for every entry point declared in `contract`,
 /// upgrade GLSL atomics, copy partial `inout` arguments through temporaries, normalize depth
 /// comparison & invariant position, link into one
@@ -477,6 +493,7 @@ pub fn compile_preprocessed(
         upgrade_glsl_atomics(&mut module, &contract)?;
         lower_partial_pointer_arguments(&mut module);
         normalize_glsl_ir(&mut module, ep_spec, &contract)?;
+        reject_misplaced_std140(&module, &source, &opts.defines)?;
         parsed.push((ep_spec, module));
     }
 

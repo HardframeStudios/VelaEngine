@@ -13,12 +13,14 @@ test = false
 [features]
 pipeline-cache = ["wgpu"]
 default = []
-glsl = ["dep:naga"]
+glsl = ["dep:naga", "dep:pp-rs"]
 packed-vertices = []
 wgpu = ["dep:wgpu", "dep:js-sys", "dep:wasm-bindgen", "dep:wasm-bindgen-futures"]
 
 [dependencies]
 naga = { version = "30.0.2", optional = true, default-features = false, features = ["glsl-in", "wgsl-out", "wgsl-in"] }
+# The preprocessor `naga` itself reads GLSL with.
+pp-rs = { version = "0.2.1", optional = true }
 wgpu = { version = "30.0.2", optional = true }
 
 # What `wgpu` itself uses in a browser. Only `pipeline_web` needs them here.

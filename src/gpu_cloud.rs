@@ -28,6 +28,9 @@ pub const CLOUD_COMPUTE_SHADER: &str =
     include_str!(concat!(env!("OUT_DIR"), "/cloud_compute.wgsl"));
 pub const CLOUD_RENDER_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/cloud_render.wgsl"));
 pub const STATE_BYTES: u64 = 112;
+/// Instances that a micro pixel can name in the 15 bits below its depth.
+pub const MAX_MICRO_OWNERS: usize = 0x7FFF;
+
 pub const DEFAULT_MAX_TILES: u32 = 65_536;
 pub const DEFAULT_MAX_MACRO: u32 = 262_144;
 pub const DEFAULT_MAX_ORBITAL: u32 = 32_768;
@@ -146,6 +149,10 @@ pub struct CloudRenderer {
     pub macro_spheres: w::Buffer,
     pub orbital_spheres: w::Buffer,
     pub micro_vis: w::Buffer,
+    /// Tell which of several instances a micro pixel belongs to, for the visibility attachment
+    /// of [`Self::composite`]. Costs a second word a pixel and another atomic a splat.
+    pub micro_owners: bool,
+
     pub templates: HashMap<usize, CloudBuffers>,
     pub pool: Vec<CloudBuffers>,
     pub generation: u64,
@@ -179,6 +186,26 @@ pub struct CloudRenderer {
 }
 
 impl CloudRenderer {
+    /// Bytes of `micro_vis` for one word a pixel.
+    pub fn micro_bytes(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 4
+    }
+
+    /// How the shaders learn the instance of a micro pixel: `CloudFrame::sun_view.w`.
+    pub fn micro_owner_mode(&self, instances: usize) -> f32 {
+        match instances {
+            1 => 1.,
+            2..=MAX_MICRO_OWNERS
+                if self.micro_owners
+                    && self.pipelines.owners_pipe.is_some()
+                    && self.micro_vis.size() >= 2 * self.micro_bytes() =>
+            {
+                2.
+            }
+            _ => 0.,
+        }
+    }
+
     pub fn new(device: &w::Device, format: w::TextureFormat) -> Self {
         Self::with_output(device, format, false)
     }
@@ -186,7 +213,8 @@ impl CloudRenderer {
     /// The lighting HDR target also carries visibility when post is enabled.
     pub fn with_output(device: &w::Device, format: w::TextureFormat, linear_output: bool) -> Self {
         let pipelines = Self::pipelines(device, format, linear_output);
-        pipelines.all().ahead();
+        // `micro_owners` is off here; its pass is built when first used.
+        pipelines.frame(false).ahead();
         Self::with_pipelines(device, linear_output, pipelines)
     }
 
@@ -263,6 +291,7 @@ impl CloudRenderer {
             macro_spheres,
             orbital_spheres,
             micro_vis,
+            micro_owners: false,
             templates: HashMap::new(),
             pool: Vec::with_capacity(4),
             generation: 1,
@@ -306,17 +335,24 @@ impl CloudRenderer {
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size);
 
-        if w != self.width || h != self.height {
-            let need = (u64::from(w) * u64::from(h)).saturating_mul(4);
-            if need > limit {
-                return Err(BufferTooLarge {
-                    required: need,
-                    limit,
-                });
-            }
+        let pixels = u64::from(w) * u64::from(h);
+        let need = pixels.saturating_mul(4);
+        if need > limit {
+            return Err(BufferTooLarge {
+                required: need,
+                limit,
+            });
+        }
+        // Keep the larger buffer across still frames. The shader falls back to
+        // camera motion if the second word would exceed the binding limit.
+        let owners = self.micro_owners
+            && (2..=MAX_MICRO_OWNERS).contains(&(instances as usize))
+            && self.pipelines.owners_pipe.is_some()
+            && need <= limit / 2;
+        if w != self.width || h != self.height || (owners && self.micro_vis.size() < 2 * need) {
             self.width = w;
             self.height = h;
-            self.micro_vis = create_micro_vis(&self.device, w, h);
+            self.micro_vis = create_micro_vis(&self.device, w, if owners { 2 * h } else { h });
             self.rebind();
         }
         let target_tiles = self.max_tiles.max(1);
@@ -542,11 +578,11 @@ impl CloudRenderer {
     pub fn plan_dispatches(&mut self, batches: &[CloudBatch]) -> Result<u32, BufferTooLarge> {
         self.dispatches.clear();
         self.dispatches.reserve(batches.len());
+        let limits = self.device.limits();
         let limit = self
             .max_tiles
             .max(1)
-            .min(self.device.limits().max_compute_workgroups_per_dimension);
-        let limits = self.device.limits();
+            .min(limits.max_compute_workgroups_per_dimension);
         let buf_limit = limits
             .max_buffer_size
             .min(limits.max_storage_buffer_binding_size);
@@ -667,6 +703,7 @@ impl CloudRenderer {
         let proj = pass.list.projection_matrix();
         let sun_dir = pass.light.direction.normalize_or_zero();
         let sun_view = view_mat.transform_vector3(sun_dir).normalize_or_zero();
+        let owner = self.micro_owner_mode(instances.len());
         let ortho = if pass.list.parallel().is_some() {
             1.0
         } else {
@@ -694,12 +731,7 @@ impl CloudRenderer {
                     pass.list.near.max(1e-5),
                     pass.list.far.max(pass.list.near + 1e-4),
                 ],
-                sun_view: [
-                    sun_view.x,
-                    sun_view.y,
-                    sun_view.z,
-                    f32::from(instances.len() == 1),
-                ],
+                sun_view: sun_view.extend(owner).to_array(),
                 radiance: pass.light.radiance.extend(sun_dir.y).to_array(),
                 sky: pass.light.sky.extend(0.0).to_array(),
                 ground: pass.light.ground.extend(0.0).to_array(),
@@ -740,12 +772,17 @@ impl CloudRenderer {
         }
 
         // Native fill avoids a screen-sized compute dispatch (and its 1D limit).
-        encoder.clear_buffer(&self.micro_vis, 0, None);
+        let used = self.micro_bytes() * if owner > 1. { 2 } else { 1 };
+        encoder.clear_buffer(
+            &self.micro_vis,
+            0,
+            (used < self.micro_vis.size()).then_some(used),
+        );
         let fog_active = self.fog.is_active();
-        let expand_pipe = if fog_active {
-            &self.pipelines.expand_fog_pipe
-        } else {
-            &self.pipelines.expand_pipe
+        let expand_pipe = match &self.pipelines.owners_pipe {
+            Some(pipes) if owner > 1. => &pipes[usize::from(fog_active)],
+            _ if fog_active => &self.pipelines.expand_fog_pipe,
+            _ => &self.pipelines.expand_pipe,
         };
         let total_dispatches = self.dispatches.len();
         for (bi, dispatch) in self.dispatches.iter().enumerate() {

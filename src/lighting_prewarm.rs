@@ -43,6 +43,18 @@ impl Deferred {
 }
 
 impl LightingPipeline {
+    /// Whether the post chain has a pass that needs the motion of every pixel.
+    pub fn tracks_motion(&self) -> bool {
+        #[cfg(feature = "post")]
+        let tracks = self
+            .post
+            .as_ref()
+            .is_some_and(|post| post.settings.temporal.tracks_motion());
+        #[cfg(not(feature = "post"))]
+        let tracks = false;
+        tracks
+    }
+
     /// What `scene`, the materials and the current settings ask of the renderer.
     pub fn frame_needs(&self, scene: &Scene) -> FrameNeeds {
         #[cfg(feature = "transmission")]
@@ -174,13 +186,24 @@ impl LightingPipeline {
     /// wait for them before the first frame:
     /// `lighting.frame_pipelines(&scene).compile().await`.
     pub fn frame_pipelines(&self, scene: &Scene) -> PipelineSet {
-        self.pipelines_for(self.frame_needs(scene))
+        let needs = self.frame_needs(scene);
+        #[cfg(feature = "clouds")]
+        let multiple = needs.clouds && scene.iter::<crate::cloud::SphereCloud>().nth(1).is_some();
+        #[cfg(not(feature = "clouds"))]
+        let multiple = false;
+        self.pipelines_for_clouds(needs, multiple)
     }
 
     /// [`Self::frame_pipelines`] for a scene that is not there yet, in words: compile them while
     /// it loads. Settings and the post chain come first, they decide too. After it has loaded,
     /// `frame_pipelines` has what the words left out.
     pub fn pipelines_for(&self, needs: FrameNeeds) -> PipelineSet {
+        self.pipelines_for_clouds(needs, true)
+    }
+
+    pub fn pipelines_for_clouds(&self, needs: FrameNeeds, multiple: bool) -> PipelineSet {
+        #[cfg(not(feature = "clouds"))]
+        let _ = multiple;
         let needs = self.complete(needs);
         let set = self.renderer.frame_pipelines(&needs);
         #[cfg(any(feature = "post", feature = "transmission", feature = "clouds"))]
@@ -230,10 +253,11 @@ impl LightingPipeline {
                 & (vela_lighting::STAGE_HEIGHT_FOG | vela_lighting::STAGE_FROXEL_FOG))
                 != 0
                 || needs.settings.fog_density > 0.0;
+            let owners = multiple && self.tracks_motion();
             set.append(if fog_active {
-                clouds.all_with_fog()
+                clouds.frame_with_fog(owners)
             } else {
-                clouds.all()
+                clouds.frame(owners)
             });
         }
         set
@@ -259,14 +283,7 @@ impl LightingPipeline {
         if !needs.glass {
             return;
         }
-        #[cfg(feature = "post")]
-        let moving = self
-            .post
-            .as_ref()
-            .is_some_and(|post| post.settings.temporal.tracks_motion());
-        #[cfg(not(feature = "post"))]
-        let moving = false;
-        if moving {
+        if self.tracks_motion() {
             #[cfg(feature = "post")]
             set.add(&glass.motion_surface);
         } else {

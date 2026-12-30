@@ -5,6 +5,8 @@ use crate::lighting::LightingPipeline;
 impl LightingPipeline {
     /// Warm sparse edits, HDR resolve and optional cloud output variants during loading.
     pub fn prewarm(&mut self, clouds: bool) -> &mut Self {
+        #[cfg(feature = "clouds")]
+        let owners = self.tracks_motion();
         let r = &mut self.renderer;
         let device = &r.device;
         lock_scene(&self.scene_gpu)
@@ -20,7 +22,7 @@ impl LightingPipeline {
             }
             let warm = |format, linear| {
                 let pipelines = self.deferred.clouds(device, format, linear).clone();
-                pipelines.all().build();
+                pipelines.frame(owners).build();
                 CloudRenderer::with_pipelines(device, linear, pipelines)
             };
             self.cloud

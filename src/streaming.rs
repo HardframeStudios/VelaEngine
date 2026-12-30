@@ -446,22 +446,7 @@ pub fn upload_dag_group(
     let v_cnt = u64::from(pool.streamer.light.vertex_words(g));
     let t_cnt = u64::from(g.tri_count);
 
-    let c_off = pool.alloc_cluster_range(device, queue, c_cnt)?;
-    let v_off = pool
-        .alloc_cluster_vert_range(device, queue, v_cnt)
-        .inspect_err(|_| {
-            pool.free_clusters.free(c_off, c_cnt);
-            pool.free_clusters.trim_tail(&mut pool.cluster_len);
-        })?;
-    let t_off = pool
-        .alloc_cluster_tri_range(device, queue, t_cnt)
-        .inspect_err(|_| {
-            pool.free_clusters.free(c_off, c_cnt);
-            pool.free_clusters.trim_tail(&mut pool.cluster_len);
-            pool.free_cluster_verts.free(v_off, v_cnt);
-            pool.free_cluster_verts
-                .trim_tail(&mut pool.cluster_vert_len);
-        })?;
+    let [c_off, v_off, t_off] = pool.alloc_payload(device, queue, [c_cnt, v_cnt, t_cnt])?;
 
     // Upload self-contained vertex words and packed triangles for this group.
     let vw_s = g.vert_word_offset as usize;
@@ -585,17 +570,9 @@ pub fn evict_dag_group(
         u64::from(residency_offset + local_gid as u32) * 4,
         bytemuck::bytes_of(&zero),
     );
-    pool.free_clusters.free(
-        u64::from(alloc.cluster_offset),
-        u64::from(alloc.cluster_count),
+    pool.free_payload(
+        [alloc.cluster_offset, alloc.vert_offset, alloc.tri_offset].map(u64::from),
+        [alloc.cluster_count, alloc.vert_count, alloc.tri_count].map(u64::from),
     );
-    pool.free_clusters.trim_tail(&mut pool.cluster_len);
-    pool.free_cluster_verts
-        .free(u64::from(alloc.vert_offset), u64::from(alloc.vert_count));
-    pool.free_cluster_verts
-        .trim_tail(&mut pool.cluster_vert_len);
-    pool.free_cluster_tris
-        .free(u64::from(alloc.tri_offset), u64::from(alloc.tri_count));
-    pool.free_cluster_tris.trim_tail(&mut pool.cluster_tri_len);
     alloc.resident = false;
 }

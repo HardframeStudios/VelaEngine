@@ -1,0 +1,25 @@
+build 0
+base vs base {'garden': '0.00%/max0', 'terrain': '0.00%/max0', 'terrainf': '0.00%/max0', 'volumetrics': '0.00%/max0', 'shaders': '0.00%/max0', 'atom': '0.00%/max0'}
+0 gtao.glsl:106 0 {'garden': '87.00%/max49', 'terrain': '63.71%/max12', 'terrainf': '63.71%/max12', 'volumetrics': '73.19%/max45'}
+1 gtao.glsl:107 0 {'garden': '90.26%/max95', 'terrain': '65.97%/max88', 'terrainf': '65.97%/max88', 'volumetrics': '84.41%/max118'}
+2 contact_shadows.glsl:76 0 {'garden': '6.86%/max183', 'terrain': '12.51%/max106', 'terrainf': '12.51%/max106', 'volumetrics': '17.86%/max150'}
+3 contact_shadows.glsl:103 0 {}
+4 god_rays.glsl:134 0 {'garden': '24.74%/max66', 'volumetrics': '0.01%/max1'}
+5 froxel_scatter.glsl:94 0 {}
+6 froxel_scatter.glsl:89 0 {'volumetrics': '3.12%/max3'}
+7 froxel_integrate.glsl:76 0 {'volumetrics': '0.45%/max2'}
+8 froxel_integrate.glsl:107 0 {'volumetrics': '42.74%/max10'}
+9 tonemap.glsl:66 0 {'garden': '30.37%/max134'}
+10 occlusion.glsl:69 0 {}
+11 occlusion.glsl:73 0 {}
+14 instance_cull.glsl:122 0 {}
+15 cluster_cull.glsl:158 0 {}
+17 cluster_compact.glsl:145 0 {}
+18 scene.glsl:78 0 {}
+19 scene.glsl:118 0 {}
+20 scene.glsl:124 0 {}
+22 cloud_compute.glsl:138 0 {}
+23 cloud_compute.glsl:192 0 {'atom': '11.23%/max228'}
+24 cloud_render.glsl:113 0 {}
+27 temporal.glsl:105 0 {}
+DONE

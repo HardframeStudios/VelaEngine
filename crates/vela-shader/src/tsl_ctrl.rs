@@ -252,6 +252,8 @@ impl StorageRef {
                 false,
             )
         }))
+        .to_var_named("rmw")
+        .get()
     }
 
     #[inline]

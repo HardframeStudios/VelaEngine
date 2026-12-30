@@ -560,6 +560,56 @@ pub fn same_layout(a: &Module, x: Handle<Type>, b: &Module, y: Handle<Type>) -> 
     }
 }
 
+/// AUDIT fix sketch: the WGSL writer drops struct offsets and array strides, and can print
+/// text its own parser rejects. Parse the text back and compare every bound buffer layout.
+pub fn verify_written_wgsl(ir: &Module, wgsl: &str) -> Result<(), ShaderError> {
+    let text = naga::front::wgsl::parse_str(wgsl)
+        .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
+    naga::valid::Validator::new(
+        naga::valid::ValidationFlags::all(),
+        naga::valid::Capabilities::all(),
+    )
+    .validate(&text)
+    .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
+    for (_, a) in ir.global_variables.iter() {
+        let Some(slot) = a.binding else { continue };
+        let Some((_, b)) = text
+            .global_variables
+            .iter()
+            .find(|(_, g)| g.binding == Some(slot))
+        else {
+            continue;
+        };
+        if !same_layout(ir, a.ty, &text, b.ty) {
+            return Err(ShaderError::ContractMismatch(format!(
+                "@group({}) @binding({}): the GLSL block layout has no WGSL equivalent (std140 array stride or struct alignment)",
+                slot.group, slot.binding
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn same_layout(a: &Module, x: Handle<Type>, b: &Module, y: Handle<Type>) -> bool {
+    match (&a.types[x].inner, &b.types[y].inner) {
+        (
+            TypeInner::Struct { members: m, span: s },
+            TypeInner::Struct { members: n, span: t },
+        ) => {
+            s.next_multiple_of(16) == t.next_multiple_of(16)
+                && m.len() == n.len()
+                && m.iter()
+                    .zip(n)
+                    .all(|(p, q)| p.offset == q.offset && same_layout(a, p.ty, b, q.ty))
+        }
+        (
+            TypeInner::Array { base: p, stride: s, .. },
+            TypeInner::Array { base: q, stride: t, .. },
+        ) => s == t && same_layout(a, *p, b, *q),
+        _ => true,
+    }
+}
+
 /// Verify that a validated `naga::Module` satisfies all entry-point and binding constraints in `contract`.
 pub fn validate_module_contract(
     module: &Module,

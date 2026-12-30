@@ -173,12 +173,8 @@ impl AudioScene {
         let cull_thresh = cfg.cull_gain_threshold.max(0.);
         let max_gain = cfg.max_source_gain.max(0.);
         let mut stats = OcclusionStats::default();
-        let mut evaluated_cached = 0usize;
+        let mut first_waiting = None;
         let start = self.occlusion_cursor;
-        let source_count = scene
-            .components
-            .get::<AudioSource>()
-            .map_or(0, |col| col.values.len());
         let res = self.extract_ordered(scene, start, true, |binding, object, origin, emitter| {
             let position = emitter.position;
             let Some(obstruction) = scene.get::<Occlusion>(object) else {
@@ -212,12 +208,12 @@ impl AudioScene {
             } else {
                 1
             };
-            if stats.rays_cast.saturating_add(need_rays) > cfg.ray_budget {
+            if need_rays > cfg.ray_budget - stats.rays_cast {
                 stats.deferred += 1;
+                if need_rays <= cfg.ray_budget {
+                    first_waiting.get_or_insert(object);
+                }
                 return binding.cached_occlusion.map_or(1., |c| c.3);
-            }
-            if binding.cached_occlusion.is_some() {
-                evaluated_cached += 1;
             }
             let blocked = |ray: Vec3| {
                 let length = ray.length();
@@ -250,12 +246,15 @@ impl AudioScene {
             binding.cached_occlusion = Some((origin, position, epoch, gain));
             gain
         });
-        if res.is_ok() {
-            if source_count > 0 && (stats.deferred > 0 || evaluated_cached > 0) {
-                self.occlusion_cursor = (start + evaluated_cached.max(1)) % source_count;
-            }
-            self.occlusion_stats = stats;
+        // Rays have already been spent when a command is refused. A cheap source later
+        // in the list must not take the turn of the first source that did not fit.
+        if let Some(object) = first_waiting
+            && let Some(sources) = scene.components.get::<AudioSource>()
+            && let Some(row) = sources.index(object)
+        {
+            self.occlusion_cursor = row;
         }
+        self.occlusion_stats = stats;
         res
     }
 

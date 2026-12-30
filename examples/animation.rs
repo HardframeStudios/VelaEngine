@@ -270,7 +270,7 @@ pub fn main() -> Result<()> {
     #[cfg(not(feature = "animation-asset"))]
     let rig = reef()?;
     let adapter = pollster::block_on(gpu::request_adapter(
-        &w::Instance::default(),
+        &w::Instance::new(gpu::instance_descriptor()),
         &Default::default(),
     ))?;
     let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;

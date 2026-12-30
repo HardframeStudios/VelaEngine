@@ -24,6 +24,7 @@ pub mod loader_mips;
 #[cfg(feature = "packed-vertices")]
 pub mod packed_vertices;
 pub mod regressions;
+pub mod review_015b;
 #[cfg(all(feature = "devtools", any(unix, windows)))]
 #[path = "../../examples/garden_sim/report.rs"]
 pub mod report;

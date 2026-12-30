@@ -7,6 +7,8 @@ pub mod baked_light;
 pub mod map_filter;
 #[cfg(feature = "meshopt")]
 pub mod meshopt;
+#[cfg(feature = "volume")]
+pub mod review_015b;
 pub mod roundtrip;
 #[cfg(feature = "scene")]
 pub mod scene_cameras;

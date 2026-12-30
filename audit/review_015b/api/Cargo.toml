@@ -1,0 +1,16 @@
+[package]
+name = "review-015b-api"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[features]
+literals = []
+
+[dependencies]
+vela = { package = "vela-engine", path = "../../..", default-features = false, features = ["gpu", "pbr", "texture-rgba8"] }
+vela-bake = { path = "../../../crates/vela-bake", default-features = false, features = ["volume"] }
+# Old finding 9: `vela-bake/volume` calls `as_dvec3`, which needs this feature. Drop the line to see it fail.
+glam = { version = "0.34.3", default-features = false, features = ["std", "f64"] }

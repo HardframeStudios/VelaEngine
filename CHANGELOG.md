@@ -611,6 +611,9 @@ same bytes as before.
 - `float a[2][3]` in GLSL is two arrays of three, as the language says, and no longer three of
   two. In a buffer or a uniform block this moves the elements: a program that wrote its data
   the other way round to match has to change. `float a[2], b;` no longer makes `b` an array.
+- `texelFetch(shadow_map, at, 0).x` and other reads of a depth texture without a comparison work
+  in GLSL. Such a read gives one number, so any other use of it than `.x` or `.r` is an error
+  with its file and line.
 - An atomic function in GLSL makes atomic only the member it is applied to, not the whole
   buffer, so a counter in front of an array works without `storage_atomic`.
 - A `shared` struct with an atomic member compiles in GLSL, and so do copies of a struct or an

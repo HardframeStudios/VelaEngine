@@ -32,6 +32,7 @@ pub mod occlusion;
 pub mod output;
 #[cfg(feature = "archive-qoa")]
 pub mod qoa;
+pub mod ramps;
 pub mod resample;
 #[cfg(feature = "reverb")]
 pub mod reverb;
@@ -204,6 +205,13 @@ pub struct Voice {
     /// Monotonic onset sequence assigned when the voice starts playing.
     #[cfg(feature = "voices")]
     pub onset: u64,
+    /// The last block had this voice in it. A budget fades such a voice out before it goes on
+    /// without sound.
+    #[cfg(feature = "voices")]
+    pub heard: bool,
+    /// Frames of the fade of its [`VoiceBudget`] that the voice is away from its full gain.
+    #[cfg(feature = "voices")]
+    pub missing: u32,
     #[cfg(all(feature = "voices", feature = "spatial"))]
     pub transmission: f32,
     #[cfg(feature = "occlusion")]
@@ -217,6 +225,9 @@ pub struct Voice {
     pub gain: f32,
     pub pitch: f32,
     pub send: SendGain,
+    /// Send gains of the last block, and the ramp from them to a changed [`Voice::send`].
+    pub sent: Option<[f32; 2]>,
+    pub send_ramp: Ramps,
     /// Remaining frames in an active click-free stop fade (`0` = no fade active).
     pub fade_out_left: u32,
     /// Duration and first gain of the current linear stop segment.
@@ -244,6 +255,10 @@ impl Voice {
             priority: 0,
             #[cfg(feature = "voices")]
             onset: 0,
+            #[cfg(feature = "voices")]
+            heard: false,
+            #[cfg(feature = "voices")]
+            missing: 0,
             #[cfg(all(feature = "voices", feature = "spatial"))]
             transmission: 1.,
             #[cfg(feature = "occlusion")]
@@ -254,6 +269,8 @@ impl Voice {
             gain: 1.,
             pitch: 1.,
             send: SendGain::default(),
+            sent: None,
+            send_ramp: Ramps::default(),
             fade_out_left: 0,
             fade_out_total: 0,
             fade_out_start: 1.,
@@ -283,6 +300,11 @@ impl Voice {
     pub fn restart(&mut self) {
         self.seek(0.);
         self.clear_fade();
+        #[cfg(feature = "voices")]
+        {
+            self.heard = false;
+            self.missing = 0;
+        }
         self.playing = true;
     }
 
@@ -301,6 +323,8 @@ impl Voice {
         self.phase_ticks = 0.;
         self.previous = None;
         self.ramps = Ramps::default();
+        self.sent = None;
+        self.send_ramp = Ramps::default();
         #[cfg(feature = "occlusion")]
         {
             self.obstruction = Default::default();
@@ -434,20 +458,10 @@ impl Voice {
         let rate = f64::from(bus.rate);
         let step = ticks / rate;
         #[cfg(feature = "hrtf")]
-        let binaural = params.direction.is_some()
-            && self
-                .binaural
-                .as_ref()
-                .is_some_and(|f| f.ready() && f.bank.rate == bus.rate);
-        #[cfg(feature = "hrtf")]
-        if let Some(filter) = &mut self.binaural {
-            if let Some(direction) = params.direction {
-                filter.aim(direction);
-            } else if filter.direction.is_some() {
-                // Clear once on valid bypass, including the stereo fast path.
-                filter.reset();
-            }
-        }
+        let binaural = self
+            .binaural
+            .as_mut()
+            .is_some_and(|f| f.turn(params.direction, bus.rate));
         let samples = &self.clip.frames;
         #[cfg(not(feature = "hrtf"))]
         let binaural = false;
@@ -502,10 +516,15 @@ impl Voice {
                         } else {
                             mono
                         };
+                        let plain = || if spatial { [mono; 2] } else { [l, r] };
                         #[cfg(feature = "hrtf")]
-                        let frame = filter.as_mut().map_or([mono; 2], |f| f.process(mono));
+                        let frame = match &mut filter {
+                            Some(f) if f.steady() => f.process(mono),
+                            Some(f) => f.render_fading(plain()),
+                            None => plain(),
+                        };
                         #[cfg(not(feature = "hrtf"))]
-                        let frame = [mono; 2];
+                        let frame = plain();
                         self.ramps.gain_left = self.ramps.gain_left.saturating_sub(1);
                         let frame = if binaural {
                             frame
@@ -646,7 +665,7 @@ impl Voice {
                 } else if f.tail > 0 {
                     f.tail -= 1;
                 }
-                f.process(frame[0])
+                f.render(frame)
             } else {
                 frame
             };
@@ -689,19 +708,10 @@ impl Voice {
             return;
         }
         #[cfg(feature = "hrtf")]
-        let binaural = params.direction.is_some()
-            && self
-                .binaural
-                .as_ref()
-                .is_some_and(|f| f.ready() && f.bank.rate == bus.rate);
-        #[cfg(feature = "hrtf")]
-        if let Some(filter) = &mut self.binaural {
-            if let Some(direction) = params.direction {
-                filter.aim(direction);
-            } else if filter.direction.is_some() {
-                filter.reset();
-            }
-        }
+        let binaural = self
+            .binaural
+            .as_mut()
+            .is_some_and(|f| f.turn(params.direction, bus.rate));
         #[cfg(not(feature = "hrtf"))]
         let binaural = false;
         #[cfg(feature = "occlusion")]
@@ -806,7 +816,7 @@ impl Voice {
                 } else if f.tail > 0 {
                     f.tail -= 1;
                 }
-                f.process(s)
+                f.render([s; 2])
             } else {
                 [s; 2]
             };
@@ -930,22 +940,8 @@ impl Mixer {
         }
         let len = dry.len().min(rev.len());
         let (dry, rev) = (&mut dry[..len], &mut rev[..len]);
-        let mut scratch = [[0.0f32; 2]; 256];
+        let mut scratch = [[0.; 2]; 256];
         for voice in &mut self.voices {
-            let dry_g = if voice.send.dry.is_finite() {
-                voice.send.dry
-            } else {
-                0.
-            };
-            let rev_g = if voice.send.reverb.is_finite() {
-                voice.send.reverb
-            } else {
-                0.
-            };
-            if rev_g == 0. && dry_g == 1. {
-                voice.mix(dry, &self.bus);
-                continue;
-            }
             let Some(params) = voice.prepare(&self.bus) else {
                 continue;
             };

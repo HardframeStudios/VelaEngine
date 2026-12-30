@@ -4,7 +4,7 @@
 //! Free use provided the authors are cited in research or commercial applications.
 //! https://sound.media.mit.edu/resources/KEMAR.html (diffuse.zip, headerless
 //! PCM16 stereo, prefixed by signed elevation and unsigned azimuth in degrees).
-use crate::{Frame, resample::Sinc};
+use crate::{Frame, Ramps, resample::Sinc};
 use glam::Vec3;
 use std::sync::{Arc, Weak};
 
@@ -198,6 +198,12 @@ pub struct Binaural {
     pub previous: Measurement,
     pub fade: usize,
     pub tail: usize,
+    /// Whether the last block went through the filter; `None` if there was none to go on from.
+    pub on: Option<bool>,
+    /// Shares of the filtered and of the plain sound while the filter comes in or goes out.
+    pub shares: Ramps,
+    /// The delay line is empty and takes the first frame as its past, not silence.
+    pub prime: bool,
 }
 impl Binaural {
     pub fn new(bank: Arc<Bank>) -> Self {
@@ -216,6 +222,9 @@ impl Binaural {
             previous: Default::default(),
             fade: 0,
             tail: 0,
+            on: None,
+            shares: Ramps::default(),
+            prime: false,
         }
     }
     /// Control thread only: allocate a fresh delay line, discarding any
@@ -245,6 +254,64 @@ impl Binaural {
         self.pending = None;
         self.fade = 0;
         self.tail = 0;
+        self.on = None;
+        self.shares = Ramps::default();
+        self.prime = false;
+    }
+    /// Shares of the filtered and of the plain sound at rest.
+    #[inline]
+    pub fn shares_at(on: bool) -> Frame {
+        if on { [1., 0.] } else { [0., 1.] }
+    }
+    /// Prepare for a block at `rate`, with or without a direction. False if the block does not
+    /// need the filter: one that has just lost its direction still does, until it has faded out.
+    pub fn turn(&mut self, direction: Option<Vec3>, rate: u32) -> bool {
+        let on = direction.is_some();
+        if let Some(was) = self.on.replace(on)
+            && was != on
+        {
+            self.shares
+                .retarget((Self::shares_at(was), 0.), Self::shares_at(on), 0.);
+            self.prime |= on && self.direction.is_none();
+        }
+        let usable = self.ready() && self.bank.rate == rate;
+        if let Some(direction) = direction {
+            self.aim(direction);
+        } else if self.direction.is_some() && !(usable && self.shares.gain_left > 0) {
+            // Clear once on valid bypass, including the stereo fast path.
+            self.reset();
+            self.on = Some(false);
+        }
+        usable && self.direction.is_some()
+    }
+    /// The whole sound goes through the filter.
+    #[inline]
+    pub fn steady(&self) -> bool {
+        self.shares.gain_left == 0 && self.on != Some(false)
+    }
+    /// The next frame of the voice, filtered as far as the filter is in.
+    #[inline(always)]
+    pub fn render(&mut self, frame: Frame) -> Frame {
+        if self.steady() {
+            // A voice with a direction is mono already.
+            return self.process(frame[0]);
+        }
+        self.render_fading(frame)
+    }
+    /// [`Self::render`] while the filter comes in or goes out, and after it went out.
+    #[inline(never)]
+    pub fn render_fading(&mut self, frame: Frame) -> Frame {
+        if self.shares.gain_left == 0 {
+            return frame;
+        }
+        let mono = frame[0].midpoint(frame[1]);
+        if std::mem::take(&mut self.prime) && mono.is_finite() {
+            self.history.fill(mono);
+        }
+        let filtered = self.process(mono);
+        self.shares.gain_left -= 1;
+        let [wet, dry] = self.shares.gain(Self::shares_at(self.on != Some(false)));
+        std::array::from_fn(|i| filtered[i] * wet + frame[i] * dry)
     }
     /// Finish the current 5 ms crossfade before retargeting the FIR pair.
     pub fn aim(&mut self, direction: Vec3) {

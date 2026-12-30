@@ -116,6 +116,7 @@ fn retained_table_rebuild_is_identical_across_threads() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "virtual-geometry")]
 #[test]
 fn instanced_chunks_keep_parent_offsets_partial_colors_and_shared_kinds() -> Result<()> {
     let _pool = crate::exclusive_pool();

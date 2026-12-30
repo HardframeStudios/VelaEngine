@@ -594,6 +594,7 @@ pub fn compile_with_needs(
         split_atomic_accesses(&mut module)?;
         lower_partial_pointer_arguments(&mut module);
         normalize_glsl_ir(&mut module, ep_spec, &contract)?;
+        crate::ir_depth::read_depth_as_number(&mut module, &source, &pp)?;
         reject_misplaced_std140(&module, &source, &opts.defines)?;
         parsed.push((ep_spec, module));
     }

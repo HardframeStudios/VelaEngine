@@ -1050,3 +1050,23 @@ fn vertex_colors_modulate_textures_and_leave_plain_meshes_white() -> TestResult 
     assert_eq!(renderer.color_pipeline_builds, 1);
     Ok(())
 }
+
+#[test]
+fn half_precision_requires_shader_f16() -> TestResult {
+    use vela::shader::{ShaderContract, ShaderFeatures};
+    let contract = ShaderContract::new("half").compute_entry("main", [1, 1, 1]);
+    let features = ShaderFeatures::DEFAULT.union(ShaderFeatures::SHADER_F16);
+    for (ty, required) in [
+        ("f16", ShaderFeatures::SHADER_F16),
+        ("f32", ShaderFeatures::NONE),
+    ] {
+        let wgsl = format!(
+            "enable f16;\n@compute @workgroup_size(1) fn main() {{ var a = {ty}(1); a += {ty}(1); }}"
+        );
+        let module = contract.validate_wgsl_module(&wgsl)?;
+        let needs = features.used_by(&module, &wgsl)?;
+        assert_eq!(needs.difference(ShaderFeatures::DEFAULT), required);
+        assert!(features.contains(needs));
+    }
+    Ok(())
+}

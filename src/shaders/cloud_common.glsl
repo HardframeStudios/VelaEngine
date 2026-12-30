@@ -12,7 +12,7 @@ layout(std140, set = 0, binding = 0) uniform CloudFrame {
     mat4 inv_view;
     vec4 proj_params;   // fx, fy, proj_z, proj_w
     vec4 viewport;      // width, height, near, far
-    vec4 sun_view;
+    vec4 sun_view;      // direction to the sun, instance of a micro pixel: 0 unknown, 1 the only one, 2 in MicroVisBuf
     vec4 radiance;      // rgb = sun radiance, w = world sun direction y
     vec4 sky;
     vec4 ground;

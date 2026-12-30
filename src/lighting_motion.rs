@@ -469,6 +469,11 @@ impl super::LightingPipeline {
             let sample = self.renderer.timers.as_mut().and_then(|timers| {
                 timers.poll();
                 timers.frame_view = timers.frame_view.wrapping_add(u32::from(changed));
+                for (view, ms) in timers.earlier_ms.drain(..) {
+                    if view == timers.frame_view {
+                        post.resolution.update(display, config, Some(ms));
+                    }
+                }
                 let ms = timers.frame_ms.take();
                 ms.filter(|_| timers.frame_ms_view == timers.frame_view)
             });

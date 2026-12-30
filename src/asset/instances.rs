@@ -1,6 +1,7 @@
 //! Fixed-size instance pages in an immutable file. CPU reads share the mip LRU;
 //! the storage buffer is a bounded cache, not a copy of the entire instance set.
 use super::{ranges::Source, residency::ResidencyManager};
+use crate::workers::global_pool;
 use std::{cmp::Reverse, collections::HashMap, io, sync::Arc};
 use wgpu as w;
 
@@ -24,6 +25,10 @@ pub struct InstanceStream {
     /// Physical page indices for this view. Partial and cold pages never appear.
     pub active: Vec<u32>,
     pub evictions: u64,
+    /// Requested pages that cannot be read, by offset, and why. They take no slot. A page
+    /// leaves when a frame does not ask for it, but [`super::ranges::PageCache`] keeps the
+    /// error: the file is read again only after that page was evicted.
+    pub failed: HashMap<usize, io::ErrorKind>,
 }
 
 impl InstanceStream {
@@ -61,6 +66,7 @@ impl InstanceStream {
             victims: Vec::with_capacity(n),
             active: Vec::with_capacity(n),
             evictions: 0,
+            failed: HashMap::new(),
         })
     }
 
@@ -81,6 +87,13 @@ impl InstanceStream {
 impl ResidencyManager {
     /// Call after mesh admission and before `update`. The caller can reserve a
     /// fraction of the remaining frame for textures by lowering `allowance`.
+    ///
+    /// A page that cannot be read is bad data, not a wrong budget: it goes to
+    /// [`InstanceStream::failed`], counts in `ResourceStats::failed`, and the others are
+    /// drawn, as `update` does with images.
+    ///
+    /// # Errors
+    /// Without worker threads there is nothing to read any page with.
     pub fn stream_instances(
         &mut self,
         stream: &mut InstanceStream,
@@ -98,6 +111,7 @@ impl ResidencyManager {
             victims,
             active,
             evictions,
+            failed,
         } = stream;
         let size = *page_bytes;
         let limit = self.remaining_upload().min(allowance);
@@ -105,9 +119,13 @@ impl ResidencyManager {
         active.clear();
         order.clear();
         *requested = requests.len();
-        order.reserve(*requested);
+        if !failed.is_empty() {
+            failed.retain(|offset, _| requests.remove(offset).is_some());
+        }
+        let readable = requests.len();
+        order.reserve(readable);
         let capacity = free.len() + slots.len();
-        let pressure = *requested > capacity;
+        let pressure = readable > capacity;
         order.extend(requests.drain().map(|(offset, priority)| {
             // Keep a 12.5% margin around the capacity cutoff, including for
             // partially written slots. Bit 31 is a separate visibility tier.
@@ -123,7 +141,7 @@ impl ResidencyManager {
         if pressure {
             order.select_nth_unstable(capacity);
         }
-        let (admitted, waiting) = order.split_at_mut(capacity.min(*requested));
+        let (admitted, waiting) = order.split_at_mut(capacity.min(readable));
         admitted.sort_unstable();
         for &(_, offset) in admitted.iter() {
             if let Some(slot) = slots.get_mut(&offset) {
@@ -157,8 +175,13 @@ impl ResidencyManager {
             if !self.pages.pages.contains_key(&key) {
                 continue;
             }
-            let Some(bytes) = self.pages.window(source, offset..offset + size, written)? else {
-                continue;
+            let bytes = match self.pages.window(source, offset..offset + size, written) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(error) => {
+                    failed.insert(offset, error.kind());
+                    continue;
+                }
             };
             if !slots.contains_key(&offset) {
                 if free.is_empty() {
@@ -198,10 +221,15 @@ impl ResidencyManager {
             let written = slots.get(&offset).map_or(0, |s| s.written);
             if written == size {
                 active.push(slots[&offset].index);
-            } else if queued < batch {
+            } else if queued < batch && !failed.contains_key(&offset) {
                 let pending = self.pages.stats.pending;
-                self.pages.window(source, offset..offset + size, written)?;
-                queued += self.pages.stats.pending - pending;
+                match self.pages.window(source, offset..offset + size, written) {
+                    Ok(_) => queued += self.pages.stats.pending - pending,
+                    Err(error) if global_pool().helper_count == 0 => return Err(error),
+                    Err(error) => {
+                        failed.insert(offset, error.kind());
+                    }
+                }
             }
         }
         // Keep still-visible, complete pages while their replacements fault.
@@ -215,6 +243,7 @@ impl ResidencyManager {
             }));
         }
         order.truncate(capacity);
+        self.stats.failed += failed.len();
         self.stats.instance_uploaded += limit - remaining;
         Ok(())
     }

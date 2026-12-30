@@ -158,6 +158,10 @@ pub struct MeshKinds {
     pub live_slots: u32,
 }
 impl MeshKind {
+    pub fn casts_shadow(&self) -> bool {
+        self.cast_shadows && self.layers != 0
+    }
+
     pub fn blank() -> Self {
         Self {
             key: KindKey::default(),
@@ -324,6 +328,13 @@ impl InstanceTable {
     #[inline]
     pub fn kind_of(&self, row: usize) -> &MeshKind {
         &self.kinds.kinds[self.kind[row] as usize]
+    }
+    /// The layers of all rows, or `None` if they differ. Looks at the kinds and not at the rows.
+    pub fn shared_layers(&self) -> Option<u32> {
+        // The first kind is the blank one of rows that are not drawn.
+        let mut used = self.kinds.kinds.iter().skip(1).filter(|k| k.rows > 0);
+        let first = used.next()?.layers;
+        used.all(|kind| kind.layers == first).then_some(first)
     }
     /// Kind, level cut and first coverage tag, or `None` for a filtered row.
     #[inline]

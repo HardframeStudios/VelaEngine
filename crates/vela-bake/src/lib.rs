@@ -28,6 +28,7 @@ pub mod mesh;
 pub mod meshopt;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
 pub mod mobile;
+pub mod output;
 #[cfg(feature = "vanim")]
 pub mod vanim;
 #[cfg(feature = "volume")]

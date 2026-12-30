@@ -307,7 +307,8 @@ impl Chamber {
                     let pool = gpu::lock_scene(&pipe.scene_gpu);
                     let mut pass = encoder.begin_compute_pass(&Default::default());
                     for (_, skin) in &mut runner.parts {
-                        skin.dispatch(device, queue, &mut pass, &pool.pool)?;
+                        let sent = skin.dispatch(device, queue, &mut pass, &pool.pool);
+                        runner.errors.note("the cosmonaut", sent);
                     }
                     Ok(())
                 },
@@ -432,6 +433,7 @@ pub fn run() -> Result<()> {
     }
     let r = &demo.renderer;
     r.device.poll(w::PollType::wait_indefinitely())?;
+    demo.runner.errors.finish()?;
     let wall_ms = start.elapsed().as_secs_f64() * 1000. / frames as f64;
     if demo.opts.benchmark {
         let [scalar, simd, linear, bvh, ray, sweep, character, slide] = measure();

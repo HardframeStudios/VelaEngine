@@ -107,9 +107,29 @@ impl Raycaster {
         }
         let mut best = max_dist;
         let mut hit = None;
-        for b in list.batches() {
+        if self.layers == 0 {
+            return None;
+        }
+        let narrow = self.layers != u32::MAX;
+        // A shared mask applies to meshes only. Clouds have their own masks.
+        let shared = match list.instance_layers.as_slice() {
+            [all] => Some(*all),
+            [] if narrow && list.has_own_table() => list.table.shared_layers(),
+            _ => None,
+        };
+        let check_each = narrow && shared.is_none();
+        let layers = list.layers_by_index();
+        let batches = if shared.is_some_and(|mask| mask & self.layers == 0) {
+            &[][..]
+        } else {
+            list.batches()
+        };
+        for b in batches {
             let geom = &b.geometry;
             for idx in b.instances.clone() {
+                if check_each && layers(idx as usize).is_some_and(|l| l & self.layers == 0) {
+                    continue;
+                }
                 let Some(inst) = list.instance_at(idx as usize) else {
                     continue;
                 };
@@ -130,6 +150,14 @@ impl Raycaster {
         for b in list.cloud_batches() {
             let data = &b.cloud.data;
             for idx in b.instances.clone() {
+                if narrow
+                    && list
+                        .cloud_layers
+                        .get(idx as usize)
+                        .is_some_and(|l| l & self.layers == 0)
+                {
+                    continue;
+                }
                 let inst = list.cloud_instances()[idx as usize];
                 let obj = list.cloud_objects()[idx as usize];
                 raycast_cloud_inst(

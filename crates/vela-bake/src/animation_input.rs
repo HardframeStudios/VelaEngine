@@ -76,7 +76,8 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<()> {
         scene.options.max_surface_mm = max;
     }
     let baked = scene.bake_with_blocks(layout, seconds)?;
-    std::fs::write(&output, &baked.bytes).with_context(|| output.display().to_string())?;
+    vela_bake::output::replace(&output, &baked.bytes)
+        .with_context(|| output.display().to_string())?;
     let clips: Vec<_> = baked
         .clips
         .iter()

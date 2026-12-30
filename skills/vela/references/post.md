@@ -5,6 +5,8 @@ Features: `post` (`gpu,hdr`), `taa`, `temporal-upscaling`, `dynamic-resolution`,
 
 ## Math & Invariants
 
+- **`SphereCloud` micro-splats** take colour and motion from the same fragment. At equal Z17 depth the higher instance index wins within a dispatch. With 7+ instances the earlier dispatch keeps ties across dispatches.
+  - Budget one expansion pass and 4 B/pixel for one instance or no motion ownership. With ownership, count visible instances. 2–3 use one pass and 4 B/pixel, 4–6 one pass and 8 B/pixel, 7–32,767 two passes and 8 B/pixel. Above that limit or if the second word cannot fit, expect camera motion only. A larger buffer can stay allocated across still frames.
 - **Exposure:** `target = clamp(middle_grey * 2^(-EV), min_gain, max_gain)` (default `0.125..8.0`); adapts by `1 - exp(-rate * dt_sec)`; `middle_grey = 0.` fixes `gain = 1`. Scene scale = `gain * max(frame.exposure, 0) * 2^clamp(compensation_ev, -16, 16)` (compensation is **outside** meter clamp). Leave `pipe.settings.exposure = 1.` when post is active. Meter state is 1×1 `Rgba32Float` (`post::graph::METER`).
 - **Linear grade:** `c' = max(0, (sat * diag(wb) * mixer * contrast) * c + lift + 0.18 * (1 - contrast))`. `bodycam()` sets `lift = (0.012, 0.014, 0.018)` + `contrast = 1.06` → cool black floor `(+0.0012, +0.0032, +0.0072)`. Use `PostSettings::bodycam_dark_interior()` for pitch-black indoor rooms (`[0, 0, 0]` floor + zero `glass.{fog_tint, ambient_glint}`).
 - **Pass order:** `[pre_tonemap]` → `[TAA]` → `[meter]` → `[shutter]` → `[bloom]` → `composite` (distortion → water/glass UV → CA → sharpen → exposure → bloom → water/flare/glass → 3×4 grade → vignette → `display_transform` | `agx` | `filmic` → grain → gamma).

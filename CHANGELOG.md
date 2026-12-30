@@ -66,6 +66,9 @@ same bytes as before.
 - Mark `gpu::cloud_layouts::{create_cloud_pipelines, cloud_pipelines}` unsafe.
   Both factories disable runtime checks on caller-supplied WGSL. The built-in
   `CloudRenderer::pipelines` remains safe.
+- Add the public field `CloudPipelines.election: Option<CloudElection>`.
+  Update struct literals. Custom cloud WGSL with motion output needs two
+  additional compute entry points, `expand_motion` and `expand_motion_fog`.
 
 - `gpu::Renderer::with_trusted_shader_and_scene` is now `unsafe fn`, matching
   `create_trusted_shader_module` and `CompiledShader::create_shader_module_fast`:
@@ -440,6 +443,18 @@ same bytes as before.
 
 ### Fixed
 
+- GPU `SphereCloud` micro-splats now take colour and motion from the same
+  fragment. At equal Z17 depth the higher instance index wins within a
+  dispatch. For 7 or more instances an earlier dispatch keeps a depth tie.
+  Z17 depth and RGB555 colour retain their full precision.
+  With motion ownership enabled, 2–3 visible instances use one expansion
+  pass and 4 bytes per pixel, 4–6 use one pass and 8 bytes, and 7–32,767
+  use two passes and 8 bytes. A single instance or a frame without motion
+  ownership still uses one pass and 4 bytes per pixel.
+  In a 768×768 M1 Metal benchmark (24 pairs per case), GPU time for 2–3
+  moving instances stayed within noise. Six cost 3.2% more with fog and
+  stayed within noise without it. Eight cost 6.4% more without fog and
+  7.0% more with fog.
 - A cluster hierarchy that does not fit into the buffers of the device gives back what it took.
   Trying again every frame used to fill them until no other one fitted.
 - Light maps on clustered meshes show when nothing else in the scene has baked light. Until then

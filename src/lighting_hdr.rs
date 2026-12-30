@@ -13,6 +13,36 @@ pub struct HdrTarget<'a> {
     pub generation: u64,
 }
 
+/// Records passes of the application into a frame. `pipe.renderer.screen` holds the light in
+/// `hdr_view` and the reverse depth in `depth_view`; the list has the camera that rasterized them,
+/// jitter included. The pipeline is mutable for `renderer.timers`, which times such a pass.
+#[cfg(feature = "hdr")]
+pub type PassHook<'a> =
+    &'a mut (dyn FnMut(&mut LightingPipeline, &RenderList, &mut w::CommandEncoder) + 'a);
+
+/// Records work that the frame depends on, such as poses.
+#[cfg(feature = "hdr")]
+pub type ComputeHook<'a> =
+    &'a mut (dyn FnMut(&LightingPipeline, &mut w::CommandEncoder) -> Result<(), RenderError> + 'a);
+
+/// Passes of the application in a frame, for [`LightingPipeline::render_captured_with_passes`].
+///
+/// The two in the light draw scene-linear colors, before exposure, tone mapping and post. A frame
+/// without HDR or in a debug view has no light and leaves them out.
+#[cfg(feature = "hdr")]
+#[derive(Default)]
+pub struct FramePasses<'a> {
+    /// After the pool allocations, before the shadows: `GpuSkin` goes here.
+    pub compute: Option<ComputeHook<'a>>,
+    /// Opaque things, the sky and their fog are drawn; clouds, glass and blended things are not.
+    /// Write depth to be hidden and refracted by them like an opaque thing.
+    pub before_transparent: Option<PassHook<'a>>,
+    /// The scene is complete in linear light.
+    pub after_transparent: Option<PassHook<'a>>,
+    /// The display colors are in the target.
+    pub overlay: Option<&'a mut (dyn FnMut(&mut w::CommandEncoder) + 'a)>,
+}
+
 impl LightingPipeline {
     /// Construct an offscreen linear-HDR lighting pipeline sharing an existing
     /// [`SharedGpuScene`]. Eagerly allocates the full-size `Rgba16Float` HDR
@@ -421,13 +451,104 @@ impl LightingPipeline {
         queue: &w::Queue,
         scene: &mut crate::scene::Scene,
         camera: crate::scene::Object,
-        (target, [width, height]): (Option<&w::TextureView>, [u32; 2]),
+        target: (Option<&w::TextureView>, [u32; 2]),
         (compute, effects): (
             impl FnOnce(&Self, &mut w::CommandEncoder) -> Result<(), RenderError>,
             impl FnOnce(&Self, &RenderList, &mut w::CommandEncoder),
         ),
         overlay: impl FnOnce(&mut w::CommandEncoder),
     ) -> Result<(), RenderError> {
+        let before = None::<fn(&mut Self, &RenderList, &mut w::CommandEncoder)>;
+        let effects = |pipe: &mut Self, list: &RenderList, encoder: &mut w::CommandEncoder| {
+            effects(pipe, list, encoder);
+        };
+        let hooks = (compute, before, effects);
+        self.render_captured_frame(queue, scene, camera, target, (hooks, false), overlay)
+    }
+
+    /// Submit `capture_view`'s list with passes of the application in the frame, see
+    /// [`FramePasses`]. Without passes in the light this is [`Self::render_captured`].
+    #[cfg(feature = "hdr")]
+    pub fn render_captured_with_passes(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        target: &w::TextureView,
+        passes: FramePasses<'_>,
+    ) -> Result<(), RenderError> {
+        let size = target.texture().size();
+        let target = (Some(target), [size.width, size.height]);
+        self.render_captured_passes(queue, scene, camera, target, passes)
+    }
+
+    /// Offscreen linear-HDR counterpart to [`Self::render_captured_with_passes`].
+    #[cfg(feature = "hdr")]
+    pub fn render_captured_hdr_with_passes(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        extent: [u32; 2],
+        passes: FramePasses<'_>,
+    ) -> Result<HdrTarget<'_>, RenderError> {
+        let target = (None, extent.map(|side| side.max(1)));
+        self.render_captured_passes(queue, scene, camera, target, passes)?;
+        Ok(self.hdr_target())
+    }
+
+    #[cfg(feature = "hdr")]
+    pub fn render_captured_passes(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        target: (Option<&w::TextureView>, [u32; 2]),
+        passes: FramePasses<'_>,
+    ) -> Result<(), RenderError> {
+        let settings = &self.settings;
+        let lit = (target.0.is_none() || settings.hdr.enabled && settings.stage_enabled(STAGE_HDR))
+            && settings.debug_view == DebugView::Lit;
+        let before = passes.before_transparent.filter(|_| lit);
+        let after = passes.after_transparent.filter(|_| lit);
+        let in_light = before.is_some() || after.is_some();
+        let compute = |pipe: &Self, encoder: &mut w::CommandEncoder| {
+            passes.compute.map_or(Ok(()), |hook| hook(pipe, encoder))
+        };
+        let effects = |pipe: &mut Self, list: &RenderList, encoder: &mut w::CommandEncoder| {
+            if let Some(hook) = after {
+                hook(pipe, list, encoder);
+            }
+        };
+        let overlay = |encoder: &mut w::CommandEncoder| {
+            if let Some(hook) = passes.overlay {
+                hook(encoder);
+            }
+        };
+        let hooks = ((compute, before, effects), in_light);
+        self.render_captured_frame(queue, scene, camera, target, hooks, overlay)
+    }
+
+    /// The frame behind every `render_captured*`. `in_light` keeps the light linear until the
+    /// hooks are done, and tone maps after them if no post chain does.
+    pub fn render_captured_frame(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut crate::scene::Scene,
+        camera: crate::scene::Object,
+        (target, [width, height]): (Option<&w::TextureView>, [u32; 2]),
+        ((compute, before_transparent, effects), in_light): (
+            (
+                impl FnOnce(&Self, &mut w::CommandEncoder) -> Result<(), RenderError>,
+                Option<impl FnOnce(&mut Self, &RenderList, &mut w::CommandEncoder)>,
+                impl FnOnce(&mut Self, &RenderList, &mut w::CommandEncoder),
+            ),
+            bool,
+        ),
+        overlay: impl FnOnce(&mut w::CommandEncoder),
+    ) -> Result<(), RenderError> {
+        #[cfg(not(feature = "hdr"))]
+        let _ = in_light;
         #[cfg(not(feature = "post"))]
         let _ = camera;
         let (mut list, mut extractor) = (
@@ -479,6 +600,14 @@ impl LightingPipeline {
             self.renderer.taa_active = active
                 && (self.post.as_ref()).is_some_and(|post| post.settings.temporal.taa_enabled());
             (settings, active)
+        };
+        // The resolve may write display colors at once: then there is no light to draw into.
+        #[cfg(feature = "hdr")]
+        let (settings, tonemap) = {
+            let mut settings = settings;
+            let tonemap = in_light && !settings.hdr.linear_output;
+            settings.hdr.linear_output |= in_light;
+            (settings, tonemap)
         };
         #[cfg(feature = "post")]
         let mut post_frame = None;
@@ -568,9 +697,12 @@ impl LightingPipeline {
                 #[cfg(not(feature = "post"))]
                 let defer_post = false;
                 if let Some(timers) = &mut self.renderer.timers {
-                    timers.defer_finish = defer_post || defer_mip_blur;
+                    timers.defer_finish = defer_post || defer_mip_blur || in_light;
                 }
                 self.encode_opaque_into(&mut encoder, target, &mut extractor, scene.background);
+                if let Some(hook) = before_transparent {
+                    hook(self, &list, &mut encoder);
+                }
                 #[cfg(feature = "clouds")]
                 self.draw_clouds_into(&mut encoder, target);
                 #[cfg(feature = "transmission")]
@@ -580,6 +712,10 @@ impl LightingPipeline {
                 #[cfg(feature = "transmission")]
                 self.finish_optics_into(&mut encoder, target);
                 effects(self, &list, &mut encoder);
+                #[cfg(feature = "hdr")]
+                if tonemap && let Some(target) = target {
+                    self.renderer.encode_tonemap(&mut encoder, target);
+                }
                 #[cfg(all(feature = "hdr", feature = "mip-blur"))]
                 if defer_mip_blur {
                     if !self.renderer.vis_resolve.mips_encoded.get() {
@@ -589,6 +725,13 @@ impl LightingPipeline {
                         timers.defer_finish = false;
                         timers.finish(&mut encoder);
                     }
+                }
+                if in_light
+                    && !defer_post
+                    && let Some(timers) = &mut self.renderer.timers
+                {
+                    timers.defer_finish = false;
+                    timers.finish(&mut encoder);
                 }
                 #[cfg(feature = "post")]
                 if let (Some(frame), Some(target)) = (post_frame, target) {

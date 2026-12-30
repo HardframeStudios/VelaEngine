@@ -487,16 +487,21 @@ pub fn verify_written_wgsl(ir: &Module, wgsl: &str) -> Result<(), ShaderError> {
     )
     .validate(&text)
     .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
-    for (_, a) in ir.global_variables.iter() {
-        let Some(slot) = a.binding else { continue };
-        let Some((_, b)) = text
-            .global_variables
-            .iter()
-            .find(|(_, g)| g.binding == Some(slot))
-        else {
-            continue;
-        };
-        if !same_layout(ir, a.ty, &text, b.ty) {
+    // Several variables may share a binding, and the writer may rename them. It keeps their order.
+    let bound = |module: &Module| -> Vec<_> {
+        let globals = module.global_variables.iter();
+        globals
+            .filter_map(|(_, g)| Some((g.binding?, g.ty)))
+            .collect()
+    };
+    let (declared, written) = (bound(ir), bound(&text));
+    if !declared.iter().map(|g| g.0).eq(written.iter().map(|g| g.0)) {
+        return Err(ShaderError::WgslWrite(
+            "the written WGSL declares other bindings than the module".into(),
+        ));
+    }
+    for ((slot, a), (_, b)) in declared.into_iter().zip(written) {
+        if !same_layout(ir, a, &text, b) {
             return Err(ShaderError::ContractMismatch(format!(
                 "@group({}) @binding({}): the GLSL block layout has no WGSL equivalent (std140 array stride or struct alignment)",
                 slot.group, slot.binding
@@ -744,8 +749,15 @@ pub fn validate_global_binding(
     match (&spec.kind, gv.space, &ty.inner) {
         (BindingKind::Uniform { size_bytes, .. }, AddressSpace::Uniform, _) => {
             if let Some(expected_bytes) = size_bytes {
-                let actual = u64::from(ty.inner.size(module.to_ctx()));
-                if actual != *expected_bytes {
+                let size =
+                    |g: &GlobalVariable| u64::from(module.types[g.ty].inner.size(module.to_ctx()));
+                let actual = size(gv);
+                // An entry may declare the start of a block that another one declares in full.
+                let start_of_whole = actual < *expected_bytes
+                    && module.global_variables.iter().any(|(_, g)| {
+                        g.binding == gv.binding && g.space == gv.space && size(g) == *expected_bytes
+                    });
+                if actual != *expected_bytes && !start_of_whole {
                     return Err(ShaderError::ContractMismatch(format!(
                         "contract `{contract_name}` uniform @group({}) @binding({}) `{}` size mismatch: expected {expected_bytes} B, got {actual} B",
                         spec.group, spec.binding, spec.name

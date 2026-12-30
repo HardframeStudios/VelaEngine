@@ -3,9 +3,9 @@
 
 use crate::error::ShaderError;
 use naga::{
-    Arena, Block, Constant, EntryPoint, Expression, Function, FunctionArgument, FunctionResult,
-    GlobalVariable, Handle, LocalVariable, Module, Override, Range, Span, Statement, StructMember,
-    SwitchCase, Type, TypeInner,
+    AddressSpace, Arena, Block, Constant, EntryPoint, Expression, Function, FunctionArgument,
+    FunctionResult, GlobalVariable, Handle, LocalVariable, Module, Override, Range,
+    ResourceBinding, Span, Statement, StorageAccess, StructMember, SwitchCase, Type, TypeInner,
 };
 use std::collections::HashMap;
 
@@ -522,6 +522,26 @@ pub fn identity_range(range: Range<Expression>) -> Range<Expression> {
     range
 }
 
+/// Give all storage buffers of one binding the union of their accesses: `wgpu` compares the access
+/// of each variable with the one bind group layout they share.
+pub fn share_storage_access(globals: &mut Arena<GlobalVariable>, slot: ResourceBinding) {
+    let mut all = StorageAccess::empty();
+    for (_, global) in globals.iter() {
+        if let AddressSpace::Storage { access } = global.space
+            && global.binding == Some(slot)
+        {
+            all |= access;
+        }
+    }
+    for (_, global) in globals.iter_mut() {
+        if let AddressSpace::Storage { access } = &mut global.space
+            && global.binding == Some(slot)
+        {
+            *access = all;
+        }
+    }
+}
+
 /// Remap `global_expressions` and insert them into `dst.global_expressions`.
 pub fn append_global_expressions(
     src: &Module,
@@ -564,7 +584,9 @@ pub fn collect_calls(block: &Block, out: &mut Vec<Handle<Function>>) {
 }
 
 /// Remap `types`, `overrides`, `constants`, `global_expressions`, and `global_variables` from `src`
-/// into `dst`, deduplicating bindings by `ResourceBinding` and workgroup vars by `(name, ty)`.
+/// into `dst`, sharing overrides by id, bindings by `ResourceBinding` and type, and workgroup vars
+/// by `(name, ty)`. `binding_map` holds the first variable of each binding: entries that declare
+/// other types there get variables of their own.
 pub fn merge_module_declarations(
     ep_name: &str,
     src: &Module,
@@ -675,17 +697,32 @@ pub fn merge_module_declarations(
         let mapped_init = gv.init.map(|e| remap.global_expr(e)).transpose()?;
 
         if let Some(rb) = gv.binding {
-            let key = (rb.group, rb.binding);
-            if let Some(&existing) = binding_map.get(&key) {
-                // Reconcile storage access (e.g. one entry reads, another writes).
-                if let (
-                    naga::AddressSpace::Storage { access: dst_acc },
-                    naga::AddressSpace::Storage { access: src_acc },
-                ) = (&mut dst.global_variables[existing].space, gv.space)
-                {
-                    *dst_acc |= src_acc;
+            // Accesses name members by number, so an entry needs the very type it was compiled with.
+            let same = |g: &GlobalVariable| {
+                g.binding == Some(rb)
+                    && g.ty == mapped_ty
+                    && std::mem::discriminant(&g.space) == std::mem::discriminant(&gv.space)
+            };
+            let first = binding_map.get(&(rb.group, rb.binding)).copied();
+            let shared = first.and_then(|first| {
+                if same(&dst.global_variables[first]) {
+                    return Some(first);
                 }
-                remap.globals.push(existing);
+                let mut globals = dst.global_variables.iter();
+                globals.find(|(_, g)| same(g)).map(|(handle, _)| handle)
+            });
+            if let Some(shared) = shared {
+                // One entry reads, another writes.
+                if let (
+                    AddressSpace::Storage { access: known },
+                    AddressSpace::Storage { access: new },
+                ) = (&mut dst.global_variables[shared].space, gv.space)
+                    && !known.contains(new)
+                {
+                    *known |= new;
+                    share_storage_access(&mut dst.global_variables, rb);
+                }
+                remap.globals.push(shared);
                 continue;
             }
             let new_h = dst.global_variables.append(
@@ -699,12 +736,16 @@ pub fn merge_module_declarations(
                 },
                 span,
             );
-            binding_map.insert(key, new_h);
+            if first.is_some() {
+                share_storage_access(&mut dst.global_variables, rb);
+            } else {
+                binding_map.insert((rb.group, rb.binding), new_h);
+            }
             remap.globals.push(new_h);
             continue;
         }
 
-        if gv.space == naga::AddressSpace::WorkGroup {
+        if gv.space == AddressSpace::WorkGroup {
             let wg_name = gv
                 .name
                 .clone()

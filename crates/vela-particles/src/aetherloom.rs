@@ -72,7 +72,9 @@ pub enum Module {
     Follow {
         response: f32,
     },
-    /// Called once per batch, not once per row. Set age to lifetime to kill.
+    /// Called once per tick with all rows that were there at its start, then once more for each
+    /// particle born within it, alone and with what is left of the tick. Do not count ticks here
+    /// or look for neighbours among the rows. Set age to lifetime to kill.
     Custom(fn(&mut [Particle], f32, &dyn Fields)),
 }
 
@@ -121,8 +123,10 @@ pub enum Trigger {
 pub struct Event {
     pub emitter: usize,
     pub trigger: Trigger,
-    /// Pre-response velocity, corrected 3D contact position.
+    /// The particle at the moment of the event: contact position, velocity before the response.
     pub particle: Particle,
+    /// Seconds from the event to the end of the tick.
+    pub since: f32,
     /// Impact surface normal (`Vec3::ZERO` for [`Trigger::Death`]).
     pub normal: Vec3,
     /// Hit collider/material tag propagated from [`SweepContact::collider_id`] (`0` for death/heightfield).
@@ -273,7 +277,10 @@ impl Rebound {
 #[derive(Debug)]
 pub struct Emitter {
     pub pool: Pool,
+    /// Writing `source.origin` jumps there; [`Self::move_to`] leaves an even trail on the way.
     pub source: Source,
+    /// Where the way of [`Self::move_to`] starts. The next step takes it.
+    pub moved_from: Option<Vec3>,
     pub style: Style,
     pub rate: f32,
     pub fraction: f64,
@@ -294,6 +301,7 @@ impl Emitter {
         Self {
             pool: Pool::new(capacity, seed),
             source,
+            moved_from: None,
             style: Style::default(),
             rate: 0.,
             fraction: 0.,
@@ -317,28 +325,170 @@ impl Emitter {
         self
     }
 
+    /// Move the source evenly over the next step: each particle of `rate` leaves from where the
+    /// source is at its moment. Of several moves before a step the last sets where it ends. To
+    /// jump after a move in the same step, clear `moved_from` too. Particles do not inherit the
+    /// speed: that is `source.velocity`.
+    pub fn move_to(&mut self, origin: Vec3) {
+        self.moved_from.get_or_insert(self.source.origin);
+        self.source.origin = origin;
+    }
+
+    pub fn flight(&self, ceiling: f32) -> Flight {
+        let rest_speed = self.rest_speed.max(0.);
+        Flight {
+            acceleration: self.acceleration,
+            drag: self.drag,
+            collision: self.collision,
+            rest_speed,
+            max_bounces: self.max_bounces,
+            ceiling,
+            skin: 0.125 * rest_speed * rest_speed / self.acceleration.length(),
+        }
+    }
+
+    /// Move one particle by `dt`, free of contacts. Returns its velocity before the modules.
+    pub fn fly(&self, p: &mut Particle, motion: Motion, fields: &dyn Fields) -> Vec3 {
+        let before = p.velocity;
+        for stage in &self.update {
+            stage.apply(std::slice::from_mut(p), motion.dt, fields);
+        }
+        motion.advance(p, self.acceleration);
+        before
+    }
+
+    /// Continuous emission over `dt`. Each particle leaves at its own moment within the tick, from
+    /// where [`Self::move_to`] has the source then, and flies for the rest of it.
+    pub fn emit(
+        &mut self,
+        dt: f32,
+        ceiling: f32,
+        fields: &dyn Fields,
+        send: &mut impl FnMut(Event),
+    ) {
+        let rate = f64::from(self.rate.max(0.));
+        let births = self.fraction + rate * f64::from(dt);
+        self.fraction = births.fract();
+        let back = self
+            .moved_from
+            .take()
+            .map(|from| (from - self.source.origin) / dt);
+        let flight = self.flight(ceiling);
+        let free_flight = self.update.is_empty() && matches!(self.collision, Collision::Ignore);
+        let (count, mut born) = (births as usize, 0);
+        while born < count {
+            let capacity = self.pool.live.capacity();
+            let free = match self.ring_overwrite {
+                true => capacity,
+                false => capacity - self.pool.live.len(),
+            };
+            let n = free.min(count - born);
+            if n == 0 {
+                // No room: these births only count as dropped.
+                self.burst(self.source, count - born, fields);
+                return;
+            }
+            match self.ring_overwrite {
+                true => self.pool.burst_ring(self.source, n),
+                false => self.pool.burst(self.source, n),
+            };
+            let first = self.pool.live.len() - n;
+            if let Some(back) = back {
+                for (i, p) in self.pool.live[first..].iter_mut().enumerate() {
+                    p.position += back * ((births - (born + i + 1) as f64) / rate) as f32;
+                }
+            }
+            self.initialize(n, fields);
+            let mut dead = false;
+            for i in first..first + n {
+                born += 1;
+                let left = ((births - born as f64) / rate) as f32;
+                if left > 0. {
+                    let motion = Motion::new(left, self.drag);
+                    if free_flight && let Some(p) = self.pool.live.get_mut(i) {
+                        motion.advance(p, self.acceleration);
+                        if p.age < p.lifetime {
+                            continue;
+                        }
+                        motion.rewind(p, self.acceleration);
+                    }
+                    let mut p = self.pool.live[i];
+                    let before = self.fly(&mut p, motion, fields);
+                    let from = self.pool.live[i].position;
+                    let kicked = !self.update.is_empty();
+                    dead |= !flight.settle(&mut p, (from, before, kicked), motion, fields, send);
+                    self.pool.live[i] = p;
+                }
+            }
+            if dead {
+                self.pool.live.retain(|p| p.age < p.lifetime);
+            }
+        }
+    }
+
+    /// Fly the last `n` particles for `dt`, the time since the event that bore them, through their
+    /// contacts and their death, and add what happens to `events`; the caller sets `Event::emitter`.
+    /// One whose events find no room there, or that hits something or dies at its very birth, stays
+    /// where it was born, sends nothing, and the next tick resolves it.
+    pub fn catch_up(
+        &mut self,
+        n: usize,
+        dt: f32,
+        ceiling: f32,
+        fields: &dyn Fields,
+        events: &mut Vec<Event>,
+    ) {
+        let flight = self.flight(ceiling);
+        let motion = Motion::new(dt, self.drag);
+        let kicked = !self.update.is_empty();
+        let first = self.pool.live.len() - n;
+        let mut kept = first;
+        for i in first..self.pool.live.len() {
+            let born = self.pool.live[i];
+            let mut p = born;
+            let before = self.fly(&mut p, motion, fields);
+            let (sent, mut fits) = (events.len(), true);
+            let way = (born.position, before, kicked);
+            let lives = flight.settle(&mut p, way, motion, fields, &mut |event| {
+                fits &= event.since < dt && events.len() < events.capacity();
+                if fits {
+                    events.push(event);
+                }
+            });
+            if !fits {
+                events.truncate(sent);
+                p = born;
+            }
+            if lives || !fits {
+                self.pool.live[kept] = p;
+                kept += 1;
+            }
+        }
+        self.pool.live.truncate(kept);
+    }
+
     pub fn burst(&mut self, source: Source, count: usize, fields: &dyn Fields) -> usize {
         if self.ring_overwrite {
             return self.burst_ring(source, count, fields);
         }
-        let first = self.pool.live.len();
         let n = self.pool.burst(source, count);
-        if n != 0 {
-            for init in &self.spawn {
-                init(&mut self.pool.live[first..], fields);
-            }
-        }
+        self.initialize(n, fields);
         n
     }
 
-    pub fn burst_ring(&mut self, source: Source, count: usize, fields: &dyn Fields) -> usize {
-        let n = self.pool.burst_ring(source, count);
+    /// Run the initializers on the last `n` particles.
+    pub fn initialize(&mut self, n: usize, fields: &dyn Fields) {
         if n != 0 {
             let first = self.pool.live.len() - n;
             for init in &self.spawn {
                 init(&mut self.pool.live[first..], fields);
             }
         }
+    }
+
+    pub fn burst_ring(&mut self, source: Source, count: usize, fields: &dyn Fields) -> usize {
+        let n = self.pool.burst_ring(source, count);
+        self.initialize(n, fields);
         n
     }
 }
@@ -351,6 +501,8 @@ pub struct Aetherloom {
     pub lost_events: u64,
     /// Reusable pre-integration position scratch for 3D swept-segment collisions (zero steady-state allocs).
     pub prev_positions: Vec<Vec3>,
+    /// The same for velocities, from before the modules.
+    pub prev_velocities: Vec<Vec3>,
 }
 
 impl Aetherloom {
@@ -361,15 +513,17 @@ impl Aetherloom {
             events: Vec::with_capacity(events),
             lost_events: 0,
             prev_positions: Vec::new(),
+            prev_velocities: Vec::new(),
         }
     }
 
     pub fn add(&mut self, emitter: Emitter) -> usize {
         let id = self.emitters.len();
         let cap = emitter.pool.live.capacity();
-        if !matches!(emitter.collision, Collision::Ignore) && cap > self.prev_positions.capacity() {
-            self.prev_positions
-                .reserve(cap - self.prev_positions.capacity());
+        if !matches!(emitter.collision, Collision::Ignore) {
+            for scratch in [&mut self.prev_positions, &mut self.prev_velocities] {
+                scratch.reserve(cap.saturating_sub(scratch.len()));
+            }
         }
         self.emitters.push(emitter);
         id
@@ -389,11 +543,14 @@ impl Aetherloom {
         for e in &mut self.emitters {
             e.pool.reset();
             e.fraction = 0.;
+            e.moved_from = None;
         }
     }
 
-    /// Route after every stack finishes. Even self-loops cannot recurse or
-    /// update a newborn twice. Read `events` until the next step.
+    /// Route after every stack finishes. A routed particle flies for the rest of the tick, and its
+    /// own events are routed in the same step, so a loop of routes may go round many times. The
+    /// capacity of `events` ends that: what finds no room waits, whole, for the next step. Read
+    /// `events` until then.
     pub fn step(&mut self, dt: f32, fields: &dyn Fields) {
         self.events.clear();
         if !dt.is_finite() || dt <= 0. {
@@ -401,31 +558,25 @@ impl Aetherloom {
         }
         let ceiling = fields.ceiling();
         for (emitter, e) in self.emitters.iter_mut().enumerate() {
-            let births = e.fraction + f64::from(e.rate.max(0.)) * f64::from(dt);
-            e.fraction = births.fract();
-            if births >= 1. {
-                e.burst(e.source, births as usize, fields);
+            let flight = e.flight(ceiling);
+            let collide = !matches!(e.collision, Collision::Ignore);
+            if collide {
+                self.prev_velocities.clear();
+                self.prev_velocities
+                    .extend(e.pool.live.iter().map(|p| p.velocity));
             }
             for stage in &e.update {
                 stage.apply(&mut e.pool.live, dt, fields);
             }
-            let collide = !matches!(e.collision, Collision::Ignore);
             if collide {
                 self.prev_positions.clear();
-                self.prev_positions.reserve(e.pool.live.len());
                 self.prev_positions
                     .extend(e.pool.live.iter().map(|p| p.position));
             }
             e.pool.integrate(dt, e.acceleration, e.drag);
-            let mut send = |trigger, particle, normal, collider_id| {
+            let mut send = |event| {
                 if self.events.len() < self.events.capacity() {
-                    self.events.push(Event {
-                        emitter,
-                        trigger,
-                        particle,
-                        normal,
-                        collider_id,
-                    });
+                    self.events.push(Event { emitter, ..event });
                 } else {
                     self.lost_events += 1;
                 }
@@ -471,7 +622,9 @@ impl Aetherloom {
                 }
             });
         }
-        for event in &self.events {
+        let mut next = 0;
+        while let Some(&event) = self.events.get(next) {
+            next += 1;
             for r in &self.routes {
                 if r.from == event.emitter
                     && r.trigger == event.trigger
@@ -480,7 +633,14 @@ impl Aetherloom {
                     let mut source = e.source;
                     source.origin += event.particle.position;
                     source.velocity += event.particle.velocity * r.inherit_velocity;
-                    e.burst(source, r.count, fields);
+                    let n = e.burst(source, r.count, fields);
+                    if event.since > 0. {
+                        let sent = self.events.len();
+                        e.catch_up(n, event.since, ceiling, fields, &mut self.events);
+                        for event in &mut self.events[sent..] {
+                            event.emitter = r.to;
+                        }
+                    }
                 }
             }
         }

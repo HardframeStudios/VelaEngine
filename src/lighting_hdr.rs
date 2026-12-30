@@ -476,6 +476,8 @@ impl LightingPipeline {
                 self.motion.transforms.clear();
             }
             self.post_camera = id;
+            self.renderer.taa_active = active
+                && (self.post.as_ref()).is_some_and(|post| post.settings.temporal.taa_enabled());
             (settings, active)
         };
         #[cfg(feature = "post")]

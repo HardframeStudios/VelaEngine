@@ -96,7 +96,7 @@ impl LitRenderer {
         self.ensure_targets(inputs);
         self.frame_index = self.frame_index.wrapping_add(1);
         #[cfg(any(feature = "gtao", feature = "contact-shadows"))]
-        let phase = if self.temporal_jitter {
+        let phase = if self.temporal_jitter || self.taa_active {
             self.frame_index & 7
         } else {
             0

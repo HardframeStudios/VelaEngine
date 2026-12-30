@@ -215,6 +215,9 @@ pub struct LitRenderer {
     /// Rotate GTAO, contact and shaft samples only when the caller accumulates frames.
     /// Without temporal filtering this makes stationary foliage shimmer.
     pub temporal_jitter: bool,
+    /// Whether the frame being prepared is accumulated by the engine's own TAA, which rotates
+    /// the samples like `temporal_jitter`. `LightingPipeline` sets it for every frame.
+    pub taa_active: bool,
     pub volumetric: VolumetricGpuState,
     pub timers: Option<StageTimers>,
     /// See [`Self::baked_light`].
@@ -894,6 +897,7 @@ impl LitRenderer {
             active_stages: LightingSettings::compiled_stage_mask(),
             frame_index: 0,
             temporal_jitter: false,
+            taa_active: false,
             volumetric,
             timers,
             #[cfg(feature = "baked-light")]

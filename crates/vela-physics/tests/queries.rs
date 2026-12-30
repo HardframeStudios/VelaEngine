@@ -2876,3 +2876,7 @@ pub mod rebound;
 #[cfg(feature = "articulated")]
 #[path = "suite/rest.rs"]
 pub mod rest;
+
+#[cfg(feature = "voxel-cache")]
+#[path = "suite/voxel_filter.rs"]
+pub mod voxel_filter;

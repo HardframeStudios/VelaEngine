@@ -14,8 +14,9 @@ use crate::{
     lights::DirectionalLight,
     scene::{Object, Scene},
     shader::{
-        CompiledShader, FAST_PIPELINE_OPTIONS, NodeMaterial, ShaderError,
-        create_checked_shader_module, create_trusted_shader_module, scene_contract,
+        CompiledShader, FAST_PIPELINE_OPTIONS, NodeMaterial, ShaderContract, ShaderError,
+        bind_group_layout_from_contract, create_checked_shader_module,
+        create_trusted_shader_module, scene_contract,
     },
     view::{Light, RenderList},
 };
@@ -134,6 +135,8 @@ impl Renderer {
     /// Supply a compiled WGSL shader matching [`scene_contract`] (runs with safe bounds checks).
     /// The text is not validated first, so a mistake in it panics inside `wgpu`;
     /// [`CompiledShader::from_wgsl`] with [`Self::with_compiled_shader`] returns an error instead.
+    /// With the `glsl` feature a shader that matches the contract may leave bindings unused; one
+    /// with groups of its own, or without the feature, must use all four of the contract.
     pub fn with_shader(
         device: &w::Device,
         format: w::TextureFormat,
@@ -156,12 +159,31 @@ impl Renderer {
         compiled: &CompiledShader,
     ) -> Result<Self, ShaderError> {
         scene_contract().validate_wgsl(&compiled.wgsl)?;
-        Ok(Self::with_shader(
+        Ok(Self::with_checked_wgsl(
             device,
             format,
             shadow_size,
             &compiled.wgsl,
         ))
+    }
+    /// A renderer for WGSL that was checked against [`scene_contract`] already. It takes the layout
+    /// of the contract, so the shader may leave bindings unused.
+    pub fn with_checked_wgsl(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        wgsl: &str,
+    ) -> Self {
+        let shader = create_checked_shader_module(device, Some("vela scene"), wgsl);
+        let (main, shadow) = contract_pipelines(device, &shader, format, &scene_contract(), false);
+        Self::from_pipelines(
+            device,
+            format,
+            shadow_size,
+            main,
+            shadow,
+            GpuScene::shared(device),
+        )
     }
     /// Compile GLSL `#version 450` source against [`crate::shader::scene_contract`] and construct a renderer.
     #[cfg(feature = "glsl")]
@@ -177,7 +199,7 @@ impl Renderer {
             includes,
             crate::shader::scene_contract(),
         )?;
-        Ok(Self::with_shader(
+        Ok(Self::with_checked_wgsl(
             device,
             format,
             shadow_size,
@@ -192,7 +214,7 @@ impl Renderer {
         material: &NodeMaterial,
     ) -> Result<Self, ShaderError> {
         let compiled = material.compile()?;
-        Ok(Self::with_shader(
+        Ok(Self::with_checked_wgsl(
             device,
             format,
             shadow_size,
@@ -209,6 +231,14 @@ impl Renderer {
         scene_gpu: SharedGpuScene,
     ) -> Self {
         let shader = create_checked_shader_module(device, Some("vela scene"), source);
+        #[cfg(feature = "glsl")]
+        {
+            let contract = scene_contract();
+            if contract.validate_wgsl(source).is_ok() {
+                let (main, shadow) = contract_pipelines(device, &shader, format, &contract, false);
+                return Self::from_pipelines(device, format, shadow_size, main, shadow, scene_gpu);
+            }
+        }
         Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
     }
     /// Use the unchecked fast path only for the engine's build-time validated `scene.glsl`.
@@ -228,6 +258,8 @@ impl Renderer {
         Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
     }
     /// Shared constructor wiring pipelines, uniforms, shadow resources, and bind groups for `shader`.
+    /// The layout is inferred from the module, so it must use every binding of [`scene_contract`];
+    /// [`contract_pipelines`] with [`Self::from_pipelines`] does without.
     pub fn from_shader_module(
         device: &w::Device,
         format: w::TextureFormat,

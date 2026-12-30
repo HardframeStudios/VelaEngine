@@ -11,7 +11,10 @@ use crate::shader::{
     FAST_PIPELINE_OPTIONS, ShaderContract, bind_group_layout_from_contract, scene_textured_contract,
 };
 use crate::{
-    geometry::Geometry, shader::create_checked_shader_module, texture::Texture, view::InstanceTable,
+    geometry::Geometry,
+    shader::{CompiledShader, ShaderError, create_checked_shader_module, scene_textured_contract},
+    texture::Texture,
+    view::InstanceTable,
 };
 
 /// Three map bindings, suitable for [`Renderer::with_textured_shader`].
@@ -350,7 +353,8 @@ impl Renderer {
     }
 
     /// A custom module matching `scene_textured_contract`, sharing the base-map
-    /// array, row bindings and geometry pool used by the built-in material.
+    /// array, row bindings and geometry pool used by the built-in material. It must use every
+    /// binding of the contract; [`Self::with_compiled_textured_shader`] does without.
     pub fn with_textured_shader(
         device: &w::Device,
         format: w::TextureFormat,
@@ -370,6 +374,43 @@ impl Renderer {
             FAST_PIPELINE_OPTIONS,
         );
         let shadow = pipeline(device, shader, None);
+        Self::from_textured_pipelines(device, format, shadow_size, maps, scene_gpu, (main, shadow))
+    }
+
+    /// Like [`Self::with_textured_shader`], for a shader checked against
+    /// `scene_textured_contract`. It may leave bindings of the contract unused.
+    pub fn with_compiled_textured_shader(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        maps: Texture,
+        scene_gpu: SharedGpuScene,
+        compiled: &CompiledShader,
+    ) -> Result<Self, ShaderError> {
+        let contract = scene_textured_contract();
+        contract.validate_wgsl(&compiled.wgsl)?;
+        let label = Some("vela textured scene");
+        let shader = create_checked_shader_module(device, label, &compiled.wgsl);
+        let pipelines = contract_pipelines(device, &shader, format, &contract, true);
+        Ok(Self::from_textured_pipelines(
+            device,
+            format,
+            shadow_size,
+            maps,
+            scene_gpu,
+            pipelines,
+        ))
+    }
+
+    /// The opaque and the depth-only pipeline of a textured scene shader, with their resources.
+    pub fn from_textured_pipelines(
+        device: &w::Device,
+        format: w::TextureFormat,
+        shadow_size: u32,
+        maps: Texture,
+        scene_gpu: SharedGpuScene,
+        (main, shadow): (w::RenderPipeline, w::RenderPipeline),
+    ) -> Self {
         let ids = GeometryPool::storage_buffer(device, "vela map IDs", 1024);
         let group = TextureBindings::bind(device, &main, &maps, &ids);
         let mut renderer =

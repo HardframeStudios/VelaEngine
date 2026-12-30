@@ -98,6 +98,23 @@ impl Body {
     #[inline(always)]
     pub fn sweep_rebound(
         &mut self,
+        delta: Vec3,
+        acceleration_step: Option<Vec3>,
+        sweep: impl FnMut(Capsule, Vec3) -> Option<(u32, SweepHit)>,
+    ) -> Vec3 {
+        if !self.valid() {
+            return Vec3::ZERO;
+        }
+        self.sweep_tick(delta, acceleration_step, self.restitution, 0., sweep)
+    }
+    /// One tick of motion under constant acceleration. On entry `velocity` already
+    /// includes `acceleration_step`, and `delta` is the mean velocity times `dt`.
+    /// A contact splits the tick at the moment of touch, so a bounce neither gains nor
+    /// loses speed with the tick length. With `dt == 0` the path after a contact ignores
+    /// the acceleration still to come; the velocity does not. The body must be `valid`.
+    #[doc(hidden)]
+    pub fn sweep_tick(
+        &mut self,
         mut delta: Vec3,
         acceleration_step: Option<Vec3>,
         restitution: f32,

@@ -33,7 +33,7 @@
 | Dynamic offsets / depth-write hazard | Pass all dynamic offsets in ascending binding order (including `0`); do not sample a depth target in its writing pass (`shaders.md`). |
 | Post absent / exposure stuck / TAA smear | Custom post needs `Rgba16Float` + `R32Float` reverse-Z (not `Depth32Float`); check `min/max_gain` & `bodycam()` lift/contrast; call `reset_history()` on cuts (`post.md`). |
 | `Capsule::separation` hits in air | Returns `Some` with `depth < 0` when separated; filter `depth >= 0.` (`physics.md`). |
-| Slow swarm collision / `Liquid` drops pairs | Use `SpatialHash3D` / `PlanePatchCache` (`voxel-cache`) or `space.query_batch` (`physics.md`); `pairs.try_reserve(dropped_pairs)` (`fluids-water.md`). |
+| Slow swarm collision / `Liquid` drops pairs | Use `SpatialHash3D` / `PlanePatchCache` (`voxel-cache`, only for flat walls of small triangles) or `space.query_batch` (`physics.md`); `pairs.try_reserve(dropped_pairs)` (`fluids-water.md`). |
 | Mouse look 2× speed | Skip forwarding `CursorMoved` to `actions.window_event` while feeding `DeviceEvent::MouseMotion` (`input.md`). |
 | macOS occlusion 100% CPU / MCP timeout | Do not loop `starved()`; park with `pacer.park()`, use `WaitUntil` + `ResumeTimeReached` to pump `pending()` (`occluded_target` seeds frame 0 once and runs while `media.active \|\| watch.watched()`) (`desktop.md`, `devtools.md`). |
 | MCP `ECONNREFUSED` / escape-wrapped PNG | Poll `/api/health` or `/api/frame` on startup; `POST /api/screenshot` returns raw `image/png` bytes (`devtools.md`). |

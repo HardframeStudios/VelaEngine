@@ -15,6 +15,8 @@ pub const LOG2_E: f32 = core::f32::consts::LOG2_E;
 /// Cody-Waite high part of `ln 2`: exactly `355 / 512`, so `n * C1` is exact for `|n| < 2^15`.
 pub const CODY_WAITE_C1: f32 = 355.0 / 512.0;
 pub const CODY_WAITE_C2: f32 = -2.121_944_4e-4;
+/// Upper clamp for SIMD `exp(x)` so `round(x * LOG2_E) <= 127` and `(ni + 127) << 23` stays finite.
+pub const EXP_MAX_X: f32 = 88.376_26;
 
 /// Active hardware SIMD ISA detected for volumetric fog kernels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -100,28 +102,7 @@ pub fn fast_exp2_x4(x: [f32; 4]) -> [f32; 4] {
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        [
-            if x[0] <= -126.0 {
-                0.0
-            } else {
-                x[0].min(127.0).exp2()
-            },
-            if x[1] <= -126.0 {
-                0.0
-            } else {
-                x[1].min(127.0).exp2()
-            },
-            if x[2] <= -126.0 {
-                0.0
-            } else {
-                x[2].min(127.0).exp2()
-            },
-            if x[3] <= -126.0 {
-                0.0
-            } else {
-                x[3].min(127.0).exp2()
-            },
-        ]
+        x.map(|v| if v > -126.0 { v.min(127.0).exp2() } else { 0.0 })
     }
 }
 
@@ -149,28 +130,13 @@ pub fn fast_exp_x4(x: [f32; 4]) -> [f32; 4] {
     }
     #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
     {
-        [
-            if x[0] <= -87.336_55 {
-                0.0
+        x.map(|v| {
+            if v > -87.336_55 {
+                v.min(EXP_MAX_X).exp()
             } else {
-                x[0].min(88.722_84).exp()
-            },
-            if x[1] <= -87.336_55 {
                 0.0
-            } else {
-                x[1].min(88.722_84).exp()
-            },
-            if x[2] <= -87.336_55 {
-                0.0
-            } else {
-                x[2].min(88.722_84).exp()
-            },
-            if x[3] <= -87.336_55 {
-                0.0
-            } else {
-                x[3].min(88.722_84).exp()
-            },
-        ]
+            }
+        })
     }
 }
 

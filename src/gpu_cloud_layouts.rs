@@ -2,9 +2,13 @@
 
 use crate::{
     cloud::{CloudInstance, Sphere},
-    gpu::{DEPTH_FORMAT, wgpu as w},
+    gpu::{
+        DEPTH_FORMAT,
+        cloud::{CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER},
+        wgpu as w,
+    },
     shader::{
-        FAST_PIPELINE_OPTIONS, create_trusted_shader_module,
+        FAST_PIPELINE_OPTIONS, create_checked_shader_module, create_trusted_shader_module,
         gpu_bridge::{LazyCompute, LazyPipeline, LazyRender, PipelineSet},
     },
 };
@@ -38,6 +42,19 @@ impl CloudPipelines {
     }
 }
 
+/// Build a cloud shader of the engine without bounds checks, and any other text with them.
+pub fn cloud_shader_module(device: &w::Device, label: &str, source: &str) -> w::ShaderModule {
+    if [CLOUD_COMPUTE_SHADER, CLOUD_RENDER_SHADER].contains(&source) {
+        // SAFETY: Build-time Naga-validated `cloud_compute.glsl` or `cloud_render.glsl`, word for
+        // word.
+        unsafe { create_trusted_shader_module(device, Some(label), source) }
+    } else {
+        create_checked_shader_module(device, Some(label), source)
+    }
+}
+
+/// The cloud passes from two WGSL texts that match `cloud_compute_contract` and
+/// `cloud_render_contract`. A text that is not the one of the engine runs with bounds checks.
 pub fn create_cloud_pipelines(
     device: &w::Device,
     format: w::TextureFormat,
@@ -47,6 +64,7 @@ pub fn create_cloud_pipelines(
     cloud_pipelines(device, format, comp_src, rend_src, false)
 }
 
+/// [`create_cloud_pipelines`], with a visibility target beside the color if `motion` is set.
 pub fn cloud_pipelines(
     device: &w::Device,
     format: w::TextureFormat,
@@ -58,11 +76,8 @@ pub fn cloud_pipelines(
     let visibility = motion.then(|| w::ColorTargetState::from(w::TextureFormat::Rg32Uint));
     let count = 1 + usize::from(motion);
     let opaque = [Some(format.into()), visibility];
-    // SAFETY: Build-time Naga-validated `cloud_compute.glsl` and `cloud_render.glsl` matching their contracts.
-    let comp_mod =
-        unsafe { create_trusted_shader_module(device, Some("vela cloud compute"), comp_src) };
-    let rend_mod =
-        unsafe { create_trusted_shader_module(device, Some("vela cloud render"), rend_src) };
+    let comp_mod = cloud_shader_module(device, "vela cloud compute", comp_src);
+    let rend_mod = cloud_shader_module(device, "vela cloud render", rend_src);
 
     let comp_bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: Some("vela cloud comp bgl"),

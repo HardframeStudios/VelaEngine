@@ -407,11 +407,12 @@ impl LitRenderer {
 
         let vol_mask = inputs.settings.stages & LightingSettings::compiled_stage_mask();
         let shared_pyr = self.occlusion.is_some();
-        if let Some(occ) = &mut self.occlusion
-            && (vol_mask & (crate::STAGE_GOD_RAYS | crate::STAGE_FROXEL_FOG)) != 0
-        {
+        if let Some(occ) = &mut self.occlusion {
             let ext = [w, h];
-            if occ.pyramid.source != ext || occ.pyramid.texture.is_none() {
+            let fog = (vol_mask & (crate::STAGE_GOD_RAYS | crate::STAGE_FROXEL_FOG)) != 0;
+            // The groups made below bind a pyramid that is there, with fog or without.
+            let made = occ.pyramid.texture.is_some();
+            if (fog && !made) || (made && occ.pyramid.source != ext) {
                 occ.pyramid.resize(&self.device, ext);
                 dirty = true;
             }

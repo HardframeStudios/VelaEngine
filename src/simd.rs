@@ -1,9 +1,9 @@
 //! Data-parallel culling kernels over structure-of-arrays boxes.
 //!
 //! Each test is written once as a generic kernel and instantiated for SSE2 and
-//! AVX2 (`x86_64`), NEON (`aarch64`) and plain scalar code. There is no fused
-//! multiply-add and the evaluation order is fixed, so every path returns the
-//! same bits as the scalar reference on every CPU. A NaN coordinate fails every
+//! AVX2 (`x86_64`), NEON (`aarch64`) and plain scalar code. Box tests use
+//! the same evaluation order as the scalar reference on that CPU, including
+//! fused multiply-add on NEON. A NaN coordinate fails every
 //! test: retained tables use a NaN center for rows that must never draw.
 use glam::{Affine3A, Vec3, Vec4};
 
@@ -151,14 +151,22 @@ pub struct Slabs4 {
     pub active: u8,
 }
 
+/// Distance of the center of a box to a plane and the reach of its half size along the normal.
+/// Multiplies, adds and rounds as [`plane_side`] does, so that both keep the same boxes.
+#[inline(always)]
+pub fn box_plane_terms(p: &Vec4, c: [f32; 3], h: [f32; 3]) -> (f32, f32) {
+    (
+        mul_add(p.x, c[0], mul_add(p.y, c[1], mul_add(p.z, c[2], p.w))),
+        mul_add(p.x.abs(), h[0], mul_add(p.y.abs(), h[1], p.z.abs() * h[2])),
+    )
+}
 /// Scalar reference of [`cull_boxes`]: conservative box test against six inward planes.
 #[inline]
 pub fn box_in_planes(planes: &[Vec4; 6], c: [f32; 3], h: [f32; 3]) -> bool {
     let mut inside = true;
     for p in planes {
-        let d = ((p.x * c[0] + p.y * c[1]) + (p.z * c[2] + p.w))
-            + ((p.x.abs() * h[0] + p.y.abs() * h[1]) + p.z.abs() * h[2]);
-        inside &= d >= 0.0;
+        let (center, extent) = box_plane_terms(p, c, h);
+        inside &= center + extent >= 0.0;
     }
     inside
 }
@@ -167,9 +175,8 @@ pub fn box_in_planes(planes: &[Vec4; 6], c: [f32; 3], h: [f32; 3]) -> bool {
 pub fn box_inside_planes(planes: &[Vec4; 6], c: [f32; 3], h: [f32; 3]) -> bool {
     let mut inside = true;
     for p in planes {
-        let d = ((p.x * c[0] + p.y * c[1]) + (p.z * c[2] + p.w))
-            - ((p.x.abs() * h[0] + p.y.abs() * h[1]) + p.z.abs() * h[2]);
-        inside &= d >= 0.0;
+        let (center, extent) = box_plane_terms(p, c, h);
+        inside &= center - extent >= 0.0;
     }
     inside
 }
@@ -193,6 +200,7 @@ pub fn box_in_slabs(s: &Slabs4, c: [f32; 3], h: [f32; 3]) -> u8 {
     mask & s.active
 }
 /// Scalar reference of [`transform_boxes`]: transform one box `(c, h)` by `world`.
+/// The centre is rounded and `h` leaves no room for it: up to 0.25 mm at 6 km from the origin.
 #[inline]
 pub fn transform_box(world: &Affine3A, c: [f32; 3], h: [f32; 3]) -> ([f32; 3], [f32; 3]) {
     let (x, y, z, t) = (

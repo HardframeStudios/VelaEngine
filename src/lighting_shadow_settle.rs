@@ -18,6 +18,26 @@ macro_rules! lighting_shadow_settle_methods {
                 .is_some_and(|word| (word & (1u64 << (row & 63))) != 0)
         }
 
+        /// Spawns and removals give rows to other objects, while a static page may stay valid.
+        /// Count the rows in `changed` (all without a log) as drawn into each page, so that the
+        /// next move of such a caster draws the page anew.
+        pub fn widen_static_pages(&mut self, changed: Option<(&[u32], &[u32])>, rows: usize) {
+            for page in self.static_pages.iter_mut().filter(|page| !page.is_empty()) {
+                let Some((older, newer)) = changed else {
+                    page.clear();
+                    page.resize(rows.div_ceil(64), u64::MAX);
+                    continue;
+                };
+                for &row in older.iter().chain(newer) {
+                    let word = (row >> 6) as usize;
+                    if page.len() <= word {
+                        page.resize(word + 1, 0);
+                    }
+                    page[word] |= 1u64 << (row & 63);
+                }
+            }
+        }
+
         /// Forget every resting non-static caster baked into a static page and rebuild those pages.
         /// The pages are invalidated directly: `static_revision` may already have been read
         /// by local shadows on this frame.

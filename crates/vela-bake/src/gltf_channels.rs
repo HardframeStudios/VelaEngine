@@ -1,0 +1,96 @@
+//! Animation channels that the gltf crate cannot hold.
+//!
+//! It demands a node of every channel, which the format does not, and panics on a target it does
+//! not know. Such channels go before it sees them.
+use crate::{Warning, WarningKind};
+use anyhow::{Result, ensure};
+use gltf::json::{
+    Root, Value,
+    animation::Interpolation,
+    deserialize::{from_slice, from_value},
+    validation::Checked,
+};
+
+/// Properties that a channel can move.
+pub const PATHS: [&str; 4] = ["translation", "rotation", "scale", "weights"];
+
+/// Parse a document without the channels that move nothing this crate knows, each animation with
+/// one warning for them. The animations keep their places, even without a channel left.
+pub fn parse(json: &[u8], warnings: &mut Vec<Warning>) -> Result<Root> {
+    let mut root: Root = match from_slice(json) {
+        Ok(root) => root,
+        // Every other file is parsed once.
+        Err(error) => {
+            let mut value: Value = from_slice(json)?;
+            ensure!(drop_unknown(&mut value, warnings), error);
+            from_value(value)?
+        }
+    };
+    for (i, animation) in root.animations.iter_mut().enumerate() {
+        let before = animation.channels.len();
+        let mut first = None;
+        let samplers = &mut animation.samplers;
+        animation.channels.retain(|c| {
+            // A sampler that is not there is left for the check of the gltf crate.
+            let sampler = samplers.get(c.sampler.value());
+            let known = matches!(c.target.path, Checked::Valid(_))
+                && sampler.is_none_or(|s| matches!(s.interpolation, Checked::Valid(_)));
+            if !known {
+                first.get_or_insert(c.target.node.value());
+            }
+            known
+        });
+        // Nothing uses these any more, and the crate would refuse the file for them.
+        for sampler in samplers {
+            if matches!(sampler.interpolation, Checked::Invalid) {
+                sampler.interpolation = Checked::Valid(Interpolation::Linear);
+            }
+        }
+        if let Some(node) = first {
+            warnings.push(Warning::new(
+                WarningKind::Animation,
+                format!("animation {i}"),
+                format!(
+                    "{} channels with unsupported properties or interpolation left out, first at node {node}",
+                    before - animation.channels.len()
+                ),
+            ));
+        }
+    }
+    Ok(root)
+}
+
+/// Remove the channels without a node or with an unknown path. Whether there were any.
+pub fn drop_unknown(root: &mut Value, warnings: &mut Vec<Warning>) -> bool {
+    let animations = root.get_mut("animations").and_then(Value::as_array_mut);
+    let mut any = false;
+    for (i, animation) in animations.into_iter().flatten().enumerate() {
+        let Some(channels) = animation.get_mut("channels").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let before = channels.len();
+        channels.retain(|channel| {
+            let Some(target) = channel.get("target").and_then(Value::as_object) else {
+                return true;
+            };
+            let known = |path: &Value| path.as_str().is_none_or(|path| PATHS.contains(&path));
+            target.contains_key("node") && target.get("path").is_none_or(known)
+        });
+        any |= channels.len() < before;
+        warn(i, before - channels.len(), warnings);
+    }
+    any
+}
+
+pub fn warn(animation: usize, channels: usize, warnings: &mut Vec<Warning>) {
+    if channels != 0 {
+        warnings.push(Warning::new(
+            WarningKind::Animation,
+            format!("animation {animation}"),
+            format!(
+                "channels without a node, or with a property or interpolation that is not \
+                 supported, are left out: {channels}"
+            ),
+        ));
+    }
+}

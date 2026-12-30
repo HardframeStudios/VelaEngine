@@ -15,6 +15,8 @@ same bytes as before, except with `--profile astc`.
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,
   `vela-compare` reports GPU load before each comparison.
+- Single-sided meshes with clusters or a DAG stay in view of a camera that mirrors, with a
+  negative scale or a projection that flips one axis.
 - Shadows draw solid casters without a fragment shader, and only masked materials and what
   fades between levels of detail with the one that can discard: Apple GPUs then skip hidden
   pixels. `LightingSettings::split_shadow_cutouts = false` draws as before.
@@ -29,6 +31,10 @@ same bytes as before, except with `--profile astc`.
   baked before read as they did. An older engine refuses a file with a mirrored or clamped
   material. In `material_maps.glsl` the `*_sample` functions take the mode after the layer,
   and `layers.z` and `layers.w` carry it: read them with `mat_orm` and `mat_emissive`.
+- Single-sided meshes with clusters or a cluster tree are drawn under a mirroring transform,
+  and cast a shadow. Their front faces were dropped. `InstanceTable::double_sided` holds 2
+  for such a row. A pool takes at most 2^28 clusters and 2^28 cluster triangles, more is
+  `BufferTooLarge`.
 - `scene_pipeline`, `create_prepass_pipeline`, `shadow_depth_pipeline` and the other functions
   that make a pipeline with `material_maps.glsl` take the options of its fragment stage. Pass
   `WRAP_PIPELINE_OPTIONS` if the table mirrors or clamps, else `FAST_PIPELINE_OPTIONS`.
@@ -36,6 +42,11 @@ same bytes as before, except with `--profile astc`.
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
   time (80 ms a map on one core).
+- A view draws more than 524,280 groups of virtual geometry. One more, and the device
+  skipped the whole pass without an error: nothing of the virtual geometry was drawn.
+- More than 4,194,240 hidden clusters of virtual geometry are drawn in the frame that
+  uncovers them. Before, the device skipped the pass that tests them again, and they were
+  missing for that frame.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
@@ -43,6 +54,9 @@ same bytes as before, except with `--profile astc`.
   device with the 16 sampled textures WebGPU guarantees this refuses
   `texture-buckets-4`. `texture-buckets` with `ibl` now fits, and so does everything
   else together without `texture-buckets`.
+- A GLSL global that shares its name with a member of a later block is an error that names the line,
+  if the shader uses it: after `in vec4 x; uniform A { vec4 x; } a;` the compiler takes `x` for
+  `a.x`. Rename one of them, or declare the block first.
 - `spot-cookies` work in a browser: Chrome refused the lighting shader and the frame stayed
   black. The mip level of a cookie follows from the plane of the surface, so it is right at
   the edges of objects and at a reduced resolution, where it was too coarse.
@@ -51,6 +65,8 @@ same bytes as before, except with `--profile astc`.
   and contact shadows of what is behind them, which they never read. Draw with
   `LitRenderer::blend_pipeline` after binding `prepare_blend()` in place of `lit_bg`.
   `passes::blend_contract` replaces `blend_ssr_contract` and exists without `ssr` too.
+- Froxel fog keeps its history under TAA. The jitter of the projection looked like another
+  camera, so every frame began anew. Pictures with both change a little.
 - The shadow maps of the sun are one array: layers `0..4` are drawn every frame, layers
   `4..8` hold the static cache. `ShadowTargets` has `texture` and `array_view` in place
   of the `active_*` and `static_*` pairs, `LitBindInputs` has no `static_shadow_array`.
@@ -60,6 +76,7 @@ same bytes as before, except with `--profile astc`.
   first frame. Wait for `frame_pipelines(&scene).compile()` before it and spawn
   `pipelines().compile_each()` behind it; what is left out is built at its first use,
   and the picture stops for it. Native programs still build all of them in `new`.
+- GLSL functions declared by prototypes compile in any order of the prototypes.
 - Pipeline fields of `LitRenderer`, `GpuClusterCuller`, `DagCullPipelines`,
   `Occlusion`, `DepthPyramid`, `VolumetricGpuState` and `VisResolveState` are
   `LazyPipeline` handles that dereference to the `wgpu` pipeline, and
@@ -79,8 +96,13 @@ same bytes as before, except with `--profile astc`.
   `gpu::Renderer` still builds its own in `new`.
 - `optics::gpu::Renderer` keeps its pipelines in `pipelines`, and so does `CloudRenderer`.
   Custom tone mapping and display transforms of the post chain are `LazyRender`.
+- `textureLod` of a shadow sampler with a level other than the constant 0 is an error, and so is
+  `textureGrad` with gradients other than constant zeros: WGSL compares depth at level 0 only, and
+  the level was dropped.
 - `--max-texture-size` averages colour in linear light. Capped textures are no
   longer darker than the original: a black and white checker becomes 188, not 128.
+- A call of a GLSL function that has a prototype and no body is an error. It did nothing, without
+  a word, if the function returns no value.
 - Base maps of `BLEND` materials weight colour by alpha, and so do those of `MASK`
   materials when capped. The dark fringe around soft edges in the distance is
   gone. The colour of `OPAQUE` materials ignores alpha, as glTF asks.
@@ -108,27 +130,65 @@ same bytes as before, except with `--profile astc`.
   answer with an error in a browser, which cannot wait for its host, instead of
   panicking. `Hub::await_fresh` and the HTTP server (`vela_devtools::web`) are not
   built there.
+- Occlusion culling without fog no longer keeps the depth pyramid of the old frame size in
+  memory after a resize.
 - Bindings 18 and 19 of the lighting group are an array of cubes and an array of 16 records.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
+- TSL writes float literals with the suffix `f`, so literals among themselves are computed with
+  32 bits like everything else: `float(16777216.0) + float(1.0) - float(16777216.0)` is 0, not 1.
 
 ### Fixed
 
+- A static caster that moves after another object was removed or added leaves no shadow behind
+  in the cascades it stood in. They could keep it since 0.1.15, until something else redrew them.
+- Boxes of meshes, clusters, tiles and sphere clouds hold all of their content far from the
+  origin too, where the centre is rounded. Build or bake hierarchies again to get such boxes.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
 - Texture coordinates of a glTF in whole numbers, not normalized, keep their values.
 - Decals, crawlers and liquid take the diffuse light of an environment from the side it comes
   from, like the surfaces around them. An environment of intensity 0 leaves them dark as well.
+- `gl_ClipDistance`, `gl_CullDistance` and `early_fragment_tests` in GLSL are an error. The first
+  two became a plain output at location 0 and the third was dropped, without a word. In place of
+  - `gl_ClipDistance`: pass the distance to the fragment shader and `discard` by it, or write WGSL
+    with `@builtin(clip_distances)` for a device with that feature;
+  - `gl_CullDistance`: move the vertices of the primitive out of view;
+  - `early_fragment_tests`: leave it out if the shader has no side effects, or write WGSL with
+    `@early_depth_test(force)` for a device with that feature.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
+- A global name that one GLSL entry point declares twice is an error that names the line: inputs,
+  outputs, constants, variables, buffers and members of a block without an instance name. The later
+  declaration hid the earlier one, so a shader could read an output that nothing had written. Entry
+  points and stages may still use one name for different things.
 - `KHR_texture_transform` rotates textures in the right direction.
+- A GLSL global takes an initial value that is not constant: `vec4 y = i;` for an input, a buffer,
+  another variable or a function. It stayed zero without a word, and so did a few constant values
+  such as `mix(1.0, 2.0, 0.5)`. The values are computed before `main`, in the order of the source.
+  Some are an error that names the line: a choice with `?:`, `++`, an assignment, an `out` argument,
+  a constant array with a changing index, and a specialization constant on its own.
+- Bloom of a light of one pixel keeps its strength while it moves through a picture with an odd
+  width or height. It changed up to four times from pixel to pixel.
+- A pixel of NaN or infinity in the linear picture no longer spoils the whole frame through
+  TAA and bloom, nor its neighbors through TAA alone. An infinite one glows like the largest
+  value.
 - Levels of detail with several materials, or whose base is named `_LOD0`, fold
   into one object in `instantiate_with_lods` instead of being drawn side by side.
+- A GLSL `buffer` block in `std140` whose struct member is not a multiple of 16 bytes is an error:
+  it read other bytes than GLSL says. Declare it `std430`, or pad the struct.
 - Maps that need a second UV mapping are left out with a warning instead of
   failing the import.
+- An atomic function in GLSL makes atomic only the member it is applied to, not the whole
+  buffer, so a counter in front of an array works without `storage_atomic`.
+- Entries of one GLSL shader that declare different blocks at one binding read their own block.
+  All of them read by the layout of the first entry, without an error, or did not compile in
+  another order.
 - Node matrices with a zero axis are imported.
+- On Mesa's software Vulkan driver (llvmpipe) occlusion culling no longer drops objects that show
+  through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
 
 ### Added
 
@@ -175,6 +235,8 @@ same bytes as before, except with `--profile astc`.
   `examples/web` uses it, `cargo run -p vela-web-tests -- serve` shows it.
 - `CachedAsset::{upload_materials, upload_environment}` and `SharedImage::image`: an asset
   that owns its bytes uploads its textures at once, like a borrowed `Asset`.
+- A `shared` struct with an atomic member compiles in GLSL, and so do copies of a struct or an
+  array with an atomic inside, one member at a time. As the argument of a function it is an error.
 - `vela_time::Instant` (`vela::time::Instant`): `std::time::Instant`, or
   `Performance.now()` in a browser.
 - `vela_devtools::Hub::submit` queues a command without waiting for its reply.

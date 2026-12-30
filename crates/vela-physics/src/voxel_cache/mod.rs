@@ -70,11 +70,16 @@ impl PlanePatchCache {
         }
     }
 
-    pub fn clear(&mut self) {
+    /// Evict static patches without discarding the dynamic packets of an ongoing batch.
+    pub fn clear_static(&mut self) {
         self.occupied.fill(0);
         self.occupied_count = 0;
         self.blocks.clear();
         self.extras.clear();
+    }
+
+    pub fn clear(&mut self) {
+        self.clear_static();
         self.dynamic_blocks.clear();
     }
 
@@ -238,7 +243,7 @@ impl PlanePatchCache {
         if self.occupied_count >= self.config.max_voxels.max(16)
             || self.blocks.len() >= self.config.max_cached_blocks.max(64)
         {
-            self.clear();
+            self.clear_static();
         }
         let cell = self.config.cell_size.max(1e-4);
         let pad = self.config.query_pad.max(0.);
@@ -569,6 +574,9 @@ impl PlanePatchCache {
         bmin: Vec3,
         bmax: Vec3,
     ) {
+        // Bind the epoch and filter before packing. The first static lookup must not
+        // invalidate the packets just prepared for this batch.
+        self.sync_world(world, filter);
         self.dynamic_blocks.clear();
         if world.dynamic.is_empty() {
             return;

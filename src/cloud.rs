@@ -2,7 +2,7 @@
 //! `Arc`-shared instanced `SphereCloud` templates, stochastic prefix LOD,
 //! SIMD frustum culling, and cancellation-free analytical ray intersection.
 use crate::{
-    geometry::{Bounds, Material},
+    geometry::{Bounds, Material, round_up},
     view::Instance,
 };
 use glam::{Affine3A, Mat3A, Quat, Vec2, Vec3, Vec4};
@@ -382,13 +382,20 @@ impl CloudData {
         }
         let center = (lo + hi) * 0.5;
         let mut radius = 0.0f32;
+        // From the rounded centre: far from the origin half of the extent is too small.
+        let mut reach = [0.0f64; 3];
         for (i, s) in self.spheres.iter().enumerate() {
             let boost = if i < pin { 1.0 } else { max_shell_boost };
-            radius = radius.max((s.center_vec() - center).length() + s.outer_radius() * boost);
+            let (c, r) = (s.center_vec(), s.outer_radius() * boost);
+            radius = radius.max((c - center).length() + r);
+            for (axis, reach) in reach.iter_mut().enumerate() {
+                let away = (f64::from(c[axis]) - f64::from(center[axis])).abs();
+                *reach = reach.max(away + f64::from(r));
+            }
         }
         self.bounds = Bounds {
             center,
-            half_size: (hi - lo) * 0.5,
+            half_size: reach.map(round_up).into(),
         };
         self.radius = radius;
         self.bounds

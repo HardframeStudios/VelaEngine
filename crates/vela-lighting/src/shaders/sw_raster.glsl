@@ -219,20 +219,20 @@ TriSetup build_tri_setup(
     ivec2 fp1,
     ivec2 fp2,
     vec3 zs,
-    bool double_sided
+    uint drops
 ) {
     TriSetup t;
     t.flags = 0u;
     int area_i = (fp2.x - fp0.x) * (fp1.y - fp0.y)
         - (fp2.y - fp0.y) * (fp1.x - fp0.x);
-    if (area_i == 0) {
+    // As `cluster_compact.glsl` does: bit 31 drops the negative winding, bit 28 the positive one,
+    // none is a double-sided mesh.
+    uint dropped = (area_i < 0) ? 0x80000000u : 0x10000000u;
+    if (area_i == 0 || (drops & dropped) != 0u) {
         return t;
     }
     uint fl = 1u;
     if (area_i < 0) {
-        if (!double_sided) {
-            return t;
-        }
         ivec2 tfp = fp1;
         fp1 = fp2;
         fp2 = tfp;
@@ -399,7 +399,7 @@ void main() {
 
     uvec4 vis = uvec4(0u);
     uint tri_count = 0u;
-    bool double_sided = true;
+    uint drops = 0u;
     bool cutout = false;
     uint v0 = 0u;
     uint v1 = 0u;
@@ -417,10 +417,10 @@ void main() {
             draw_idx_slot = (params.limits.y != 0u) ? 56u : 48u;
         }
         tri_count = (vis.w & 127u) + 1u;
-        double_sided = (vis.z & 0x80000000u) != 0u;
+        drops = vis.z & 0x90000000u;
         if (tid < tri_count) {
             active_tri = true;
-            uint pt = cluster_tris[(vis.z & 0x1FFFFFFFu) + tid];
+            uint pt = cluster_tris[(vis.z & 0x0FFFFFFFu) + tid];
             v0 = pt & 511u;
             v1 = (pt >> 9u) & 511u;
             v2 = (pt >> 18u) & 511u;
@@ -500,7 +500,7 @@ void main() {
             snap_subpixel(s1.xy),
             snap_subpixel(s2.xy),
             vec3(s0.z, s1.z, s2.z),
-            double_sided
+            drops
         );
         if ((tri.flags & 1u) != 0u) {
             uint area_px = uint(tri.bbox.y - tri.bbox.x + 1) * uint(tri.bbox.w - tri.bbox.z + 1);
@@ -568,7 +568,8 @@ void main() {
             float det = c0.x * (c1.y * c2.w - c2.y * c1.w)
                 - c0.y * (c1.x * c2.w - c2.x * c1.w)
                 + c0.w * (c1.x * c2.y - c2.x * c1.y);
-            if (det == 0.0 || (!double_sided && det < 0.0)) {
+            uint dropped = (det < 0.0) ? 0x80000000u : 0x10000000u;
+            if (det == 0.0 || (drops & dropped) != 0u) {
                 keep_hw = false;
             }
         }
@@ -737,7 +738,7 @@ void main() {
 
     uvec4 vis = uvec4(0u);
     uint tri_count = 0u;
-    bool double_sided = true;
+    uint drops = 0u;
     uint v0 = 0u;
     uint v1 = 0u;
     uint v2 = 0u;
@@ -752,10 +753,10 @@ void main() {
         uint vis_slot = sw_depth[sw_params.buf_layout.x + sw_idx];
         vis = vis_clusters[vis_slot];
         tri_count = (vis.w & 127u) + 1u;
-        double_sided = (vis.z & 0x80000000u) != 0u;
+        drops = vis.z & 0x90000000u;
         if (tid < tri_count) {
             active_tri = true;
-            uint pt = cluster_tris[(vis.z & 0x1FFFFFFFu) + tid];
+            uint pt = cluster_tris[(vis.z & 0x0FFFFFFFu) + tid];
             v0 = pt & 511u;
             v1 = (pt >> 9u) & 511u;
             v2 = (pt >> 18u) & 511u;
@@ -793,7 +794,7 @@ void main() {
         snap_subpixel(s1.xy),
         snap_subpixel(s2.xy),
         vec3(s0.z, s1.z, s2.z),
-        double_sided
+        drops
     );
     if ((tri.flags & 1u) == 0u) {
         return;

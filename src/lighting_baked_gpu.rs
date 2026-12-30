@@ -420,9 +420,13 @@ impl BakedLighting {
     }
 
     pub fn upload(&mut self, device: &w::Device, queue: &w::Queue) -> Result<(), BufferTooLarge> {
-        let Some(vertices) = &self.planes.buffer else {
-            return Ok(());
-        };
+        let planes = &mut self.planes;
+        let vertices = planes.buffer.get_or_insert_with(|| {
+            // Clusters lit by map alone have nothing in it, but it is bound with the records.
+            planes.capacity = 4;
+            planes.buffers_created += 1;
+            GeometryPool::storage_buffer(device, "vela baked vertices", 4 * planes.capacity)
+        });
         let bytes: &[u8] = bytemuck::cast_slice(&self.words);
         let required = bytes.len() as u64;
         let held = self.inputs.as_ref().map(|inputs| inputs.records.clone());

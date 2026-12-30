@@ -841,6 +841,7 @@ pub struct CompiledShader {
     pub wgsl: Cow<'static, str>,
     pub included_files: Vec<PathBuf>,
     /// Reflected uniform/storage struct layouts (populated when compiled with `glsl` / Naga).
+    /// Entries that declare different blocks at one binding have one item each, in entry order.
     pub layouts: Vec<crate::reflect::ReflectedBlock>,
 }
 
@@ -871,6 +872,7 @@ impl CompiledShader {
     }
 
     /// Look up the reflected uniform/storage struct layout bound at `@group(group) @binding(binding)`.
+    /// If entries declare different blocks there, this is the block of the first one.
     #[inline]
     pub fn block(&self, group: u32, binding: u32) -> Option<&crate::reflect::ReflectedBlock> {
         self.layouts

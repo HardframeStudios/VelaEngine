@@ -232,6 +232,7 @@ impl PlanePatchCache {
     }
 
     /// Ensure `key` is populated in the cache and return its packed block & non-planar ranges.
+    #[inline]
     pub fn ensure_voxel(
         &mut self,
         world: &SpatialWorld,
@@ -242,6 +243,16 @@ impl PlanePatchCache {
         if let Some(range) = self.lookup(key) {
             return range;
         }
+        self.populate_voxel(world, filter, key)
+    }
+
+    /// Build a missing voxel after synchronizing the world and checking the table.
+    pub fn populate_voxel(
+        &mut self,
+        world: &SpatialWorld,
+        filter: Filter,
+        key: [i32; 3],
+    ) -> VoxelRange {
         if self.occupied_count >= self.config.max_voxels.max(16)
             || self.blocks.len() >= self.config.max_cached_blocks.max(64)
         {

@@ -743,7 +743,7 @@ impl SpatialHash3D {
                             visit(ia, *self.sorig.get_unchecked(b) as usize, d, d2);
                         });
                     }
-                    for [ox, oy, oz] in FORWARD_OFFSETS {
+                    for &[ox, oy, oz] in &FORWARD_OFFSETS {
                         let ncell = [
                             home[0].wrapping_add(ox),
                             home[1].wrapping_add(oy),
@@ -787,7 +787,7 @@ impl SpatialHash3D {
                         pairs += 1;
                         visit(ia, *self.sorig.get_unchecked(b) as usize, d, d2);
                     });
-                    for [ox, oy, oz] in FORWARD_OFFSETS {
+                    for &[ox, oy, oz] in &FORWARD_OFFSETS {
                         let ncell = [
                             cell[0].wrapping_add(ox),
                             cell[1].wrapping_add(oy),

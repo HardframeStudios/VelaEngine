@@ -689,6 +689,8 @@ impl LitRenderer {
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&self.grid_inject_pipeline);
         pass.dispatch_workgroups(gx, gy, 1);
+        drop(pass);
+        self.grid_demand.sample(encoder, &self.grid_allocator);
     }
 
     #[cfg(feature = "gtao")]

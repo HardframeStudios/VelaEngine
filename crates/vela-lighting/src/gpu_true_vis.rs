@@ -661,8 +661,7 @@ impl TrueVisState {
         d: &w::Device,
         enc: &mut w::CommandEncoder,
         dum_inst: &w::BindGroup,
-        whole: &WholeInstSlotBuffers,
-        cl: &ClusterSlotBuffers,
+        (whole, cl): (&WholeInstSlotBuffers, &ClusterSlotBuffers),
         flags: (usize, bool, bool),
         ts: Option<w::ComputePassTimestampWrites<'_>>,
     ) {
@@ -798,7 +797,7 @@ impl LitRenderer {
             .as_mut()
             .filter(|_| occ_w || draw_v)
             .and_then(|t| t.compute_writes(slot));
-        st.encode_prep_pass(&dev, enc, d_bg, whole, cl, (ph, occ_w, draw_v), ts);
+        st.encode_prep_pass(&dev, enc, d_bg, (whole, cl), (ph, occ_w, draw_v), ts);
 
         let ts = self.timers.as_mut().and_then(|t| t.render_writes(slot));
         let Some(st) = self.true_vis.as_ref() else {

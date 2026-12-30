@@ -251,7 +251,7 @@ impl LitRenderer {
             config: [
                 light_count,
                 u32::from(cfg.use_25d_mask),
-                cfg.max_tile_lights.clamp(1, 256),
+                cfg.max_tile_lights.clamp(1, 1024),
                 config_flags,
             ],
         };

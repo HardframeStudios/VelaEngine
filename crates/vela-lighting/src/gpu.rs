@@ -166,6 +166,8 @@ pub struct LitRenderer {
     #[cfg(feature = "clustered-lights")]
     pub grid_allocator: w::Buffer,
     #[cfg(feature = "clustered-lights")]
+    pub grid_demand: crate::gpu_grid_demand::GridDemand,
+    #[cfg(feature = "clustered-lights")]
     pub grid_bgl: w::BindGroupLayout,
     #[cfg(feature = "clustered-lights")]
     pub grid_bg: w::BindGroup,
@@ -185,6 +187,8 @@ pub struct LitRenderer {
     pub render_stats: crate::RenderMethodStats,
     #[cfg(feature = "render-hybrid")]
     pub hybrid_compute_resolve: bool,
+    #[cfg(feature = "render-hybrid")]
+    pub discrete_gpu: bool,
     #[cfg(any(
         feature = "render-deferred-tiled",
         feature = "render-vis-compute",
@@ -600,7 +604,12 @@ impl LitRenderer {
             );
             let hb = storage_buffer(device, "vela-lighting cell headers", (ccap as u64) * 8);
             let ib = storage_buffer(device, "vela-lighting cell indices", (icap as u64) * 4);
-            let ab = storage_buffer(device, "vela-lighting grid allocator", 16);
+            let ab = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela-lighting grid allocator"),
+                size: 16,
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
             let bgl = create_grid_bgl(device);
             // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::light_grid_contract().
             let sm = unsafe {
@@ -874,6 +883,8 @@ impl LitRenderer {
             #[cfg(feature = "clustered-lights")]
             grid_allocator,
             #[cfg(feature = "clustered-lights")]
+            grid_demand: crate::gpu_grid_demand::GridDemand::new(device),
+            #[cfg(feature = "clustered-lights")]
             grid_bgl,
             #[cfg(feature = "clustered-lights")]
             grid_bg,
@@ -893,6 +904,8 @@ impl LitRenderer {
             render_stats: crate::RenderMethodStats::default(),
             #[cfg(feature = "render-hybrid")]
             hybrid_compute_resolve: false,
+            #[cfg(feature = "render-hybrid")]
+            discrete_gpu: device.adapter_info().device_type == w::DeviceType::DiscreteGpu,
             #[cfg(any(
                 feature = "render-deferred-tiled",
                 feature = "render-vis-compute",

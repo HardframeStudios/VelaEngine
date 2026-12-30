@@ -40,7 +40,7 @@ Features: `vela::lights` (base); `lighting` (`csm, shadow-cache, hdr, gtao, cont
 // RectAreaLight{ color: ONE, intensity: 10., width: 1., height: 1., distance: 0., decay: 2., cast_shadow: false } // V4 asset-scene AREA
 // LocalLight::point(c, r) / spot(c, r, inner, outer) + .with_direction/.with_decay/.with_falloff_exponent/.with_shadows/.with_cookie_map
 // LocalShadowConfig { budget: 8, resolution: 512, depth_bias: 0.0005, normal_bias: 1.5, retention_hysteresis: 1.15, rect_fov_degrees: 130., near_fraction: 0.005, min_near: 0.05, max_near: 0.25, shadow_layers: u32::MAX, lod_texels: 1.5 }
-// LightGridConfig   { enabled: true, pixel_size_shift: 5, z_slices: 32, log_z_scale: 4., max_distance: 800., max_lights_per_cell: 128, max_culled_entries: 1_048_576 }
+// LightGridConfig   { enabled: true, pixel_size_shift: 5, z_slices: 32, log_z_scale: 4., max_distance: 800., max_lights_per_cell: 1024, max_culled_entries: 1_048_576, max_grown_entries: 1 << 25 } // the light list grows when cells ask for more
 use vela::{lighting::LightingPipeline, prelude::*};
 
 let mut pipe = LightingPipeline::new(&device, &queue, format, w, h, 1024);
@@ -136,13 +136,14 @@ Switch opaque rendering architectures at compile time via additive Cargo feature
 | `RenderMethod::ForwardLdr` | base | Single-pass forward LDR (bypasses `STAGE_HDR`). |
 | `RenderMethod::VisibilityPrepass` | base (default) | Reverse-Z visibility/surface prepass + fullscreen fragment resolve. |
 | `RenderMethod::ForwardPlus` | `render-forward-plus` | Depth-only Z-prepass (`fragment: None` for solids) + Equal-Z clustered forward; `ForwardPlusConfig { depth_prepass: true, msaa_samples: 1 }` (`1` or `4`; masks GTAO/contact shadows). |
-| `RenderMethod::DeferredTiled` | `render-deferred-tiled` | Single-pass `16x16` compute deferred shading with Harada 2.5D 32-bit depth-mask LDS light culling (skips 3D light grid); `DeferredTiledConfig { use_25d_mask: true, max_tile_lights: 256 }`. |
+| `RenderMethod::DeferredTiled` | `render-deferred-tiled` | Single-pass `16x16` compute deferred shading with Harada 2.5D 32-bit depth-mask LDS light culling (skips 3D light grid); a tile in reach of more lights than its list holds evaluates all; `DeferredTiledConfig { use_25d_mask: true, max_tile_lights: 1024 }`. |
 | `RenderMethod::VisTileCompute` | `render-vis-compute` | `8x8` tile classifier + indirect compute queues (`sky`, lean `fast` opaque, `full` PBR); `VisTileComputeConfig { coarse_sky_clouds: false, split_fast_opaque: true, ssr_roughness_cutoff: 0.65 }`. |
 | `RenderMethod::CoarseVrs` | `render-vrs-coarse` | `8x8` adaptive software VRS with workgroup pixel compaction + bilateral reconstruction; `CoarseVrsConfig { normal_dot_threshold: 0.985, depth_rel_threshold: 0.015, roughness_min: 0.45, sky_coarse: true, checkerboard_temporal: false }`. |
 | `RenderMethod::HybridRaster` | `render-sw-raster` | Watertight 24.8 fixed-point compute SW rasterizer for small opaque clusters + HW raster for large/cutout/whole meshes; `HybridRasterConfig { max_cluster_pixels: 64.0, max_tri_area_px: 16.0, enable_sw_path: true }`. |
 | `RenderMethod::TrueVisibility` | `render-visibility-true` | 12 B/px triangle-ID visibility prepass + decoupled analytic barycentric decode (`eval_barycentrics_1rcp`); `TrueVisibilityConfig { analytic_derivatives: true }`. |
-| `RenderMethod::Hybrid` | `render-hybrid` | Adaptive combination of HSR solid prepass, SW+HW micro-cluster raster (`min_sw_dag_tiles: 64`, `min_sw_flat_clusters: 256`, `sw_cluster_px: 96.0`), adaptive 2.5D/3D light culling (`tiled_light_cutoff: 64`), and bandwidth-aware direct/tile-compute/VRS resolve (`HybridQuality::{Exact, Balanced, Performance}`, default `Balanced`). |
+| `RenderMethod::Hybrid` | `render-hybrid` | Adaptive combination of HSR solid prepass, SW+HW micro-cluster raster (`min_sw_dag_tiles: 64`, `min_sw_flat_clusters: 256`, `sw_cluster_px: 96.0`), adaptive 2.5D/3D light culling (`tiled_light_cutoff: 64`), and bandwidth-aware direct/tile-compute/VRS resolve (`HybridQuality::{Exact, Balanced, Performance}`, default `Balanced`). `tuning: HybridTuning::Auto` keeps only the split prepass on a discrete GPU, where the compute paths were slower; `Tiled` and `Discrete` force a choice. |
 
 - Helpers: `RenderMethod::all_available()`, `key()`, `label()`, `from_key(&str)`, `next()`, `prev()`.
+- `pipe.renderer.prepare_method(method)` compiles the pipelines of a method before the switch, which otherwise stalls a frame.
 - Umbrella feature `render-all` enables all seven optional `render-*` features together.
 - Compute resolve methods fall back to `VisibilityPrepass` automatically while `baked-light` or `surface-shader` is active.

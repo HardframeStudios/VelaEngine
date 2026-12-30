@@ -243,6 +243,7 @@ pub struct BenchConfig {
     /// Turns the frames of a variant are split into. The variants alternate, so that a change
     /// of the GPU clock or another program on it meets all of them.
     pub rounds: u32,
+    pub sw_cluster_px: Option<f32>,
     pub moving: bool,
     pub run_switch_test: bool,
     pub json_path: Option<String>,
@@ -466,7 +467,13 @@ pub struct GpuCtx<'a> {
 /// Run the full multi-scenario x multi-method x multi-resolution benchmark suite.
 pub fn run_suite(adapter: &w::Adapter, gpu: GpuCtx<'_>, cfg: &BenchConfig) -> Result<SuiteReport> {
     let info = adapter.get_info();
-    let variants = build_variants(cfg.method_filter);
+    let mut variants = build_variants(cfg.method_filter);
+    if let Some(px) = cfg.sw_cluster_px {
+        for variant in &mut variants {
+            variant.config.sw_raster.max_cluster_pixels = px;
+            variant.config.hybrid.sw_cluster_px = px;
+        }
+    }
     ensure!(!variants.is_empty(), "no rendering variants selected");
 
     let mut scratch = BenchScratch::new();

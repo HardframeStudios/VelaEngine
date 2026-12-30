@@ -114,8 +114,8 @@ pub mod vis_compute_contracts;
 pub mod vrs_coarse_contracts;
 pub use render_method::{
     CoarseVrsConfig, DeferredTiledConfig, ForwardPlusConfig, HybridConfig, HybridQuality,
-    HybridRasterConfig, RenderMethod, RenderMethodConfig, RenderMethodStats, TrueVisibilityConfig,
-    VisTileComputeConfig,
+    HybridRasterConfig, HybridTuning, RenderMethod, RenderMethodConfig, RenderMethodStats,
+    TrueVisibilityConfig, VisTileComputeConfig,
 };
 pub mod volumetric;
 #[cfg(feature = "sunset-clouds")]
@@ -161,6 +161,8 @@ pub mod gpu_passes;
 #[cfg(feature = "gpu")]
 pub mod gpu_occlusion;
 
+#[cfg(all(feature = "gpu", feature = "clustered-lights"))]
+pub mod gpu_grid_demand;
 #[cfg(feature = "gpu")]
 pub mod gpu_method_prewarm;
 #[cfg(feature = "gpu")]

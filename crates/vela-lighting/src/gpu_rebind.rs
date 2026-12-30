@@ -276,7 +276,13 @@ impl LitRenderer {
             let local_lights = 0u32;
             #[cfg(feature = "render-hybrid")]
             let method_hdr = if settings.render_method == crate::RenderMethod::Hybrid {
-                crate::gpu_hybrid::hybrid_uses_compute_resolve(settings, w, h, local_lights)
+                crate::gpu_hybrid::hybrid_uses_compute_resolve(
+                    settings,
+                    w,
+                    h,
+                    local_lights,
+                    self.discrete_gpu,
+                )
             } else {
                 settings.render_method.needs_hdr_scratch()
             };
@@ -386,10 +392,11 @@ impl LitRenderer {
                 dirty = true;
             }
             let max_entries = ((storage_limit / 4) as u32).max(1);
-            let need_entries = inputs
-                .settings
-                .light_grid
-                .max_culled_entries
+            self.grid_demand.poll();
+            let grid = &inputs.settings.light_grid;
+            let need_entries = self
+                .grid_demand
+                .wanted(grid.max_culled_entries, grid.max_grown_entries)
                 .clamp(1024.min(max_entries), max_entries);
             if need_entries > self.indices_capacity {
                 self.indices_capacity = need_entries

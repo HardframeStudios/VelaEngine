@@ -726,11 +726,10 @@ pub fn build_many_lights(light_count: usize) -> Result<BuiltScenario> {
         .with(Camera::perspective(52.0, 0.2, 220.0))
         .id();
 
-    let mut settings = LightingSettings {
+    let settings = LightingSettings {
         stages: STAGE_ALL,
         ..Default::default()
     };
-    settings.light_grid.max_lights_per_cell = 256;
 
     Ok(BuiltScenario {
         id: ScenarioId::ManyLights,

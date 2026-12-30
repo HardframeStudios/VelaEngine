@@ -290,6 +290,7 @@ impl LitRenderer {
                     inputs.width,
                     inputs.height,
                     n_lights,
+                    self.discrete_gpu,
                 );
                 self.hybrid_compute_resolve = uses;
                 uses
@@ -409,8 +410,12 @@ impl LitRenderer {
                 grid_dims: lit.grid_dims,
                 counts: [
                     self.active_local_lights,
-                    s.light_grid.max_lights_per_cell.clamp(1, 256),
-                    self.indices_capacity.min(s.light_grid.max_culled_entries),
+                    (s.light_grid.max_lights_per_cell)
+                        .clamp(1, crate::cluster::MAX_LIGHTS_PER_CELL),
+                    self.indices_capacity.min(self.grid_demand.wanted(
+                        s.light_grid.max_culled_entries,
+                        s.light_grid.max_grown_entries,
+                    )),
                     0,
                 ],
             };

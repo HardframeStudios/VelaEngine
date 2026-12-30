@@ -11,6 +11,11 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- `LightGridConfig::max_lights_per_cell` is 1024 instead of 128 and can go up to 4096. Dense
+  scenes keep lights they lost, and the grid no longer spends its time picking the brightest.
+- The light lists of the grid grow to what the frame asks for, up to
+  `LightGridConfig::max_grown_entries`. Cells without room evaluated every light of the scene.
+  1920x1080 on an RTX 4060 Ti: 16.0 to 6.1 ms with 1024 lights, 35.2 to 11.5 ms with 2048.
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,
@@ -192,6 +197,11 @@ same bytes as before, except with `--profile astc`.
 
 ### Added
 
+- Render methods that can be switched per frame, `LightingSettings::render_method`, behind the
+  `render-*` features. `examples/render_methods --benchmark` compares them.
+- `HybridConfig::tuning`: on a discrete GPU the hybrid keeps the split prepass and leaves out
+  software rasterization and compute resolve, which were slower there.
+- `LitRenderer::prepare_method` compiles the pipelines of a method before the switch to it.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

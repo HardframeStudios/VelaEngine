@@ -57,6 +57,9 @@ pub struct Options {
     pub frames_explicit: bool,
     pub warmup: u32,
     pub rounds: u32,
+    /// Largest cluster, in pixels, for the software rasterizer. The default of each method
+    /// when `None`.
+    pub sw_cluster_px: Option<f32>,
     pub moving: bool,
     pub output: Option<String>,
     pub json: Option<String>,
@@ -80,6 +83,7 @@ impl Default for Options {
             frames_explicit: false,
             warmup: DEFAULT_WARMUP,
             rounds: DEFAULT_ROUNDS,
+            sw_cluster_px: None,
             moving: false,
             output: None,
             json: None,
@@ -170,6 +174,9 @@ impl Options {
                 }
                 "--warmup" => opts.warmup = value("--warmup")?.parse()?,
                 "--rounds" => opts.rounds = value("--rounds")?.parse::<u32>()?.max(1),
+                "--sw-cluster-px" => {
+                    opts.sw_cluster_px = Some(value("--sw-cluster-px")?.parse()?);
+                }
                 "--moving" => opts.moving = true,
                 "--output" => opts.output = Some(value("--output")?),
                 "--json" => opts.json = Some(value("--json")?),
@@ -203,6 +210,7 @@ pub fn print_help() {
            --frames <N>               Measured frames per variant (default 60)\n\
            --warmup <N>               Warmup frames per variant (default 15)\n\
            --rounds <N>               Turns the frames of a variant are split into (default 6)\n\
+           --sw-cluster-px <N>        Largest cluster drawn by the software rasterizer\n\
            --moving                   Orbit camera during benchmark\n\
            --output <path.ppm|.png>   Save headless rendered frame\n\
            --json <path.json>         Export structured benchmark JSON report\n\
@@ -685,6 +693,7 @@ pub fn main() -> Result<()> {
             warmup: opts.warmup,
             frames: opts.frames,
             rounds: opts.rounds,
+            sw_cluster_px: opts.sw_cluster_px,
             moving: opts.moving,
             run_switch_test: true,
             json_path: opts.json,

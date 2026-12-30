@@ -35,7 +35,7 @@ shared uint s_max_z_u;
 shared uint s_opaque_count;
 shared uint s_depth_mask;
 shared uint s_light_count;
-shared uint s_light_indices[256];
+shared uint s_light_indices[1024];
 shared vec4 s_frustum_planes[4];
 
 // Coherent LDS local light evaluation with exact PBR parity against `local_lights.glsl`
@@ -54,8 +54,10 @@ uint eval_tiled_local_lights(
     if ((frame.flags.x & STAGE_CLUSTERED_LIGHTS) == 0u || tiled_u.config.x == 0u) {
         return 0u;
     }
-    uint max_lights = min(tiled_u.config.z, 256u);
-    uint count = min(s_light_count, max_lights);
+    // A tile in reach of more lights than its list holds evaluates every light of the scene, as
+    // the light grid does: none may go missing. Out of range they add nothing.
+    bool listed = s_light_count <= min(tiled_u.config.z, 1024u);
+    uint count = listed ? s_light_count : tiled_u.config.x;
     if (count == 0u) {
         return 0u;
     }
@@ -65,7 +67,8 @@ uint eval_tiled_local_lights(
 #endif
 
     for (uint k = 0u; k < count; k += 1u) {
-        uint light_id = s_light_indices[k];
+        uint light_id = k;
+        if (listed) { light_id = s_light_indices[k]; }
         GpuLocalLight light = lights[light_id];
         if (light.spot_dir_cos.w < -2.5) {
 #ifdef VELA_AREA_LIGHTS
@@ -392,7 +395,7 @@ void main() {
 
         // Phase 4: Cooperative 256-thread 2.5D light culling into LDS.
         if (opaque_count != 0u) {
-            uint max_tile_lights = min(tiled_u.config.z, 256u);
+            uint max_tile_lights = min(tiled_u.config.z, 1024u);
             uint tile_depth_mask = s_depth_mask;
             vec4 plane0 = s_frustum_planes[0];
             vec4 plane1 = s_frustum_planes[1];

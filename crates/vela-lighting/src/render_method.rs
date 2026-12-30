@@ -226,7 +226,8 @@ impl Default for ForwardPlusConfig {
 pub struct DeferredTiledConfig {
     /// Enable Harada's 32-bit per-tile depth occupancy bitmask to reject lights across depth splits.
     pub use_25d_mask: bool,
-    /// Maximum lights stored per 16x16 tile in workgroup shared memory (clamped to `1..=256`).
+    /// Lights a 16x16 tile lists in workgroup memory, `1..=1024`. A tile in reach of more
+    /// evaluates every light of the scene.
     pub max_tile_lights: u32,
 }
 
@@ -234,7 +235,7 @@ impl Default for DeferredTiledConfig {
     fn default() -> Self {
         Self {
             use_25d_mask: true,
-            max_tile_lights: 256,
+            max_tile_lights: 1024,
         }
     }
 }
@@ -323,11 +324,38 @@ impl Default for TrueVisibilityConfig {
     }
 }
 
+/// The kind of GPU that [`HybridConfig`] makes its choices for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum HybridTuning {
+    /// [`Self::Discrete`] on a discrete GPU, [`Self::Tiled`] on any other.
+    #[default]
+    Auto,
+    /// Tile memory shared with the CPU: compute resolve and software rasterization save
+    /// bandwidth there.
+    Tiled,
+    /// A card with memory of its own. The fragment resolve and the hardware rasterizer were
+    /// faster there in every scene of `render_methods`, whatever the thresholds.
+    Discrete,
+}
+
+impl HybridTuning {
+    /// Whether to choose as for a discrete GPU, on a device that is one or is not.
+    pub const fn is_discrete(self, discrete_gpu: bool) -> bool {
+        match self {
+            Self::Auto => discrete_gpu,
+            Self::Tiled => false,
+            Self::Discrete => true,
+        }
+    }
+}
+
 /// Settings for Vela's adaptive hybrid renderer (`render-hybrid`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct HybridConfig {
     /// Overall speed/quality tier.
     pub quality: HybridQuality,
+    /// GPU to choose the paths for.
+    pub tuning: HybridTuning,
     /// Route qualifying virtual geometry micro-clusters through compute SW rasterization.
     pub enable_sw_raster: bool,
     /// Use `NO_DISCARD` solid prepass pipeline for non-fading opaque geometry to enable HSR/Early-Z.
@@ -346,6 +374,7 @@ impl Default for HybridConfig {
     fn default() -> Self {
         Self {
             quality: HybridQuality::Balanced,
+            tuning: HybridTuning::Auto,
             enable_sw_raster: true,
             enable_solid_hsr: true,
             tiled_light_cutoff: 64,

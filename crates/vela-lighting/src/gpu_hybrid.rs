@@ -37,7 +37,11 @@ pub fn hybrid_uses_compute_resolve(
     width: u32,
     height: u32,
     local_lights: u32,
+    discrete_gpu: bool,
 ) -> bool {
+    if (settings.render_config.hybrid.tuning).is_discrete(discrete_gpu) {
+        return false;
+    }
     #[cfg(feature = "hdr")]
     let hdr_needed = settings.hdr.linear_output
         || (settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit);
@@ -84,7 +88,10 @@ impl LitRenderer {
     /// Nanite-style compute SW+HW cluster rasterization rather than pure HSR HW prepass.
     pub fn hybrid_should_use_sw_raster(&self, flags: FrameCullFlags) -> bool {
         let cfg = self.render_config.hybrid;
-        if !flags.has_gpu_clusters || !cfg.enable_sw_raster {
+        if !flags.has_gpu_clusters
+            || !cfg.enable_sw_raster
+            || cfg.tuning.is_discrete(self.discrete_gpu)
+        {
             return false;
         }
         let cl = &self.culler.main_clusters;
@@ -122,7 +129,8 @@ impl LitRenderer {
     ) {
         let cfg = self.render_config.hybrid;
         let used_sw = self.render_stats.used_sw_raster;
-        let use_compute = self.hybrid_compute_resolve || target.is_none();
+        let use_compute = self.hybrid_compute_resolve
+            || target.is_none() && !cfg.tuning.is_discrete(self.discrete_gpu);
         let use_25d = self.hybrid_uses_25d_tiled_lights();
 
         if !use_compute {

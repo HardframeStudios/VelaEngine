@@ -649,6 +649,12 @@ impl GardenDemo {
             .extract(&self.world.scene, self.world.camera, width, height)?;
         vela::audit::mark("cpu:view");
         self.pipeline.sync_shadow_cache(&mut self.extractor);
+        // AUDIT (agent/rev-lighting only): A/B of commit dbbe0fd.
+        if std::env::var_os("AUDIT_NO_SETTLE").is_some() {
+            for page in &mut self.extractor.settled_pages {
+                page.fill(0);
+            }
+        }
         self.extractor.extract(
             &self.world.scene,
             &self.view,

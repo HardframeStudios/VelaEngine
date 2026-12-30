@@ -1,0 +1,17 @@
+diff --git a/examples/garden.rs b/examples/garden.rs
+index 507f602..77bf6a5 100644
+--- a/examples/garden.rs
++++ b/examples/garden.rs
+@@ -624,6 +624,12 @@ impl GardenDemo {
+         self.view
+             .extract(&self.world.scene, self.world.camera, width, height)?;
+         self.pipeline.sync_shadow_cache(&mut self.extractor);
++        // AUDIT (agent/rev-lighting only): A/B of commit dbbe0fd.
++        if std::env::var_os("AUDIT_NO_SETTLE").is_some() {
++            for page in &mut self.extractor.settled_pages {
++                page.fill(0);
++            }
++        }
+         self.extractor.extract(
+             &self.world.scene,
+             &self.view,

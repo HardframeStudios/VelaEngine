@@ -23,9 +23,9 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec2 percentiles;          // low and high CDF fractions retained for exposure
     vec4 prior;                // previous jitter UV and projection zz, wz
     vec4 agx;                  // enabled (0 off, 1 on), contrast, saturation, power
-    vec4 water_absorption;     // Beer-Lambert extinction rgb, unused
+    vec4 water_absorption;     // Beer-Lambert extinction rgb, offset of the caustics along x
     vec4 glass_tint;           // condensation fog-film rgb, ambient glint intensity
-    vec4 grain_params;         // shadow_grain, chroma_grain, grain_model (0 filmic, 1 CMOS), unused
+    vec4 grain_params;         // shadow_grain, chroma_grain, grain_model (0 filmic, 1 CMOS), offset of the caustics along z
     vec4 user_params[4];       // caller scratch parameters for custom pre-tonemap / display-transform hooks
 } f;
 layout(set = 0, binding = 1) uniform sampler bilinear;
@@ -39,6 +39,17 @@ layout(std430, set = 0, binding = 8) readonly buffer MotionBuffer { uvec4 motion
 
 vec3 source(vec2 uv) {
     return textureLod(sampler2D(source_tex, bilinear), uv, 0.0).rgb;
+}
+// By the bits: compilers may assume that a comparison never meets NaN.
+bool finite(float x) { return (floatBitsToUint(x) & 0x7FFFFFFFu) < 0x7F800000u; }
+// What a half float target can hold: NaN becomes black, an overflow the largest value.
+// One such pixel would otherwise reach the whole frame through the bloom pyramid.
+vec3 storable(vec3 c) {
+    uvec3 bits = floatBitsToUint(c) & uvec3(0x7FFFFFFFu);
+    vec3 known = vec3(bits.x > 0x7F800000u ? 0.0 : c.x,
+                      bits.y > 0x7F800000u ? 0.0 : c.y,
+                      bits.z > 0x7F800000u ? 0.0 : c.z);
+    return clamp(known,vec3(0.0),vec3(65504.0));
 }
 // Bilinear diagonal taps form overlapping tent lobes. Compute texel sizes
 // from the actual level so odd extents and 1px axes stay centered.

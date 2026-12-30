@@ -287,12 +287,44 @@ impl ClusterDag {
                 .partition_point(|event| event.error <= limit);
             self.cut_events[..end].last().copied().unwrap_or_default()
         };
-        let [added_c, added_t] = prefix(if immediate { hi.max(lo) } else { f32::MAX }).generated;
+        let upper = if immediate { hi.max(lo) } else { f32::MAX };
+        let [added_c, added_t] = prefix(upper).generated;
         let [removed_c, removed_t] = prefix(lo).stored;
-        (
-            self.leaf_clusters + added_c - removed_c,
-            self.leaf_triangles + added_t - removed_t,
-        )
+        let clusters = self.leaf_clusters.saturating_add(added_c);
+        // Keep the saturated bound for malformed counts outside the cluster index space.
+        let triangles = if self.leaf_clusters.checked_add(added_c).is_none() {
+            self.leaf_triangles
+                .saturating_add(added_t)
+                .saturating_sub(removed_t)
+        } else {
+            // A valid cut can fit even when leaves + generated exceeds u32. Only
+            // revisit the source counts if the compact prefix itself saturated.
+            let added = if added_t == u32::MAX && !self.clusters.is_empty() {
+                self.clusters
+                    .iter()
+                    .filter(|c| {
+                        self.groups
+                            .get(c.generating_group as usize)
+                            .is_some_and(|g| g.error != f32::MAX && g.error <= upper)
+                    })
+                    .map(|c| u64::from(c.tri_count))
+                    .sum()
+            } else {
+                u64::from(added_t)
+            };
+            let removed = if removed_t == u32::MAX && !self.groups.is_empty() {
+                self.groups
+                    .iter()
+                    .filter(|g| g.error != f32::MAX && g.error <= lo)
+                    .map(|g| u64::from(g.tri_count))
+                    .sum()
+            } else {
+                u64::from(removed_t)
+            };
+            let count = (u64::from(self.leaf_triangles) + added).saturating_sub(removed);
+            count.min(u64::from(u32::MAX)) as u32
+        };
+        (clusters.saturating_sub(removed_c), triangles)
     }
 
     pub fn build_cut_events(&mut self) {
@@ -304,8 +336,8 @@ impl ClusterDag {
         }));
         for c in &self.clusters {
             if let Some(event) = self.cut_events.get_mut(c.generating_group as usize) {
-                event.generated[0] += 1;
-                event.generated[1] += u32::from(c.tri_count);
+                event.generated[0] = event.generated[0].saturating_add(1);
+                event.generated[1] = event.generated[1].saturating_add(u32::from(c.tri_count));
             }
         }
         // Pinned terminal pages never exit, regardless of projected scale.
@@ -315,8 +347,8 @@ impl ClusterDag {
         let mut totals = CutEvent::default();
         for event in &mut self.cut_events {
             for i in 0..2 {
-                totals.generated[i] += event.generated[i];
-                totals.stored[i] += event.stored[i];
+                totals.generated[i] = totals.generated[i].saturating_add(event.generated[i]);
+                totals.stored[i] = totals.stored[i].saturating_add(event.stored[i]);
             }
             event.generated = totals.generated;
             event.stored = totals.stored;
@@ -543,7 +575,17 @@ pub fn morton3d_10bit(p: Vec3, min: Vec3, inv_extent: Vec3) -> u32 {
 pub fn radix_sort_morton(items: &mut Vec<(u32, u32)>) {
     let n = items.len();
     if n <= 64 {
-        items.sort_unstable_by_key(|&(k, _)| k);
+        // Stable zero-allocation insertion sort keeps equal-key ordering identical
+        // to the 4-pass stable radix sort across single- and multi-worker buckets.
+        for i in 1..n {
+            let cur = items[i];
+            let mut j = i;
+            while j > 0 && items[j - 1].0 > cur.0 {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = cur;
+        }
         return;
     }
     let mut scratch = vec![(0u32, 0u32); n];
@@ -702,13 +744,13 @@ pub fn pack_meshlet_attributes(
         light.extend(ordered.flat_map(|&v| values.packed_light(v as usize)));
     }
     let pad = if quantize { lattice.quantum } else { 0.0 };
-    let center = (m.aabb_min + m.aabb_max) * 0.5;
-    let half = (m.aabb_max - m.aabb_min) * 0.5 + Vec3::splat(pad);
+    let bounds = Bounds::from_min_max(m.aabb_min, m.aabb_max);
+    let half = bounds.half_size + Vec3::splat(pad);
     let mut sphere = m.sphere;
     sphere.radius += pad;
 
     DagCluster {
-        center: center.to_array(),
+        center: bounds.center.to_array(),
         radius: m.box_radius + pad,
         half: half.to_array(),
         sphere,
@@ -812,8 +854,10 @@ pub fn pack_dag_cluster_data(
         aabb_min = Vec3::ZERO;
         aabb_max = Vec3::ZERO;
     }
-    let center = (aabb_min + aabb_max) * 0.5;
-    let half = (aabb_max - aabb_min) * 0.5;
+    let Bounds {
+        center,
+        half_size: half,
+    } = Bounds::from_min_max(aabb_min, aabb_max);
     let mut box_r2 = 0.0_f32;
     for &p in &pts {
         box_r2 = box_r2.max((Vec3::from(p) - center).length_squared());

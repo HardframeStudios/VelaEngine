@@ -12,7 +12,7 @@ use vela_shader::{LazyCompute, LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
 
 /// Room for every pipeline of [`LitRenderer`].
-pub const MAX_PIPELINES: usize = 56;
+pub const MAX_PIPELINES: usize = 60;
 
 /// [`make_compute`] at the first use.
 pub fn lazy_compute(
@@ -44,34 +44,53 @@ pub fn lazy_compute_with_group(
     lazy_compute(device, label, &layout, module, entry)
 }
 
-/// What decides which pipelines a frame draws with. What is in no scene costs no build:
-/// [`Self::default`] has every kind of light and geometry.
-#[derive(Clone, Copy)]
+/// What decides which pipelines a frame draws with, in words about the scene. Who knows them
+/// before the scene is there compiles ahead: `LightingPipeline::pipelines_for`.
+///
+/// What is left out of a literal with `..FrameNeeds::default()` is as each field says. A word too
+/// many builds pipelines that no frame uses. A word too few leaves some to their first use, and
+/// the picture is the same either way. `LightingPipeline::frame_needs` finds the words for a
+/// scene that is there: print them once.
+#[derive(Debug, Clone, Copy)]
 pub struct FrameNeeds {
+    /// Left out: of the lighting pipeline, which always takes its own.
     pub settings: LightingSettings,
-    /// Something after the lighting reads linear HDR: a post chain, glass, a custom pass.
+    /// A custom pass after the lighting reads linear HDR. Left out: only the post chain and
+    /// glass do, and the lighting pipeline knows of those itself.
     pub intermediate: bool,
-    /// The scene has materials that blend.
+    /// The scene has materials that blend. Left out: none.
     pub blend: bool,
     /// The scene has surfaces with baked light. A frame that sees none of them draws with the
-    /// same pipelines until the others are built, see [`LitRenderer::draws_unbaked`].
+    /// same pipelines until the others are built, see [`LitRenderer::draws_unbaked`]. Left out:
+    /// all light is live.
     #[cfg(feature = "baked-light")]
     pub baked: bool,
-    /// The scene has a sun.
+    /// The scene has a sun. Left out: it has.
     pub sun: bool,
-    /// The scene has point, spot or area lights.
+    /// The scene has point, spot or area lights. Left out: it has.
     pub lamps: bool,
-    /// The scene has geometry in clusters of one level.
+    /// The scene has rectangular area lights. Left out: it has.
+    #[cfg(feature = "area-lights")]
+    pub area_lights: bool,
+    /// The scene has geometry in clusters of one level. Left out: it has.
     pub clusters: bool,
-    /// The scene has cluster trees, the levels of virtual geometry.
+    /// The scene has cluster trees, the levels of virtual geometry. Left out: it has.
     pub cluster_trees: bool,
-    /// The scene has geometry that is drawn whole, not by clusters.
+    /// The scene has geometry that is drawn whole, not by clusters. Left out: it has.
     pub whole: bool,
-    /// The scene has masked materials, or geometry that fades between levels of detail.
+    /// The scene has masked materials, or geometry that fades between levels of detail. Left
+    /// out: it has.
     pub cutouts: bool,
     /// Meshes drawn whole cast shadows, and some material is not opaque: what blends is left
-    /// out of a shadow by the shader that can discard.
+    /// out of a shadow by the shader that can discard. Left out: so it is.
     pub masked_casters: bool,
+    /// The scene has glass, a `Dielectric`. Left out: none. A panorama or a sky behind glass is
+    /// no word about the scene: the lighting pipeline has it.
+    pub glass: bool,
+    /// Some of the glass is rough and blurs what is behind it. Left out: it is all clear.
+    pub rough_glass: bool,
+    /// The scene has clouds, a `SphereCloud`. Left out: none.
+    pub clouds: bool,
 }
 
 impl Default for FrameNeeds {
@@ -84,11 +103,16 @@ impl Default for FrameNeeds {
             baked: false,
             sun: true,
             lamps: true,
+            #[cfg(feature = "area-lights")]
+            area_lights: true,
             clusters: true,
             cluster_trees: true,
             whole: true,
             cutouts: true,
             masked_casters: true,
+            glass: false,
+            rough_glass: false,
+            clouds: false,
         }
     }
 }
@@ -327,12 +351,16 @@ impl LitRenderer {
                 set.add(surface.pipeline(intermediate, false));
                 continue;
             }
+            #[cfg(feature = "area-lights")]
+            let area = needs.area_lights && settings.stage_enabled(crate::STAGE_CLUSTERED_LIGHTS);
+            #[cfg(not(feature = "area-lights"))]
+            let area = false;
             #[cfg(feature = "baked-light")]
             if let Some(baked) = baked {
-                set.add(baked.resolve_into(intermediate));
+                set.add(baked.resolve_for(intermediate, area));
                 continue;
             }
-            set.add(self.vis_resolve.resolve_into(intermediate));
+            set.add(self.vis_resolve.resolve_for(intermediate, area));
         }
         #[cfg(feature = "hdr-transparency")]
         if needs.blend {
@@ -352,16 +380,20 @@ impl LitRenderer {
             return true;
         };
         let through = self.vis_resolve.needs_intermediate();
+        #[cfg(feature = "area-lights")]
+        let area = self.has_area_lights;
+        #[cfg(not(feature = "area-lights"))]
+        let area = false;
         #[cfg(feature = "surface-shader")]
         let resolve = |baked_light| match &self.surface {
             Some(surface) => surface.pipeline(through, baked_light),
-            None if baked_light => baked.resolve_into(through),
-            None => self.vis_resolve.resolve_into(through),
+            None if baked_light => baked.resolve_for(through, area),
+            None => self.vis_resolve.resolve_for(through, area),
         };
         #[cfg(not(feature = "surface-shader"))]
         let resolve = |baked_light| match baked_light {
-            true => baked.resolve_into(through),
-            false => self.vis_resolve.resolve_into(through),
+            true => baked.resolve_for(through, area),
+            false => self.vis_resolve.resolve_for(through, area),
         };
         #[cfg(feature = "hdr-transparency")]
         let blend = self.blend_pipeline.is_built() || !baked.blend.pipeline.is_built();
@@ -411,6 +443,9 @@ impl LitRenderer {
         let set = {
             let mut set = set;
             set.add(&self.vis_resolve.filtered_pipeline);
+            #[cfg(feature = "area-lights")]
+            set.add(&self.vis_resolve.area_pipeline)
+                .add(&self.vis_resolve.area_filtered_pipeline);
             #[cfg(feature = "baked-light")]
             if let Some(baked) = self.baked.get() {
                 baked.add_pipelines(&mut set);

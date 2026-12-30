@@ -7,8 +7,9 @@ use crate::{
     geometry::Geometry,
     gpu::{BufferTooLarge, GeometryPool, GpuClusterMeta, Slot, w},
     streaming::{
-        ResidentGroupAlloc, StreamedAsset, StreamingPolicy, StreamingStats, VirtualSlab,
-        evict_dag_group, group_light_starts, upload_dag_group,
+        CAMERA_PRIORITY_BAND, PRIORITY_ERROR_MASK, ResidentGroupAlloc, SHADOW_WAITS, StreamedAsset,
+        StreamingPolicy, StreamingStats, VirtualSlab, evict_dag_group, group_light_starts,
+        upload_dag_group,
     },
 };
 use std::sync::Arc;
@@ -97,7 +98,7 @@ impl GeometryPool {
         SlabGrowth {
             label: "vela clusters",
             stride: size_of::<GpuClusterMeta>() as u64,
-            max_elems: u64::MAX,
+            max_elems: Self::MAX_CLUSTERS,
             free: &mut self.free_clusters,
             buffer: &mut self.clusters,
             len: &mut self.cluster_len,
@@ -125,8 +126,7 @@ impl GeometryPool {
         SlabGrowth {
             label: "vela cluster tris",
             stride: 4,
-            // Visibility records reserve the high bit of the triangle offset for sidedness.
-            max_elems: 1 << 31,
+            max_elems: Self::MAX_CLUSTER_TRIS,
             free: &mut self.free_cluster_tris,
             buffer: &mut self.cluster_tris,
             len: &mut self.cluster_tri_len,
@@ -304,6 +304,59 @@ impl GeometryPool {
             + u64::from(groups) * (u64::from(GPU_DAG_GROUP_VEC4S) * 16 + 8)
     }
 
+    /// The first pages of a hierarchy, those that [`StreamingPolicy::initial_group_count`]
+    /// tells, in the order of [`Self::base_need`].
+    pub fn first_pages_need(&self, dag: &ClusterDag) -> [u64; 5] {
+        let count = self.policy.initial_group_count(dag);
+        dag.groups
+            .iter()
+            .take(count)
+            .fold([0; 5], |[v, i, clusters, verts, tris], g| {
+                [
+                    v,
+                    i,
+                    clusters + u64::from(g.cluster_count),
+                    verts + u64::from(self.streamer.light.vertex_words(g)),
+                    tris + u64::from(g.tri_count),
+                ]
+            })
+    }
+
+    /// An error if the buffers of the device cannot take `g`, whatever is evicted: the hierarchy
+    /// with its first pages if it has one and `pages` asks for it, else the indexed mesh.
+    pub fn check_device(
+        &self,
+        device: &w::Device,
+        g: &Geometry,
+        pages: bool,
+    ) -> Result<(), BufferTooLarge> {
+        let Some(dag) = g.dag().filter(|_| pages) else {
+            return self.packed_need(device, Self::base_need(g)).map(|_| ());
+        };
+        // Tables stay for as long as their mesh: eviction makes no room among them.
+        let words = dag.tiles.len() as u64 * u64::from(GPU_DAG_TILE_VEC4S)
+            + dag.groups.len() as u64 * u64::from(GPU_DAG_GROUP_VEC4S);
+        for (free, len, count, stride) in [
+            (&self.free_dag_vec4s, self.dag_vec4_len, words, 16),
+            (
+                &self.free_residency,
+                self.residency_len,
+                dag.groups.len() as u64,
+                8,
+            ),
+        ] {
+            let limit = Self::storage_limit(device) / stride;
+            if len + count > limit && !free.ranges.iter().any(|&[_, room]| room >= count) {
+                return Err(BufferTooLarge {
+                    required: (len + count) * stride,
+                    limit: limit * stride,
+                });
+            }
+        }
+        self.packed_need(device, self.first_pages_need(dag))
+            .map(|_| ())
+    }
+
     /// Upload a [`ClusterDag`]'s hierarchy (`tiles + groups`), initialize `group_residency`,
     /// and upload either all groups (`StreamingPolicy::Immediate`) or only the pinned
     /// terminal cut (`StreamingPolicy::Budgeted`).
@@ -435,6 +488,8 @@ impl GeometryPool {
         slot.root_cluster_global = group_allocs.first().map_or(0, |a| a.cluster_offset);
         slot.dag_leaf_clusters = dag.leaf_clusters;
         slot.dag_leaf_tris = dag.leaf_triangles;
+        self.live
+            .add_dag_tables(total_vec4s, dag.groups.len() as u64);
 
         // Register in streamer (replacing any stale entry for the same key).
         self.streamer.light.moves += 1;
@@ -468,19 +523,10 @@ impl GeometryPool {
         if let StreamingPolicy::Budgeted {
             max_resident_bytes, ..
         } = self.policy
+            && max_resident_bytes > 0
+            && self.streamer.resident_bytes > max_resident_bytes
         {
-            while max_resident_bytes > 0 && self.streamer.resident_bytes > max_resident_bytes {
-                let Some((ai, gid)) = self.find_lru_leaf_victim(
-                    self.streamer.assets.len(),
-                    0,
-                    &[],
-                    self.streamer.frame_counter,
-                ) else {
-                    break;
-                };
-                self.evict_leaf(queue, ai, gid);
-                evicted += 1;
-            }
+            evicted += self.trim_resident_bytes(queue, max_resident_bytes);
         }
         self.refresh_streaming_stats(
             stats.uploaded_bytes_frame,
@@ -532,6 +578,10 @@ impl GeometryPool {
             if mapped {
                 let mut reqs = std::mem::take(&mut self.streamer.req_scratch);
                 reqs.clear();
+                // Views of this band upload last: the shadows, or the camera in their turn.
+                let shadow_turn = self.streamer.shadow_waits >= SHADOW_WAITS;
+                let last_band = if shadow_turn { CAMERA_PRIORITY_BAND } else { 0 };
+                let (mut shadow_asks, mut shadow_gets) = (false, false);
                 if let Some(staging) = &self.streamer.staging {
                     let bytes_len = u64::from(self.streamer.readback_len) * 4;
                     if bytes_len != 0
@@ -558,7 +608,14 @@ impl GeometryPool {
                                     alloc.priority = priority as u16;
                                 } else {
                                     let depth = asset.dag.max_lod - asset.dag.groups[gid].lod_level;
-                                    reqs.push((depth, u16::MAX - priority as u16, ai, gid));
+                                    let prio = priority as u16;
+                                    let band = prio & CAMERA_PRIORITY_BAND;
+                                    shadow_asks |= band == 0;
+                                    let last = u16::from(band == last_band);
+                                    let tier_key = (last << 15) | (depth & PRIORITY_ERROR_MASK);
+                                    let inverse_err =
+                                        PRIORITY_ERROR_MASK - (prio & PRIORITY_ERROR_MASK);
+                                    reqs.push((tier_key, inverse_err, ai, gid));
                                 }
                             }
                         }
@@ -576,7 +633,15 @@ impl GeometryPool {
                 let strict = self.uses_strict_budget();
                 let budget = upload_bytes_per_frame.max(u64::from(!strict));
                 let mut ranked = false;
-                for &(_, inverse_priority, ai, req_gid) in &reqs {
+                for &(tier_key, inverse_err, ai, req_gid) in &reqs {
+                    let last = (tier_key & !PRIORITY_ERROR_MASK) != 0;
+                    let camera = last == shadow_turn;
+                    let err = PRIORITY_ERROR_MASK - inverse_err;
+                    let req_priority = if camera {
+                        CAMERA_PRIORITY_BAND | err
+                    } else {
+                        err
+                    };
                     if uploaded_bytes >= budget {
                         break;
                     }
@@ -643,7 +708,7 @@ impl GeometryPool {
                                 ai,
                                 &gid_parents[..gid_pcnt],
                                 depth,
-                                u16::MAX - inverse_priority,
+                                req_priority,
                             ) {
                                 continue;
                             }
@@ -672,6 +737,7 @@ impl GeometryPool {
                                 .resident_bytes
                                 .saturating_add(alloc.payload_bytes);
                             uploaded_bytes = uploaded_bytes.saturating_add(alloc.payload_bytes);
+                            shadow_gets |= !camera;
                             // Non-root group word 7 is the admission frame. Eager pages
                             // start at full coverage (0); the root uses it for max error.
                             let base = u64::from(self.streamer.assets[ai].group_offset);
@@ -696,6 +762,12 @@ impl GeometryPool {
                             }
                         }
                     }
+                }
+                // A cached layer does not ask in every frame: a turn waits until one does.
+                if shadow_asks {
+                    let waits = self.streamer.shadow_waits + 1;
+                    let served = shadow_gets || shadow_turn;
+                    self.streamer.shadow_waits = if served { 0 } else { waits };
                 }
                 self.streamer.ancestor_chain = chain;
                 self.streamer.ancestor_stack = stack;
@@ -743,39 +815,170 @@ impl GeometryPool {
     /// Trim all assets in one LRU pass. A parent enters the heap only when
     /// its final resident child leaves, preserving DAG dependencies and the
     /// same (oldest, finest, asset, group) order as single-page eviction.
-    pub fn trim_resident_bytes(&mut self, queue: &w::Queue, limit: u64) {
+    /// Batches free-list coalescing and coalesces contiguous `group_residency`
+    /// zero writes so trimming thousands of groups avoids O(N) GPU writes.
+    pub fn trim_resident_bytes(&mut self, queue: &w::Queue, limit: u64) -> u32 {
         use std::{cmp::Reverse, collections::BinaryHeap};
         if self.streamer.resident_bytes <= limit {
-            return;
+            return 0;
         }
-        let count = self.streamer.assets.iter().map(|a| a.groups.len()).sum();
-        let mut leaves = BinaryHeap::with_capacity(count);
+        let count: usize = self.streamer.assets.iter().map(|a| a.groups.len()).sum();
+        let mut evicted = 0u32;
+        // Over by less than a usual group, as when pages arrive one at a time: one look at the
+        // groups is cheaper than the tables below.
+        let over = self.streamer.resident_bytes - limit;
+        if over.saturating_mul(count as u64) <= self.streamer.resident_bytes {
+            let (all, now) = (self.streamer.assets.len(), self.streamer.frame_counter);
+            let Some((ai, gid)) = self.find_lru_leaf_victim(all, 0, &[], now) else {
+                return 0;
+            };
+            self.evict_leaf(queue, ai, gid);
+            evicted = 1;
+            if self.streamer.resident_bytes <= limit {
+                return evicted;
+            }
+        }
         let key = |asset: &StreamedAsset, ai: usize, gid: usize| {
             let g = &asset.groups[gid];
             (g.resident && g.active_child_refs == 0 && gid >= asset.dag.pinned_group_count())
                 .then(|| Reverse((g.last_used_frame, asset.dag.groups[gid].lod_level, ai, gid)))
         };
+        let mut initial = Vec::with_capacity(count);
         for (ai, asset) in self.streamer.assets.iter().enumerate() {
-            leaves.extend(
+            initial.extend(
                 (asset.dag.pinned_group_count()..asset.groups.len())
                     .filter_map(|gid| key(asset, ai, gid)),
             );
         }
+        let mut leaves = BinaryHeap::from(initial);
+        let mut evicted_words: Vec<u32> = Vec::with_capacity(count);
+        let mut freed_clusters: Vec<[u64; 2]> = Vec::with_capacity(count);
+        let mut freed_verts: Vec<[u64; 2]> = Vec::with_capacity(count);
+        let mut freed_tris: Vec<[u64; 2]> = Vec::with_capacity(count);
         while self.streamer.resident_bytes > limit {
             let Some(Reverse((_, _, ai, gid))) = leaves.pop() else {
                 break;
             };
-            self.evict_leaf(queue, ai, gid);
-            let asset = &self.streamer.assets[ai];
+            let frame = self.streamer.frame_counter;
+            let asset = &mut self.streamer.assets[ai];
+            let alloc = &mut asset.groups[gid];
+            if !alloc.resident
+                || alloc.active_child_refs != 0
+                || gid < asset.dag.pinned_group_count()
+            {
+                continue;
+            }
+            let res_word = asset.residency_offset + gid as u32;
+            let freed_bytes = alloc.payload_bytes;
+            let c_span = [
+                u64::from(alloc.cluster_offset),
+                u64::from(alloc.cluster_count),
+            ];
+            let v_span = [u64::from(alloc.vert_offset), u64::from(alloc.vert_count)];
+            let t_span = [u64::from(alloc.tri_offset), u64::from(alloc.tri_count)];
+            alloc.resident = false;
+            let asset_key = asset.key;
             let g = &asset.dag.groups[gid];
-            for &parent in &g.parents[..g.parent_count as usize] {
-                if parent != INVALID_GROUP
-                    && let Some(rank) = key(asset, ai, parent as usize)
-                {
-                    leaves.push(rank);
+            let parents = g.parents;
+            let pcnt = g.parent_count as usize;
+            asset.record_change(frame, gid, false);
+            for &p in &parents[..pcnt] {
+                if p != INVALID_GROUP {
+                    let pr = &mut asset.groups[p as usize];
+                    pr.active_child_refs = pr.active_child_refs.saturating_sub(1);
+                    if let Some(rank) = key(asset, ai, p as usize) {
+                        leaves.push(rank);
+                    }
                 }
             }
+            self.streamer.light.changed(asset_key, gid);
+            self.streamer.resident_bytes = self.streamer.resident_bytes.saturating_sub(freed_bytes);
+            evicted_words.push(res_word);
+            if c_span[1] != 0 {
+                freed_clusters.push(c_span);
+            }
+            if v_span[1] != 0 {
+                freed_verts.push(v_span);
+            }
+            if t_span[1] != 0 {
+                freed_tris.push(t_span);
+            }
+            evicted += 1;
         }
+        if evicted_words.is_empty() {
+            return evicted;
+        }
+        let total = |spans: &[[u64; 2]]| spans.iter().map(|span| span[1]).sum::<u64>();
+        self.live.sub_clusters(
+            total(&freed_clusters),
+            total(&freed_verts),
+            total(&freed_tris),
+        );
+        self.free_clusters.free_batch(&freed_clusters);
+        self.free_clusters.trim_tail(&mut self.cluster_len);
+        self.free_cluster_verts.free_batch(&freed_verts);
+        self.free_cluster_verts
+            .trim_tail(&mut self.cluster_vert_len);
+        self.free_cluster_tris.free_batch(&freed_tris);
+        self.free_cluster_tris.trim_tail(&mut self.cluster_tri_len);
+
+        // Coalesce contiguous evicted residency words into minimal queue.write_buffer runs.
+        // Because the persistent residency prefix (0..residency_len) is strictly CPU-written
+        // (GPU atomicMax writes to the separate feedback half), many scattered runs across
+        // assets collapse into a single contiguous write_buffer covering [min..=max].
+        evicted_words.sort_unstable();
+        let min_word = evicted_words[0] as usize;
+        let max_word = evicted_words[evicted_words.len() - 1] as usize;
+        let span = max_word - min_word + 1;
+        let mut max_run = 1usize;
+        let mut runs: Vec<(u32, usize)> = Vec::with_capacity(evicted_words.len().min(16));
+        let mut run_start = evicted_words[0];
+        let mut run_len = 1usize;
+        for &word in &evicted_words[1..] {
+            if word == run_start + run_len as u32 {
+                run_len += 1;
+            } else {
+                max_run = max_run.max(run_len);
+                runs.push((run_start, run_len));
+                run_start = word;
+                run_len = 1;
+            }
+        }
+        max_run = max_run.max(run_len);
+        runs.push((run_start, run_len));
+        if runs.len() > 4 && span <= self.residency_len as usize {
+            let mut table = vec![0u32; span];
+            for asset in &self.streamer.assets {
+                let base = asset.residency_offset as usize;
+                let end = base + asset.groups.len();
+                if end <= min_word || base > max_word {
+                    continue;
+                }
+                let lo = min_word.saturating_sub(base);
+                let hi = (max_word + 1 - base).min(asset.groups.len());
+                for (gid, alloc) in asset.groups[lo..hi].iter().enumerate() {
+                    if alloc.resident {
+                        table[base + lo + gid - min_word] =
+                            crate::dag::RESIDENT_GROUP_FLAG | (alloc.cluster_offset << 1);
+                    }
+                }
+            }
+            queue.write_buffer(
+                &self.group_residency,
+                (min_word as u64) * 4,
+                bytemuck::cast_slice(&table),
+            );
+        } else {
+            let zeros = vec![0u32; max_run];
+            for (start, len) in runs {
+                queue.write_buffer(
+                    &self.group_residency,
+                    u64::from(start) * 4,
+                    bytemuck::cast_slice(&zeros[..len]),
+                );
+            }
+        }
+        evicted
     }
 
     pub fn find_lru_leaf_victim(

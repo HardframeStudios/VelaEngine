@@ -84,9 +84,11 @@ vec4 reproject(vec2 uv, float z, Raster r) {
     if (f.shutter.w > 0.5) {
         vec4 velocity = texelFetch(velocity_tex,f.shutter.w > 1.5 ? ivec2(gl_FragCoord.xy) : r.pixel,0);
         if (f.shutter.w > 1.5) { return vec4(uv-velocity.xy,velocity.zw); }
-        // External RG motion can omit expected previous depth.
+        // External RG motion can omit expected previous depth. Linear reverse-Z
+        // in RGBA16F loses precision deep in subnormals (< 2^-18), so fall back
+        // to f32 camera reprojection there instead of rejecting distant history.
         vec4 prev = project_surface(uv,z,r);
-        return vec4(uv-velocity.xy, z > 0.0 && velocity.z > 0.0 ? velocity.z : prev.z,prev.w);
+        return vec4(uv-velocity.xy, z > 0.0 && velocity.z >= 3.8146973e-6 ? velocity.z : prev.z,prev.w);
     }
     return project_surface(uv,z,r);
 }
@@ -116,7 +118,7 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma)
     vec2 t = abs(jitter);
     vec3 aligned = mix(mix(center,right,t.x),mix(down,diagonal,t.x),t.y);
     // Standalone renderers may supply wider projection offsets.
-    if (max(t.x,t.y)>1.0) { aligned = source(uv+f.temporal.xy); }
+    if (max(t.x,t.y)>1.0) { aligned = storable(source(uv+f.temporal.xy)); }
 
     vec3 c0 = to_ycocg(center);
     vec3 c1 = to_ycocg(right);
@@ -169,11 +171,11 @@ vec3 moving_history(vec2 uv) {
 
 vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
     ivec2 pixel = r.pixel;
-    vec3 center = texelFetch(source_tex,pixel,0).rgb;
     float encoded_z = sqrt(z);
     if (f.clock.w == 0.0 || prev.w <= 0.0 || any(lessThan(prev.xyz,vec3(0.0))) ||
         any(greaterThanEqual(prev.xy,vec2(1.0))) || prev.z > 1.001) {
-        return vec4(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45),encoded_z);
+        vec3 center = texelFetch(source_tex,pixel,0).rgb;
+        return vec4(storable(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45)),encoded_z);
     }
     vec4 hist = textureLod(sampler2D(aux_tex,bilinear),prev.xy,0.0);
     float motion = length((prev.xy-uv)*f.size.xy);
@@ -213,21 +215,40 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
                 motion = length((front.xy-uv)*f.size.xy);
             }
         }
-        if (!coverage) { return vec4(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45),encoded_z); }
-    } else if (motion >= 0.5 && !depth_match(hist.a*hist.a,prev.z,f.prior.zw)) {
-        hist = nearest;
-    } else if (motion > 0.01 && depth_match(hist.a*hist.a,prev.z,f.prior.zw)) {
-        hist.rgb = moving_history(prev.xy);
+        if (!coverage) {
+            vec3 center = texelFetch(source_tex,pixel,0).rgb;
+            return vec4(storable(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45)),encoded_z);
+        }
+    } else if (motion > 0.01) {
+        bool hist_ok = depth_match(hist.a*hist.a,prev.z,f.prior.zw);
+        if (hist_ok) {
+            hist.rgb = moving_history(prev.xy);
+        } else if (motion >= 0.5) {
+            hist = nearest;
+        }
     }
 
     // Clip to the box along the color vector, preserving hue.
+    vec3 center = texelFetch(source_tex,pixel,0).rgb;
     vec3 mean;
     vec3 sigma;
     vec3 current = neighborhood(uv,r,center,mean,sigma);
-    vec3 delta = to_ycocg(hist.rgb) - mean;
-    vec3 deviation = abs(delta) / (sigma*f.temporal.w + 0.0001);
-    float scale = max(1.0,max(deviation.x,max(deviation.y,deviation.z)));
-    vec3 clipped = max(from_ycocg(mean + delta/scale),vec3(0.0));
+    float scale = 1.0;
+    vec3 clipped;
+    // One texel of NaN or infinity leaves no mean to clip against. One test for all nine.
+    if (finite(mean.x+mean.y+mean.z)) {
+        vec3 delta = to_ycocg(hist.rgb) - mean;
+        vec3 deviation = abs(delta) / (sigma*f.temporal.w + 0.0001);
+        scale = max(1.0,max(deviation.x,max(deviation.y,deviation.z)));
+        clipped = max(from_ycocg(mean + delta/scale),vec3(0.0));
+    } else {
+        vec3 clean = storable(texelFetch(source_tex,pixel,0).rgb);
+#ifdef VELA_UPSCALE
+        center = clean;
+#endif
+        current = clean;
+        clipped = hist.rgb;
+    }
     float feedback = f.temporal.z / (1.0 + min(0.35,motion*0.025) + min(3.0,(scale-1.0)*0.3));
 #ifdef VELA_UPSCALE
     if (r.size.x < 0.7*f.size.x) {
@@ -243,7 +264,7 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
     if (f.rates.w > 1.5) { gain *= metered().x; }
     float old_weight = feedback*(1.0+gain*max(0.0,luma(current)));
     float new_weight = (1.0-feedback)*(1.0+gain*luma(clipped));
-    return vec4(min(vec3(65504.0),mix(current,clipped,old_weight/(old_weight+new_weight))),encoded_z);
+    return vec4(clamp(mix(current,clipped,old_weight/(old_weight+new_weight)),vec3(0.0),vec3(65504.0)),encoded_z);
 }
 
 #endif

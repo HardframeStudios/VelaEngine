@@ -139,6 +139,11 @@ impl SphereGrid {
                     if (h0 | h1 | h2) == 0 {
                         continue;
                     }
+                    // The one check of what `heads` holds: `next` is filled from it below.
+                    assert!(
+                        h0.max(h1).max(h2) as usize <= i,
+                        "a sphere grid holds a bead that was not put in"
+                    );
                     for mut entry in [h0, h1, h2] {
                         while entry != 0 {
                             let j = (entry - 1) as usize;

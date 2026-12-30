@@ -4,6 +4,7 @@
 // O(1) findMSB mip selection, and compact Pass-1 reject queues.
 
 #include "common.glsl"
+#include "dispatch.glsl"
 
 layout(std140, set = 0, binding = 0) uniform ClusterCullParams {
     mat4 clip;
@@ -49,11 +50,13 @@ layout(std430, set = 0, binding = 1) readonly buffer InstancesBuf {
 layout(std430, set = 0, binding = 2) readonly buffer ClusterMetaBuf {
     GpuClusterMeta cluster_meta[];
 };
-// Each job: (packed_row, cluster_offset | (cutout << 30) | (two_sided << 31), cluster_count, prefix_end).
+// Each job: (packed_row, cluster_offset | drop_positive << 28 | cutout << 30 | drop_negative << 31,
+// cluster_count, prefix_end). The drops name the winding `cluster_compact.glsl` leaves out.
 layout(std430, set = 0, binding = 3) readonly buffer JobsBuf {
     uvec4 jobs[];
 };
-// Visible clusters: (packed row, vertex offset, triangle offset | (cutout << 29) | sidedness, packed counts).
+// Visible clusters: (packed row, vertex offset, triangle offset | drops | cutout << 29, packed counts).
+// Bit 30 of a triangle offset tells that a DAG page has UVs.
 layout(std430, set = 0, binding = 4) buffer VisClustersBuf {
     uvec4 vis_clusters[];
 };
@@ -183,7 +186,8 @@ bool hidden_sphere_hiz(vec3 world_center, float r_world) {
         level = level + 1u;
     }
     int ilevel = int(level);
-    uvec2 edge = uvec2(textureSize(pyramid, ilevel)) - uvec2(1u);
+    // Not `textureSize`: Mesa's llvmpipe before 25.3 gives every invocation the size of one level.
+    uvec2 edge = max(uvec2(size) >> uvec2(level + 1u), uvec2(1u)) - uvec2(1u);
     ivec2 t0 = ivec2(min(p0 >> uvec2(level + 1u), edge));
     ivec2 t1 = ivec2(min(p1 >> uvec2(level + 1u), edge));
     float farthest = min(
@@ -224,7 +228,8 @@ bool is_backface_cone(
     vec3 cy = cross(inst.c.xyz, inst.a.xyz);
     vec3 cz = cross(inst.a.xyz, inst.b.xyz);
     float det = dot(cx, inst.a.xyz);
-    if (det <= 1e-12) {
+    float abs_det = abs(det);
+    if (abs_det <= 1e-12) {
         return false;
     }
     if (params.hiz_near_ortho.w > 0.5) {
@@ -234,12 +239,18 @@ bool is_backface_cone(
             return false;
         }
         float proj = dot(adj_d, axis_l);
+        if (det < 0.0) {
+            proj = -proj;
+        }
         return proj > 0.0 && (proj * proj) >= (cutoff * cutoff) * d2;
     }
     vec3 v_w = world_center - params.eye_lod.xyz;
     vec3 adj_v = cx * v_w.x + cy * v_w.y + cz * v_w.z;
-    float r_scaled = local_radius * det;
-    float proj = dot(adj_v, axis_l) - r_scaled;
+    float p = dot(adj_v, axis_l);
+    if (det < 0.0) {
+        p = -p;
+    }
+    float proj = p - local_radius * abs_det;
     if (proj <= 0.0) {
         return false;
     }
@@ -295,17 +306,16 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint idx = gl_GlobalInvocationID.x;
+    uint idx = row_thread(gl_GlobalInvocationID);
     if (idx >= params.state.x) {
         return;
     }
     uint j = find_job(idx, params.state.y);
     uvec4 job = jobs[j];
     uint inst_row = job.x;
-    bool double_sided = (job.y & 0x80000000u) != 0u;
     uint prev_prefix = job.w - job.z;
     uint local_c = idx - prev_prefix;
-    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x3FFFFFFFu) + local_c];
+    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x0FFFFFFFu) + local_c];
     Instance inst = instances[instance_row(inst_row)];
 
     vec2 hxy = unpackHalf2x16(cmeta.half_xy_f16);
@@ -314,7 +324,8 @@ void main() {
     if (!cluster_in_frustum_local(inst, cmeta.center_radius.xyz, half_ext)) {
         return;
     }
-    if (!double_sided) {
+    // Single-sided instances (bit 31 normal, bit 28 mirrored) cull back-facing cones.
+    if ((job.y & 0x90000000u) != 0u) {
         vec4 c4 = vec4(cmeta.center_radius.xyz, 1.0);
         vec3 wc = vec3(dot(inst.a, c4), dot(inst.b, c4), dot(inst.c, c4));
         if (is_backface_cone(inst, wc, cmeta.center_radius.w, cmeta.cone)) {
@@ -348,7 +359,7 @@ void main() {
         vis_clusters[vslot] = uvec4(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job.y & 0x40000000u) >> 1u),
+            cmeta.tri_offset | (job.y & 0x90000000u) | ((job.y & 0x40000000u) >> 1u),
             counts
         );
     }
@@ -362,7 +373,7 @@ void main() {
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 void main() {
-    uint r = gl_GlobalInvocationID.x;
+    uint r = row_thread(gl_GlobalInvocationID);
     uint rcount = min(ctrl[15], params.state.w);
     if (r >= rcount) {
         return;
@@ -371,10 +382,9 @@ void main() {
     uint j = find_job(idx, params.state.y);
     uvec4 job = jobs[j];
     uint inst_row = job.x;
-    bool double_sided = (job.y & 0x80000000u) != 0u;
     uint prev_prefix = job.w - job.z;
     uint local_c = idx - prev_prefix;
-    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x3FFFFFFFu) + local_c];
+    GpuClusterMeta cmeta = cluster_meta[(job.y & 0x0FFFFFFFu) + local_c];
     Instance inst = instances[instance_row(inst_row)];
 
     vec4 ws = world_sphere_of_cluster(inst, cmeta);
@@ -388,7 +398,7 @@ void main() {
         vis_clusters[vslot] = uvec4(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset | (double_sided ? 0x80000000u : 0u) | ((job.y & 0x40000000u) >> 1u),
+            cmeta.tri_offset | (job.y & 0x90000000u) | ((job.y & 0x40000000u) >> 1u),
             counts
         );
     }
@@ -412,15 +422,16 @@ void main() {
 
     uint rcount = min(ctrl[15], params.state.w);
     ctrl[15] = rcount;
-    ctrl[4] = (rcount + 63u) / 64u;
-    ctrl[5] = 1u;
-    ctrl[6] = 1u;
+    uvec3 late_rows = dispatch_rows((rcount + 63u) / 64u);
+    ctrl[4] = late_rows.x;
+    ctrl[5] = late_rows.y;
+    ctrl[6] = late_rows.z;
     dispatch_args[0] = dx;
     dispatch_args[1] = dy;
     dispatch_args[2] = 1u;
-    dispatch_args[4] = ctrl[4];
-    dispatch_args[5] = 1u;
-    dispatch_args[6] = 1u;
+    dispatch_args[4] = late_rows.x;
+    dispatch_args[5] = late_rows.y;
+    dispatch_args[6] = late_rows.z;
 }
 #endif
 

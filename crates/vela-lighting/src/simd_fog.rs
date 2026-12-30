@@ -64,6 +64,8 @@ impl VolumetricSimdIsa {
 
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
+#[cfg(target_arch = "aarch64")]
+pub mod neon_height;
 
 // ---------------------------------------------------------------------------
 // Hardware SIMD Intrinsics: x86_64 AVX2+FMA (8-wide) & SSE2 (4-wide)

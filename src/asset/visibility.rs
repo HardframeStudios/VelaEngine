@@ -101,6 +101,7 @@ impl ResidencyManager {
     }
     /// Admit this view's selected geometry and request its material mips. Call
     /// between begin_frame and update. Retry on false before submitting the list.
+    /// Oversized geometry is an error once everything else in the view is resident.
     pub fn prepare_view(
         &mut self,
         pool: &mut crate::gpu::GeometryPool,
@@ -120,17 +121,25 @@ impl ResidencyManager {
             !gpu || b.clustered as usize != b.instances.len() || b.geometry.dag().is_none()
         });
         let mut indexed = indexed.map(|b| &b.geometry).peekable();
-        let mut ready = indexed.peek().is_none() || self.prepare_meshes(pool, indexed)?;
-        if ready && gpu {
+        let mut ready = if indexed.peek().is_none() {
+            Ok(true)
+        } else {
+            self.prepare_meshes(pool, indexed)
+        };
+        if gpu {
             for batch in view.batches().iter().filter(|b| b.clustered != 0) {
-                if !self.prepare_dag(pool, &batch.geometry)? {
-                    ready = false;
+                if matches!(ready, Ok(false)) {
                     break;
+                }
+                match self.prepare_dag(pool, &batch.geometry) {
+                    Ok(true) => {}
+                    Ok(false) => ready = Ok(false),
+                    Err(error) => ready = ready.and(Err(error)),
                 }
             }
         }
         self.request_view(asset, view, height);
-        Ok(ready)
+        ready
     }
     /// Admit the hierarchy and initial cut atomically, before refinements or
     /// textures spend the frame allowance. Already resident cuts are free.
@@ -165,18 +174,11 @@ impl ResidencyManager {
         if upload > self.remaining_upload() {
             return Ok(false);
         }
-        self.trim_geometry(pool, self.flat_bytes + bytes);
-        let required = self.stats.geometry_bytes + bytes;
-        if required > self.budget.geometry_bytes {
-            return Err(BufferTooLarge {
-                required,
-                limit: self.budget.geometry_bytes,
-            });
-        }
+        let resident = self.reserve_geometry(pool, geometry, true, bytes)?;
         pool.ensure(&self.device, &self.queue, geometry)?;
         self.flat_bytes += metadata;
         self.stats.geometry_uploaded += upload;
-        self.stats.geometry_bytes = required;
+        self.stats.geometry_bytes = resident;
         Ok(true)
     }
 

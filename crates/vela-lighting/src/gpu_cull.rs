@@ -5,6 +5,9 @@
 #[path = "gpu_cull_buffers.rs"]
 pub mod buffers;
 pub use buffers::*;
+#[path = "gpu_cull_again.rs"]
+pub mod again;
+pub use again::*;
 #[path = "gpu_cull_dag.rs"]
 pub mod dag;
 #[path = "gpu_cull_prepare.rs"]
@@ -460,6 +463,13 @@ impl GpuClusterCuller {
             record_stats: flat.record_stats,
         };
         slot.coverage = flat.coverage;
+        slot.view = Some(SlotView {
+            cam: flat.cam,
+            record_stats: flat.record_stats,
+            lod_fade: jobs.lod_fade,
+            max_cut_clusters: jobs.max_cut_clusters,
+            max_cut_tris: jobs.max_cut_tris,
+        });
         Self::prepare_cluster_slot(slot, device, queue, flat);
         prepare_dag_slot(slot, device, queue, dag);
     }
@@ -553,7 +563,7 @@ impl GpuClusterCuller {
             0.0,
         ];
         let early_compact = CompactParams {
-            clip: cam.clip.to_cols_array_2d(),
+            clip: cam.compact_clip(),
             viewport: vp,
             limits: [slot.indices_cap, 0, slot.split(), 0],
         };
@@ -589,7 +599,7 @@ impl GpuClusterCuller {
             };
             queue.write_buffer(&slot.cull_params_late, 0, bytemuck::bytes_of(&late_params));
             let late_compact = CompactParams {
-                clip: cam.clip.to_cols_array_2d(),
+                clip: cam.compact_clip(),
                 viewport: vp,
                 limits: [slot.indices_cap, 1, slot.split(), 0],
             };
@@ -824,7 +834,7 @@ impl GpuClusterCuller {
         pass.set_pipeline(&self.reset_cull_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&self.cull_early_pipeline);
-        pass.dispatch_workgroups(slot.active_clusters.div_ceil(64), 1, 1);
+        prepare::dispatch_threads(pass, slot.active_clusters);
         pass.set_bind_group(0, &slot.prepare.flat[0], &[]);
         pass.set_pipeline(&self.prepare_early_pipeline);
         pass.dispatch_workgroups(1, 1, 1);
@@ -894,13 +904,13 @@ impl GpuClusterCuller {
         }
         pass.set_bind_group(0, bg, &[]);
         pass.set_pipeline(&self.reset_inst_pipeline);
-        pass.dispatch_workgroups(self.whole_insts.active_batches.div_ceil(64), 1, 1);
+        prepare::dispatch_threads(pass, self.whole_insts.active_batches);
         pass.set_pipeline(&self.cull_inst_early_pipeline);
-        pass.dispatch_workgroups(self.whole_insts.active_instances.div_ceil(64), 1, 1);
+        prepare::dispatch_threads(pass, self.whole_insts.active_instances);
         #[cfg(feature = "gpu-driven")]
         {
             pass.set_pipeline(&self.compact_inst_pipeline);
-            pass.dispatch_workgroups(self.whole_insts.active_batches.div_ceil(64), 1, 1);
+            prepare::dispatch_threads(pass, self.whole_insts.active_batches);
         }
         pass.set_bind_group(0, &self.whole_insts.prepare_bg, &[]);
         pass.set_pipeline(&self.prepare_inst_late_pipeline);
@@ -916,13 +926,13 @@ impl GpuClusterCuller {
         }
         pass.set_bind_group(0, bg, &[]);
         pass.set_pipeline(&self.reset_inst_pipeline);
-        pass.dispatch_workgroups(self.whole_insts.active_batches.div_ceil(64), 1, 1);
+        prepare::dispatch_threads(pass, self.whole_insts.active_batches);
         pass.set_pipeline(&self.cull_inst_late_pipeline);
         pass.dispatch_workgroups_indirect(&self.whole_insts.dispatch_buf, 0);
         #[cfg(feature = "gpu-driven")]
         {
             pass.set_pipeline(&self.compact_inst_pipeline);
-            pass.dispatch_workgroups(self.whole_insts.active_batches.div_ceil(64), 1, 1);
+            prepare::dispatch_threads(pass, self.whole_insts.active_batches);
         }
     }
 

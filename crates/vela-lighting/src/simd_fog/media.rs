@@ -8,6 +8,20 @@ use crate::volumetric::{
 };
 use glam::{Affine3A, Vec3};
 
+/// The longest sky ray. The optical depth of any fog is still finite here, unlike at `f32::MAX`.
+pub const MAX_SKY_DISTANCE: f32 = 1e9;
+
+impl FogSettings {
+    /// [`Self::sky_max_distance`] as the renderers use it: at least 1, and finite.
+    pub fn sky_distance(&self) -> f32 {
+        if self.sky_max_distance > 1.0 {
+            self.sky_max_distance.min(MAX_SKY_DISTANCE)
+        } else {
+            1.0
+        }
+    }
+}
+
 /// Precomputed per-frame CPU context for SIMD & scalar dual-layer height fog batching.
 #[derive(Clone, Copy, Debug)]
 pub struct SimdHeightFogCtx {
@@ -168,6 +182,20 @@ pub fn eval_height_fog_paths<const SIMD: bool>(
         .min(rays.dir_z.len())
         .min(out_inscatter.len())
         .min(out_transmittance.len());
+    #[cfg(target_arch = "aarch64")]
+    if SIMD {
+        // SAFETY: NEON is mandatory on all aarch64 targets.
+        unsafe {
+            super::neon_height::eval_height_fog_paths_neon(
+                ctx,
+                rays,
+                paths,
+                out_inscatter,
+                out_transmittance,
+            );
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if SIMD && std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
         // SAFETY: AVX2 and FMA were detected at runtime above.

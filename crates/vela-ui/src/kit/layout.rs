@@ -73,6 +73,7 @@ pub struct Layout<M> {
 pub struct Tree<M> {
     pub nodes: Vec<Layout<M>>,
     pub dialog: Option<usize>,
+    pub has_scroll: bool,
     #[cfg(feature = "editor")]
     pub popup: Option<(usize, Option<usize>, M)>,
     #[cfg(feature = "editor")]
@@ -93,6 +94,7 @@ impl<M> Tree<M> {
         Self {
             nodes: Vec::with_capacity(nodes),
             dialog: None,
+            has_scroll: false,
             #[cfg(feature = "editor")]
             popup: None,
             #[cfg(feature = "editor")]
@@ -106,6 +108,7 @@ impl<M> Tree<M> {
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.dialog = None;
+        self.has_scroll = false;
         #[cfg(feature = "editor")]
         {
             self.popup = None;
@@ -120,6 +123,9 @@ impl<M> Tree<M> {
         let index = self.nodes.len();
         if role == Role::Dialog {
             self.dialog = Some(index);
+        }
+        if super::is_scroll_role(role) {
+            self.has_scroll = true;
         }
         let start = self.labels.len();
         self.labels.push_str(label);
@@ -376,6 +382,32 @@ impl<M> Tree<M> {
             }
             return;
         }
+        #[cfg(feature = "editor")]
+        let popup_scroll_cap = if matches!(role, Role::Popup { .. }) && content[1] > inner[1] {
+            let mut fixed = 0.0f32;
+            let mut scroll_children = 0usize;
+            let mut child_count = 0usize;
+            let mut scan = i;
+            while scan < end {
+                let child = &self.nodes[scan];
+                if super::is_scroll_role(child.role) {
+                    scroll_children += 1;
+                } else {
+                    fixed += child.size[1];
+                }
+                child_count += 1;
+                scan = child.end;
+            }
+            let gaps = style.gap * child_count.saturating_sub(1) as f32;
+            let remaining = (inner[1] - fixed - gaps).max(0.0);
+            Some(if scroll_children > 0 {
+                remaining / scroll_children as f32
+            } else {
+                inner[1]
+            })
+        } else {
+            None
+        };
         let a = usize::from(!is_horizontal(role));
         let b = 1 - a;
         let extra = if weight > 0. {
@@ -385,9 +417,21 @@ impl<M> Tree<M> {
         };
         while i < end {
             let child = &self.nodes[i];
+            let child_role = child.role;
             let next = child.end;
             let mut size = child.size;
             size[a] += child.style.grow * extra;
+            #[cfg(feature = "editor")]
+            if let Some(cap) = popup_scroll_cap {
+                if super::is_scroll_role(child_role) {
+                    size[1] = size[1].min(cap);
+                } else {
+                    let avail = (y + py + inner[1] - pos[1]).max(0.0);
+                    size[1] = size[1].min(avail);
+                }
+            }
+            #[cfg(not(feature = "editor"))]
+            let _ = child_role;
             let mut at = pos;
             let slack = (inner[b] - size[b]).max(0.);
             match style.align {
@@ -427,11 +471,21 @@ impl<M> Tree<M> {
         let above_space = (ay - 4. - vy).max(0.);
         let desired_h = child_size[1].min(max_height);
         let (py, ph) = if desired_h <= below_space || below_space >= above_space {
-            let h = desired_h.min(below_space.max(48.)).min(vh);
+            let avail = if below_space > 0. {
+                below_space
+            } else {
+                vh.min(48.)
+            };
+            let h = desired_h.min(avail).min(vh);
             let y = (ay + ah + 4.).min(vy + vh - h).max(vy);
             (y, h)
         } else {
-            let h = desired_h.min(above_space.max(48.)).min(vh);
+            let avail = if above_space > 0. {
+                above_space
+            } else {
+                vh.min(48.)
+            };
+            let h = desired_h.min(avail).min(vh);
             let y = (ay - 4. - h).max(vy);
             (y, h)
         };

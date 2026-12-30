@@ -67,6 +67,21 @@ impl Inspector {
         self.recorder.set_paused(paused);
     }
 
+    /// Install an event-loop wake hook invoked when remote/in-process inspector demand arrives.
+    pub fn set_wake_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.recorder.hub.set_wake_hook(hook);
+    }
+
+    /// Remove any installed event-loop wake hook.
+    pub fn clear_wake_hook(&self) {
+        self.recorder.hub.clear_wake_hook();
+    }
+
+    /// Whether an active media capture or queued command currently needs a host tick.
+    pub fn has_active_demand(&self) -> bool {
+        self.recorder.hub.has_active_demand()
+    }
+
     /// Pick the latest native frame in NDC (Y up). A hit freezes the scene
     /// and publishes its triangle details to attached dashboards and agents.
     pub fn select(&mut self, x: f32, y: f32) -> Result<bool, Error> {
@@ -527,22 +542,44 @@ impl LiveBridge {
         }
     }
 
-    /// Capture the live [`Scene`] & [`RenderList`] when due (on first frame, pending command,
-    /// or throttled while a client is watching), call `fill` to attach app metrics, and send any
-    /// deferred command reply (including `Command::Custom` payloads) after publishing.
-    pub fn publish(&mut self, target: &LiveTarget<'_>, fill: impl FnOnce(&mut Frame)) {
+    /// Install an event-loop wake hook on the underlying [`Inspector`].
+    pub fn set_wake_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.inspector.set_wake_hook(hook);
+    }
+
+    /// Remove any event-loop wake hook installed on the underlying [`Inspector`].
+    pub fn clear_wake_hook(&self) {
+        self.inspector.clear_wake_hook();
+    }
+
+    /// Return whether the next [`Self::try_publish`] / [`Self::try_publish_world`] call will
+    /// capture and publish a frame, allowing callers to sample expensive diagnostics (such as
+    /// `App` system spans) only on publish frames without duplicating cadence logic.
+    pub fn publication_due(&self, paused: bool) -> bool {
+        let watched = self.inspector.recorder.hub.watch.watched();
+        if self.server.is_none() && self.pending_reply.is_none() && !self.force_publish && !watched
+        {
+            return false;
+        }
+        self.force_publish
+            || self.pending_reply.is_some()
+            || self.inspector.recorder.sequence == 0
+            || (watched
+                && (self.publish_while_paused || !paused)
+                && self.last_publish.elapsed() >= self.interval)
+    }
+
+    /// Fallible variant of [`Self::publish`]: returns `Ok(true)` when a frame was published,
+    /// `Ok(false)` when no publication was due, or `Err(ViewError)` when scene probing failed
+    /// (also forwarding the error to any deferred command reply).
+    pub fn try_publish(
+        &mut self,
+        target: &LiveTarget<'_>,
+        fill: impl FnOnce(&mut Frame),
+    ) -> Result<bool, crate::view::ViewError> {
+        let due = self.publication_due(target.paused);
         let reply = self.pending_reply.take();
         let payload = self.pending_payload.take();
-        if self.server.is_none() && reply.is_none() {
-            self.force_publish = false;
-            return;
-        }
-        let due = self.force_publish
-            || reply.is_some()
-            || self.inspector.recorder.sequence == 0
-            || (self.inspector.recorder.hub.watch.watched()
-                && (self.publish_while_paused || !target.paused)
-                && self.last_publish.elapsed() >= self.interval);
         self.force_publish = false;
         if due {
             self.last_publish = std::time::Instant::now();
@@ -560,7 +597,7 @@ impl LiveBridge {
                     if let Some(tx) = reply {
                         let _ = tx.send(Err(Error::msg(e.to_string())));
                     }
-                    return;
+                    return Err(e);
                 }
             }
         }
@@ -574,24 +611,27 @@ impl LiveBridge {
             });
             let _ = tx.send(Ok(body));
         }
+        Ok(due)
     }
 
-    /// Capture a full [`World`] (including watched resources, optional [`FrameStats`],
-    /// and system timing spans) when due, call `fill` to attach app metrics, and release any
-    /// deferred command reply after the fresh frame is published.
-    pub fn publish_world(&mut self, target: LiveWorldTarget<'_>, fill: impl FnOnce(&mut Frame)) {
+    /// Capture the live [`Scene`] & [`RenderList`] when due (on first frame, pending command,
+    /// or throttled while a client is watching), call `fill` to attach app metrics, and send any
+    /// deferred command reply (including `Command::Custom` payloads) after publishing.
+    pub fn publish(&mut self, target: &LiveTarget<'_>, fill: impl FnOnce(&mut Frame)) {
+        let _ = self.try_publish(target, fill);
+    }
+
+    /// Fallible variant of [`Self::publish_world`]: returns `Ok(true)` when a frame was published,
+    /// `Ok(false)` when no publication was due, or `Err(ViewError)` when world probing failed
+    /// (including when a watched hub has no pending command).
+    pub fn try_publish_world(
+        &mut self,
+        target: LiveWorldTarget<'_>,
+        fill: impl FnOnce(&mut Frame),
+    ) -> Result<bool, crate::view::ViewError> {
+        let due = self.publication_due(target.paused);
         let reply = self.pending_reply.take();
         let payload = self.pending_payload.take();
-        if self.server.is_none() && reply.is_none() {
-            self.force_publish = false;
-            return;
-        }
-        let due = self.force_publish
-            || reply.is_some()
-            || self.inspector.recorder.sequence == 0
-            || (self.inspector.recorder.hub.watch.watched()
-                && (self.publish_while_paused || !target.paused)
-                && self.last_publish.elapsed() >= self.interval);
         self.force_publish = false;
         if due {
             self.last_publish = std::time::Instant::now();
@@ -629,7 +669,7 @@ impl LiveBridge {
                     if let Some(tx) = reply {
                         let _ = tx.send(Err(Error::msg(e.to_string())));
                     }
-                    return;
+                    return Err(e);
                 }
             }
         }
@@ -643,6 +683,14 @@ impl LiveBridge {
             });
             let _ = tx.send(Ok(body));
         }
+        Ok(due)
+    }
+
+    /// Capture a full [`World`] (including watched resources, optional [`FrameStats`],
+    /// and system timing spans) when due, call `fill` to attach app metrics, and release any
+    /// deferred command reply after the fresh frame is published.
+    pub fn publish_world(&mut self, target: LiveWorldTarget<'_>, fill: impl FnOnce(&mut Frame)) {
+        let _ = self.try_publish_world(target, fill);
     }
 
     /// Forward surface capture for screenshots / video recording to [`Inspector::capture_surface`].

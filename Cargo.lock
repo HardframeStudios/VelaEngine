@@ -189,6 +189,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06"
 
 [[package]]
+name = "blake3"
+version = "1.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68fe79e887dd9b3d00ffb29973ff39df3d99b81e6fefbde49636989bd56264d6"
+dependencies = [
+ "arrayvec",
+ "cc",
+ "cfg-if",
+ "constant_time_eq",
+ "cpufeatures",
+]
+
+[[package]]
 name = "block2"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -337,6 +350,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "constant_time_eq"
+version = "0.6.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
+dependencies = [
+ "rustversion",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -418,6 +440,15 @@ dependencies = [
  "web-sys",
  "windows",
  "windows-core",
+]
+
+[[package]]
+name = "cpufeatures"
+version = "0.3.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
@@ -2542,6 +2573,8 @@ checksum = "f1bddf1187be692e79c5ffeab891132dfb0f236ed36a43c7ed39f1165ee20191"
 name = "vela-animation"
 version = "0.1.4"
 dependencies = [
+ "blake3",
+ "crc32fast",
  "glam",
  "vela-physics",
 ]
@@ -2564,12 +2597,14 @@ dependencies = [
  "anyhow",
  "base64",
  "basisu",
+ "blake3",
  "bytemuck",
  "gltf",
  "image",
  "serde_json",
  "texture-compressor",
  "urlencoding",
+ "vela-animation",
  "vela-devtools",
  "vela-engine",
  "vela-ibl",
@@ -2723,6 +2758,7 @@ version = "0.1.7"
 dependencies = [
  "js-sys",
  "naga",
+ "pp-rs",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wgpu",

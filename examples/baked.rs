@@ -25,7 +25,10 @@ pub fn main() -> Result<()> {
     let bytes = std::fs::read(path)?;
     #[cfg(not(feature = "resource-streaming"))]
     let asset = vela::asset::Asset::read(&bytes)?;
-    let adapter = pollster::block_on(w::Instance::default().request_adapter(&Default::default()))?;
+    let adapter = pollster::block_on(gpu::request_adapter(
+        &w::Instance::default(),
+        &Default::default(),
+    ))?;
     let (device, queue) = pollster::block_on(gpu::request_device(&adapter))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     // Only this one-shot capture waits after GPU setup. Interactive frames
@@ -144,13 +147,19 @@ pub fn main() -> Result<()> {
     let view = target.create_view(&Default::default());
     pipe.capture_view(&mut scene, camera, &view)?;
     #[cfg(feature = "resource-streaming")]
-    let mut bound = None;
+    let (mut bound, mut refused) = (None, None);
     #[cfg(feature = "resource-streaming")]
     loop {
         let ready = {
             let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
             manager.begin_frame(&mut gpu.pool);
-            let ready = manager.prepare_view(&mut gpu.pool, asset, &pipe.list, height)?;
+            let ready = manager
+                .prepare_view(&mut gpu.pool, asset, &pipe.list, height)
+                .unwrap_or_else(|error| {
+                    // Everything else is loaded: say it once and draw.
+                    refused.get_or_insert_with(|| eprintln!("a mesh is over the budget: {error}"));
+                    true
+                });
             let stats = manager.update(&mut gpu.pool)?;
             println!("frame {}: {stats:?}", manager.frame);
             ready

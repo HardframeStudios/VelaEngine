@@ -148,6 +148,15 @@ pub struct CullCamera {
 }
 
 impl CullCamera {
+    /// `clip` for triangle compaction, which tells front from back by the winding in clip
+    /// space. A mirrored view turns it over for every instance, so its X is mirrored back.
+    pub fn compact_clip(&self) -> [[f32; 4]; 4] {
+        let view = glam::Mat3::from_mat4(self.view).determinant();
+        let x = (view * self.proj.x_axis.x * self.proj.y_axis.y).signum();
+        self.clip
+            .to_cols_array_2d()
+            .map(|[a, b, c, d]| [a * x, b, c, d])
+    }
     /// Restrict flat and DAG cluster rejection, not the projection used by
     /// triangle compaction: subpixel tests must use the original texel grid.
     pub fn planes(&self) -> [[f32; 4]; 6] {
@@ -278,6 +287,8 @@ pub struct ClusterSlotBuffers {
     pub active_clusters: u32,
     pub active_flat_tris: u32,
     pub coverage: Coverage,
+    /// How the slot was last prepared.
+    pub view: Option<super::SlotView>,
     pub active_dag_tiles: u32,
     pub active_dag_jobs: u32,
     pub dag_jobs_digest: u64,
@@ -418,6 +429,7 @@ impl ClusterSlotBuffers {
             dag_jobs_digest: 0,
             dag_jobs_uploaded_words: u32::MAX,
             has_late: with_late,
+            view: None,
         }
     }
 

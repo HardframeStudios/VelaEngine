@@ -1,11 +1,14 @@
 //! Equal-volume 3D position-based liquid. Lengths in metres, time in seconds.
 //! Kernels operate in units of the smoothing radius (twice the rest spacing).
 use glam::{IVec3, Vec3};
-use std::f32::consts::PI;
+use std::{f32::consts::PI, ops::Range};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Parcel {
     pub position: Vec3,
+    /// Velocity at the end of the last step, not the mean over it. Water that lies still reads
+    /// about half a step of its weight downwards, 0.08 m/s at 60 Hz, and does not move: leave
+    /// room for that in a threshold for foam or sleep.
     pub velocity: Vec3,
     pub tag: u64,
 }
@@ -148,21 +151,15 @@ impl Liquid {
         (x.wrapping_mul(73856093) ^ y.wrapping_mul(19349663) ^ z.wrapping_mul(83492791)) as usize
             & mask
     }
-    /// Each unordered pair occurs once using compact counting-sort CSR + 14-cell
-    /// half-neighborhood + SIMD (`NEON`/`SSE2`/`AVX2`) squared-distance filtering.
-    /// Resolve hash collisions by comparing full signed cell coordinates.
-    pub fn neighbors(&mut self) {
-        let n = self.parcels.len();
-        if self.scratch.len() < n {
-            self.scratch.resize(n, Constraint::default());
-        }
-        self.pairs.clear();
-        self.dropped_pairs = 0;
-        if n < 2 {
-            return;
-        }
+    /// Empty the bucket tables and give them room for `n` parcels, whatever they held before.
+    #[inline(never)]
+    pub fn clear_tables(&mut self, n: usize) {
         let needed = (n.max(8) * 2).next_power_of_two();
-        if self.csr_counts.len() < needed {
+        let table = self.csr_counts.len();
+        let ranges = [self.csr_starts.len(), self.csr_ends.len()];
+        let fits =
+            ranges == [table; 2] && [self.csr_state.len(), self.csr_cell.len()] == [table; 2];
+        if table < needed || !fits {
             self.csr_counts.clear();
             self.csr_counts.resize(needed, 0);
             self.csr_starts.clear();
@@ -177,16 +174,39 @@ impl Liquid {
         } else {
             for &b in &self.csr_non_empty {
                 let idx = b as usize;
-                // SAFETY: Every `b` in `csr_non_empty` is `< csr_counts.len()`.
+                if idx >= table {
+                    continue;
+                }
+                // SAFETY: `idx < table`, the length of all five tables.
                 unsafe {
                     *self.csr_counts.get_unchecked_mut(idx) = 0;
                     *self.csr_starts.get_unchecked_mut(idx) = 0;
                     *self.csr_ends.get_unchecked_mut(idx) = 0;
-                    *self.csr_state.get_unchecked_mut(idx) = LIQUID_BUCKET_EMPTY;
                 }
             }
             self.csr_non_empty.clear();
+            // All of them, and not only the listed ones: from here on a bucket that is not empty
+            // is one that Pass 1 has listed, so Pass 4 can trust its range.
+            self.csr_state.fill(LIQUID_BUCKET_EMPTY);
         }
+    }
+    /// Each unordered pair occurs once using compact counting-sort CSR + 14-cell
+    /// half-neighborhood + SIMD (`NEON`/`SSE2`/`AVX2`) squared-distance filtering.
+    /// Resolve hash collisions by comparing full signed cell coordinates.
+    ///
+    /// # Panics
+    /// If `csr_counts` or `csr_non_empty` were changed so that parcels are missing.
+    pub fn neighbors(&mut self) {
+        let n = self.parcels.len();
+        if self.scratch.len() < n {
+            self.scratch.resize(n, Constraint::default());
+        }
+        self.pairs.clear();
+        self.dropped_pairs = 0;
+        if n < 2 {
+            return;
+        }
+        self.clear_tables(n);
         let mask = self.csr_counts.len() - 1;
         let h = self.spacing * 2.;
         let h2 = h * h;
@@ -208,11 +228,14 @@ impl Liquid {
             let cy = (p.y * inv_h).floor() as i32;
             let cz = (p.z * inv_h).floor() as i32;
             let b = Self::bucket(IVec3::new(cx, cy, cz), mask);
+            // SAFETY: `i < n`, which `in_bucket` reaches too, and `b <= mask < table`.
             unsafe {
                 self.scratch.get_unchecked_mut(i).cell = IVec3::new(cx, cy, cz);
                 *self.in_bucket.get_unchecked_mut(i) = b as u32;
                 let st = self.csr_state.get_unchecked_mut(b);
-                if *st == LIQUID_BUCKET_EMPTY {
+                let count = self.csr_counts.get_unchecked_mut(b);
+                // By the count, not by the state: Pass 2 then finds every parcel or panics.
+                if *count == 0 {
                     *st = LIQUID_BUCKET_PURE;
                     *self.csr_cell.get_unchecked_mut(b) = [cx, cy, cz];
                     self.csr_non_empty.push(b as u32);
@@ -221,7 +244,7 @@ impl Liquid {
                 {
                     *st = LIQUID_BUCKET_MIXED;
                 }
-                *self.csr_counts.get_unchecked_mut(b) += 1;
+                *count += 1;
             }
         }
 
@@ -229,6 +252,7 @@ impl Liquid {
         let mut cursor = 0u32;
         for &b in &self.csr_non_empty {
             let idx = b as usize;
+            // SAFETY: Pass 1 has pushed only buckets `<= mask`.
             unsafe {
                 let c = *self.csr_counts.get_unchecked(idx);
                 *self.csr_starts.get_unchecked_mut(idx) = cursor;
@@ -236,9 +260,17 @@ impl Liquid {
                 cursor += c;
             }
         }
+        // Each listed bucket was counted from zero, so the sum is `n` only if no parcel fell into
+        // a bucket that is not listed. Then the ranges split `0..n` without gaps.
+        assert!(
+            cursor as usize == n,
+            "the buckets of a liquid do not hold its parcels"
+        );
 
         // Pass 3: scatter to cache-contiguous SoA arrays.
         for i in 0..n {
+            // SAFETY: `i < n`, `b <= mask`, and `dst` runs through the range of its bucket in
+            // `0..n`, the length of all sorted arrays.
             unsafe {
                 let b = *self.in_bucket.get_unchecked(i) as usize;
                 let dst = *self.csr_ends.get_unchecked(b) as usize;
@@ -254,6 +286,18 @@ impl Liquid {
             }
         }
 
+        // SAFETY: the passes above have just filled the tables with this `mask`.
+        unsafe { self.pair_buckets(mask, h2) }
+    }
+
+    /// The last pass of [`Self::neighbors`]: pairs of parcels in the same or in adjacent cells.
+    /// A function of its own, so that the work on the tables does not cost its loops registers.
+    ///
+    /// # Safety
+    /// The other passes of [`Self::neighbors`] have run with this `mask`, and nothing has changed
+    /// the tables or the sorted arrays since.
+    #[inline(never)]
+    pub unsafe fn pair_buckets(&mut self, mask: usize, h2: f32) {
         // Pass 4: 14-cell half-neighborhood SIMD scan.
         let cap = self.pairs.capacity();
         let pairs_vec = &mut self.pairs;
@@ -279,6 +323,10 @@ impl Liquid {
         let scz = self.scz.as_slice();
         let sorig = self.sorig.as_slice();
 
+        // SAFETY of the blocks below: `nh <= mask`, as is every listed bucket, and a bucket whose
+        // state is not empty is listed. Pass 2 and Pass 3 have split the sorted arrays between the
+        // listed ones, so every `a` and `j` is inside of all of these arrays. A parcel never
+        // meets itself: two buckets share none, and in its own one a neighbor cell does not match.
         for &b_u32 in &self.csr_non_empty {
             let b_idx = b_u32 as usize;
             let (start, end, st) = unsafe {
@@ -301,10 +349,12 @@ impl Liquid {
                             *sorig.get_unchecked(a) as usize,
                         )
                     };
-                    scan_liquid_pure(pa, h2, a + 1..end, sx, sy, sz, |j| {
-                        let ib = unsafe { *sorig.get_unchecked(j) as usize };
-                        push_pair(ia, ib);
-                    });
+                    unsafe {
+                        scan_liquid_pure_unchecked(pa, h2, a + 1..end, sx, sy, sz, |j| {
+                            let ib = *sorig.get_unchecked(j) as usize;
+                            push_pair(ia, ib);
+                        });
+                    }
                 }
                 for [ox, oy, oz] in LIQUID_FORWARD_OFFSETS {
                     let nc = [
@@ -334,10 +384,12 @@ impl Liquid {
                                     *sorig.get_unchecked(a) as usize,
                                 )
                             };
-                            scan_liquid_pure(pa, h2, nstart..nend, sx, sy, sz, |j| {
-                                let ib = unsafe { *sorig.get_unchecked(j) as usize };
-                                push_pair(ia, ib);
-                            });
+                            unsafe {
+                                scan_liquid_pure_unchecked(pa, h2, nstart..nend, sx, sy, sz, |j| {
+                                    let ib = *sorig.get_unchecked(j) as usize;
+                                    push_pair(ia, ib);
+                                });
+                            }
                         }
                     } else {
                         for a in start..end {
@@ -420,10 +472,12 @@ impl Liquid {
                             if unsafe { *self.csr_cell.get_unchecked(nh) } != nc {
                                 continue;
                             }
-                            scan_liquid_pure(pa, h2, nstart..nend, sx, sy, sz, |j| {
-                                let ib = unsafe { *sorig.get_unchecked(j) as usize };
-                                push_pair(ia, ib);
-                            });
+                            unsafe {
+                                scan_liquid_pure_unchecked(pa, h2, nstart..nend, sx, sy, sz, |j| {
+                                    let ib = *sorig.get_unchecked(j) as usize;
+                                    push_pair(ia, ib);
+                                });
+                            }
                         } else {
                             for j in nstart..nend {
                                 unsafe {
@@ -460,12 +514,17 @@ impl Liquid {
     }
     /// One fixed substep with a position-only acceleration field.
     /// Apply boundaries to `parcels` after each call.
+    ///
+    /// Deep water of small parcels wants a small `dt`, as pressure climbs a few layers in a step.
+    /// Eight layers stand 14 % lower at `0.6 * spacing / (g * depth).sqrt()` than at a fine step,
+    /// and 30 % lower without the 0.6.
     pub fn step(&mut self, dt: f32, acceleration: impl Fn(Vec3) -> Vec3) {
         self.step_with_parcel(dt, |p| acceleration(p.position));
     }
-    /// One fixed substep with a per-parcel acceleration callback evaluated at
-    /// prediction time. Exposes stable `tag`, `position` and `velocity` without
-    /// a separate pass or dependence on storage order.
+    /// One fixed substep with a per-parcel acceleration callback evaluated once,
+    /// in the middle of the step: `position` is half a step ahead. Exposes stable
+    /// `tag`, `position` and `velocity` without a separate pass or dependence on
+    /// storage order.
     pub fn step_with_parcel(&mut self, dt: f32, mut acceleration: impl FnMut(&Parcel) -> Vec3) {
         if dt <= 0. || !dt.is_finite() {
             return;
@@ -478,10 +537,13 @@ impl Liquid {
         let inv_h = h.recip();
         let inv_dt = dt.recip();
         let inv_spacing = self.spacing.recip();
+        // Half of the path before the push and half after it: a throw lands on its parabola at any
+        // `dt`, and a field that pulls back, like a spring or a planet, adds no energy.
+        let half = 0.5 * dt;
         for (p, s) in self.parcels.iter_mut().zip(&mut self.scratch[..n]) {
-            let accel = acceleration(p);
-            p.velocity += accel * dt;
-            s.predicted = p.position + p.velocity * dt;
+            p.position += p.velocity * half;
+            p.velocity += acceleration(p) * dt;
+            s.predicted = p.position + p.velocity * half;
         }
         self.neighbors();
         let rows = &mut self.scratch[..n];
@@ -531,6 +593,7 @@ impl Liquid {
                 ra.sum += dp;
                 rb.sum -= dp;
             }
+            limit_pushes(rows, h);
             for (p, s) in self.parcels.iter_mut().zip(&mut *rows) {
                 s.predicted += s.sum;
                 p.velocity += s.sum * inv_dt;
@@ -576,12 +639,54 @@ impl Liquid {
     }
 }
 
+/// Shorten the pushes of a pass, `Constraint::sum`, to `most`.
+///
+/// Parcels in one point, as a clamp into the corner of a box leaves them, have no gradient between
+/// them to bound the push. None is worth more than the kernel is wide: past that the neighbours
+/// that pushed are gone. Not inlined: inside the loop that moves the parcels it cost the step 1.7 %,
+/// on its own 0.4 %.
+#[inline(never)]
+pub fn limit_pushes(rows: &mut [Constraint], most: f32) {
+    for row in rows {
+        let push = row.sum.length_squared();
+        if push > most * most {
+            row.sum *= most / push.sqrt();
+        }
+    }
+}
+
 /// SIMD (`NEON` / `AVX2` / `SSE2`) squared-distance scan over a contiguous pure bucket slice.
-#[inline(always)]
+///
+/// # Panics
+/// If `range` is not inside of `sx`, `sy` and `sz`.
+#[inline]
 pub fn scan_liquid_pure(
     a: [f32; 3],
     h2: f32,
-    range: std::ops::Range<usize>,
+    range: Range<usize>,
+    sx: &[f32],
+    sy: &[f32],
+    sz: &[f32],
+    on_hit: impl FnMut(usize),
+) {
+    let len = sx.len().min(sy.len()).min(sz.len());
+    assert!(
+        range.start <= range.end && range.end <= len,
+        "a range is not inside of the parcels"
+    );
+    // SAFETY: checked above.
+    unsafe { scan_liquid_pure_unchecked(a, h2, range, sx, sy, sz, on_hit) }
+}
+
+/// [`scan_liquid_pure`] without the check.
+///
+/// # Safety
+/// `range.start <= range.end`, and `range.end` does not pass the end of `sx`, `sy` and `sz`.
+#[inline(always)]
+pub unsafe fn scan_liquid_pure_unchecked(
+    a: [f32; 3],
+    h2: f32,
+    range: Range<usize>,
     sx: &[f32],
     sy: &[f32],
     sz: &[f32],

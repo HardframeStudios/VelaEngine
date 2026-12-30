@@ -209,7 +209,7 @@ pub fn resolve_volumetric_hdr(
         .sunset
         .map(crate::lighting::SunsetClouds::parameters)
         .filter(|p| p[3] > 0. && eff_fog.sun_angular_radius > 0.);
-    let sky_distance = eff_fog.sky_max_distance.max(1.0);
+    let sky_distance = eff_fog.sky_distance();
     let sky_fade = eff_fog.sky_fade_start > 0.0 && sky_distance > eff_fog.sky_fade_start;
     #[cfg(feature = "hdr")]
     let exposure = (settings.exposure * settings.hdr.exposure).max(0.01);

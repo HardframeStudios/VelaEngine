@@ -12,8 +12,8 @@ use crate::{
     pacing::FramePacer,
     winit::{
         application::ApplicationHandler,
-        event::WindowEvent,
-        event_loop::{ActiveEventLoop, EventLoop},
+        event::{DeviceEvent, DeviceId, WindowEvent},
+        event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
         window::{Window, WindowAttributes, WindowId},
     },
 };
@@ -109,6 +109,8 @@ pub trait Preview: Sized {
     fn on_scale_factor(&mut self, _scale: f64) {}
     /// Optional post-creation hook with direct access to the native `winit::window::Window`.
     fn on_window_ready(&mut self, _window: &Arc<Window>) {}
+    /// Optional raw device input hook (e.g. `DeviceEvent::MouseMotion` for locked fly-camera look).
+    fn device_event(&mut self, _event: DeviceEvent) {}
 }
 
 #[cfg(feature = "devtools")]
@@ -143,6 +145,7 @@ pub fn run<P: Preview>(
     if opts.headless {
         return headless::<P>(title, size, setup, opts);
     }
+    let event_loop = EventLoop::new()?;
     let mut host = Host::<P> {
         title: title.to_owned(),
         size,
@@ -150,8 +153,9 @@ pub fn run<P: Preview>(
         options: Some(opts),
         session: None,
         error: None,
+        proxy: Some(event_loop.create_proxy()),
     };
-    EventLoop::new()?.run_app(&mut host)?;
+    event_loop.run_app(&mut host)?;
     if let Some(error) = host.error {
         return Err(error);
     }
@@ -209,7 +213,7 @@ pub fn headless<P: Preview>(
     opts: Options,
 ) -> anyhow::Result<Option<Report>> {
     let instance = w::Instance::new(gpu::instance_descriptor());
-    let adapter = gpu::block_on(instance.request_adapter(&Default::default()))?;
+    let adapter = gpu::block_on(gpu::request_adapter(&instance, &Default::default()))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let frames = opts.frames.unwrap_or(if opts.benchmark { 180 } else { 60 });
     ensure!((1..=1000000).contains(&frames), "invalid frame count");
@@ -339,10 +343,13 @@ impl<P: Preview> Session<P> {
         descriptor.flags = gpu::instance_flags();
         let instance = w::Instance::new(descriptor);
         let surface = instance.create_surface(window.clone())?;
-        let adapter = gpu::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))?;
+        let adapter = gpu::block_on(gpu::request_adapter(
+            &instance,
+            &w::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            },
+        ))?;
         let physical = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
         let mut config = surface
@@ -400,18 +407,15 @@ impl<P: Preview> Session<P> {
     pub fn draw(&mut self, events: &ActiveEventLoop) -> anyhow::Result<()> {
         use w::CurrentSurfaceTexture::*;
         let size = self.window.inner_size();
-        if size.width == 0 || size.height == 0 {
-            if self.frame_limit.is_none() {
-                self.pacer.park();
-            } else {
+        if size.width == 0
+            || size.height == 0
+            || (self.pacer.occluded && self.frame_limit.is_none())
+        {
+            if self.draw_occluded(events)? {
                 self.pacer.starved(&self.window);
+            } else {
+                self.pacer.park();
             }
-            return Ok(());
-        }
-        if self.pacer.occluded && self.frame_limit.is_none() {
-            #[cfg(feature = "devtools-capture")]
-            self.occluded()?;
-            self.pacer.park();
             return Ok(());
         }
         match self.surface.get_current_texture() {
@@ -444,9 +448,8 @@ impl<P: Preview> Session<P> {
                 // Interactive previews park cleanly on ControlFlow::Wait while occluded so
                 // macOS/desktop apps use 0% CPU. A finite frame_limit run keeps pumping via backoff.
                 if self.frame_limit.is_none() {
-                    #[cfg(feature = "devtools-capture")]
-                    self.occluded()?;
-                    if matches!(tex, Occluded) || self.pacer.occluded {
+                    let keep_pumping = self.draw_occluded(events)?;
+                    if !keep_pumping && (matches!(tex, Occluded) || self.pacer.occluded) {
                         self.pacer.park();
                     } else {
                         self.pacer.starved(&self.window);
@@ -477,6 +480,71 @@ impl<P: Preview> Session<P> {
             events.exit();
         }
         Ok(())
+    }
+
+    pub fn install_wake_proxy(&mut self, proxy: Option<&EventLoopProxy<()>>) {
+        if let Some(proxy) = proxy {
+            let proxy = proxy.clone();
+            self.demo.inspector().set_wake_hook(move || {
+                let _ = proxy.send_event(());
+            });
+        }
+    }
+
+    pub fn draw_occluded(&mut self, events: &ActiveEventLoop) -> anyhow::Result<bool> {
+        #[cfg(feature = "devtools-capture")]
+        let mut target = self
+            .demo
+            .inspector()
+            .occluded_target(&self.device, &self.config);
+        #[cfg(not(feature = "devtools-capture"))]
+        let mut target = {
+            let inspector = self.demo.inspector();
+            (inspector.has_active_demand() || inspector.recorder.hub.watch.watched())
+                .then(|| self.fallback_view())
+        };
+        if target.is_none() && self.frame_limit.is_some() {
+            target = Some(self.fallback_view());
+        }
+        if let Some(view) = target {
+            let now = Instant::now();
+            self.demo.draw(&view, now - self.last)?;
+            self.last = now;
+            #[cfg(feature = "devtools-capture")]
+            self.demo
+                .inspector()
+                .capture_surface(&self.device, &self.queue, view.texture());
+            self.rendered = self.rendered.saturating_add(1);
+            if self.frame_limit == Some(self.rendered) {
+                events.exit();
+            }
+        }
+        Ok(self.demo.inspector().has_active_demand() || self.frame_limit.is_some())
+    }
+
+    pub fn fallback_view(&mut self) -> w::TextureView {
+        let need = self.fallback.as_ref().is_none_or(|v| {
+            let t = v.texture();
+            t.width() != self.config.width
+                || t.height() != self.config.height
+                || t.format() != self.config.format
+        });
+        if need {
+            self.fallback = Some(offscreen(
+                &self.device,
+                [self.config.width, self.config.height],
+                self.config.format,
+                "covered preview",
+            ));
+        }
+        self.fallback.clone().unwrap_or_else(|| {
+            offscreen(
+                &self.device,
+                [self.config.width, self.config.height],
+                self.config.format,
+                "covered preview",
+            )
+        })
     }
 
     #[cfg(feature = "devtools-capture")]
@@ -529,6 +597,7 @@ pub struct Host<P: Preview> {
     pub options: Option<Options>,
     pub session: Option<Session<P>>,
     pub error: Option<anyhow::Error>,
+    pub proxy: Option<EventLoopProxy<()>>,
 }
 
 #[cfg(feature = "devtools")]
@@ -536,12 +605,24 @@ impl<P: Preview> ApplicationHandler for Host<P> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if let (Some(setup), Some(options)) = (self.setup.take(), self.options.take()) {
             match Session::new(events, &self.title, self.size, setup, options) {
-                Ok(session) => self.session = Some(session),
+                Ok(mut session) => {
+                    session.install_wake_proxy(self.proxy.as_ref());
+                    self.session = Some(session);
+                }
                 Err(error) => {
                     self.error = Some(error);
                     events.exit();
                 }
             }
+        }
+    }
+
+    fn user_event(&mut self, events: &ActiveEventLoop, _: ()) {
+        if let Some(session) = &mut self.session
+            && let Err(error) = session.draw(events)
+        {
+            self.error = Some(error);
+            events.exit();
         }
     }
 
@@ -551,6 +632,12 @@ impl<P: Preview> ApplicationHandler for Host<P> {
         {
             self.error = Some(error);
             events.exit();
+        }
+    }
+
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let Some(session) = &mut self.session {
+            session.demo.device_event(event);
         }
     }
 

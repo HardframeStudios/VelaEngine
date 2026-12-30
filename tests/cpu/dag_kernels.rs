@@ -324,3 +324,41 @@ fn meshlet_order_is_a_permutation_that_grows_one_connected_front() -> Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn morton_sort_is_stable_across_small_and_multiworker_buckets() {
+    use vela::dag::{radix_sort_morton, sort_morton};
+
+    // Descending secondary indices (like `morton_coarse_to_fine_order`) with ties.
+    for n in [17usize, 64, 65, 128] {
+        let mut items: Vec<(u32, u32)> = (0..n as u32)
+            .rev()
+            .map(|idx| ((idx / 4) * 3, idx))
+            .collect();
+        let mut expected = items.clone();
+        expected.sort_by_key(|&(k, _)| k);
+        radix_sort_morton(&mut items);
+        assert_eq!(
+            items, expected,
+            "radix_sort_morton stability mismatch at n={n}"
+        );
+    }
+
+    // >= 65_536 items with sparse <= 64 top-byte buckets containing equal keys.
+    let mut single = Vec::with_capacity(66_000);
+    for i in 0..65_536u32 {
+        single.push(((i & 0x3FFF) << 2, i));
+    }
+    // Sparse bucket (top byte 255) has 40 items with heavy key ties.
+    for i in 0..40u32 {
+        let key = (255u32 << 22) | ((i / 5) * 7);
+        single.push((key, 100_000 - i));
+    }
+    let mut parallel = single.clone();
+    sort_morton(&mut single, 1);
+    sort_morton(&mut parallel, 4);
+    assert_eq!(
+        single, parallel,
+        "sort_morton differed between 1 and 4 workers"
+    );
+}

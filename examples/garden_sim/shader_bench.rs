@@ -67,7 +67,7 @@ float visibility(vec3 p, vec3 n, float nl) {
     vec3 l = frame.sun.xyz; vec3 perp = n - l * dot(n, l); float pl = length(perp); vec3 np = (pl > 1e-4) ? (perp / max(pl, 1e-5)) : n;
     vec4 q0 = frame.shadow * vec4(p, 1.0); vec4 q = frame.shadow * vec4(p + np * (max(0.0002, frame.sky.w * max(abs(q0.w), 1e-5) * 1.35) * sqrt(max(1.0 - nl * nl, 0.0))), 1.0);
     vec3 ndc = q.xyz / q.w; if (any(greaterThan(abs(ndc.xy), vec2(1.0))) || ndc.z < 0.0 || ndc.z > 1.0) { return 1.0; }
-    return texture(sampler2DShadow(shadow_map, shadow_sampler), vec3(ndc.xy * vec2(0.5, -0.5) + 0.5, min(ndc.z + frame.sun.w * 0.5, 1.0)));
+    return texture(sampler2DShadow(shadow_map, shadow_sampler), vec3(ndc.xy * vec2(0.5, -0.5) + 0.5, min(ndc.z + frame.sun.w * 0.5 / q.w, 1.0)));
 }
 void main() {
     float metal = max(v_base.w, 0.0); float rough = clamp(mod(abs(v_glow.w), 2.0), 0.08, 1.0); vec3 v = normalize((frame.parallel.w > 0.0) ? frame.parallel.xyz : (frame.eye.xyz - v_p));
@@ -78,9 +78,10 @@ void main() {
     float a2 = rough * rough * rough * rough; float denom = nh * nh * (a2 - 1.0) + 1.0; float d = a2 / (3.14159265 * denom * denom);
     float smith = 0.5 / max(nl * sqrt(nv * nv * (1.0 - a2) + a2) + nv * sqrt(nl * nl * (1.0 - a2) + a2), 0.00001);
     vec3 f0 = mix(vec3(0.04), v_base.rgb, metal); vec3 f = mix(f0, vec3(1.0), pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0));
-    vec3 albedo = v_base.rgb * (1.0 - metal); vec3 direct = (albedo * (vec3(1.0) - f) / 3.14159265 + f * d * smith) * frame.radiance.rgb * nl * visibility(v_p, n, nl);
-    vec2 ab = karis_approx(nv, rough); vec3 f_env = clamp(f0 * ab.x + vec3(ab.y), vec3(0.0), vec3(1.0));
-    vec3 ambient = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5) * albedo * (vec3(1.0) - f_env) + mix(frame.ground.rgb, frame.sky.rgb, reflect(-v, n).y * 0.5 + 0.5) * f_env;
+    vec3 albedo = v_base.rgb * (1.0 - metal); BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
+    vec3 direct = (energy.diffuse / 3.14159265 + f * energy.gain * (d * smith)) * frame.radiance.rgb * nl * visibility(v_p, n, nl);
+    vec3 ambient = mix(frame.ground.rgb, frame.sky.rgb, n.y * 0.5 + 0.5) * energy.diffuse
+        + mix(frame.ground.rgb, frame.sky.rgb, specular_sky_weight(n.y, reflect(-v, n).y, rough)) * energy.specular;
     float inv = 1.0 - clamp(dot(n, v), 0.0, 1.0);
     float rim = (inv * inv * inv) * clamp(dot(n, l) * 0.5 + 0.5, 0.0, 1.0) * (clamp((v_p.y - 0.6) * 0.25, 0.0, 1.0) * 0.75 + 0.25) * (0.85 + sin(frame.eye.w * 2.0 + v_p.x * 0.5 + v_p.z * 0.5) * 0.15) * 0.65;
     o_color = vec4(tonemap(v_glow.rgb + vec3(1.15, 0.78, 0.32) * rim + ambient + direct), 1.0);

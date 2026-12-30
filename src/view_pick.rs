@@ -1,10 +1,10 @@
 //! Ray picking for [`RenderList`]: 4-wide SIMD cluster AABB slab batch culling,
-//! division-free 4-wide SIMD Möller–Trumbore mesh picking (reporting original source
+//! watertight 4-wide SIMD mesh picking (reporting original source
 //! triangle indices even on clustered/virtualized geometries), and analytical
 //! sphere-cloud picking.
 
 use crate::{scene::Object, simd, view::RenderList};
-use glam::{Vec2, Vec3};
+use glam::{Vec2, Vec3, Vec4};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Hit {
@@ -48,17 +48,28 @@ pub fn intersects(p: Vec3, d: Vec3, h: Vec3, mut far: f32) -> bool {
     true
 }
 
-/// Slab test using a hoisted reciprocal direction `inv_d` (caller guarantees non-zero `d`).
+/// Order one slab pair `(a, b)` cleanly even when an axis-aligned ray lies on a slab face
+/// (`0.0 * ±Inf = NaN`), which maps to the full `(-Inf, +Inf)` interval.
+#[inline]
+pub fn slab_minmax(a: f32, b: f32) -> (f32, f32) {
+    if a.is_nan() || b.is_nan() {
+        (f32::NEG_INFINITY, f32::INFINITY)
+    } else if a <= b {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+/// Slab test using a hoisted reciprocal direction `inv_d = [1/dx, 1/dy, 1/dz]`.
+/// IEEE-754 exact for axis-aligned rays (`±Inf` reciprocals, including rays lying on a slab face).
 #[inline]
 pub fn intersects_inv(p: Vec3, inv_d: [f32; 3], h: Vec3, far: f32) -> bool {
-    let ax = (-h.x - p.x) * inv_d[0];
-    let bx = (h.x - p.x) * inv_d[0];
-    let ay = (-h.y - p.y) * inv_d[1];
-    let by = (h.y - p.y) * inv_d[1];
-    let az = (-h.z - p.z) * inv_d[2];
-    let bz = (h.z - p.z) * inv_d[2];
-    let near = 0.0_f32.max(ax.min(bx)).max(ay.min(by)).max(az.min(bz));
-    let tmax = far.min(ax.max(bx)).min(ay.max(by)).min(az.max(bz));
+    let (x0, x1) = slab_minmax((-h.x - p.x) * inv_d[0], (h.x - p.x) * inv_d[0]);
+    let (y0, y1) = slab_minmax((-h.y - p.y) * inv_d[1], (h.y - p.y) * inv_d[1]);
+    let (z0, z1) = slab_minmax((-h.z - p.z) * inv_d[2], (h.z - p.z) * inv_d[2]);
+    let near = 0.0_f32.max(x0).max(y0).max(z0);
+    let tmax = far.min(x1).min(y1).min(z1);
     near <= tmax * (1. + 8. * f32::EPSILON)
 }
 
@@ -83,7 +94,7 @@ pub fn ray_boxes_x4(
         unsafe {
             use core::arch::aarch64::{
                 vaddq_f32, vaddvq_u32, vandq_u32, vcleq_f32, vdupq_n_f32, vld1q_f32, vld1q_u32,
-                vmaxq_f32, vminq_f32, vmulq_f32, vsubq_f32,
+                vmaxnmq_f32, vmaxq_f32, vminnmq_f32, vminq_f32, vmulq_f32, vsubq_f32,
             };
             const BITS: [u32; 4] = [1, 2, 4, 8];
             let cx = vld1q_f32(boxes.cx.as_ptr().add(offset));
@@ -107,13 +118,15 @@ pub fn ray_boxes_x4(
             let z0 = vmulq_f32(vsubq_f32(vsubq_f32(cz, hz), oz), iz);
             let z1 = vmulq_f32(vsubq_f32(vaddq_f32(cz, hz), oz), iz);
 
-            let near = vmaxq_f32(
-                vmaxq_f32(vdupq_n_f32(0.0), vminq_f32(x0, x1)),
-                vmaxq_f32(vminq_f32(y0, y1), vminq_f32(z0, z1)),
+            // ARMv8 `vminq`/`vmaxq` propagate NaN (`0.0 * Inf` when an axis-aligned ray lies
+            // on a slab face), while `vmaxnmq`/`vminnmq` prefer the finite `0.0`/`far` bound.
+            let near = vmaxnmq_f32(
+                vmaxnmq_f32(vdupq_n_f32(0.0), vminq_f32(x0, x1)),
+                vmaxnmq_f32(vminq_f32(y0, y1), vminq_f32(z0, z1)),
             );
-            let tmax = vminq_f32(
-                vminq_f32(vdupq_n_f32(far), vmaxq_f32(x0, x1)),
-                vminq_f32(vmaxq_f32(y0, y1), vmaxq_f32(z0, z1)),
+            let tmax = vminnmq_f32(
+                vminnmq_f32(vdupq_n_f32(far), vmaxq_f32(x0, x1)),
+                vminnmq_f32(vmaxq_f32(y0, y1), vmaxq_f32(z0, z1)),
             );
             let ok = vcleq_f32(near, vmulq_f32(tmax, vdupq_n_f32(1.0 + 8.0 * f32::EPSILON)));
             vaddvq_u32(vandq_u32(ok, vld1q_u32(BITS.as_ptr()))) as u8
@@ -148,14 +161,18 @@ pub fn ray_boxes_x4(
             let z0 = _mm_mul_ps(_mm_sub_ps(_mm_sub_ps(cz, hz), oz), iz);
             let z1 = _mm_mul_ps(_mm_sub_ps(_mm_add_ps(cz, hz), oz), iz);
 
-            let near = _mm_max_ps(
-                _mm_max_ps(_mm_set1_ps(0.0), _mm_min_ps(x0, x1)),
-                _mm_max_ps(_mm_min_ps(y0, y1), _mm_min_ps(z0, z1)),
-            );
-            let tmax = _mm_min_ps(
-                _mm_min_ps(_mm_set1_ps(far), _mm_max_ps(x0, x1)),
-                _mm_min_ps(_mm_max_ps(y0, y1), _mm_max_ps(z0, z1)),
-            );
+            // Map NaN (`0.0 * Inf` on an exact slab face) to `-Inf` for min and `+Inf` for max
+            // via SSE2's second-operand NaN rule (`max(NaN, -Inf) = -Inf`, `min(NaN, +Inf) = +Inf`).
+            let neg_inf = _mm_set1_ps(f32::NEG_INFINITY);
+            let pos_inf = _mm_set1_ps(f32::INFINITY);
+            let xl = _mm_min_ps(_mm_max_ps(x0, neg_inf), _mm_max_ps(x1, neg_inf));
+            let yl = _mm_min_ps(_mm_max_ps(y0, neg_inf), _mm_max_ps(y1, neg_inf));
+            let zl = _mm_min_ps(_mm_max_ps(z0, neg_inf), _mm_max_ps(z1, neg_inf));
+            let xh = _mm_max_ps(_mm_min_ps(x0, pos_inf), _mm_min_ps(x1, pos_inf));
+            let yh = _mm_max_ps(_mm_min_ps(y0, pos_inf), _mm_min_ps(y1, pos_inf));
+            let zh = _mm_max_ps(_mm_min_ps(z0, pos_inf), _mm_min_ps(z1, pos_inf));
+            let near = _mm_max_ps(_mm_max_ps(_mm_set1_ps(0.0), xl), _mm_max_ps(yl, zl));
+            let tmax = _mm_min_ps(_mm_min_ps(_mm_set1_ps(far), xh), _mm_min_ps(yh, zh));
             _mm_movemask_ps(_mm_cmple_ps(
                 near,
                 _mm_mul_ps(tmax, _mm_set1_ps(1.0 + 8.0 * f32::EPSILON)),
@@ -191,14 +208,15 @@ pub fn ray_boxes_x4(
             let z0 = f32x4_mul(f32x4_sub(f32x4_sub(cz, hz), oz), iz);
             let z1 = f32x4_mul(f32x4_sub(f32x4_add(cz, hz), oz), iz);
 
-            let near = f32x4_max(
-                f32x4_max(f32x4_splat(0.0), f32x4_min(x0, x1)),
-                f32x4_max(f32x4_min(y0, y1), f32x4_min(z0, z1)),
-            );
-            let tmax = f32x4_min(
-                f32x4_min(f32x4_splat(far), f32x4_max(x0, x1)),
-                f32x4_min(f32x4_max(y0, y1), f32x4_max(z0, z1)),
-            );
+            // pmin/pmax keep the first operand on unordered comparisons. Fold each
+            // slab into a finite bound so a parallel face ignores only its own axis.
+            use core::arch::wasm32::{f32x4_pmax, f32x4_pmin};
+            let near = f32x4_pmax(f32x4_splat(0.0), f32x4_min(x0, x1));
+            let near = f32x4_pmax(near, f32x4_min(y0, y1));
+            let near = f32x4_pmax(near, f32x4_min(z0, z1));
+            let tmax = f32x4_pmin(f32x4_splat(far), f32x4_max(x0, x1));
+            let tmax = f32x4_pmin(tmax, f32x4_max(y0, y1));
+            let tmax = f32x4_pmin(tmax, f32x4_max(z0, z1));
             i32x4_bitmask(f32x4_le(
                 near,
                 f32x4_mul(tmax, f32x4_splat(1.0 + 8.0 * f32::EPSILON)),
@@ -235,7 +253,7 @@ pub struct PickRay {
     pub instance: usize,
 }
 
-/// Exact scalar two-sided Möller–Trumbore test for one triangle.
+/// [`pick_triangles_mapped`] for one triangle.
 #[inline]
 pub fn pick_triangle_scalar(
     vertices: &[crate::geometry::Vertex],
@@ -246,45 +264,15 @@ pub fn pick_triangle_scalar(
     best: &mut f32,
     hit: &mut Option<Hit>,
 ) {
-    let (o, d) = (ray.local_origin, ray.local_dir);
-    let [a, b, c] = ids.map(|i| Vec3::from(vertices[i as usize].position));
-    let (e1, e2) = (b - a, c - a);
-    let h = d.cross(e2);
-    let det = e1.dot(h);
-    if det == 0. {
-        return;
-    }
-    let inv_det = 1.0 / det;
-    let s = o - a;
-    let u = s.dot(h) * inv_det;
-    const EDGE: f32 = 8. * f32::EPSILON;
-    if !(-EDGE..=1.0 + EDGE).contains(&u) {
-        return;
-    }
-    let q = s.cross(e1);
-    let v = d.dot(q) * inv_det;
-    if v < -EDGE || u + v > 1. + EDGE {
-        return;
-    }
-    let t = e2.dot(q) * inv_det;
-    if t >= 0. && t < *best {
-        *best = t;
-        let triangle = source_triangles
-            .and_then(|map| map.get(raw_triangle).copied())
-            .map_or(raw_triangle, |orig| orig as usize);
-        *hit = Some(Hit {
-            object: ray.object,
-            instance: ray.instance,
-            triangle,
-            raw_triangle,
-            position: ray.world_start + t * ray.world_ray,
-            barycentric: {
-                let w = Vec3::new(1. - u - v, u, v).max(Vec3::ZERO);
-                w / w.element_sum()
-            },
-            cloud_sphere: None,
-        });
-    }
+    pick_triangles_mapped(
+        vertices,
+        &[ids],
+        raw_triangle,
+        source_triangles,
+        ray,
+        best,
+        hit,
+    );
 }
 
 /// Packed SoA vertex/edge packet for 4 triangles tested simultaneously against one ray.
@@ -312,8 +300,8 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
         unsafe {
             use core::arch::aarch64::{
                 vaddq_f32, vaddvq_u32, vandq_u32, vcgeq_f32, vcgtq_f32, vcleq_f32, vdupq_n_f32,
-                vdupq_n_u32, veorq_u32, vld1q_f32, vld1q_u32, vmulq_f32, vnegq_f32,
-                vreinterpretq_f32_u32, vreinterpretq_u32_f32, vsubq_f32,
+                vdupq_n_u32, veorq_u32, vfmaq_f32, vld1q_f32, vld1q_u32, vmaxvq_u32, vmulq_f32,
+                vnegq_f32, vreinterpretq_f32_u32, vreinterpretq_u32_f32, vsubq_f32,
             };
             const BITS: [u32; 4] = [1, 2, 4, 8];
             let (ox, oy, oz) = (vdupq_n_f32(o.x), vdupq_n_f32(o.y), vdupq_n_f32(o.z));
@@ -326,14 +314,19 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
             let e2y = vld1q_f32(p.e2y.as_ptr());
             let e2z = vld1q_f32(p.e2z.as_ptr());
 
+            // Match Vec3::cross and Vec3::dot exactly. Fusing products before
+            // cancellation can shift an edge hit by much more than the guard.
+            let dot = |ax, bx, ay, by, az, bz| {
+                vaddq_f32(
+                    vaddq_f32(vmulq_f32(ax, bx), vmulq_f32(ay, by)),
+                    vmulq_f32(az, bz),
+                )
+            };
             let hx = vsubq_f32(vmulq_f32(dy, e2z), vmulq_f32(dz, e2y));
             let hy = vsubq_f32(vmulq_f32(dz, e2x), vmulq_f32(dx, e2z));
             let hz = vsubq_f32(vmulq_f32(dx, e2y), vmulq_f32(dy, e2x));
 
-            let det = vaddq_f32(
-                vaddq_f32(vmulq_f32(e1x, hx), vmulq_f32(e1y, hy)),
-                vmulq_f32(e1z, hz),
-            );
+            let det = dot(e1x, hx, e1y, hy, e1z, hz);
             let sign = vandq_u32(vreinterpretq_u32_f32(det), vdupq_n_u32(0x8000_0000));
             let abs_det = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(det), sign));
             let eps = vmulq_f32(abs_det, vdupq_n_f32(1e-5));
@@ -342,10 +335,7 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
             let sx = vsubq_f32(ox, vld1q_f32(p.ax.as_ptr()));
             let sy = vsubq_f32(oy, vld1q_f32(p.ay.as_ptr()));
             let sz = vsubq_f32(oz, vld1q_f32(p.az.as_ptr()));
-            let u_raw = vaddq_f32(
-                vaddq_f32(vmulq_f32(sx, hx), vmulq_f32(sy, hy)),
-                vmulq_f32(sz, hz),
-            );
+            let u_raw = dot(sx, hx, sy, hy, sz, hz);
             let su = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(u_raw), sign));
 
             let ok_det = vcgtq_f32(abs_det, vdupq_n_f32(0.0));
@@ -354,7 +344,7 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
                 vcleq_f32(su, vaddq_f32(abs_det, eps)),
             );
             let mask_u = vandq_u32(ok_det, ok_u);
-            if vaddvq_u32(vandq_u32(mask_u, vld1q_u32(BITS.as_ptr()))) == 0 {
+            if vmaxvq_u32(mask_u) == 0 {
                 return 0;
             }
 
@@ -362,15 +352,9 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
             let qy = vsubq_f32(vmulq_f32(sz, e1x), vmulq_f32(sx, e1z));
             let qz = vsubq_f32(vmulq_f32(sx, e1y), vmulq_f32(sy, e1x));
 
-            let v_raw = vaddq_f32(
-                vaddq_f32(vmulq_f32(dx, qx), vmulq_f32(dy, qy)),
-                vmulq_f32(dz, qz),
-            );
+            let v_raw = dot(dx, qx, dy, qy, dz, qz);
             let sv = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v_raw), sign));
-            let t_raw = vaddq_f32(
-                vaddq_f32(vmulq_f32(e2x, qx), vmulq_f32(e2y, qy)),
-                vmulq_f32(e2z, qz),
-            );
+            let t_raw = dot(e2x, qx, e2y, qy, e2z, qz);
             let st = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(t_raw), sign));
 
             let ok_v = vandq_u32(
@@ -379,7 +363,7 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
             );
             let ok_t = vandq_u32(
                 vcgeq_f32(st, neg_eps),
-                vcleq_f32(st, vaddq_f32(vmulq_f32(vdupq_n_f32(best), abs_det), eps)),
+                vcleq_f32(st, vfmaq_f32(eps, vdupq_n_f32(best), abs_det)),
             );
             let ok = vandq_u32(mask_u, vandq_u32(ok_v, ok_t));
             vaddvq_u32(vandq_u32(ok, vld1q_u32(BITS.as_ptr()))) as u8
@@ -548,8 +532,30 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
     }
 }
 
-/// Test a contiguous slice of triangles against a ray using 4-wide division-free SIMD
-/// pre-filtering (0 divisions on misses) and exact scalar verification on hits.
+/// X, Y and Z of four points, one vector each.
+#[inline]
+pub fn axes(points: [Vec4; 4]) -> [Vec4; 3] {
+    // glam transposes lane by lane through memory here, slower than the whole ray test.
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{vzip1q_f32, vzip2q_f32};
+        // SAFETY: NEON is mandatory on aarch64.
+        unsafe {
+            let [a, b, c, d] = points.map(Into::into);
+            let (ac, bd) = (vzip1q_f32(a, c), vzip1q_f32(b, d));
+            let z = vzip1q_f32(vzip2q_f32(a, c), vzip2q_f32(b, d));
+            [vzip1q_f32(ac, bd), vzip2q_f32(ac, bd), z].map(Vec4::from)
+        }
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let [a, b, c, d] = points;
+        let p = glam::Mat4::from_cols(a, b, c, d).transpose();
+        [p.x_axis, p.y_axis, p.z_axis]
+    }
+}
+
+/// Test a contiguous slice of triangles against a ray, see [`pick_triangles_mapped`].
 #[inline]
 pub fn pick_triangles(
     vertices: &[crate::geometry::Vertex],
@@ -563,6 +569,9 @@ pub fn pick_triangles(
 }
 
 /// Same as [`pick_triangles`], optionally remapping [`Hit::triangle`] through `source_triangles`.
+///
+/// Watertight: triangles that share an edge see it with the same rounding, so a ray through the
+/// edge hits one of them (Woop, Benthin, Wald: "Watertight Ray/Triangle Intersection").
 #[inline]
 pub fn pick_triangles_mapped(
     vertices: &[crate::geometry::Vertex],
@@ -573,67 +582,90 @@ pub fn pick_triangles_mapped(
     best: &mut f32,
     hit: &mut Option<Hit>,
 ) {
-    let mut offset = 0usize;
-    let n = triangles.len();
-    while offset + 4 <= n {
-        let mut pkt = TriPacket4 {
-            ax: [0.0; 4],
-            ay: [0.0; 4],
-            az: [0.0; 4],
-            e1x: [0.0; 4],
-            e1y: [0.0; 4],
-            e1z: [0.0; 4],
-            e2x: [0.0; 4],
-            e2y: [0.0; 4],
-            e2z: [0.0; 4],
+    // Shear space in which the ray is the Z axis: the longest axis of the direction becomes Z.
+    let (o, d) = (ray.local_origin, ray.local_dir);
+    let z = d.abs().max_position();
+    let (x, y) = ((z + 1) % 3, (z + 2) % 3);
+    let inv = 1. / d[z];
+    let [ox, oy, oz] = [o[x], o[y], o[z]].map(Vec4::splat);
+    let [sx, sy, sz] = [d[x] * inv, d[y] * inv, inv].map(Vec4::splat);
+    let (packets, rest) = triangles.as_chunks::<4>();
+    // Triangles without an area fill the last packet: nothing hits them.
+    let mut tail = [[0; 3]; 4];
+    tail[..rest.len()].copy_from_slice(rest);
+    let tail = (!rest.is_empty()).then_some(&tail);
+    for (packet, ids) in packets.iter().chain(tail).enumerate() {
+        let corner = |k: usize| {
+            let p = axes(ids.map(|ids| {
+                // The fourth lane is only there to load a vertex at once.
+                let v = &vertices[ids[k] as usize];
+                let [x, y, z] = v.position;
+                Vec4::new(x, y, z, v.normal[0])
+            }));
+            let depth = p[z] - oz;
+            (p[x] - ox - sx * depth, p[y] - oy - sy * depth, depth)
         };
-        for lane in 0..4 {
-            let [i0, i1, i2] = triangles[offset + lane];
-            let a = vertices[i0 as usize].position;
-            let b = vertices[i1 as usize].position;
-            let c = vertices[i2 as usize].position;
-            pkt.ax[lane] = a[0];
-            pkt.ay[lane] = a[1];
-            pkt.az[lane] = a[2];
-            pkt.e1x[lane] = b[0] - a[0];
-            pkt.e1y[lane] = b[1] - a[1];
-            pkt.e1z[lane] = b[2] - a[2];
-            pkt.e2x[lane] = c[0] - a[0];
-            pkt.e2y[lane] = c[1] - a[1];
-            pkt.e2z[lane] = c[2] - a[2];
+        let ((ax, ay, az), (bx, by, bz), (cx, cy, cz)) = (corner(0), corner(1), corner(2));
+        // Twice the signed areas between the ray and each edge: weights of the opposite corners.
+        let u = cx * by - cy * bx;
+        let v = ax * cy - ay * cx;
+        let w = bx * ay - by * ax;
+        let det = u + v + w;
+        let inside = u.min(v).min(w).cmpge(Vec4::ZERO) | u.max(v).max(w).cmple(Vec4::ZERO);
+        let mut mask = (inside & det.cmpne(Vec4::ZERO)).bitmask();
+        if mask == 0 {
+            continue;
         }
-        let mut mask = filter_triangles_x4(ray.local_origin, ray.local_dir, *best, &pkt);
+        let inv_det = det.recip();
+        let t = ((u * az + v * bz + w * cz) * sz * inv_det).to_array();
+        let (v, w) = ((v * inv_det).to_array(), (w * inv_det).to_array());
         while mask != 0 {
             let lane = mask.trailing_zeros() as usize;
             mask &= mask - 1;
-            let idx = offset + lane;
-            pick_triangle_scalar(
-                vertices,
-                triangles[idx],
-                base_triangle + idx,
-                source_triangles,
-                ray,
-                best,
-                hit,
-            );
+            let t = t[lane];
+            if !(t >= 0. && t < *best) {
+                continue;
+            }
+            *best = t;
+            let raw_triangle = base_triangle + packet * 4 + lane;
+            let weights = Vec3::new(1. - v[lane] - w[lane], v[lane], w[lane]).max(Vec3::ZERO);
+            *hit = Some(Hit {
+                object: ray.object,
+                instance: ray.instance,
+                triangle: source_triangles
+                    .and_then(|map| map.get(raw_triangle).copied())
+                    .map_or(raw_triangle, |orig| orig as usize),
+                raw_triangle,
+                position: ray.world_start + t * ray.world_ray,
+                barycentric: weights / weights.element_sum(),
+                cloud_sphere: None,
+            });
         }
-        offset += 4;
-    }
-    while offset < n {
-        pick_triangle_scalar(
-            vertices,
-            triangles[offset],
-            base_triangle + offset,
-            source_triangles,
-            ray,
-            best,
-            hit,
-        );
-        offset += 1;
     }
 }
 
 impl RenderList {
+    /// Map a draw-list `draw_index` (such as [`Hit::instance`] returned by [`Self::pick`] or
+    /// [`crate::three::Raycaster::intersect_list`]) back to its 0-based index within the owning
+    /// [`crate::three::InstancedMesh::transforms`] slice (`0` for single-mesh draws).
+    #[inline]
+    pub fn local_instance_index(&self, draw_index: usize) -> Option<usize> {
+        let row = (*self.rows.get(draw_index)? & super::lod::ROW_MASK) as usize;
+        self.table.local_instance_index(row)
+    }
+
+    /// Return the quantized GPU UV phase translation for `draw_index` (matching `unpackUnorm2x16`),
+    /// or `Vec2::ZERO` when unused.
+    #[cfg(feature = "instance-uv-phase")]
+    #[inline]
+    pub fn uv_phase_at(&self, draw_index: usize) -> glam::Vec2 {
+        let Some(&packed_row) = self.rows.get(draw_index) else {
+            return glam::Vec2::ZERO;
+        };
+        let row = (packed_row & super::lod::ROW_MASK) as usize;
+        self.table.uv_phase_at(row)
+    }
+
     /// Exact two-sided triangle and analytical sphere picking in normalized device
     /// coordinates (Y up). The ray is clipped to the camera range and uses the selected LOD.
     /// Clustered geometries prune ray tests against cluster AABBs in local space via 4-wide SIMD
@@ -650,15 +682,29 @@ impl RenderList {
         let ray = inverse.project_point3(ndc.extend(0.)) - start;
         let mut best = 1.;
         let mut hit = None;
+        let inv_ray = [1.0 / ray.x, 1.0 / ray.y, 1.0 / ray.z];
+        let use_table_boxes = !self.rows.is_empty() && !self.table.is_empty();
+        let table_boxes = self.table.boxes();
         for b in &self.batches {
             for index in b.instances.clone() {
-                let Some(inst) = self.instance_at(index as usize) else {
+                let draw_idx = index as usize;
+                if use_table_boxes {
+                    let row = (self.rows[draw_idx] & super::lod::ROW_MASK) as usize;
+                    if row < table_boxes.len() {
+                        let c = Vec3::from(table_boxes.center(row));
+                        let h = Vec3::from(table_boxes.half(row));
+                        if !intersects_inv(start - c, inv_ray, h, best) {
+                            continue;
+                        }
+                    }
+                }
+                let Some(inst) = self.instance_at(draw_idx) else {
                     continue;
                 };
                 crate::three::raycast_geometry(
                     &b.geometry,
                     inst.world(),
-                    (self.objects[index as usize], index as usize),
+                    (self.objects[draw_idx], draw_idx),
                     start,
                     ray,
                     &mut best,

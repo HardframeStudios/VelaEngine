@@ -182,13 +182,13 @@ impl GpuSkin {
             .iter_mut()
             .zip(&palette.current)
         {
-            let rows = now.transpose().to_cols_array_2d();
+            let rows = super::mat4_rows3(*now);
             if !self.history {
-                dst[3..].copy_from_slice(&rows[..3]);
+                dst[3..].copy_from_slice(&rows);
             } else if !self.pending {
                 dst.copy_within(0..3, 3);
             }
-            dst[..3].copy_from_slice(&rows[..3]);
+            dst[..3].copy_from_slice(&rows);
         }
         for (dst, &w) in morphs.iter_mut().zip(weights) {
             if !self.history {

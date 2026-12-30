@@ -15,7 +15,7 @@ pub enum WarningKind {
     Animation,
     /// Points or lines.
     Topology,
-    /// Vertex colours, which are stored but not drawn.
+    /// Vertex colours require an opt-in renderer.
     VertexColor,
     /// Materials or texture maps.
     Material,

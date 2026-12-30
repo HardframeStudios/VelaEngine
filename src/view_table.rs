@@ -6,6 +6,10 @@
 //! column logged as edited, added, removed or moved (see [`Column::rows_since`]);
 //! only an edit of all rows rebuilds the table. Views and shadow passes then cull
 //! the same streams and copy instances without touching the scene again.
+#[path = "view_table_instanced.rs"]
+pub mod instanced;
+pub use instanced::InstancedSpan;
+
 use super::{Instance, kinds::MeshKinds, stretch};
 use crate::{
     geometry::{Bounds, Mesh},
@@ -101,6 +105,13 @@ pub struct InstanceTable {
     pub base_mesh_rows: usize,
     /// `(object, instanced_column_row)` for each expanded [`InstancedMesh`] row (`len == len() - base_mesh_rows`).
     pub instanced_meta: Vec<(Object, usize)>,
+    /// Table rows of every row of the `InstancedMesh` column.
+    pub instanced_spans: Vec<InstancedSpan>,
+    /// Scratch bitsets over `instanced_spans`, zero between syncs.
+    pub moved_spans: Vec<u64>,
+    pub edited_spans: Vec<u64>,
+    /// Spans of which every row is to be written, with the queued rows up to their end.
+    pub fill_queue: Vec<(usize, usize)>,
     /// World box centers. NaN in `cx` marks a row that must never draw:
     /// hidden, non-finite or with a singular world matrix.
     pub cx: Vec<f32>,
@@ -116,7 +127,12 @@ pub struct InstanceTable {
     /// defines per-instance UV phases.
     #[cfg(feature = "instance-uv-phase")]
     pub uv_phases: Vec<u32>,
-    /// Per-row double-sided flag (`1` = two-sided default, `0` = single-sided backface cone culling).
+    /// Per-row material/array slot overrides (`u32::MAX` = inherit mesh material). Stays empty
+    /// (zero bytes) when no `InstancedMesh` defines per-instance material indices.
+    #[cfg(feature = "instance-materials")]
+    pub material_ids: Vec<u32>,
+    /// Per-row sides: `1` = two-sided (default), `0` = single-sided with backface culling,
+    /// [`MIRRORED`] = single-sided under a transform that turns the winding over.
     pub double_sided: Vec<u8>,
     /// Index into `kinds` of every row: its geometry, levels, layers and flags.
     pub kind: Vec<u32>,
@@ -129,6 +145,10 @@ pub struct InstanceTable {
     pub rebuild_kinds: Vec<Mutex<MeshKinds>>,
     /// Rows written by the last sync that changed anything, unless it was a rebuild.
     pub dirty: Vec<u32>,
+    /// Delta before `dirty`, put back by a sync with [`InstancedMesh`] that changed nothing.
+    pub prior_dirty: Vec<u32>,
+    /// Changed rows found by each worker in one large [`InstancedMesh`].
+    pub dirty_chunks: Vec<Mutex<Vec<u32>>>,
     /// Bitset scratch deduplicating moved/edited rows during incremental [`InstanceTable::sync`].
     pub seen_words: Vec<u64>,
     /// True if any mesh in the table has clustered geometry with `use_clusters == true`.
@@ -161,6 +181,10 @@ impl InstanceTable {
             instanced_epoch: 0,
             base_mesh_rows: 0,
             instanced_meta: Vec::new(),
+            instanced_spans: Vec::new(),
+            moved_spans: Vec::new(),
+            edited_spans: Vec::new(),
+            fill_queue: Vec::new(),
             cx: Vec::with_capacity(rows),
             cy: Vec::with_capacity(rows),
             cz: Vec::with_capacity(rows),
@@ -170,6 +194,8 @@ impl InstanceTable {
             instances: Vec::with_capacity(rows),
             #[cfg(feature = "instance-uv-phase")]
             uv_phases: Vec::new(),
+            #[cfg(feature = "instance-materials")]
+            material_ids: Vec::new(),
             double_sided: Vec::with_capacity(rows),
             kind: Vec::with_capacity(rows),
             lod_scale: Vec::with_capacity(rows),
@@ -177,6 +203,8 @@ impl InstanceTable {
             kind_remap: Vec::new(),
             rebuild_kinds: Vec::new(),
             dirty: Vec::with_capacity(rows.min(4096)),
+            prior_dirty: Vec::new(),
+            dirty_chunks: Vec::new(),
             seen_words: Vec::with_capacity(rows.div_ceil(64)),
             any_clustered: false,
             any_lod: false,
@@ -226,7 +254,7 @@ impl Rows<'_> {
             [cx[i], cy[i], cz[i]] = bounds.center.to_array();
             [hx[i], hy[i], hz[i]] = bounds.half_size.to_array();
             *instance = packed;
-            double_sided[i] = u8::from(mesh.double_sided);
+            double_sided[i] = sides(mesh, world);
             kind[i] = kinds.intern(mesh);
             lod_scale[i] = stretch(world.matrix3);
             any_clustered |= mesh.use_clusters && mesh.geometry.has_clusters();
@@ -249,7 +277,6 @@ impl Rows<'_> {
         let [cx, cy, cz, hx, hy, hz] = self.boxes;
         let start = self.first - base;
         let transforms = &im.transforms[start..start + self.instances.len()];
-        let double_sided = u8::from(im.mesh.double_sided);
         let material = pack_instance(&im.mesh, parent);
         for (i, (&local, instance)) in transforms.iter().zip(self.instances).enumerate() {
             let world = parent * local;
@@ -265,9 +292,23 @@ impl Rows<'_> {
             [hx[i], hy[i], hz[i]] = bounds.half_size.to_array();
             *instance = packed;
             self.kind[i] = kind;
-            self.double_sided[i] = double_sided;
+            self.double_sided[i] = sides(&im.mesh, world);
             self.lod_scale[i] = stretch(world.matrix3);
         }
+    }
+}
+/// A single-sided row whose world matrix mirrors it: its front faces wind the other way.
+pub const MIRRORED: u8 = 2;
+
+/// Value of [`InstanceTable::double_sided`] for a mesh under `world`.
+#[inline]
+pub fn sides(mesh: &Mesh, world: Affine3A) -> u8 {
+    if mesh.double_sided {
+        1
+    } else if world.matrix3.determinant() < 0. {
+        MIRRORED
+    } else {
+        0
     }
 }
 /// World box and instance of one mesh. The box is exactly
@@ -313,10 +354,56 @@ impl InstanceTable {
     pub fn is_empty(&self) -> bool {
         self.instances.is_empty()
     }
+
+    /// Return the 0-based index within the owning [`InstancedMesh::transforms`] slice for `row`
+    /// (`0` for single-mesh rows).
+    #[inline]
+    pub fn local_instance_index(&self, row: usize) -> Option<usize> {
+        if row >= self.instances.len() {
+            return None;
+        }
+        if row < self.base_mesh_rows {
+            Some(0)
+        } else {
+            let &(_, col_row) = self.instanced_meta.get(row - self.base_mesh_rows)?;
+            let start = self.instanced_spans.get(col_row)?.start;
+            row.checked_sub(start)
+        }
+    }
+
+    /// Return the GPU-packed (`unorm16x2`) UV phase translation decoded to `[0.0, 1.0]` for `row`.
+    /// Returns `Vec2::ZERO` when no mesh uses UV phases.
+    #[cfg(feature = "instance-uv-phase")]
+    #[inline]
+    pub fn uv_phase_at(&self, row: usize) -> glam::Vec2 {
+        self.uv_phases
+            .get(row)
+            .copied()
+            .map_or(glam::Vec2::ZERO, crate::simd::pack::unpack_uv_phase)
+    }
+    /// Per-instance material slot override for `row`, if set by an [`InstancedMesh`].
+    #[inline]
+    pub fn instance_material_id_at(&self, row: usize) -> Option<u32> {
+        #[cfg(feature = "instance-materials")]
+        if let Some(&id) = self.material_ids.get(row)
+            && id != u32::MAX
+        {
+            return Some(id);
+        }
+        let _ = row;
+        None
+    }
+    /// Effective PBR material ID for `row` (per-instance override if set, else mesh `material_id`).
+    #[cfg(feature = "pbr")]
+    #[inline]
+    pub fn material_id_of(&self, row: usize) -> Option<u32> {
+        self.instance_material_id_at(row)
+            .or_else(|| self.kind_of(row).key.material_id)
+    }
     /// True when `row` is two-sided (default `true` for unknown rows).
     #[inline]
     pub fn is_double_sided(&self, row: u32) -> bool {
-        self.double_sided.get(row as usize).copied().unwrap_or(1) != 0
+        !matches!(self.double_sided.get(row as usize), Some(&(0 | MIRRORED)))
     }
     pub fn boxes(&self) -> Boxes<'_> {
         Boxes {
@@ -363,7 +450,7 @@ impl InstanceTable {
             .components
             .get::<InstancedMesh>()
             .filter(|c| !c.ids.is_empty());
-        if instanced.is_some() || !self.instanced_meta.is_empty() {
+        if instanced.is_some() || !self.instanced_spans.is_empty() {
             return self.sync_with_instanced(scene, meshes, instanced);
         }
         let Some(meshes) = meshes else {
@@ -378,6 +465,8 @@ impl InstanceTable {
             self.instanced_epoch = 0;
             #[cfg(feature = "instance-uv-phase")]
             self.uv_phases.clear();
+            #[cfg(feature = "instance-materials")]
+            self.material_ids.clear();
             self.any_clustered = false;
             self.any_lod = false;
             self.incremental_move_sync = false;
@@ -442,157 +531,10 @@ impl InstanceTable {
         self.instanced_epoch = 0;
         #[cfg(feature = "instance-uv-phase")]
         self.uv_phases.clear();
+        #[cfg(feature = "instance-materials")]
+        self.material_ids.clear();
         self.stamp(scene, meshes.epoch);
         self.refreshed
-    }
-    /// Full-table sync path used only when the scene contains [`InstancedMesh`] components.
-    pub fn sync_with_instanced(
-        &mut self,
-        scene: &Scene,
-        meshes: Option<&Column<Mesh>>,
-        instanced: Option<&Column<InstancedMesh>>,
-    ) -> usize {
-        let mesh_epoch = meshes.map_or(0, |m| m.epoch);
-        let inst_epoch = instanced.map_or(0, |c| c.epoch);
-        let base_rows = meshes.map_or(0, |m| m.ids.len());
-        let extra_rows: usize =
-            instanced.map_or(0, |c| c.values.iter().map(InstancedMesh::len).sum());
-        let total = base_rows + extra_rows;
-        if !self.force_rebuild
-            && self.scene_id == scene.id.get()
-            && self.graph_epoch == scene.graph.epoch
-            && self.mesh_epoch == mesh_epoch
-            && self.instanced_epoch == inst_epoch
-            && self.base_mesh_rows == base_rows
-            && self.len() == total
-        {
-            self.refreshed = 0;
-            return 0;
-        }
-        let graph = &scene.graph;
-        // A camera, light or empty node moved: no row of either column changes.
-        let vacant =
-            |sparse: &[u32], slot: u32| sparse.get(slot as usize).is_none_or(|&row| row == VACANT);
-        if !self.force_rebuild
-            && self.scene_id == scene.id.get()
-            && self.mesh_epoch == mesh_epoch
-            && self.instanced_epoch == inst_epoch
-            && self.base_mesh_rows == base_rows
-            && self.len() == total
-            && let Some(moved) = graph.moved_since(self.graph_epoch)
-            && moved.into_iter().flatten().all(|&slot| {
-                meshes.is_none_or(|m| vacant(&m.sparse, slot))
-                    && instanced.is_none_or(|c| vacant(&c.sparse, slot))
-            })
-        {
-            self.stamp(scene, mesh_epoch);
-            self.refreshed = 0;
-            return 0;
-        }
-        self.resize(total);
-        self.kinds.clear();
-        self.dirty.clear();
-        self.instanced_meta.clear();
-        self.instanced_meta.reserve(extra_rows);
-        self.rebuilds += 1;
-        self.version = self.version.wrapping_add(1);
-        self.caster_version = self.version;
-        let (mut any_clustered, mut any_lod) = (false, false);
-        if let Some(meshes) = meshes {
-            let part = Rows {
-                first: 0,
-                boxes: [
-                    &mut self.cx[..base_rows],
-                    &mut self.cy[..base_rows],
-                    &mut self.cz[..base_rows],
-                    &mut self.hx[..base_rows],
-                    &mut self.hy[..base_rows],
-                    &mut self.hz[..base_rows],
-                ],
-                instances: &mut self.instances[..base_rows],
-                double_sided: &mut self.double_sided[..base_rows],
-                kind: &mut self.kind[..base_rows],
-                lod_scale: &mut self.lod_scale[..base_rows],
-            };
-            (any_clustered, any_lod) =
-                part.fill(meshes, &graph.worlds, &graph.inherited, &mut self.kinds);
-            for &kind in &self.kind[..base_rows] {
-                self.kinds.retain(kind);
-            }
-        }
-        #[cfg(feature = "instance-uv-phase")]
-        let has_uv_phases = instanced.is_some_and(|col| {
-            col.values
-                .iter()
-                .any(|im| !im.is_empty() && im.uv_phases.is_some())
-        });
-        #[cfg(feature = "instance-uv-phase")]
-        if has_uv_phases {
-            self.uv_phases.clear();
-            self.uv_phases.resize(total, 0);
-        } else {
-            self.uv_phases.clear();
-        }
-        let mut cursor = base_rows;
-        if let Some(col) = instanced {
-            for (im_row, (&id, im)) in col.ids.iter().zip(&col.values).enumerate() {
-                if im.is_empty() {
-                    continue;
-                }
-                #[cfg(feature = "instance-uv-phase")]
-                if has_uv_phases && let Some(phases) = &im.uv_phases {
-                    let count = im.transforms.len().min(phases.len());
-                    crate::simd::pack::pack_uv_phases_unorm16x2(
-                        &mut self.uv_phases[cursor..cursor + count],
-                        &phases[..count],
-                    );
-                }
-                let slot = id.index();
-                let visible = graph.inherited.get(slot).is_some_and(|&v| v != 0);
-                let parent_world = graph
-                    .worlds
-                    .get(slot)
-                    .copied()
-                    .unwrap_or(Affine3A::IDENTITY);
-                let kind = self.kinds.intern(&im.mesh);
-                // All transforms share this kind, including when the base
-                // column or a previous instanced mesh already used it.
-                self.kinds.kinds[kind as usize].rows += im.len() as u32;
-                let end = cursor + im.len();
-                self.instanced_meta.resize(end - base_rows, (id, im_row));
-                any_clustered |= im.mesh.use_clusters && im.mesh.geometry.has_clusters();
-                any_lod |= im.mesh.has_lod();
-                let ptrs = self.rebuild_ptrs();
-                let fill = |first, last| {
-                    // SAFETY: the table was sized for all transforms. Workers own
-                    // disjoint chunks of cursor..end and join before cursor advances.
-                    let part = unsafe { ptrs.rows_mut(first, last) };
-                    part.fill_instanced(im, cursor, parent_world, visible, kind);
-                };
-                let workers = rebuild_workers(im.len());
-                if workers == 1 {
-                    fill(cursor, end);
-                } else {
-                    let chunk = im.len().div_ceil(workers);
-                    crate::workers::parallel_workers(workers, |wid| {
-                        let first = cursor + wid * chunk;
-                        if first < end {
-                            fill(first, (first + chunk).min(end));
-                        }
-                    });
-                }
-                cursor = end;
-            }
-        }
-        self.base_mesh_rows = base_rows;
-        self.instanced_epoch = inst_epoch;
-        self.any_clustered = any_clustered;
-        self.any_lod = any_lod;
-        self.incremental_move_sync = false;
-        self.moved_static_caster = false;
-        self.stamp(scene, mesh_epoch);
-        self.refreshed = total;
-        total
     }
     pub fn stamp(&mut self, scene: &Scene, mesh_epoch: u64) {
         self.scene_id = scene.id.get();
@@ -651,6 +593,7 @@ impl InstanceTable {
     }
     /// [`Self::write_row`] for a row whose node moved but whose mesh was not
     /// edited: its kind stays.
+    #[inline]
     pub fn move_row(
         &mut self,
         row: usize,
@@ -673,7 +616,7 @@ impl InstanceTable {
         [self.cx[row], self.cy[row], self.cz[row]] = bounds.center.to_array();
         [self.hx[row], self.hy[row], self.hz[row]] = bounds.half_size.to_array();
         self.instances[row] = packed;
-        self.double_sided[row] = u8::from(mesh.double_sided);
+        self.double_sided[row] = sides(mesh, world);
         self.lod_scale[row] = stretch(world.matrix3);
         self.any_clustered |= mesh.use_clusters && mesh.geometry.has_clusters();
         self.any_lod |= mesh.has_lod();

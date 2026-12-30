@@ -11,12 +11,20 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 
 ## Invariants & Naga GLSL 450 Dialect
 
-- **Author custom GPU shaders in GLSL `#version 450` (or TSL) via `ShaderContract`, not raw WGSL.** `LightingPipeline` allows one opaque function (`surface-shader`), not arbitrary per-mesh shaders — use `render_captured_with_effects` or `gpu::Renderer::with_glsl` for full custom passes.
+- **Author custom GPU shaders in GLSL `#version 450` (or TSL) via `ShaderContract`, not raw WGSL.** `LightingPipeline` allows one opaque function (`surface-shader`), not arbitrary per-mesh shaders — use `render_captured_with_effects` or `gpu::Renderer::with_glsl` / `with_shader_and_scene` for full custom passes (`with_trusted_shader_and_scene` is `unsafe` because it disables runtime bounds and loop checks).
+- **Compile errors that name the rewrite:** `d[k++] += 3` → `uint i = k++; d[i] += 3;`, also in an `out`, `inout` or atomic argument (`atomicAdd(d[k++], 1u)`, `f(d[k], k++)`); `a && f()` / `a || f()` where `f` writes → `a ? f() : false` / `a ? true : f()` (`if (a && ray(p, t)) { … }` is fine if only the block reads `t`); `continue` in `do … while` → wrap the rest in an `if`; `float a[2][3]` → `float[3] a[2]`.
+- With `clouds`, use `gpu::cloud::CloudRenderer::pipelines` for built-in shaders. Unsafe `gpu::cloud_layouts::{create_cloud_pipelines, cloud_pipelines}` require Naga-validated WGSL matching the cloud layouts and targets, in-bounds accesses and terminating loops.
 - **Naga strictness:** cast `uint i = uint(gl_VertexIndex);` + `1u`/`2u` before bitwise ops (mixed `int`/`uint` fails validation); use `gl_VertexIndex`/`gl_InstanceIndex` (not `ID`); lowercase `inversesqrt`, `clamp(x, 0.0, 1.0)` (no `saturate`); avoid identifiers `near`, `far`, `packed`.
+- **Global names:** one entry point may declare a global name once (compile error otherwise), whether it is an `in`, `out`, `const`, variable, buffer or member of a block without an instance name; other stages, `ENTRY_*` branches, locals and parameters may use it again. A global that is used must not share its name with a member of a **later** block with an instance name (`in vec4 x; uniform A { vec4 x; } a;`, compile error): rename one or declare the block first.
 - **Depth binding rule:** `.depth_texture_2d` rewrites to `Depth` (pair with `.comparison_sampler` + `texture(sampler2DShadow(t, s), vec3(uv, ref))`, rewritten to `textureSampleCompareLevel` at LOD `0`). For raw `texelFetch(depth_tex, px, 0).r` use `.texture_2d(..., false)`; for uint buffers use `utexture2D` + `.utexture_2d(...)`.
+- **Storage blocks:** write `std430`. A `std140` `buffer` with `float[]`, or with a struct whose size is not a multiple of 16 bytes, is a compile error.
 - **Unit-test runtime shaders:** `compile_glsl_str` is unchecked by `cargo check`; add a `#[test]` calling `compile_glsl_str` for every runtime shader.
+- **Global initial values:** `vec4 y = i;` outside a function may use inputs, buffers, earlier globals and functions; it runs before `main` in source order. Assign in `main` instead (compile error otherwise) if the value has `?:`, `++`, an assignment, an `out` argument, an atomic, a `const` array with a changing index, or is a bare `constant_id` constant. With a `constant_id` constant of the same type in the shader, a value that is one built-in call (`float y = sin(i.x);`) is refused too.
 - **Shadow hazard & dynamic offsets:** do not bind a depth target as sampled in the pass writing it; pass one offset per dynamic binding in ascending binding order (including `0`).
+- **Not in GLSL here:** `gl_ClipDistance`, `gl_CullDistance` and `early_fragment_tests` are a compile error, they cannot be translated. `discard` by a distance of your own, or write WGSL.
 - **Runtime compile cost (`glsl` enabled):** `NodeMaterial::compile()` and `CompiledShader::from_wgsl()` reuse the single WGSL parse from `ShaderContract::validate_wgsl_module` to populate `CompiledShader::layouts` — still prefer `build.rs` or caching compiled shaders outside hot loops.
+- **Shadow map levels:** `textureLod` of a `sampler2DShadow` takes the constant level `0.0` only and `textureGrad` only `vec2(0.0)` twice, anything else is a compile error: WGSL compares depth at level 0 alone.
+- **Weak devices:** drivers may lack cube arrays (`CUBE_ARRAY_TEXTURES`), `packHalf2x16` (`SHADER_F16_IN_F32`), or `MULTISAMPLED_SHADING`. Call `gpu::check_adapter(&adapter)` to see which engine shaders fail and which Cargo features bring them (`ibl` needs cube arrays; `csm`, `hdr`, `baked-light`, `post`, `clouds` need `packHalf2x16`). `gpu::request_device` logs each warning once and still opens the device; refused engine shaders name the missing capability in their error label.
 
 ## `ShaderContract` Surface & Runtime Example
 
@@ -77,11 +85,16 @@ pass.set_bind_group(0, &group, &[u32::try_from(index * stride)?]); // 1 offset p
 
 ## Reflection, `switch`, `parallax.glsl`, `ggx_interval` & Material Previews
 
+- **Pure right side of `&&`:** it is evaluated even if the left side is false. In a trusted module (`create_trusted_shader_module`) guard a buffer index with a nested `if` or `min`, not with `i < n && d[i] …`.
+- **Lists with an array:** `float a[2], b;` means what GLSL says. An array in the header of a `for` with another variable after it is a compile error, and so is `uint a[] = …` without a size.
 - **GLSL `switch` with `return`:** terminating cases (`case 0u: return 1u; ... default: return 0u;`) are normalized automatically for WGSL across all Naga backends. Validation and WGSL writer errors include contract name, entry points, and source path when compiled from file.
+- **Entries of one GLSL source** may declare different blocks at one binding, each reads its own; `block(group, binding)` is the block of the first entry, `layouts` has all.
 - **Reflected member layout (`CompiledShader::layouts`):** `compiled.block(group, binding)`, `compiled.member_offset(group, binding, "field")`, `compiled.member_size(group, binding, "field")`, `compiled.assert_member_offsets(group, binding, &[("a", 0), ("b", 16)])?` (swapped equal-sized lanes), `compiled.assert_member_layouts(group, binding, &[("a", 0, 16), ("b", 16, 16)])?` (also catches narrowed std140 `vec4`→`vec3` lanes at identical offsets/span; mirrored on `ReflectedBlock`), and `block.generate_offsets_rs("MAT")` in `build.rs`.
+- **Atomics in structs:** `atomicAdd(t.p, 1u)` works on members of `buffer` and `shared` structs, and `S c = t;` copies member by member, not as one step. Pass members, not such a struct, to a function.
 - **Binding-free parallax & finite-window GGX helpers:**
   - Include or splice `vela::shader::PARALLAX_GLSL` (`#include "parallax.glsl"` via `vela_shader` built-in headers) for `height_ray_span`, `height_ray_depth`, `height_ray_march` (returns `vec3(hit_uv, depth)`), and `height_ray_shadow` taking any `(texture2D, sampler, vec4 channel, uv, dFdx(uv), dFdy(uv), ...)`.
   - `lighting.glsl` (re-exported via `common.glsl` and mirrored on CPU under feature `software` as `vela::lighting::software::{ggx_cdf, ggx_interval}`) provides cancellation-free `ggx_interval(center, half_width, alpha)` matching `specular_sky_weight`.
+- **Pipeline constants:** a `constant_id` needs the same type and default value in every entry of a GLSL source (compile error otherwise).
 - **Fullscreen procedural material preview (no scene bindings):** pass `&[vela::lighting::shader_include_dir()]` to `preprocess_str_with_includes` / `preprocess_file_with_includes` and `#include "common.glsl"` to reuse `brdf_energy`, `eval_pbr_split`, `ao_multibounce`, `ggx_interval`, and `tonemap`:
 
 ```glsl
@@ -113,3 +126,5 @@ void main() {
 }
 #endif
 ```
+
+- **Additional `lighting.glsl` / `vela::shader::ggx` helpers:** `ggx_rect_integral(center, half_size, alpha_xy)` (independently filtered 2D axes), `ggx_rect_subtract(outer_c, outer_h, inner_c, inner_h, alpha_xy)` (subtract sash rails/mullions analytically), and stage-safe `signed_coverage(d, fw)` / `signed_interval_coverage(d, lo, hi, fw)` / `signed_rim_coverage(d, half_w, fw)` (exact box-filtered coverage for subpixel rims, drying fronts, and wet grout).

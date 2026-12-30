@@ -37,6 +37,9 @@ pub const PREPASS_BAKED_SHADER: &str =
     include_str!(concat!(env!("OUT_DIR"), "/prepass_baked.wgsl"));
 pub const VIS_RESOLVE_BAKED_SHADER: &str =
     include_str!(concat!(env!("OUT_DIR"), "/vis_resolve_baked.wgsl"));
+#[cfg(feature = "area-lights")]
+pub const VIS_RESOLVE_BAKED_NO_AREA_SHADER: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/vis_resolve_baked_no_area.wgsl"));
 
 /// One word per pixel: RGB9E5 light, a place in a light map, or [`NO_LIGHT`].
 pub const BAKED_FORMAT: w::TextureFormat = w::TextureFormat::R32Uint;
@@ -72,6 +75,14 @@ pub struct BakedState {
     pub resolve_pipeline: LazyRender,
     /// Writes the HDR intermediate, as [`crate::gpu_vis::VisResolveState::filtered_pipeline`].
     pub filtered_pipeline: LazyRender,
+    /// Baked resolve variant including rectangular area lights, used only when rect lights are active.
+    #[cfg(feature = "area-lights")]
+    pub area_resolve_pipeline: LazyRender,
+    /// Baked HDR intermediate variant including rectangular area lights.
+    #[cfg(feature = "area-lights")]
+    pub area_filtered_pipeline: LazyRender,
+    #[cfg(all(feature = "area-lights", not(target_arch = "wasm32")))]
+    pub area_warming: [vela_shader::Warming; 2],
     pub sampler: w::Sampler,
     /// Bound while there are no maps.
     pub no_maps: w::TextureView,
@@ -145,6 +156,8 @@ impl BakedState {
                 clusters: clusters.is_some(),
                 baked: true,
                 cutout: false,
+                #[cfg(all(feature = "vertex-colors", not(feature = "materials")))]
+                tint: false,
             };
             PrepassPipelines::new(device, &layout, &prepass_mod, &renderer.map_wraps, kind)
         };
@@ -157,8 +170,21 @@ impl BakedState {
                 Some(&resolve_bgl),
             ],
         );
-        let resolve = |format| {
-            let (layout, module) = (resolve_layout.clone(), resolve_mod.clone());
+        #[cfg(feature = "area-lights")]
+        let base_resolve_mod = {
+            // SAFETY: Build-time Naga-validated GLSL shader matching vis_resolve_baked_no_area_contract().
+            unsafe {
+                create_trusted_shader_module(
+                    device,
+                    Some("vela-lighting vis resolve baked no area"),
+                    VIS_RESOLVE_BAKED_NO_AREA_SHADER,
+                )
+            }
+        };
+        #[cfg(not(feature = "area-lights"))]
+        let base_resolve_mod = resolve_mod.clone();
+        let resolve = |module: &w::ShaderModule, format| {
+            let (layout, module) = (resolve_layout.clone(), module.clone());
             LazyPipeline::slow(device, move |device| {
                 crate::gpu_vis::create_resolve_pipeline(device, &layout, &module, format)
             })
@@ -178,8 +204,14 @@ impl BakedState {
         Self {
             prepass_pipeline: prepass(None),
             prepass_virtual: prepass(Some(&renderer.culler.layouts.virtual_bgl)),
-            resolve_pipeline: resolve(renderer.surface_format),
-            filtered_pipeline: resolve(HDR_FORMAT),
+            resolve_pipeline: resolve(&base_resolve_mod, renderer.surface_format),
+            filtered_pipeline: resolve(&base_resolve_mod, HDR_FORMAT),
+            #[cfg(feature = "area-lights")]
+            area_resolve_pipeline: resolve(&resolve_mod, renderer.surface_format),
+            #[cfg(feature = "area-lights")]
+            area_filtered_pipeline: resolve(&resolve_mod, HDR_FORMAT),
+            #[cfg(all(feature = "area-lights", not(target_arch = "wasm32")))]
+            area_warming: Default::default(),
             sampler: device.create_sampler(&w::SamplerDescriptor {
                 label: Some("vela-lighting light maps"),
                 mag_filter: w::FilterMode::Linear,
@@ -203,6 +235,9 @@ impl BakedState {
         self.prepass_pipeline.add_to(set);
         self.prepass_virtual.add_to(set);
         set.add(&self.resolve_pipeline).add(&self.filtered_pipeline);
+        #[cfg(feature = "area-lights")]
+        set.add(&self.area_resolve_pipeline)
+            .add(&self.area_filtered_pipeline);
         #[cfg(feature = "hdr-transparency")]
         set.add(&self.blend.pipeline);
     }
@@ -277,6 +312,45 @@ impl BakedState {
             &self.filtered_pipeline
         } else {
             &self.resolve_pipeline
+        }
+    }
+
+    /// The resolve pipeline for `intermediate` and whether rectangular area lights are active.
+    pub fn resolve_for(&self, intermediate: bool, area_lights: bool) -> &LazyRender {
+        #[cfg(feature = "area-lights")]
+        if area_lights {
+            return if intermediate {
+                &self.area_filtered_pipeline
+            } else {
+                &self.area_resolve_pipeline
+            };
+        }
+        #[cfg(not(feature = "area-lights"))]
+        let _ = area_lights;
+        self.resolve_into(intermediate)
+    }
+
+    /// Select the baked resolve pipeline for a live frame, warming the area variant in the background.
+    pub fn resolve_for_draw(&self, intermediate: bool, area_lights: bool) -> &LazyRender {
+        #[cfg(feature = "area-lights")]
+        {
+            let area = if intermediate {
+                &self.area_filtered_pipeline
+            } else {
+                &self.area_resolve_pipeline
+            };
+            crate::gpu_vis::select_area_pipeline(
+                self.resolve_into(intermediate),
+                area,
+                #[cfg(not(target_arch = "wasm32"))]
+                &self.area_warming[usize::from(intermediate)],
+                area_lights,
+            )
+        }
+        #[cfg(not(feature = "area-lights"))]
+        {
+            let _ = area_lights;
+            self.resolve_into(intermediate)
         }
     }
 

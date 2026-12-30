@@ -809,8 +809,10 @@ pub fn build_lod0_meshlets(
     for (part, chunk) in parts.iter().zip(meshlets.chunks(Lod0Part::CHUNK)) {
         for (m, &vert_count) in chunk.iter().zip(&part.vert_counts) {
             let tri_count = m.tris.len() as u32;
-            let center = (m.aabb_min + m.aabb_max) * 0.5;
-            let half = (m.aabb_max - m.aabb_min) * 0.5;
+            let Bounds {
+                center,
+                half_size: half,
+            } = Bounds::from_min_max(m.aabb_min, m.aabb_max);
 
             clusters.ranges.push([first, tri_count * 3]);
             clusters.cx.push(center.x);

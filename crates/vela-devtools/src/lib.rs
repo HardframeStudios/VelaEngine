@@ -22,7 +22,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -55,13 +55,38 @@ pub struct CustomCommandSpec {
     pub read_only: bool,
 }
 
+/// Callback invoked when new remote/in-process inspector demand arrives (HTTP, MCP,
+/// screenshot/comic/video subscription, or queued command) so a parked event loop can wake.
+pub type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
+/// Shared wake signal installed by a host event loop (e.g. `winit::event_loop::EventLoopProxy`).
+#[derive(Default)]
+pub struct WakeSignal {
+    pub hook: RwLock<Option<WakeCallback>>,
+}
+
+impl WakeSignal {
+    pub fn set(&self, hook: Option<WakeCallback>) {
+        *self.hook.write().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    pub fn notify(&self) {
+        let cb = self.hook.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Hub {
     #[cfg(feature = "capture")]
     pub media: Arc<media::Media>,
     pub history: Arc<RwLock<History>>,
     pub commands: mpsc::SyncSender<Request>,
+    pub pending_commands: Arc<AtomicUsize>,
     pub watch: Arc<Audience>,
+    pub wake: Arc<WakeSignal>,
     pub custom_commands: Arc<RwLock<Vec<CustomCommandSpec>>>,
 }
 
@@ -73,21 +98,27 @@ pub struct Audience {
     pub epoch: Instant,
     /// Milliseconds after `epoch` of the latest request, plus one. Zero before the first.
     pub last_request: AtomicU64,
+    pub wake: Arc<WakeSignal>,
 }
 impl Default for Audience {
     fn default() -> Self {
-        Self {
-            epoch: Instant::now(),
-            last_request: AtomicU64::new(0),
-        }
+        Self::with_wake(Arc::default())
     }
 }
 impl Audience {
     /// How long a host keeps capturing after the latest request.
     pub const WINDOW: Duration = Duration::from_secs(2);
+    pub fn with_wake(wake: Arc<WakeSignal>) -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_request: AtomicU64::new(0),
+            wake,
+        }
+    }
     pub fn touch(&self) {
         let now = self.epoch.elapsed().as_millis() as u64 + 1;
         self.last_request.store(now, Ordering::Relaxed);
+        self.wake.notify();
     }
     /// Whether a client asked for something within [`Self::WINDOW`].
     pub fn watched(&self) -> bool {
@@ -109,19 +140,31 @@ pub struct Request {
     pub reply: mpsc::SyncSender<Reply>,
 }
 
+/// Dropped after the receiver, including when a caller moves the hub out of a recorder.
+pub struct CommandDrain(pub Arc<AtomicUsize>);
+
+impl Drop for CommandDrain {
+    fn drop(&mut self) {
+        self.0.store(0, Ordering::Release);
+    }
+}
+
 pub struct Recorder {
     pub hub: Hub,
     pub commands: mpsc::Receiver<Request>,
+    pub drain: CommandDrain,
     pub sequence: u64,
     pub last_publish: Option<Instant>,
 }
 impl Recorder {
     pub fn new(capacity: usize) -> Self {
         let (tx, rx) = mpsc::sync_channel(16);
+        let wake = Arc::new(WakeSignal::default());
+        let pending_commands = Arc::new(AtomicUsize::new(0));
         Self {
             hub: Hub {
                 #[cfg(feature = "capture")]
-                media: Arc::default(),
+                media: Arc::new(media::Media::with_wake(wake.clone())),
                 history: Arc::new(RwLock::new(History {
                     capacity: capacity.max(1),
                     paused: false,
@@ -130,10 +173,13 @@ impl Recorder {
                     published: None,
                 })),
                 commands: tx,
-                watch: Arc::default(),
+                pending_commands: pending_commands.clone(),
+                watch: Arc::new(Audience::with_wake(wake.clone())),
+                wake,
                 custom_commands: Arc::new(RwLock::new(Vec::new())),
             },
             commands: rx,
+            drain: CommandDrain(pending_commands),
             sequence: 0,
             last_publish: None,
         }
@@ -180,9 +226,13 @@ impl Recorder {
     }
     /// Do not apply requests left in the queue by a timed-out caller.
     pub fn pending(&self) -> Option<Request> {
-        self.commands
-            .try_iter()
-            .find(|r| r.deadline > Instant::now())
+        while let Ok(request) = self.commands.try_recv() {
+            self.hub.finish_command();
+            if request.deadline > Instant::now() {
+                return Some(request);
+            }
+        }
+        None
     }
 }
 impl Hub {
@@ -258,17 +308,60 @@ impl Hub {
             .png()
             .map_err(Error::msg)
     }
+    /// Install a wake hook invoked whenever new inspector demand arrives (HTTP/MCP touch,
+    /// queued command, or media capture subscription).
+    pub fn set_wake_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.wake.set(Some(Arc::new(hook)));
+    }
+
+    /// Remove any installed wake hook.
+    pub fn clear_wake_hook(&self) {
+        self.wake.set(None);
+    }
+
+    /// Whether at least one command is currently queued for the host to drain.
+    pub fn has_pending_commands(&self) -> bool {
+        self.pending_commands.load(Ordering::Acquire) > 0
+    }
+
+    /// Whether a capture subscription or queued command currently needs a host tick.
+    pub fn has_active_demand(&self) -> bool {
+        #[cfg(feature = "capture")]
+        if self.media.active.load(Ordering::Acquire) {
+            return true;
+        }
+        self.has_pending_commands()
+    }
+
+    /// Also tolerate requests sent directly through the public channel or a concurrent close.
+    pub fn finish_command(&self) {
+        let _ = self
+            .pending_commands
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+    }
+
     /// Queue a command for the host and return at once. Only the host can acknowledge a
     /// mutation: its reply arrives after it handled the command, or never if it was late.
     pub fn submit(&self, command: Command) -> anyhow::Result<mpsc::Receiver<Reply>> {
         let (tx, rx) = mpsc::sync_channel(1);
+        // The host can drain a request as soon as try_send publishes it.
+        self.pending_commands.fetch_add(1, Ordering::Release);
         self.commands
             .try_send(Request {
                 command,
                 deadline: Instant::now() + COMMAND_TIMEOUT,
                 reply: tx,
             })
-            .map_err(|e| anyhow!("{e}"))?;
+            .map_err(|e| {
+                match e {
+                    mpsc::TrySendError::Full(_) => self.finish_command(),
+                    mpsc::TrySendError::Disconnected(_) => {
+                        self.pending_commands.store(0, Ordering::Release);
+                    }
+                }
+                anyhow!("{e}")
+            })?;
+        self.wake.notify();
         Ok(rx)
     }
     /// [`Hub::submit`] and wait for the reply, from a client thread. A browser runs the

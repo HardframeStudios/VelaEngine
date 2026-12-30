@@ -3,9 +3,12 @@
 
 use super::super::{
     Quadric, SheetTally, SimplifyWorkspace, can_collapse_topological_scaled, collect_edges,
-    collect_wedge_ring, queue_collapse, refit_normals_fem,
+    queue_collapse, refit_normals_fem, wedge_ring_iter,
 };
-use super::prune_disconnected_components;
+use super::{
+    PART_AREA_GUARD_MIN_FRAC, PART_AREA_LOSS_TOL_FRAC, charge_component_area_loss,
+    collapse_area_delta, init_component_areas, prune_disconnected_components,
+};
 use crate::{
     clusters::MAX_GPU_CLUSTER_TRIANGLES,
     dag::{DagBuildConfig, DyadicLattice, MAX_CLUSTER_VERTICES, MeshletRaw, spatial_meshlets},
@@ -172,14 +175,13 @@ pub fn execute_collapse(
 
     // Coupled multi-wedge collapse: move every wedge in `ring(u)` and `ring(v)` in lockstep,
     // merging compatible normals and splicing sharp crease wedges into `ring(v)`.
-    let mut ru = [0u32; 32];
-    let mut rv = [0u32; 32];
-    let nu = collect_wedge_ring(&ws.wedge_next, u, &mut ru);
-    let nv = collect_wedge_ring(&ws.wedge_next, v, &mut rv);
     ws.u_wedges.clear();
-    ws.u_wedges.extend_from_slice(&ru[..nu]);
+    ws.u_wedges
+        .extend(wedge_ring_iter(&ws.wedge_next, u).map(|w| w as u32));
     ws.v_wedges.clear();
-    ws.v_wedges.extend_from_slice(&rv[..nv]);
+    ws.v_wedges
+        .extend(wedge_ring_iter(&ws.wedge_next, v).map(|w| w as u32));
+    let nv = ws.v_wedges.len();
 
     for i in 0..ws.u_wedges.len() {
         let w = ws.u_wedges[i] as usize;
@@ -522,7 +524,6 @@ pub fn simplify_one_group(
 
     // Add Garland-Heckbert border penalty planes on open outer perimeter edges (canonical-aware).
     let edge_min_len = (q * 0.25).max(1e-12);
-    let mut ring_a = [0u32; 32];
     for (ti, &t) in ws.tris.iter().enumerate() {
         let orig_n = ws.tri_orig_fn[ti];
         if orig_n.length_squared() <= 0.5 {
@@ -535,10 +536,9 @@ pub fn simplify_one_group(
             }
             let lc_b = ws.local_canon[b];
             let head_a = ws.canon_head[ws.local_canon[a] as usize] as usize;
-            let na = collect_wedge_ring(&ws.wedge_next, head_a, &mut ring_a);
             let mut opposite = None;
-            for &wa in &ring_a[..na] {
-                for &ti2 in &ws.local_vtris[wa as usize] {
+            for wa in wedge_ring_iter(&ws.wedge_next, head_a) {
+                for &ti2 in &ws.local_vtris[wa] {
                     let t2 = ws.tris[ti2 as usize];
                     if ws.local_canon[t2[0] as usize] == lc_b
                         || ws.local_canon[t2[1] as usize] == lc_b
@@ -583,6 +583,8 @@ pub fn simplify_one_group(
     ws.orig_nrm.clear();
     ws.orig_nrm.extend_from_slice(&ws.local_nrm);
 
+    let (num_orig_comps, mut area_guard) = init_component_areas(ws);
+
     collect_edges(ws);
     ws.edge_cost.clear();
     ws.edge_opt.clear();
@@ -613,6 +615,17 @@ pub fn simplify_one_group(
     let mut retried = false;
     while alive_count > ctx.target_tris {
         let Some((best_ei_u, cost_bits)) = ws.heap.pop() else {
+            if area_guard {
+                area_guard = false;
+                for ei in 0..ws.edges.len() {
+                    queue_collapse(ws, ei, ctx.lattice, None);
+                }
+                #[cfg(feature = "asset-light")]
+                if let Some(l) = &mut lit {
+                    l.unprice(ws);
+                }
+                continue;
+            }
             if retried {
                 break;
             }
@@ -642,6 +655,16 @@ pub fn simplify_one_group(
         if !can_collapse_topological_scaled(ws, u, v, p_opt, min_area2) {
             continue;
         }
+        let area_delta = if area_guard {
+            let cid = ws.orig_comp_of_canon[ws.local_canon[v] as usize] as usize;
+            let d = collapse_area_delta(ws, u, v, p_opt);
+            if ws.surv_comp_area[cid] + d < ws.orig_comp_area[cid] * PART_AREA_GUARD_MIN_FRAC {
+                continue;
+            }
+            Some((cid, d))
+        } else {
+            None
+        };
 
         #[cfg(feature = "asset-light")]
         if let Some(((_, source), l)) = ctx.light.zip(lit.as_mut()) {
@@ -661,6 +684,9 @@ pub fn simplify_one_group(
         #[cfg(feature = "asset-light")]
         if let Some(l) = &mut lit {
             ws.uv_targets = l.commit();
+        }
+        if let Some((cid, d)) = area_delta {
+            ws.surv_comp_area[cid] = (ws.surv_comp_area[cid] + d).max(0.0);
         }
         max_err = max_err.max(err);
         execute_collapse(
@@ -745,7 +771,13 @@ pub fn simplify_one_group(
 
     // Prune smallest disconnected foliage/card components when edge collapses alone stall.
     if alive_count > ctx.target_tris {
-        prune_disconnected_components(ws, ctx.target_tris, &mut alive_count, &mut max_err);
+        prune_disconnected_components(
+            ws,
+            ctx.lattice,
+            ctx.target_tris,
+            &mut alive_count,
+            &mut max_err,
+        );
     }
 
     // Never delete arbitrary triangles to fit one root meshlet. A stalled
@@ -754,6 +786,9 @@ pub fn simplify_one_group(
     ws.centroid_d2.clear();
     if ctx.cfg.fem_normals {
         refit_normals_fem(ws, max_err);
+    }
+    if alive_count < ws.tris.len() {
+        charge_component_area_loss(ws, num_orig_comps, PART_AREA_LOSS_TOL_FRAC, &mut max_err);
     }
 
     // Charge actual surface deviation in both directions, including pruned

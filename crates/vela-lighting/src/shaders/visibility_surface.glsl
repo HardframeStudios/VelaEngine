@@ -1,3 +1,6 @@
+#ifdef VELA_TINT_TARGET
+layout(set = 3, binding = 1) uniform texture2D tint_tex;
+#endif
 #ifdef VELA_APP_SURFACE
 VELA_APP_SURFACE_SOURCE
 #endif
@@ -7,6 +10,9 @@ Surface visible_surface(ivec2 px, vec2 pixel, uvec4 vis) {
     vec2 screen_uv = pixel*frame.viewport.zw;
     uint row = (vis.x & 0x7FFFFFFFu) - 1u;
     Instance inst = instances[row];
+#ifdef VELA_TINT_TARGET
+    inst.base.rgb *= texelFetch(tint_tex, px, 0).rgb;
+#endif
     vec3 n = unpack_oct_normal(vis.y);
     float z_ndc = texelFetch(vis_depth_tex, px, 0).r;
     vec2 ndc = vec2(screen_uv.x * 2.0 - 1.0, 1.0 - screen_uv.y * 2.0);

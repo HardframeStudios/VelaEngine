@@ -19,6 +19,7 @@ use crate::gpu_layouts::{PrepassUniform, ResolveUniform};
 use crate::{
     LightingSettings, STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS, STAGE_GTAO, STAGE_HDR,
     gpu::LitRenderer,
+    gpu::PATTERN_SPAN,
     gpu_layouts::{FrameInputs, LitFrameUniform},
 };
 use glam::{Mat4, Vec3};
@@ -215,6 +216,11 @@ impl LitRenderer {
                 s.fog.sky_fade_start,
                 s.fog.sun_angular_radius,
             ],
+            origin: {
+                let near = |o: f64| (o - (o / PATTERN_SPAN).round() * PATTERN_SPAN) as f32;
+                let [x, y, z] = self.origin.map(near);
+                [x, y, z, 0.]
+            },
             clip: clip.to_cols_array_2d(),
             inv_clip_rel: inv_clip_rel.to_cols_array_2d(),
             cascade_vp: [Mat4::IDENTITY.to_cols_array_2d(); 4],
@@ -328,6 +334,13 @@ impl LitRenderer {
             let lights = &inputs.local_lights
                 [..inputs.local_lights.len().min(self.lights_capacity as usize)];
             self.active_local_lights = lights.len() as u32;
+            #[cfg(feature = "area-lights")]
+            {
+                self.has_area_lights = (mask & STAGE_CLUSTERED_LIGHTS != 0)
+                    && lights
+                        .iter()
+                        .any(crate::cluster::GpuLocalLight::is_rect_area);
+            }
             if mask & STAGE_CLUSTERED_LIGHTS == 0 {
                 // Volume shaders use the grid dimensions as their enable flag.
                 lit.grid_dims = [0; 4];
@@ -419,9 +432,21 @@ impl LitRenderer {
                     self.screen.gtao_height as f32,
                 ],
                 tuning: [
-                    s.gtao.max_screen_fraction,
-                    s.gtao.thickness_fraction,
-                    s.gtao.reject_power,
+                    if s.gtao.max_screen_fraction.is_finite() {
+                        s.gtao.max_screen_fraction.clamp(0.0, 1.0)
+                    } else {
+                        0.085
+                    },
+                    if s.gtao.thickness_fraction.is_finite() {
+                        s.gtao.thickness_fraction.clamp(1e-3, 10.0)
+                    } else {
+                        0.25
+                    },
+                    if s.gtao.reject_power.is_finite() {
+                        s.gtao.reject_power.clamp(1e-3, 16.0)
+                    } else {
+                        2.0
+                    },
                     if cam.orthographic { 1.0 } else { 0.0 },
                 ],
                 counts: [

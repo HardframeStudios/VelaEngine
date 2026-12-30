@@ -2,6 +2,10 @@
 //! contiguous-blit + GPU compute scatter uploader for sparse edits, shared
 //! [`GpuScene`] resource owner, and device creation helpers.
 
+#[path = "gpu_instances_stage.rs"]
+pub mod stage;
+pub use stage::*;
+
 use super::{BufferTooLarge, GeometryPool, w};
 use crate::{
     shader::{
@@ -10,7 +14,7 @@ use crate::{
     },
     view::{Instance, InstanceTable},
 };
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, atomic::Ordering};
 
 /// Compiled GLSL compute shader scattering sparse `Instance` updates on the GPU.
 pub const INSTANCE_SCATTER_SHADER: &str =
@@ -162,6 +166,12 @@ pub struct InstanceBuffer {
     pub capacity: u64,
     /// Incremented whenever `buffer` is replaced: rebuild bind groups that hold it.
     pub generation: u64,
+    /// Shared lease pinned by prepared renderers so another camera cannot overwrite `buffer` in place.
+    pub lease: crate::gpu::GpuRef<()>,
+    /// In-flight encoder upload tracker for `buffer` (shared with `on_submitted_work_done` guards).
+    pub flight: Arc<BufferFlight>,
+    /// Detached buffers reused once free and dropped once idle.
+    pub spare: Vec<SpareInstanceBuffer>,
     /// Identity and state of the table at the last upload.
     pub table_id: u32,
     pub scene_id: u32,
@@ -177,8 +187,12 @@ pub struct InstanceBuffer {
     pub runs: Vec<(u32, u32)>,
     /// Retained `(start_idx, end_idx)` ranges into `self.rows` scheduled for GPU scatter.
     pub scatter_ranges: Vec<(usize, usize)>,
-    /// Lazy GPU scatter state used by [`InstanceBuffer::upload_scattered`] + [`InstanceBuffer::flush_scatter`].
+    /// Scratch run ranges for staged copy uploads.
+    pub copy_runs: Vec<(usize, usize)>,
+    /// Lazy GPU scatter state kept for explicit prewarm via [`InstanceBuffer::prepare_scatter`].
     pub scatter: Option<InstanceScatterState>,
+    /// Encoder-ordered staging slots and pending uploads for [`Self::upload_scattered`].
+    pub staged: InstanceStager,
     pub scatter_pipeline: ScatterPipeline,
 }
 
@@ -190,6 +204,9 @@ impl InstanceBuffer {
             buffer: Self::storage(device, 1024),
             capacity: 1024,
             generation: 0,
+            lease: crate::gpu::GpuRef::new(()),
+            flight: Arc::new(BufferFlight::default()),
+            spare: Vec::new(),
             table_id: 0,
             scene_id: 0,
             scene_epochs: [0; 3],
@@ -200,7 +217,9 @@ impl InstanceBuffer {
             rows: Vec::with_capacity(1024),
             runs: Vec::with_capacity(64),
             scatter_ranges: Vec::with_capacity(64),
+            copy_runs: Vec::with_capacity(MAX_UPLOAD_RUNS),
             scatter: None,
+            staged: InstanceStager::default(),
             scatter_pipeline: ScatterPipeline::new(device),
         }
     }
@@ -232,9 +251,10 @@ impl InstanceBuffer {
         self.upload_impl(device, queue, table, false)
     }
 
-    /// Bring the buffer up to date with `table`, using hybrid contiguous `queue.write_buffer`
-    /// plus a single GPU compute scatter pass when > [`MAX_UPLOAD_RUNS`] sparse runs are dirty.
-    /// The caller MUST invoke [`Self::flush_scatter`] on its command encoder before reading `buffer`.
+    /// Bring the buffer up to date with `table`, staging in-place copies and GPU compute scatter
+    /// passes to run inside each camera's command encoder.
+    /// The caller MUST invoke [`Self::flush_scatter`] or [`Self::flush_scatter_for`] on its command
+    /// encoder before reading `buffer`, and submit encoders of a shared `GpuScene` in `encode` order.
     pub fn upload_scattered(
         &mut self,
         device: &w::Device,
@@ -244,24 +264,118 @@ impl InstanceBuffer {
         self.upload_impl(device, queue, table, true)
     }
 
-    /// Encode any pending GPU scatter compute pass queued by [`Self::upload_scattered`].
-    pub fn flush_scatter(&mut self, encoder: &mut w::CommandEncoder) {
-        let Some(scatter) = self.scatter.as_mut() else {
+    /// Pin the currently active instance buffer for a prepared frame so another camera's
+    /// subsequent upload switches to a separate buffer instead of overwriting this one.
+    pub fn pin(&self) -> (w::Buffer, u64, crate::gpu::GpuRef<()>) {
+        (self.buffer.clone(), self.generation, self.lease.clone())
+    }
+
+    /// Reclaim unpinned spare and staging buffers that have remained idle.
+    /// Costs a single empty check when no spare or staging buffers exist.
+    #[inline]
+    pub fn retire_idle_spares(&mut self) {
+        self.staged.retire_idle();
+        if self.spare.is_empty() {
             return;
+        }
+        self.spare.retain_mut(|slot| {
+            if !slot.is_free() {
+                slot.idle_frames = 0;
+                return true;
+            }
+            slot.idle_frames = slot.idle_frames.saturating_add(1);
+            slot.idle_frames < SPARE_IDLE_UPLOADS
+        });
+    }
+
+    /// Switch away from a buffer pinned by another prepared renderer, reusing a free spare
+    /// buffer when available so no GPU allocation occurs after warmup. When `require_idle_gpu` is
+    /// `true` (direct `queue.write_buffer` uploads), skips spares with in-flight encoder work.
+    /// Returns `true` when a brand-new buffer was allocated.
+    pub fn switch_pinned_buffer(
+        &mut self,
+        device: &w::Device,
+        rows: u64,
+        require_idle_gpu: bool,
+    ) -> Result<bool, BufferTooLarge> {
+        self.spare
+            .retain(|slot| slot.capacity >= rows || !slot.is_free());
+        let reused = self
+            .spare
+            .iter()
+            .position(|slot| {
+                slot.capacity >= rows
+                    && slot.lease.strong_count() == 0
+                    && (!require_idle_gpu || slot.flight.in_flight.load(Ordering::Acquire) == 0)
+            })
+            .map(|idx| self.spare.swap_remove(idx));
+        let brand_new = reused.is_none();
+        let (next_buf, next_cap, next_flight) = match reused {
+            Some(slot) => {
+                slot.flight.lost.store(false, Ordering::Release);
+                (slot.buffer, slot.capacity, slot.flight)
+            }
+            None => {
+                let limit = GeometryPool::storage_limit(device)
+                    .min((1u64 << crate::view::lod::ROW_BITS) * Self::BYTES);
+                if rows * Self::BYTES > limit {
+                    return Err(BufferTooLarge {
+                        required: rows * Self::BYTES,
+                        limit,
+                    });
+                }
+                let cap = self
+                    .capacity
+                    .max(rows)
+                    .checked_next_power_of_two()
+                    .unwrap_or(limit / Self::BYTES)
+                    .min(limit / Self::BYTES)
+                    .max(rows.max(1));
+                (
+                    Self::storage(device, cap),
+                    cap,
+                    Arc::new(BufferFlight::default()),
+                )
+            }
         };
-        if scatter.pending_count == 0 {
-            return;
+        let old_buf = std::mem::replace(&mut self.buffer, next_buf);
+        let old_cap = std::mem::replace(&mut self.capacity, next_cap);
+        let old_lease = std::mem::replace(&mut self.lease, crate::gpu::GpuRef::new(()));
+        let old_weak = crate::gpu::GpuRef::downgrade(&old_lease);
+        drop(old_lease);
+        let old_flight = std::mem::replace(&mut self.flight, next_flight);
+        if self.spare.len() >= MAX_SPARE_BUFFERS
+            && let Some(idx) = self.spare.iter().position(SpareInstanceBuffer::is_free)
+        {
+            self.spare.swap_remove(idx);
         }
-        if let Some(bg) = &scatter.bg {
-            let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                label: Some("vela instance scatter"),
-                timestamp_writes: None,
+        if self.spare.len() < MAX_SPARE_BUFFERS {
+            self.spare.push(SpareInstanceBuffer {
+                buffer: old_buf,
+                capacity: old_cap,
+                lease: old_weak,
+                flight: old_flight,
+                idle_frames: 0,
             });
-            pass.set_pipeline(&scatter.pipeline.pipeline);
-            pass.set_bind_group(0, bg, &[]);
-            pass.dispatch_workgroups(scatter.pending_count.div_ceil(64), 1, 1);
         }
-        scatter.pending_count = 0;
+        self.generation += 1;
+        self.staged.prune_orphans(self.generation);
+        Ok(brand_new)
+    }
+
+    /// Encode any pending staged copies and GPU scatter compute passes queued by
+    /// [`Self::upload_scattered`] for the current buffer generation.
+    /// Command encoders targeting a shared `GpuScene` must be submitted in `encode` order.
+    pub fn flush_scatter(&mut self, encoder: &mut w::CommandEncoder) {
+        self.staged
+            .flush_for(encoder, self.generation, &self.scatter_pipeline);
+    }
+
+    /// Like [`Self::flush_scatter`], but only flushes pending staged updates targeting `generation`.
+    /// Command encoders targeting a shared `GpuScene` must be submitted in `encode` order.
+    pub fn flush_scatter_for(&mut self, encoder: &mut w::CommandEncoder, generation: u64) {
+        self.staged
+            .flush_for(encoder, generation, &self.scatter_pipeline);
     }
 
     pub fn upload_impl(
@@ -271,28 +385,38 @@ impl InstanceBuffer {
         table: &InstanceTable,
         allow_scatter: bool,
     ) -> Result<(), BufferTooLarge> {
+        self.staged.prune_orphans(self.generation);
         let rows = table.instances.len() as u64;
         let epochs = [table.mesh_epoch, table.graph_epoch, table.instanced_epoch];
+        let lost = self.flight.lost.load(Ordering::Acquire);
+        let direct_conflict = !allow_scatter && self.flight.in_flight.load(Ordering::Acquire) > 0;
+        let pending_here = self.staged.has_pending_for(self.generation);
         // Independently synced tables use the same column order. A match can
-        // switch the delta baseline, but never discharge a pending scatter.
+        // switch the delta baseline, but never discharge a pending or unsubmitted staged upload.
         if self.table_id != table.id
             && table.scene_id != 0
             && self.scene_id == table.scene_id
             && self.scene_epochs == epochs
             && self.row_count == rows
             && !table.force_rebuild
-            && self.scatter.as_ref().is_none_or(|s| s.pending_count == 0)
+            && !pending_here
+            && !lost
+            && !direct_conflict
         {
             self.table_id = table.id;
             self.version = table.version;
             self.rebuilds = table.rebuilds;
             self.uploaded_bytes = 0;
+            self.retire_idle_spares();
             return Ok(());
         }
-        let mut full = self.table_id != table.id
+        let mut full = lost
+            || self.table_id != table.id
             || self.scene_id != table.scene_id
             || self.rebuilds != table.rebuilds
             || table.version.wrapping_sub(self.version) > 1;
+        let mut switched = false;
+        let mut brand_new = false;
         if rows > self.capacity {
             let limit = GeometryPool::storage_limit(device)
                 .min((1u64 << crate::view::lod::ROW_BITS) * Self::BYTES);
@@ -307,22 +431,48 @@ impl InstanceBuffer {
                 .unwrap_or(limit / Self::BYTES)
                 .min(limit / Self::BYTES);
             self.buffer = Self::storage(device, self.capacity);
+            self.lease = crate::gpu::GpuRef::new(());
+            self.flight = Arc::new(BufferFlight::default());
+            self.spare.retain(|slot| !slot.is_free());
             self.generation += 1;
+            self.staged.prune_orphans(self.generation);
             full = true;
+            switched = true;
+            brand_new = true;
         }
         self.uploaded_bytes = 0;
+        let pinned = crate::gpu::GpuRef::strong_count(&self.lease) > 1;
         // The delta survives camera-only syncs for readers one version behind.
-        // Do not replay it or cancel a scatter still awaiting this frame's encoder.
-        if !full && table.version == self.version && allow_scatter {
+        // Do not replay it or cancel a staged update still awaiting this frame's encoder.
+        if !full && table.version == self.version && allow_scatter && !(pending_here && pinned) {
+            self.retire_idle_spares();
             return Ok(());
         }
-        if let Some(scatter) = self.scatter.as_mut() {
-            full |= scatter.pending_count != 0;
-            scatter.pending_count = 0;
+        let will_write = full
+            || direct_conflict
+            || (table.version != self.version && !table.dirty.is_empty())
+            || pending_here;
+        if !switched && will_write && (pinned || direct_conflict) {
+            brand_new = self.switch_pinned_buffer(device, rows, !allow_scatter)?;
+            full = true;
+            switched = true;
         }
+        if lost {
+            self.flight.lost.store(false, Ordering::Release);
+        }
+        if !switched && self.staged.drop_pending_for(self.generation) {
+            full = true;
+        }
+        // Only direct-write via queue.write_buffer when the caller does not flush on an encoder
+        // (`!allow_scatter`) or when `self.buffer` was just allocated (`brand_new`).
+        let stage_writes = allow_scatter && !brand_new;
         if full || (table.version != self.version && table.dirty.len() * 2 > table.instances.len())
         {
-            self.write(queue, table, 0, table.instances.len());
+            if stage_writes {
+                self.stage_write(device, queue, table, &[(0, table.instances.len())]);
+            } else {
+                self.write(queue, table, 0, table.instances.len());
+            }
         } else if table.version != self.version && !table.dirty.is_empty() {
             self.rows.clear();
             self.rows.extend_from_slice(&table.dirty);
@@ -351,19 +501,41 @@ impl InstanceBuffer {
             if let (Some(&(first, _)), Some(&(_, last))) = (self.runs.first(), self.runs.last()) {
                 let span_rows = u64::from(last - first) + 1;
                 if self.runs.len() <= MAX_UPLOAD_RUNS {
-                    for idx in 0..self.runs.len() {
-                        let (a, b) = self.runs[idx];
-                        self.write(queue, table, a as usize, b as usize + 1);
+                    if stage_writes {
+                        self.copy_runs.clear();
+                        for &(a, b) in &self.runs {
+                            self.copy_runs.push((a as usize, b as usize + 1));
+                        }
+                        let runs = std::mem::take(&mut self.copy_runs);
+                        self.stage_write(device, queue, table, &runs);
+                        self.copy_runs = runs;
+                    } else {
+                        for idx in 0..self.runs.len() {
+                            let (a, b) = self.runs[idx];
+                            self.write(queue, table, a as usize, b as usize + 1);
+                        }
                     }
                 } else if !allow_scatter
                     || !self.scatter_pipeline.ready()
                     || run_rows.saturating_mul(2) >= span_rows
                 {
-                    self.write(queue, table, first as usize, last as usize + 1);
+                    if stage_writes {
+                        self.stage_write(
+                            device,
+                            queue,
+                            table,
+                            &[(first as usize, last as usize + 1)],
+                        );
+                    } else {
+                        self.write(queue, table, first as usize, last as usize + 1);
+                    }
                 } else {
-                    self.upload_hybrid_scatter(device, queue, table)?;
+                    self.upload_hybrid_scatter(device, queue, table, stage_writes)?;
                 }
             }
+        }
+        if !switched {
+            self.retire_idle_spares();
         }
         self.scene_epochs = epochs;
         self.row_count = rows;
@@ -443,21 +615,45 @@ impl InstanceBuffer {
         }
     }
 
+    /// Stage contiguous runs into a free staging slot and queue an encoder-side copy.
+    pub fn stage_write(
+        &mut self,
+        device: &w::Device,
+        queue: &w::Queue,
+        table: &InstanceTable,
+        runs: &[(usize, usize)],
+    ) {
+        self.uploaded_bytes += self.staged.stage_runs(
+            device,
+            queue,
+            table,
+            runs,
+            (
+                &self.buffer,
+                self.generation,
+                crate::gpu::GpuRef::downgrade(&self.lease),
+                &self.flight,
+            ),
+        );
+    }
+
     /// Hybrid upload for > [`MAX_UPLOAD_RUNS`] sparse runs: contiguous runs >= [`LARGE_RUN_ROWS`]
-    /// go through direct `queue.write_buffer`, while remaining scattered dirty rows are written
-    /// directly into the staging belt via `queue.write_buffer_with` (falling back to `scratch`)
-    /// in compact 84 B/row SoA layout and scattered via one GPU compute dispatch.
+    /// go through copy staging (or direct `queue.write_buffer` on a brand-new buffer), while
+    /// remaining scattered dirty rows are written in compact 84 B/row SoA layout into a free
+    /// scatter staging slot and dispatched on the camera's encoder.
     pub fn upload_hybrid_scatter(
         &mut self,
         device: &w::Device,
         queue: &w::Queue,
         table: &InstanceTable,
+        stage_copies: bool,
     ) -> Result<(), BufferTooLarge> {
         let mut large_count = 0usize;
         let mut scatter_rows = 0u32;
         let mut row_cursor = 0usize;
         let n_rows = self.rows.len();
         self.scatter_ranges.clear();
+        self.copy_runs.clear();
 
         for idx in 0..self.runs.len() {
             let (a, b) = self.runs[idx];
@@ -467,12 +663,7 @@ impl InstanceBuffer {
                 while row_cursor < n_rows && self.rows[row_cursor] <= b {
                     row_cursor += 1;
                 }
-                let end = (b as usize + 1).min(table.instances.len());
-                if let Some(records) = table.instances.get(a as usize..end) {
-                    let bytes: &[u8] = bytemuck::cast_slice(records);
-                    queue.write_buffer(&self.buffer, u64::from(a) * Self::BYTES, bytes);
-                    self.uploaded_bytes += bytes.len() as u64;
-                }
+                self.copy_runs.push((a as usize, b as usize + 1));
             } else {
                 let start = row_cursor;
                 while row_cursor < n_rows && self.rows[row_cursor] <= b {
@@ -488,75 +679,57 @@ impl InstanceBuffer {
             }
         }
 
-        if scatter_rows == 0 {
-            return Ok(());
-        }
-
         let limit = GeometryPool::storage_limit(device);
-        let needed_bytes = InstanceScatterState::staged_bytes(scatter_rows);
-        if needed_bytes > limit {
-            return Err(BufferTooLarge {
-                required: needed_bytes,
-                limit,
-            });
+        let needed_bytes = if scatter_rows == 0 {
+            0
+        } else {
+            let bytes = InstanceScatterState::staged_bytes(scatter_rows);
+            if bytes > limit {
+                return Err(BufferTooLarge {
+                    required: bytes,
+                    limit,
+                });
+            }
+            bytes
+        };
+
+        if !self.copy_runs.is_empty() {
+            if stage_copies {
+                self.uploaded_bytes += self.staged.stage_runs(
+                    device,
+                    queue,
+                    table,
+                    &self.copy_runs,
+                    (
+                        &self.buffer,
+                        self.generation,
+                        crate::gpu::GpuRef::downgrade(&self.lease),
+                        &self.flight,
+                    ),
+                );
+            } else {
+                for idx in 0..self.copy_runs.len() {
+                    let (a, end) = self.copy_runs[idx];
+                    self.write(queue, table, a, end);
+                }
+            }
         }
 
-        let scatter = self.scatter.get_or_insert_with(|| {
-            InstanceScatterState::new(device, self.scatter_pipeline.clone())
-        });
-        let max_items = ((limit.saturating_sub(InstanceScatterState::HEADER_BYTES + 16))
-            / (Self::BYTES + 4)) as u32;
-        if scatter_rows > scatter.staging_capacity {
-            scatter.staging_capacity = scatter_rows
-                .checked_next_power_of_two()
-                .unwrap_or(max_items)
-                .min(max_items)
-                .max(scatter_rows);
-            scatter.staging =
-                InstanceScatterState::create_staging(device, scatter.staging_capacity);
-            scatter.bg = None;
-        }
-        if scatter.bg.is_none() || scatter.bound_dst_gen != self.generation {
-            scatter.bg = Some(device.create_bind_group(&w::BindGroupDescriptor {
-                label: Some("vela instance scatter bg"),
-                layout: &scatter.pipeline.bgl,
-                entries: &[
-                    w::BindGroupEntry {
-                        binding: 0,
-                        resource: scatter.staging.as_entire_binding(),
-                    },
-                    w::BindGroupEntry {
-                        binding: 1,
-                        resource: self.buffer.as_entire_binding(),
-                    },
-                ],
-            }));
-            scatter.bound_dst_gen = self.generation;
-        }
-        if let Some(size) = w::BufferSize::new(needed_bytes)
-            && let Some(mut view) = queue.write_buffer_with(&scatter.staging, 0, size)
-        {
-            Self::write_scatter_payload_view(
-                &mut view,
-                &self.rows,
-                &self.scatter_ranges,
-                &table.instances,
-                scatter_rows,
+        if scatter_rows != 0 {
+            self.uploaded_bytes += self.staged.stage_scatter(
+                device,
+                queue,
+                &self.scatter_pipeline,
+                (
+                    &self.buffer,
+                    self.generation,
+                    crate::gpu::GpuRef::downgrade(&self.lease),
+                    &self.flight,
+                ),
+                (&self.rows, &self.scatter_ranges, &table.instances),
+                (scatter_rows, needed_bytes),
             );
-        } else {
-            let len = needed_bytes as usize;
-            scatter.scratch.resize(len, 0);
-            Self::write_scatter_payload(
-                &mut scatter.scratch[..len],
-                &self.rows,
-                &self.scatter_ranges,
-                &table.instances,
-                scatter_rows,
-            );
-            queue.write_buffer(&scatter.staging, 0, &scatter.scratch[..len]);
         }
-        self.uploaded_bytes += needed_bytes;
-        scatter.pending_count = scatter_rows;
         Ok(())
     }
 
@@ -710,10 +883,14 @@ pub fn device_descriptor(adapter: &w::Adapter) -> w::DeviceDescriptor<'static> {
     }
 }
 
-/// Request a device with [`device_descriptor`].
+/// Request a device with [`device_descriptor`]. What the adapter lacks of the needs of the
+/// engine is a warning here, see [`check_adapter`](crate::gpu::check_adapter), and no error. Take
+/// the adapter from [`request_adapter`](crate::gpu::request_adapter), which refuses one that Vela
+/// cannot draw with.
 pub async fn request_device(
     adapter: &w::Adapter,
 ) -> Result<(w::Device, w::Queue), w::RequestDeviceError> {
+    crate::gpu::warn_adapter(adapter);
     adapter.request_device(&device_descriptor(adapter)).await
 }
 
@@ -770,6 +947,32 @@ impl RangeFreeList {
                 self.ranges.remove(pos);
             }
         }
+    }
+
+    /// Return a batch of `[start, len)` intervals, sorting and coalescing in one linear pass.
+    pub fn free_batch(&mut self, spans: &[[u64; 2]]) {
+        if spans.is_empty() {
+            return;
+        }
+        self.ranges.reserve(spans.len());
+        self.ranges
+            .extend(spans.iter().copied().filter(|r| r[1] != 0));
+        if self.ranges.len() <= 1 {
+            return;
+        }
+        self.ranges.sort_unstable_by_key(|r| r[0]);
+        let mut write = 0usize;
+        for read in 1..self.ranges.len() {
+            let [cur_s, cur_l] = self.ranges[read];
+            let [prev_s, prev_l] = self.ranges[write];
+            if prev_s + prev_l == cur_s {
+                self.ranges[write][1] = prev_l + cur_l;
+            } else {
+                write += 1;
+                self.ranges[write] = [cur_s, cur_l];
+            }
+        }
+        self.ranges.truncate(write + 1);
     }
 
     /// Reclaim trailing free interval directly into the bump cursor `cursor`.

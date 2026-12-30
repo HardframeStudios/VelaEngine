@@ -50,6 +50,9 @@ pub struct HdrWaterConfig {
     pub wave_freq: f32,
     /// Optional finite-depth / Gerstner wave stack (`0..=4` active via `wave_count`).
     pub waves: [HdrWaterWave; 4],
+    /// Where the zero of the scene lies in the capillary micro-waves, `[x, z]`. Follows the
+    /// origin of the scene, see [`Self::shift_origin`].
+    pub wave_origin: [f64; 2],
     /// Number of active entries in [`Self::waves`] (`0..=4`; combines additively with capillary micro-waves).
     pub wave_count: u32,
     /// Camera distance where analytic wave normals begin fading out against far-field TAA shimmer.
@@ -119,6 +122,7 @@ impl Default for HdrWaterConfig {
             wave_amp: 0.008,
             wave_freq: 2.6,
             waves: [HdrWaterWave::default(); 4],
+            wave_origin: [0.; 2],
             wave_count: 0,
             wave_fade_start: 25.,
             wave_fade_end: 90.,
@@ -151,7 +155,45 @@ impl Default for HdrWaterConfig {
     }
 }
 
+/// Directions of the capillary micro-waves and their frequencies relative to
+/// [`HdrWaterConfig::wave_freq`], as `water_hdr.glsl` has them.
+pub const CAPILLARY_WAVES: [([f64; 2], f64); 3] = [
+    ([1., 0.37], 1.),
+    ([-0.53, 0.85], 1.47),
+    ([0.29, -0.96], 2.13),
+];
+
 impl HdrWaterConfig {
+    /// Move the water by `by` together with its waves, ripples and extra spotlight: the same
+    /// water in new coordinates. After `Scene::rebase_origin` that is the old origin less the
+    /// new one.
+    pub fn shift_origin(&mut self, by: glam::Vec3) {
+        for corner in [&mut self.origin, &mut self.ripple_origin] {
+            corner[0] += by.x;
+            corner[1] += by.z;
+        }
+        self.water_y += by.y;
+        let spot = glam::Vec3::from(self.extra_spot.position) + by;
+        self.extra_spot.position = spot.to_array();
+        let [x, _, z] = by.to_array().map(f64::from);
+        self.wave_origin[0] -= x;
+        self.wave_origin[1] -= z;
+        for wave in &mut self.waves {
+            let [dx, dz] = wave.direction.map(f64::from);
+            let phase = f64::from(wave.phase) - f64::from(wave.k) * (x * dx + z * dz);
+            wave.phase = phase.rem_euclid(std::f64::consts::TAU) as f32;
+        }
+    }
+
+    /// Phases of the capillary micro-waves at the zero of the scene.
+    pub fn capillary_phases(&self) -> [f32; 3] {
+        let [x, z] = self.wave_origin;
+        CAPILLARY_WAVES.map(|([dx, dz], scale)| {
+            let phase = (x * dx + z * dz) * scale * f64::from(self.wave_freq);
+            phase.rem_euclid(std::f64::consts::TAU) as f32
+        })
+    }
+
     /// Conservative world-space `[min, max]` AABB of the water surface (padded vertically for
     /// Gerstner wave and ripple displacement) suitable for frustum culling before HDR snapshot copy.
     #[inline]
@@ -552,6 +594,9 @@ impl HdrWaterPass {
             let wave = config.waves[i];
             waves_a[i] = [wave.direction[0], wave.direction[1], wave.k, wave.amplitude];
             waves_b[i] = [wave.omega, wave.phase, 0.0, 0.0];
+        }
+        for (wave, phase) in waves_b.iter_mut().zip(config.capillary_phases()) {
+            wave[2] = phase;
         }
         let [spot_pos, spot_dir, spot_col] = config.extra_spot.pack();
         let u = WaterHdrUniform {

@@ -930,3 +930,102 @@ fn ordinary_names_are_left_alone() -> Result<()> {
     ensure!(result.objects.iter().all(Option::is_some));
     Ok(())
 }
+
+#[test]
+fn strict_lod_instantiation_reports_mesh_tier_and_cause_without_mutating_scene() -> Result<()> {
+    use vela::asset::{
+        LodAttachCause, LodInstantiateError, LodInstantiateOptions, LodTierThreshold,
+    };
+
+    let bake = bake(
+        &[
+            Item("Door", &[0], ""),
+            Item("Door_LOD2", &[0], ""),
+            Item("Door_LOD1", &[0], ""),
+        ],
+        "0,1,2",
+    )?;
+    let bytes = bake.encode()?;
+    let asset = Asset::read(&bytes)?;
+
+    // 1. Invalid negative custom threshold identifies exact mesh name, tier 1, and cause.
+    let mut scene = Scene::new();
+    let bad = asset.instantiate_with_lod_options_strict(
+        &mut scene,
+        LodInstantiateOptions {
+            thresholds: &[
+                LodTierThreshold::Absolute(-0.5),
+                LodTierThreshold::Absolute(2.0),
+            ],
+            ..Default::default()
+        },
+    );
+    match bad {
+        Err(LodInstantiateError::Attach(err)) => {
+            ensure!(
+                err.mesh == "Door_LOD1",
+                "expected Door_LOD1, got {}",
+                err.mesh
+            );
+            ensure!(err.tier == 1, "expected tier 1, got {}", err.tier);
+            ensure!(matches!(err.cause, LodAttachCause::InvalidThreshold(_)));
+        }
+        other => anyhow::bail!("expected Attach InvalidThreshold error, got {other:?}"),
+    }
+    ensure!(
+        scene.is_empty(),
+        "failed strict instantiation must not mutate scene"
+    );
+
+    // 2. Non-increasing custom thresholds (LOD2 <= LOD1) report tier 2 and Door_LOD2 even when
+    // Door_LOD2 appears before Door_LOD1 in node order.
+    let mut scene = Scene::new();
+    let non_inc = asset.instantiate_with_lod_options_strict(
+        &mut scene,
+        LodInstantiateOptions {
+            thresholds: &[
+                LodTierThreshold::Absolute(1.0),
+                LodTierThreshold::Absolute(0.5),
+            ],
+            ..Default::default()
+        },
+    );
+    match non_inc {
+        Err(LodInstantiateError::Attach(err)) => {
+            ensure!(
+                err.mesh == "Door_LOD2",
+                "expected Door_LOD2, got {}",
+                err.mesh
+            );
+            ensure!(err.tier == 2, "expected tier 2, got {}", err.tier);
+            ensure!(matches!(
+                err.cause,
+                LodAttachCause::NonIncreasingThreshold {
+                    previous_tier: 1,
+                    ..
+                }
+            ));
+        }
+        other => anyhow::bail!("expected Attach NonIncreasingThreshold error, got {other:?}"),
+    }
+    ensure!(
+        scene.is_empty(),
+        "failed strict instantiation must not mutate scene"
+    );
+
+    // 3. Valid strictly increasing thresholds succeed and attach all planned folds.
+    let mut scene = Scene::new();
+    let ok = asset.instantiate_with_lod_options_strict(
+        &mut scene,
+        LodInstantiateOptions {
+            thresholds: &[
+                LodTierThreshold::Absolute(0.25),
+                LodTierThreshold::Absolute(1.0),
+            ],
+            ..Default::default()
+        },
+    )?;
+    ensure!(ok.attached_levels == ok.plan.folds.len());
+    ensure!(ok.attached_levels == 2);
+    Ok(())
+}

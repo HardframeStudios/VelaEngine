@@ -178,8 +178,15 @@ pub fn collect_audio_inputs(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> Re
     Ok(())
 }
 
+#[cfg(feature = "vanim")]
+pub mod animation_input;
+
 pub fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
+    #[cfg(feature = "vanim")]
+    if std::env::args().nth(1).as_deref() == Some("animation") {
+        return animation_input::run(args.skip(1));
+    }
     let (mut input, mut output) = (None, None);
     let mut opts = BakeOptions::default();
     let mut benchmark = false;

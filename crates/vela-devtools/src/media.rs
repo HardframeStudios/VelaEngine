@@ -1,6 +1,6 @@
 //! A single bounded, on-demand stream. Producers enqueue deferred readbacks;
 //! only the requesting client waits for pixels or runs an encoder.
-use crate::{Frame, Hub, Image};
+use crate::{Frame, Hub, Image, WakeSignal};
 pub use anyhow;
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
@@ -28,16 +28,24 @@ pub struct Media {
     pub max_pixels: AtomicUsize,
     pub comic_max_pixels: AtomicUsize,
     pub request: Mutex<Option<Request>>,
+    pub wake: Arc<WakeSignal>,
 }
 
 impl Default for Media {
     fn default() -> Self {
+        Self::with_wake(Arc::default())
+    }
+}
+
+impl Media {
+    pub fn with_wake(wake: Arc<WakeSignal>) -> Self {
         Self {
             live: AtomicBool::new(false),
             active: AtomicBool::new(false),
             max_pixels: AtomicUsize::new(MAX_PIXELS),
             comic_max_pixels: AtomicUsize::new(MAX_COMIC_PIXELS),
             request: Mutex::new(None),
+            wake,
         }
     }
 }
@@ -102,6 +110,8 @@ impl Media {
             until_next: 0,
         });
         self.active.store(true, Ordering::Release);
+        drop(slot);
+        self.wake.notify();
         Ok(Stream {
             media: self,
             receiver,

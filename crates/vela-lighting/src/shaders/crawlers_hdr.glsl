@@ -236,7 +236,7 @@ void main() {
     float sun_nl = max(dot(n, sun_l), 0.0);
     float sun_wrap = clamp((dot(n, sun_l) + 0.45) / 1.45, 0.0, 1.0);
     if (sun_nl > 0.0 || (wrap_sss > 0.0 && sun_wrap > 0.0)) {
-        float vis = lit_csm_shadow(v_p, n, view_depth);
+        float vis = lit_csm_shadow(v_p, n, view_depth) * sun_transmission(v_p);
         vec3 sun_rad = frame.radiance.rgb * vis;
         if (sun_nl > 0.0) {
             BrdfSplit sb = eval_pbr_split(energy, f0, rough, n, v, sun_l);

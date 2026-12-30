@@ -6,6 +6,7 @@ use crate::{
         Stage, StorageFormat, TextureDim,
     },
     error::ShaderError,
+    features::ShaderFeatures,
     ir_remap::merge_module_declarations,
 };
 use naga::{
@@ -409,6 +410,17 @@ pub fn link_entry_modules_with_source(
     contract: &ShaderContract,
     source_label: Option<&str>,
 ) -> Result<CompiledShader, ShaderError> {
+    link_entry_modules_with_needs(entries, contract, source_label, ShaderFeatures::NONE)
+        .map(|(compiled, _)| compiled)
+}
+
+/// [`link_entry_modules_with_source`], and those of `asked` that the WGSL cannot do without.
+pub fn link_entry_modules_with_needs(
+    entries: Vec<(&EntryPointSpec, Module)>,
+    contract: &ShaderContract,
+    source_label: Option<&str>,
+    asked: ShaderFeatures,
+) -> Result<(CompiledShader, ShaderFeatures), ShaderError> {
     let mut merged = Module::default();
     let mut binding_map: HashMap<(u32, u32), Handle<GlobalVariable>> =
         HashMap::with_capacity(contract.bindings.len().max(8));
@@ -442,6 +454,15 @@ pub fn link_entry_modules_with_source(
     }
 
     naga::compact::compact(&mut merged, naga::compact::KeepUnused::No);
+    // What is left is called, and the front end closes even an empty body with a `return`.
+    let mut functions = merged.functions.iter();
+    if let Some((_, function)) = functions.find(|(_, function)| function.body.is_empty()) {
+        return Err(ShaderError::IrLink(format!(
+            "{}: function `{}` is called but has a prototype only",
+            diag_ctx(),
+            function.name.as_deref().unwrap_or("?")
+        )));
+    }
 
     let mut validator = naga::valid::Validator::new(
         naga::valid::ValidationFlags::all(),
@@ -456,45 +477,55 @@ pub fn link_entry_modules_with_source(
     let wgsl =
         naga::back::wgsl::write_string(&merged, &info, naga::back::wgsl::WriterFlags::empty())
             .map_err(|err| ShaderError::WgslWrite(format!("{}: {err}", diag_ctx())))?;
-    verify_written_wgsl(&merged, &wgsl)?;
+    let needs = verify_written_wgsl_for(&merged, &wgsl, asked)?;
     let layouts = crate::reflect::reflect_module_blocks(&merged);
 
-    Ok(CompiledShader {
+    let compiled = CompiledShader {
         contract: contract.clone(),
         wgsl: Cow::Owned(wgsl),
         included_files: Vec::new(),
         layouts,
-    })
+    };
+    Ok((compiled, needs))
 }
 
 /// The WGSL writer drops struct offsets and array strides, and can print
 /// text its own parser rejects. Parse the text back and compare every bound buffer layout.
 pub fn verify_written_wgsl(ir: &Module, wgsl: &str) -> Result<(), ShaderError> {
+    verify_written_wgsl_for(ir, wgsl, ShaderFeatures::NONE).map(|_| ())
+}
+
+/// [`verify_written_wgsl`], and those of `asked` that the text cannot do without.
+pub fn verify_written_wgsl_for(
+    ir: &Module,
+    wgsl: &str,
+    asked: ShaderFeatures,
+) -> Result<ShaderFeatures, ShaderError> {
     let text = naga::front::wgsl::parse_str(wgsl)
         .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
-    naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(&text)
-    .map_err(|err| ShaderError::Validation(err.emit_to_string(wgsl)))?;
-    for (_, a) in ir.global_variables.iter() {
-        let Some(slot) = a.binding else { continue };
-        let Some((_, b)) = text
-            .global_variables
-            .iter()
-            .find(|(_, g)| g.binding == Some(slot))
-        else {
-            continue;
-        };
-        if !same_layout(ir, a.ty, &text, b.ty) {
+    let needs = asked.used_by(&text, wgsl)?;
+    // Several variables may share a binding, and the writer may rename them. It keeps their order.
+    let bound = |module: &Module| -> Vec<_> {
+        let globals = module.global_variables.iter();
+        globals
+            .filter_map(|(_, g)| Some((g.binding?, g.ty)))
+            .collect()
+    };
+    let (declared, written) = (bound(ir), bound(&text));
+    if !declared.iter().map(|g| g.0).eq(written.iter().map(|g| g.0)) {
+        return Err(ShaderError::WgslWrite(
+            "the written WGSL declares other bindings than the module".into(),
+        ));
+    }
+    for ((slot, a), (_, b)) in declared.into_iter().zip(written) {
+        if !same_layout(ir, a, &text, b) {
             return Err(ShaderError::ContractMismatch(format!(
                 "@group({}) @binding({}): the GLSL block layout has no WGSL equivalent (std140 array stride or struct alignment)",
                 slot.group, slot.binding
             )));
         }
     }
-    Ok(())
+    Ok(needs)
 }
 
 pub fn same_layout(a: &Module, x: Handle<Type>, b: &Module, y: Handle<Type>) -> bool {
@@ -735,8 +766,15 @@ pub fn validate_global_binding(
     match (&spec.kind, gv.space, &ty.inner) {
         (BindingKind::Uniform { size_bytes, .. }, AddressSpace::Uniform, _) => {
             if let Some(expected_bytes) = size_bytes {
-                let actual = u64::from(ty.inner.size(module.to_ctx()));
-                if actual != *expected_bytes {
+                let size =
+                    |g: &GlobalVariable| u64::from(module.types[g.ty].inner.size(module.to_ctx()));
+                let actual = size(gv);
+                // An entry may declare the start of a block that another one declares in full.
+                let start_of_whole = actual < *expected_bytes
+                    && module.global_variables.iter().any(|(_, g)| {
+                        g.binding == gv.binding && g.space == gv.space && size(g) == *expected_bytes
+                    });
+                if actual != *expected_bytes && !start_of_whole {
                     return Err(ShaderError::ContractMismatch(format!(
                         "contract `{contract_name}` uniform @group({}) @binding({}) `{}` size mismatch: expected {expected_bytes} B, got {actual} B",
                         spec.group, spec.binding, spec.name

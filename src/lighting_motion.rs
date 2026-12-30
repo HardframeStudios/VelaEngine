@@ -88,6 +88,8 @@ pub mod deformation;
 pub struct MotionHistory {
     #[cfg(feature = "gpu-skinning")]
     pub deformation: deformation::DeformationHistory,
+    /// [`Scene::origin`] that the last frame and its poses belong to.
+    pub origin: [f64; 3],
     pub table_id: u32,
     pub version: u64,
     /// Full table rebuilds seen: a rebuild leaves no list of the rows it changed.
@@ -107,6 +109,45 @@ pub struct MotionHistory {
 }
 
 impl MotionHistory {
+    /// Restate the last frame after [`Scene::rebase_origin`]: a point of it lies `shift`
+    /// closer in the new coordinates. An object that kept its numbers did move.
+    pub fn follow_origin(
+        &mut self,
+        shift: glam::DVec3,
+        table: &InstanceTable,
+        previous: &mut Option<PostFrame>,
+    ) {
+        if let Some(frame) = previous {
+            let back = glam::DMat4::from_translation(shift);
+            frame.view = (frame.view.as_dmat4() * back).as_mat4();
+        }
+        for (row, pose) in self.poses.iter_mut().enumerate() {
+            let now = table.instances.get(row).map(|item| &item.rows);
+            for (axis, shift) in shift.to_array().into_iter().enumerate() {
+                let old = pose.rows[axis][3];
+                let moved = (f64::from(old) - shift) as f32;
+                // Rounding at the old distance is not a motion.
+                let slack = 4. * f32::EPSILON * old.abs().max(moved.abs());
+                pose.rows[axis][3] = now
+                    .map(|rows| rows[axis][3])
+                    .filter(|now| (now - moved).abs() <= slack)
+                    .unwrap_or(moved);
+            }
+        }
+        // Rows that are not dirty may have moved too: compare all of them.
+        self.version = table.version.wrapping_sub(2);
+        #[cfg(feature = "transmission")]
+        for world in self.lenses.values_mut() {
+            world.translation -= shift.as_vec3a();
+        }
+        #[cfg(feature = "clouds")]
+        for cloud in self.clouds.values_mut() {
+            for (old, shift) in cloud.pos_scale.iter_mut().zip(shift.to_array()) {
+                *old -= shift as f32;
+            }
+        }
+    }
+
     /// Visibility rows are compacted by frustum culling. Match the previous
     /// surface by object generation, never by its transient GPU index.
     #[cfg(feature = "transmission")]
@@ -226,7 +267,7 @@ impl MotionHistory {
         let incremental = same_table
             && self.rebuilds == table.rebuilds
             && self.version.wrapping_add(1) == table.version
-            && table.instanced_meta.is_empty();
+            && (table.instanced_meta.is_empty() || self.poses.len() == table.len());
         self.rebuilds = table.rebuilds;
         self.table_id = table.id;
         self.version = table.version;
@@ -277,6 +318,30 @@ impl MotionHistory {
             }
         };
         if incremental {
+            if !table.instanced_meta.is_empty() {
+                // With instances in the table, a row that changes its object is a rebuild,
+                // so the pose of every dirty row is still its own.
+                for &r in &table.dirty {
+                    let row = r as usize;
+                    let (object, instance) = if row < table.base_mesh_rows {
+                        (ids[row], 0u32)
+                    } else {
+                        let (id, im_row) = table.instanced_meta[row - table.base_mesh_rows];
+                        let start = table.instanced_spans[im_row].start;
+                        (id, (row - start + 1) as u32)
+                    };
+                    let old = (self.poses[row].object == object
+                        && self.poses[row].instance == instance)
+                        .then_some(self.poses[row].rows);
+                    self.poses[row] = Pose {
+                        object,
+                        instance,
+                        rows: table.instances[row].rows,
+                    };
+                    record(row, old);
+                }
+                return;
+            }
             // Objects that changed rows leave their pose in a dirty row or past the end.
             let old_len = self.poses.len();
             let resident = |poses: &[Pose], row: usize| {
@@ -399,9 +464,13 @@ impl super::LightingPipeline {
         {
             // CPU stalls, frame caps and vsync are not GPU pressure. Without
             // timestamp queries hold the last scale (initially the upper bound).
+            // Intervals of the previous window or budget say nothing about this one.
+            let changed = !post.resolution.is_view(display, config);
             let sample = self.renderer.timers.as_mut().and_then(|timers| {
                 timers.poll();
-                timers.frame_ms.take()
+                timers.frame_view = timers.frame_view.wrapping_add(u32::from(changed));
+                let ms = timers.frame_ms.take();
+                ms.filter(|_| timers.frame_ms_view == timers.frame_view)
             });
             post.resolution.update(display, config, sample);
         } else if post.resolution.view.is_some() {
@@ -455,11 +524,12 @@ impl super::LightingPipeline {
                 None
             };
         #[cfg(feature = "gpu-skinning")]
-        let deformation = self.motion.deformation.encode(
+        let deformation = self.motion.deformation.encode_with_instances(
             &self.renderer,
             encoder,
             &self.scene_gpu,
             &self.color,
+            self.prepared.instances.as_ref().map(|(buf, _, _)| buf),
             motion.is_some() && post.previous.is_some(),
         );
         #[cfg(not(feature = "gpu-skinning"))]

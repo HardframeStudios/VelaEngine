@@ -4,9 +4,14 @@
 use crate::{
     contract::{CompiledShader, ShaderContract, Stage},
     error::ShaderError,
+    features::ShaderFeatures,
+    glsl_arrays::ListsFrontend,
     ir_atomic::{lower_glsl_atomic_stubs, upgrade_glsl_atomics},
+    ir_atomic_parts::split_atomic_accesses,
     ir_calls::lower_partial_pointer_arguments,
-    ir_link::{link_entry_modules_with_source, normalize_glsl_ir},
+    ir_interface::{reject_hidden_names, reject_repeated_names},
+    ir_link::{link_entry_modules_with_needs, normalize_glsl_ir},
+    ir_std140::reject_misplaced_std140,
 };
 use std::{
     borrow::Cow,
@@ -38,16 +43,23 @@ uint atomicExchange(out uint _vela_mem, uint _vela_val) { _vela_mem = _vela_val;
 int atomicExchange(out int _vela_mem, int _vela_val) { _vela_mem = _vela_val; return _vela_val; }
 ";
 
-/// Inject [`GLSL_ATOMIC_STUBS`] right after leading `#version` / `#extension` directives when
-/// `source` mentions any `atomic` identifier. Non-atomic shaders borrow `source` with zero copy.
+/// Inject [`GLSL_ATOMIC_STUBS`] in the place of `#version 450` when `source` mentions any
+/// `atomic` identifier, so that errors name the lines of `source`. Without that directive they
+/// are a line of their own. Non-atomic shaders borrow `source` with zero copy.
 pub fn inject_glsl_atomic_stubs(source: &str) -> Cow<'_, str> {
     if !source.contains("atomic") {
         return Cow::Borrowed(source);
     }
+    let stubs = GLSL_ATOMIC_STUBS.replace('\n', " ");
     let mut insert_at = 0usize;
     let mut offset = 0usize;
     for line in source.split_inclusive('\n') {
         let trimmed = line.trim();
+        // Version 450 is what the front end assumes, so nothing is lost with the directive.
+        if matches!(trimmed, "#version 450" | "#version 450 core") {
+            let rest = offset + line.trim_end().len();
+            return Cow::Owned([&source[..offset], &stubs, &source[rest..]].concat());
+        }
         if trimmed.is_empty()
             || trimmed.starts_with("//")
             || trimmed.starts_with("#version ")
@@ -59,12 +71,13 @@ pub fn inject_glsl_atomic_stubs(source: &str) -> Cow<'_, str> {
             break;
         }
     }
-    let mut out = String::with_capacity(source.len() + GLSL_ATOMIC_STUBS.len() + 2);
+    let mut out = String::with_capacity(source.len() + stubs.len() + 2);
     out.push_str(&source[..insert_at]);
     if !out.is_empty() && !out.ends_with('\n') {
         out.push('\n');
     }
-    out.push_str(GLSL_ATOMIC_STUBS);
+    out.push_str(&stubs);
+    out.push('\n');
     out.push_str(&source[insert_at..]);
     Cow::Owned(out)
 }
@@ -298,7 +311,7 @@ pub fn parse_include_directive(trimmed: &str) -> Option<&str> {
 }
 
 /// Directory of the shared GLSL headers bundled with `vela-shader` (`lighting.glsl`,
-/// `lod.glsl`, `material_maps.glsl`).
+/// `lod.glsl`, `material_maps.glsl`, `dispatch.glsl`).
 ///
 /// [`preprocess_file`] falls back to this directory for a bare `#include "name.glsl"` that is
 /// not found next to the including file.
@@ -391,6 +404,44 @@ pub const fn naga_stage(stage: Stage) -> naga::ShaderStage {
     }
 }
 
+/// GLSL that the front end (`naga` 30) takes and that does not reach the WGSL, with a way around:
+/// a declared `gl_ClipDistance` became a plain output at location 0, `early_fragment_tests` was gone.
+pub const LOST_GLSL: [(&str, &str); 3] = [
+    (
+        "gl_ClipDistance",
+        "pass the distance to the fragment shader and `discard` by it, or write WGSL with `@builtin(clip_distances)`",
+    ),
+    (
+        "gl_CullDistance",
+        "move the vertices of the primitive out of view; WGSL has nothing like it",
+    ),
+    (
+        "early_fragment_tests",
+        "leave it out if the shader has no side effects, or write WGSL with `@early_depth_test(force)`",
+    ),
+];
+
+/// Refuse [`LOST_GLSL`] in an entry point of a source that the front end has accepted.
+pub fn reject_lost_glsl(
+    source: &str,
+    defines: &naga::FastHashMap<String, String>,
+    contract: &str,
+    entry: &str,
+) -> Result<(), ShaderError> {
+    if !LOST_GLSL.iter().any(|(name, _)| source.contains(name)) {
+        return Ok(());
+    }
+    let lost = glsl_tokens(source, defines).find_map(|token| match token.value {
+        pp_rs::token::TokenValue::Ident(word) => LOST_GLSL.iter().find(|(name, _)| *name == word),
+        _ => None,
+    });
+    lost.map_or(Ok(()), |(name, instead)| {
+        Err(ShaderError::Validation(format!(
+            "contract `{contract}`, entry point `{entry}`: `{name}` cannot be translated to WGSL; {instead}"
+        )))
+    })
+}
+
 /// Compile a GLSL `#version 450` file against `contract` into a validated, compacted WGSL [`CompiledShader`].
 pub fn compile_glsl_file(
     path: impl AsRef<Path>,
@@ -410,6 +461,21 @@ pub fn compile_glsl_str(
     compile_preprocessed(pp, contract)
 }
 
+/// Tokens of a source that the front end has accepted, after macros and `#if`.
+pub fn glsl_tokens<'a>(
+    source: &'a str,
+    defines: &naga::FastHashMap<String, String>,
+) -> impl Iterator<Item = pp_rs::token::Token> + 'a {
+    let mut tokens = pp_rs::pp::Preprocessor::new(source);
+    for (name, value) in defines {
+        // A definition with an error has already failed in the front end.
+        if tokens.add_define(name, value).is_err() {
+            break;
+        }
+    }
+    tokens.map_while(Result::ok)
+}
+
 /// Compile an already-preprocessed GLSL source for every entry point declared in `contract`,
 /// upgrade GLSL atomics, copy partial `inout` arguments through temporaries, normalize depth
 /// comparison & invariant position, link into one
@@ -418,6 +484,16 @@ pub fn compile_preprocessed(
     pp: PreprocessedGlsl,
     contract: ShaderContract,
 ) -> Result<CompiledShader, ShaderError> {
+    compile_with_needs(pp, contract, ShaderFeatures::NONE).map(|(compiled, _)| compiled)
+}
+
+/// [`compile_preprocessed`], and those of `asked` that the shader cannot do without. The check
+/// of the written WGSL tells, so to ask costs nothing for a shader that needs none of them.
+pub fn compile_with_needs(
+    pp: PreprocessedGlsl,
+    contract: ShaderContract,
+    asked: ShaderFeatures,
+) -> Result<(CompiledShader, ShaderFeatures), ShaderError> {
     if contract.entry_points.is_empty() {
         return Err(ShaderError::ContractMismatch(format!(
             "contract `{}` declares zero entry points",
@@ -426,7 +502,7 @@ pub fn compile_preprocessed(
     }
 
     let source = inject_glsl_atomic_stubs(&pp.source);
-    let mut frontend = naga::front::glsl::Frontend::default();
+    let mut frontend = ListsFrontend::new(&source);
     let mut parsed = Vec::with_capacity(contract.entry_points.len());
 
     for ep_spec in &contract.entry_points {
@@ -438,23 +514,23 @@ pub fn compile_preprocessed(
         for (k, v) in defines {
             opts.defines.insert(k, v);
         }
+        let (source, module) = frontend.parse(&opts, &source)?;
 
-        let mut module =
-            frontend
-                .parse(&opts, &source)
-                .map_err(|errors| ShaderError::GlslParse {
-                    entry: ep_spec.name.to_string(),
-                    errors: if pp.included_files.is_empty() {
-                        errors.emit_to_string(&source)
-                    } else {
-                        format!(
-                            "expanded from {:?}:\n{}",
-                            pp.included_files,
-                            errors.emit_to_string(&source)
-                        )
-                    },
-                })?;
+        let refused = |errors: naga::front::glsl::ParseErrors| ShaderError::GlslParse {
+            entry: ep_spec.name.to_string(),
+            errors: if pp.included_files.is_empty() {
+                errors.emit_to_string(&source)
+            } else {
+                format!(
+                    "expanded from {:?}:\n{}",
+                    pp.included_files,
+                    errors.emit_to_string(&source)
+                )
+            },
+        };
+        let mut module = module.map_err(refused)?;
 
+        reject_lost_glsl(&source, &opts.defines, &contract.name, &ep_spec.name)?;
         if module.entry_points.is_empty() {
             return Err(ShaderError::ContractMismatch(format!(
                 "GLSL source for contract `{}` produced no entry point for `{}`",
@@ -462,7 +538,11 @@ pub fn compile_preprocessed(
             )));
         }
 
+        module = crate::ir_globals::store_initial_values(module).map_err(refused)?;
         module.entry_points[0].name = ep_spec.name.to_string();
+        module = reject_repeated_names(module)
+            .and_then(reject_hidden_names)
+            .map_err(refused)?;
         if let Stage::Compute(wg) = ep_spec.stage {
             let parsed_wg = module.entry_points[0].workgroup_size;
             if parsed_wg != wg {
@@ -472,16 +552,21 @@ pub fn compile_preprocessed(
                 )));
             }
         }
+        crate::ir_misread::reject_misread_glsl(&module, &source, &pp, &ep_spec.name)?;
 
+        crate::ir_shadow::reject_shadow_levels(&module, &source, &opts.defines)?;
         lower_glsl_atomic_stubs(&mut module)?;
         upgrade_glsl_atomics(&mut module, &contract)?;
+        split_atomic_accesses(&mut module)?;
         lower_partial_pointer_arguments(&mut module);
         normalize_glsl_ir(&mut module, ep_spec, &contract)?;
+        reject_misplaced_std140(&module, &source, &opts.defines)?;
         parsed.push((ep_spec, module));
     }
 
     let primary = pp.included_files.first().map(|p| p.display().to_string());
-    let mut compiled = link_entry_modules_with_source(parsed, &contract, primary.as_deref())?;
+    let (mut compiled, needs) =
+        link_entry_modules_with_needs(parsed, &contract, primary.as_deref(), asked)?;
     compiled.included_files = pp.included_files;
-    Ok(compiled)
+    Ok((compiled, needs))
 }

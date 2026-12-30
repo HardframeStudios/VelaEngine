@@ -1,5 +1,7 @@
 //! Versioned little-endian .vanim bundles. The loader needs neither JSON nor a
 //! glTF library. Node indices refer to the same parent-first order throughout.
+pub mod v5;
+
 use crate::*;
 use AnimationError::Archive;
 use glam::Vec4;

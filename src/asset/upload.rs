@@ -330,6 +330,7 @@ impl<N, I> AssetData<N, I> {
                     },
                     parallax_scale: 0.,
                     wrap: s.wrap.map(|code| Wrap::from_code(code).unwrap_or_default()),
+                    ..Default::default()
                 }
             })
             .collect();

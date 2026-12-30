@@ -43,8 +43,9 @@ impl WindowHost for Host {
 ## Raw `winit` + `Surface` + `FramePacer` Invariants
 
 - **macOS occlusion spin & MCP deadlock:** when occluded, `get_current_texture()` returns `Occluded`/`Timeout`; looping `pacer.starved(&window)` (`request_redraw()`) can pin 100% CPU and starve audio. `inspector.occluded_target()` returns `Some` while `hub.media.active || hub.watch.watched()` (60 Hz cap), plus a one-shot frame-0 seed (`sequence == 0`); set `ControlFlow::WaitUntil(now + 16ms)` when `pacer.hidden` and pump `inspector` on `StartCause::ResumeTimeReached`.
-- **Surface order:** create `Surface` **before** `request_adapter`, pass `config.format` (may be BGRA8 sRGB) to all output pipelines, OR `COPY_SRC` into `config.usage` for DevTools capture, skip acquire at `0×0`, and never `configure` while holding a live surface frame.
-- **No double-counted mouse look:** while grabbed and feeding `DeviceEvent::MouseMotion`, skip forwarding `WindowEvent::CursorMoved` to `actions.window_event`.
+- **Surface order:** create `Surface` **before** `gpu::request_adapter`, pass `config.format` (may be BGRA8 sRGB) to all output pipelines, OR `COPY_SRC` into `config.usage` for DevTools capture, skip acquire at `0×0`, and never `configure` while holding a live surface frame.
+- **No double-counted mouse look:** while grabbed and feeding `DeviceEvent::MouseMotion`, skip forwarding `WindowEvent::CursorMoved` to `actions.window_event`. `Preview` exposes a default `fn device_event(&mut self, _event: DeviceEvent) {}` forwarded by `Host` for unlocked/grabbed fly-camera look without a custom `WindowHost`.
+- **Demand-driven occluded/minimized wake:** `WindowRunner` and `Preview` install an `EventLoopProxy<()>` wake hook on `devtools::Hub` (`Hub::set_wake_hook`); minimized (`0×0`) and occluded frames reuse the last nonzero surface extent in `occluded_target` and stay active via `pacer.starved(&window)` while `hub.has_active_demand()` (including pending commands or media capture) is true.
 
 ```rust
 use vela::{gpu::{self, wgpu as w}, pacing::FramePacer, winit::{event::{DeviceEvent, StartCause, WindowEvent}, event_loop::ControlFlow, window::{CursorGrabMode, Window}}};
@@ -53,7 +54,7 @@ let mut desc = w::InstanceDescriptor::new_with_display_handle(Box::new(events.ow
 desc.flags = gpu::instance_flags();
 let instance = w::Instance::new(desc);
 let surface = instance.create_surface(window.clone())?;
-let adapter = gpu::block_on(instance.request_adapter(&w::RequestAdapterOptions { compatible_surface: Some(&surface), ..Default::default() }))?;
+let adapter = gpu::block_on(gpu::request_adapter(&instance, &w::RequestAdapterOptions { compatible_surface: Some(&surface), ..Default::default() }))?;
 let (device, queue) = gpu::block_on(gpu::request_device(&adapter))?;
 let size = window.inner_size();
 let caps = surface.get_capabilities(&adapter);

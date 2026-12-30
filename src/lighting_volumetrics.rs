@@ -22,6 +22,8 @@ pub struct VolumetricExtractState {
     #[cfg(feature = "gpu")]
     pub gpu_volumes: Vec<GpuFogVolume>,
     pub visible_volumes: u32,
+    /// Volumes in view beyond [`MAX_LOCAL_FOG_VOLUMES`], left out of the picture.
+    pub lost_volumes: u32,
     pub active_froxels: u32,
 }
 
@@ -38,6 +40,7 @@ impl Default for VolumetricExtractState {
             #[cfg(feature = "gpu")]
             gpu_volumes: Vec::new(),
             visible_volumes: 0,
+            lost_volumes: 0,
             active_froxels: 0,
         }
     }
@@ -55,6 +58,7 @@ impl VolumetricExtractState {
             #[cfg(feature = "gpu")]
             gpu_volumes: Vec::with_capacity(MAX_LOCAL_FOG_VOLUMES),
             visible_volumes: 0,
+            lost_volumes: 0,
             active_froxels: 0,
         }
     }
@@ -72,6 +76,7 @@ impl VolumetricExtractState {
         self.effective_fog = settings.fog;
         self.effective_god_ray_intensity = settings.god_rays.intensity;
         self.visible_volumes = 0;
+        self.lost_volumes = 0;
         self.active_froxels = 0;
         self.volumes.clear();
         #[cfg(feature = "gpu")]
@@ -103,6 +108,10 @@ impl VolumetricExtractState {
             self.effective_fog = fog;
             self.effective_god_ray_intensity = god;
         }
+        // The heights of the fog are altitudes of the world, not of the moving origin.
+        for layer in &mut self.effective_fog.layers {
+            layer.height = (f64::from(layer.height) - scene.origin[1]) as f32;
+        }
 
         // 2. Extract LocalFogVolumes, sort back-to-front via 64-bit key, and run SIMD tile culler.
         if (active_vol & STAGE_LOCAL_FOG) != 0
@@ -125,10 +134,9 @@ impl VolumetricExtractState {
             }
             if !self.volumes.is_empty() {
                 self.volumes.sort_unstable_by_key(|v| v.sort_key);
-                if self.volumes.len() > MAX_LOCAL_FOG_VOLUMES {
-                    let drop_n = self.volumes.len() - MAX_LOCAL_FOG_VOLUMES;
-                    self.volumes.drain(0..drop_n);
-                }
+                let lost = self.volumes.len().saturating_sub(MAX_LOCAL_FOG_VOLUMES);
+                self.volumes.drain(..lost);
+                self.lost_volumes = lost as u32;
                 self.culler
                     .cull_tiles_simd(cam, width, height, 5, &self.volumes);
                 #[cfg(feature = "gpu")]
@@ -149,11 +157,14 @@ impl VolumetricExtractState {
         }
     }
 
-    /// Return `settings` overlaid with blended spatial `WeatherZone` overrides.
+    /// Return `settings` overlaid with blended spatial `WeatherZone` overrides, the numbers of
+    /// the fog within [`vela_lighting::fog_bounds`].
     #[inline]
     pub fn effective_settings(&self, mut base: LightingSettings) -> LightingSettings {
-        base.fog = self.effective_fog;
+        base.fog = self.effective_fog.bounded();
         base.god_rays.intensity = self.effective_god_ray_intensity;
+        base.god_rays = base.god_rays.bounded();
+        base.froxel_fog = base.froxel_fog.bounded();
         base
     }
 }

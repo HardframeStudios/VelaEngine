@@ -6,12 +6,14 @@
 use super::cache::{CachedAsset, SharedImage};
 use crate::{
     gpu::{BufferTooLarge, GeometryPool},
+    store::KeyMap,
     streaming::StreamingPolicy,
     texture::{Texture, TextureError, TextureLayout},
 };
-use std::{cmp::Reverse, collections::HashMap, sync::Arc};
+use std::{cmp::Reverse, sync::Arc};
 use wgpu as w;
 
+pub mod admission;
 pub mod handoff;
 
 #[derive(Debug, Clone, Copy)]
@@ -267,7 +269,7 @@ pub struct Entry {
     /// Old and new tails cannot coexist. Only swap on a complete transfer.
     pub atomic_swap: bool,
     pub active: Option<Resident>,
-    pub pending: Option<Upload>,
+    pub pending: Option<Box<Upload>>,
     pub sequence: u64,
 }
 
@@ -297,7 +299,7 @@ pub struct ResidencyManager {
     /// Worst-ranked unfunded residents are popped first, only on actual admission.
     pub victims: Vec<usize>,
     pub stats: ResourceStats,
-    pub entries: HashMap<usize, Entry>,
+    pub entries: KeyMap<Entry>,
     pub order: Vec<usize>,
     #[cfg(feature = "range-streaming")]
     pub refinements: Vec<usize>,
@@ -325,7 +327,7 @@ impl ResidencyManager {
             creation_limit: 64,
             victims: Vec::with_capacity(64),
             stats: ResourceStats::default(),
-            entries: HashMap::with_capacity(32),
+            entries: KeyMap::with_capacity_and_hasher(32, Default::default()),
             order: Vec::with_capacity(32),
             #[cfg(feature = "range-streaming")]
             refinements: Vec::with_capacity(32),
@@ -383,8 +385,9 @@ impl ResidencyManager {
     }
 
     /// Admit native flat meshlets before instantiating their nodes. Each flat
-    /// mesh is atomic. False means retry next frame; oversized meshes return
-    /// the minimum required cap instead of bypassing the upload limit.
+    /// mesh is atomic. False means retry next frame. Oversized meshes return
+    /// the minimum required cap instead of bypassing the upload limit, once all
+    /// the others are resident.
     pub fn prepare_geometry(
         &mut self,
         pool: &mut GeometryPool,
@@ -417,40 +420,18 @@ impl ResidencyManager {
             pool.enable_uvs(&self.device, &self.queue);
             self.stats.geometry_uploaded += backfill;
         }
+        let mut refused = None;
         for g in meshes {
             if pool.slot(g.key()).is_some_and(|s| s.index_count != 0) {
                 continue;
             }
-            let bytes = g.vertices().len() as u64 * (GeometryPool::VERTEX_BYTES + 8)
-                + g.indices().len() as u64 * 4
-                + g.clusters().filter(|c| c.dag.is_none()).map_or(0, |c| {
-                    c.gpu_clusters.len() as u64 * GeometryPool::CLUSTER_BYTES
-                        + (c.local_verts.len() + c.local_tris.len()) as u64 * 4
-                });
-            let limit = self.budget.upload_bytes_per_frame;
-            if bytes > limit {
-                return Err(BufferTooLarge {
-                    required: bytes,
-                    limit,
-                });
+            match self.admit_mesh(pool, g) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(error) => _ = refused.get_or_insert(error),
             }
-            if bytes > self.remaining_upload() {
-                return Ok(false);
-            }
-            self.trim_geometry(pool, self.flat_bytes + bytes);
-            let required = self.stats.geometry_bytes + bytes;
-            if required > self.budget.geometry_bytes {
-                return Err(BufferTooLarge {
-                    required,
-                    limit: self.budget.geometry_bytes,
-                });
-            }
-            pool.ensure_base(&self.device, &self.queue, g)?;
-            self.flat_bytes += bytes;
-            self.stats.geometry_uploaded += bytes;
-            self.stats.geometry_bytes = required;
         }
-        Ok(true)
+        refused.map_or(Ok(true), Err)
     }
 
     /// Request the projected longest side in pixels. Higher priority wins;
@@ -826,6 +807,9 @@ impl ResidencyManager {
     pub fn update(&mut self, pool: &mut GeometryPool) -> Result<ResourceStats, TextureError> {
         if self.display_bytes > self.budget.texture_bytes {
             return Err(TextureError::InvalidSize);
+        }
+        if let Some(stats) = self.try_idle_update(pool) {
+            return Ok(stats);
         }
         self.plan()?;
         let budget = self.remaining_upload();

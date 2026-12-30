@@ -27,6 +27,9 @@ void main() {
 #endif
     );
     surface.glow.w = instance_roughness(v_glow.w);
+#if defined(VELA_VERTEX_COLORS) && defined(ENTRY_fragment)
+    surface.base.rgb *= v_tint;
+#endif
     float alpha = 1.0;
 #ifdef VELA_MATERIALS
     surface.n = normalize(surface.n);

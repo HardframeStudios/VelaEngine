@@ -77,7 +77,7 @@ void main() {
     vec3 view_n = normalize(to_posz_view_dir(world_n));
 
     float inv_thickness = 1.0 / max(view_depth * u.tuning.y, 0.05);
-    float reject_pow = u.tuning.z;
+    float reject_pow = max(u.tuning.z, 1e-3);
     bool pow_is_two = abs(reject_pow - 2.0) < 1e-3;
     uint slices = max(u.counts.x, 1u);
     uint steps = max(u.counts.y, 1u);
@@ -129,7 +129,7 @@ void main() {
                     if (d2_0 > 1e-8) {
                         float raw_c0 = dot(delta0, view_vec) * inversesqrt(d2_0);
                         float t0 = abs(delta0.z) * inv_thickness;
-                        float atten0 = clamp(pow_is_two ? (t0 * t0) : pow(t0, reject_pow), 0.0, 1.0);
+                        float atten0 = clamp(pow_is_two ? (t0 * t0) : (t0 > 0.0 ? pow(t0, reject_pow) : 0.0), 0.0, 1.0);
                         cos_h0 = max(cos_h0, mix(raw_c0, low_h0, atten0));
                     }
                 }
@@ -144,7 +144,7 @@ void main() {
                     if (d2_1 > 1e-8) {
                         float raw_c1 = dot(delta1, view_vec) * inversesqrt(d2_1);
                         float t1 = abs(delta1.z) * inv_thickness;
-                        float atten1 = clamp(pow_is_two ? (t1 * t1) : pow(t1, reject_pow), 0.0, 1.0);
+                        float atten1 = clamp(pow_is_two ? (t1 * t1) : (t1 > 0.0 ? pow(t1, reject_pow) : 0.0), 0.0, 1.0);
                         cos_h1 = max(cos_h1, mix(raw_c1, low_h1, atten1));
                     }
                 }

@@ -6,7 +6,7 @@ use crate::volumetric::{FogSettings, FroxelFogConfig, GodRayConfig, PrecomputedP
 use glam::{Mat4, Vec3, Vec4};
 use wgpu as w;
 
-/// Shared 256-byte std140 medium parameters for `forward_lit.glsl`, `god_rays.glsl`
+/// Shared 240-byte std140 medium parameters for `forward_lit.glsl`, `god_rays.glsl`
 /// and `froxel_scatter.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -15,10 +15,8 @@ pub struct GpuFogUniform {
     pub layer0: [f32; 4],
     /// `(density, height, falloff, collapsed_cam_density)` for layer 1.
     pub layer1: [f32; 4],
-    /// `(albedo.rgb, curve_mode as f32)` for layer 0.
-    pub layer0_albedo: [f32; 4],
-    /// `(albedo.rgb, sky_dissolve)` for layer 1.
-    pub layer1_albedo: [f32; 4],
+    /// `(curve_mode as f32, sky_dissolve, unused, unused)`.
+    pub curve_and_sky_dissolve: [f32; 4],
     /// `(inscatter_color.rgb, min_transmittance = 1 - max_opacity)`.
     pub inscatter_params: [f32; 4],
     /// `(start_distance, cutoff_distance, sky_max_distance, sun_inscatter_start)`.
@@ -45,7 +43,7 @@ pub struct GpuFogUniform {
     pub camera_depth: [f32; 4],
 }
 
-const _: () = assert!(size_of::<GpuFogUniform>() == 256);
+const _: () = assert!(size_of::<GpuFogUniform>() == 240);
 
 /// 112-byte (`7 * vec4`) std430 Local Fog Volume payload with lossless float/uint fields.
 #[repr(C)]
@@ -202,17 +200,11 @@ impl GpuFogUniform {
                 inp.fog.layers[1].falloff.max(0.0),
                 collapsed[1],
             ],
-            layer0_albedo: [
-                inp.fog.layers[0].albedo.x,
-                inp.fog.layers[0].albedo.y,
-                inp.fog.layers[0].albedo.z,
+            curve_and_sky_dissolve: [
                 (inp.fog.curve as u32) as f32,
-            ],
-            layer1_albedo: [
-                inp.fog.layers[1].albedo.x,
-                inp.fog.layers[1].albedo.y,
-                inp.fog.layers[1].albedo.z,
                 inp.fog.sky_dissolve.clamp(0.0, 1.0),
+                0.0,
+                0.0,
             ],
             inscatter_params: [
                 inp.fog.inscatter_color.x,
@@ -223,7 +215,7 @@ impl GpuFogUniform {
             distance_params: [
                 inp.fog.start_distance.max(0.0),
                 inp.fog.cutoff_distance.max(0.0),
-                inp.fog.sky_max_distance.max(1.0),
+                inp.fog.sky_distance(),
                 inp.fog.sun_inscatter_start.max(0.0),
             ],
             sun_phase_a: [

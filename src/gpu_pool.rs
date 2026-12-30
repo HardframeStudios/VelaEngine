@@ -167,6 +167,12 @@ pub struct GeometryPool {
     pub slots: KeyMap<Slot>,
     /// Incremented whenever the vertices of a geometry get a place, their first or another.
     pub vertex_moves: u64,
+    /// Incremented whenever [`Self::release_dead`] frees at least one geometry or page.
+    pub releases: u64,
+    /// Incremented whenever [`Self::repack`] compacts the pool.
+    pub repacks: u64,
+    /// Live element counts across all resident geometries and DAG pages, updated in O(1).
+    pub live: super::PoolLive,
     /// Incremented whenever any pool buffer is replaced or live slots move.
     pub generation: u64,
     /// Reusable scratch staging buffers for cluster uploads.
@@ -193,6 +199,12 @@ impl GeometryPool {
     /// Leave the two high bits of every cluster vertex offset available for format tags.
     #[cfg(feature = "virtual-geometry")]
     pub const MAX_CLUSTER_VERT_WORDS: u64 = crate::dag::FULL_VERT_FLAG as u64;
+    /// Jobs and visible-cluster records keep flags in the four high bits of the offsets of
+    /// clusters and of their triangles.
+    #[cfg(feature = "virtual-geometry")]
+    pub const MAX_CLUSTERS: u64 = 1 << 28;
+    #[cfg(feature = "virtual-geometry")]
+    pub const MAX_CLUSTER_TRIS: u64 = 1 << 28;
 
     pub fn new(device: &w::Device) -> Self {
         Self::with_capacity(device, 4096, 16_384)
@@ -287,6 +299,9 @@ impl GeometryPool {
             streamer: VirtualStreamer::new(),
             slots: KeyMap::default(),
             vertex_moves: 0,
+            releases: 0,
+            repacks: 0,
+            live: super::PoolLive::default(),
             generation: 0,
             #[cfg(feature = "virtual-geometry")]
             scratch_meta: Vec::new(),
@@ -368,6 +383,7 @@ impl GeometryPool {
             if slot.owner.strong_count() > 0 {
                 return true;
             }
+            self.live.sub_slot(slot);
             self.free_vertices
                 .free(u64::from(slot.base_vertex), u64::from(slot.vertex_count));
             self.free_indices
@@ -424,6 +440,11 @@ impl GeometryPool {
                         .free(u64::from(a.vert_offset), u64::from(a.vert_count));
                     self.free_cluster_tris
                         .free(u64::from(a.tri_offset), u64::from(a.tri_count));
+                    self.live.sub_clusters(
+                        u64::from(a.cluster_count),
+                        u64::from(a.vert_count),
+                        u64::from(a.tri_count),
+                    );
                     self.streamer.resident_bytes =
                         self.streamer.resident_bytes.saturating_sub(a.payload_bytes);
                     freed_any = true;
@@ -431,6 +452,7 @@ impl GeometryPool {
             }
         }
         if freed_any {
+            self.releases = self.releases.wrapping_add(1);
             self.free_vertices.trim_tail(&mut self.vertex_len);
             self.free_indices.trim_tail(&mut self.index_len);
             #[cfg(feature = "virtual-geometry")]
@@ -545,6 +567,23 @@ impl GeometryPool {
         self.ensure_base(device, queue, g)
     }
 
+    /// Vertices, indices, clusters, cluster vertices and cluster triangles of the indexed
+    /// representation, with the flat meshlets.
+    pub fn base_need(g: &Geometry) -> [u64; 5] {
+        let (vertices, indices) = (g.vertices().len() as u64, g.indices().len() as u64);
+        #[cfg(feature = "virtual-geometry")]
+        if let Some(c) = g.clusters().filter(|c| c.dag.is_none()) {
+            let [clusters, verts, tris] = [
+                c.gpu_clusters.len(),
+                c.local_verts.len(),
+                c.local_tris.len(),
+            ]
+            .map(|n| n as u64);
+            return [vertices, indices, clusters, verts, tris];
+        }
+        [vertices, indices, 0, 0, 0]
+    }
+
     /// Request the indexed representation for whole meshes or CPU cluster runs.
     /// A fallback-only DAG does not consume any streaming budget.
     pub fn ensure_base(
@@ -556,20 +595,10 @@ impl GeometryPool {
         if self.slot(g.key()).is_some_and(|s| s.index_count > 0) {
             return Ok(());
         }
-        let (v_need, i_need) = (g.vertices().len() as u64, g.indices().len() as u64);
+        let need = Self::base_need(g);
+        let [v_need, i_need, ..] = need;
         #[cfg(feature = "virtual-geometry")]
-        let (c_need, cv_need, ct_need) =
-            g.clusters()
-                .filter(|c| c.dag.is_none())
-                .map_or((0, 0, 0), |c| {
-                    (
-                        c.gpu_clusters.len() as u64,
-                        c.local_verts.len() as u64,
-                        c.local_tris.len() as u64,
-                    )
-                });
-        #[cfg(not(feature = "virtual-geometry"))]
-        let (c_need, cv_need, ct_need) = (0u64, 0u64, 0u64);
+        let [.., c_need, cv_need, ct_need] = need;
 
         let can_fit = |free: &RangeFreeList, cursor: u64, cap: u64, len: u64| {
             len == 0 || cursor + len <= cap || free.ranges.iter().any(|&[_, avail]| avail >= len)
@@ -610,19 +639,19 @@ impl GeometryPool {
                 let preserve = matches!(self.policy, StreamingPolicy::Budgeted { .. })
                     && (!self.streamer.assets.is_empty() || self.uses_strict_budget())
                     && cluster_fits(
-                        limit / Self::CLUSTER_BYTES,
+                        (limit / Self::CLUSTER_BYTES).min(Self::MAX_CLUSTERS),
                         (limit / 4).min(Self::MAX_CLUSTER_VERT_WORDS),
-                        (limit / 4).min(1 << 31),
+                        (limit / 4).min(Self::MAX_CLUSTER_TRIS),
                     )
                     && (base_fits || self.grow_base_buffers(device, queue, v_need, i_need));
                 if !preserve {
-                    self.repack(device, queue, [v_need, i_need, c_need, cv_need, ct_need])?;
+                    self.repack(device, queue, need)?;
                 }
             }
         }
         #[cfg(not(feature = "virtual-geometry"))]
         if !base_fits {
-            self.repack(device, queue, [v_need, i_need, c_need, cv_need, ct_need])?;
+            self.repack(device, queue, need)?;
         }
         self.write_base(device, queue, g)
     }
@@ -791,6 +820,7 @@ impl GeometryPool {
         // A repack during capacity checks may have moved this DAG. Update the
         // current slot without registering a second copy of its streaming groups.
         self.vertex_moves += 1;
+        self.live.add_base(v_len, i_len, [c_cnt, cv_cnt, ct_cnt]);
         let slot = self.slots.entry(g.key()).or_default();
         slot.owner = Arc::downgrade(&g.0);
         slot.base_vertex = base_vertex as u32;
@@ -990,3 +1020,6 @@ impl GeometryPool {
         Ok(())
     }
 }
+
+#[path = "gpu_pool_repack.rs"]
+pub mod repack;

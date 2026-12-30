@@ -388,7 +388,7 @@ pub fn static_scene_with_options(
             WarningKind::VertexColor,
             colored.1,
             format!(
-                "COLOR_0 is stored but the standard renderer does not draw it ({} primitives)",
+                "COLOR_0 is stored; enable vertex-colors for opaque forward rendering ({} primitives)",
                 colored.0
             ),
         ));

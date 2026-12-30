@@ -237,10 +237,22 @@ pub struct VirtualStreamer {
     pub victims: Vec<(usize, usize)>,
     pub ancestor_chain: Vec<usize>,
     pub ancestor_stack: Vec<usize>,
+    /// Readbacks in a row in which shadow views asked for groups and got none.
+    pub shadow_waits: u32,
     /// Reused zero words for newly registered DAGs.
     pub clean_scratch: Vec<u32>,
     pub light: PageLight,
 }
+
+/// High bit of [`ResidentGroupAlloc::priority`]: set when a camera view demanded the group,
+/// clear when only shadow views did.
+pub const CAMERA_PRIORITY_BAND: u16 = 0x8000;
+/// Lower 15 bits of [`ResidentGroupAlloc::priority`]: projected error / budget in 1/32 units.
+pub const PRIORITY_ERROR_MASK: u16 = 0x7FFF;
+/// After this many readbacks without a group for the shadow views, one lets them upload first.
+/// A camera that always finds something new takes the whole upload budget, and the shadows of
+/// what it sees would stay coarse for as long as it moves.
+pub const SHADOW_WAITS: u32 = 7;
 
 impl VirtualStreamer {
     pub fn new() -> Self {
@@ -264,6 +276,7 @@ impl VirtualStreamer {
             victims: Vec::with_capacity(16),
             ancestor_chain: Vec::with_capacity(32),
             ancestor_stack: Vec::with_capacity(32),
+            shadow_waits: 0,
             clean_scratch: Vec::with_capacity(256),
             light: PageLight::default(),
         }
@@ -279,10 +292,29 @@ impl VirtualStreamer {
         self.latest_stats = StreamingStats::default();
     }
 
+    /// Bytes of the resident pages that are never evicted, the coarsest of each hierarchy.
+    pub fn pinned_bytes(&self) -> u64 {
+        self.assets
+            .iter()
+            .flat_map(|a| a.groups.iter().take(a.dag.pinned_group_count()))
+            .filter(|g| g.resident)
+            .map(|g| g.payload_bytes)
+            .sum()
+    }
+
     /// Visible pages outrank cold leaves. Preserve the same coarse-to-fine
     /// order as admissions, then compare projected errors within a tier.
     pub fn retention_score(depth: u16, priority: u32) -> u64 {
-        (1 << 63) | (u64::from(u16::MAX - depth) << 32) | u64::from(priority)
+        Self::retention_score_banded(false, depth, priority)
+    }
+
+    /// Banded retention score: camera views (`camera = true`) always outrank shadow-only views,
+    /// above coarse-to-fine depth and projected error.
+    pub fn retention_score_banded(camera: bool, depth: u16, error: u32) -> u64 {
+        (1 << 63)
+            | (u64::from(camera) << 62)
+            | (u64::from(u16::MAX - depth) << 32)
+            | u64::from(error)
     }
 
     /// Build once on first pressure. Newly uploaded groups cannot themselves
@@ -304,9 +336,10 @@ impl VirtualStreamer {
                 }
                 let score = if self.frame_counter.wrapping_sub(alloc.last_used_frame) <= 1 {
                     let depth = asset.dag.max_lod - asset.dag.groups[gid].lod_level;
-                    // Require a 25% improvement to displace visible detail.
-                    let priority = u32::from(alloc.priority);
-                    Self::retention_score(depth, priority + priority / 4)
+                    // Require a 25% improvement to displace visible detail within the same band.
+                    let camera = (alloc.priority & CAMERA_PRIORITY_BAND) != 0;
+                    let err = u32::from(alloc.priority & PRIORITY_ERROR_MASK);
+                    Self::retention_score_banded(camera, depth, err + err / 4)
                 } else {
                     alloc.last_used_frame
                 };
@@ -328,7 +361,9 @@ impl VirtualStreamer {
         priority: u16,
     ) -> bool {
         self.victims.clear();
-        let limit = Self::retention_score(depth, u32::from(priority));
+        let camera = (priority & CAMERA_PRIORITY_BAND) != 0;
+        let err = u32::from(priority & PRIORITY_ERROR_MASK);
+        let limit = Self::retention_score_banded(camera, depth, err);
         let protected = |ai, gid: usize| ai == asset && parents.contains(&(gid as u32));
         let mut start = self.evict_scratch.len();
         for &(score, ai, gid) in self.evict_scratch.iter().rev() {
@@ -495,8 +530,8 @@ pub fn upload_dag_group(
         let format = format | if dc.packed_uvs() { FULL_VERT_FLAG } else { 0 };
         let vert_off_u = (v_off as u32 + rel_v) | format;
         let tri_off_u = t_off as u32 + rel_t;
-        // Word offsets use at most 30 bits in a 4 GiB storage binding.
-        // Bit 31 remains the double-sided flag in the visible-cluster list.
+        // `MAX_CLUSTER_TRIS` leaves the four high bits to flags; the other three
+        // join in the visible-cluster list.
         #[cfg(feature = "textured-geometry")]
         let tri_off_u = tri_off_u | (u32::from(dc.has_uvs()) << 30);
         let gen_err = if dc.generating_group != INVALID_GROUP {
@@ -535,6 +570,8 @@ pub fn upload_dag_group(
         u64::from(residency_offset + local_gid as u32) * 4,
         bytemuck::bytes_of(&res_word),
     );
+
+    pool.live.add_clusters(c_cnt, v_cnt, t_cnt);
 
     Ok(ResidentGroupAlloc {
         cluster_offset: c_off as u32,

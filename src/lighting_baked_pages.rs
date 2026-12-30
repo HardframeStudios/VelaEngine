@@ -5,7 +5,7 @@ use crate::{
     gpu::{BufferTooLarge, GeometryPool, wgpu as w},
     lighting::baked::{BakedScene, LevelLight, LitLevel},
     store::KeyMap,
-    streaming::StreamedAsset,
+    streaming::{StreamedAsset, StreamingPolicy},
 };
 use std::sync::Arc;
 
@@ -21,6 +21,34 @@ pub struct PagedLevel {
     /// Its table in [`BakedLighting::words`]: [`PAGE`] words for every group. `None` when it
     /// is lit by map and the pages hold all it needs.
     pub table: Option<usize>,
+}
+
+/// What decides whether the pages of a [`GeometryPool`] have room for light. Every geometry that
+/// comes, moves or goes changes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PoolContent {
+    pub geometries: usize,
+    /// [`GeometryPool::vertex_moves`] and [`crate::streaming::PageLight::moves`].
+    pub moves: [u64; 2],
+    pub policy: StreamingPolicy,
+}
+
+impl PoolContent {
+    pub fn of(pool: &GeometryPool) -> Self {
+        Self {
+            geometries: pool.slots.len(),
+            moves: [pool.vertex_moves, pool.streamer.light.moves],
+            policy: pool.policy,
+        }
+    }
+}
+
+/// The pages of the pool had no room for light.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagesFull {
+    pub error: BufferTooLarge,
+    /// The pool that refused. While it stays like this, so does the refusal.
+    pub content: PoolContent,
 }
 
 impl LitLevel {
@@ -53,7 +81,9 @@ impl LitLevel {
 
 impl BakedLighting {
     /// Tell the pool what light its pages carry. Call it before geometry goes there, with
-    /// the scene of the frame. Without a lit hierarchy the pool stays as it is.
+    /// the scene of the frame. Without a lit hierarchy the pool stays as it is. So it does on an
+    /// error, which [`Self::pages_full`] keeps: the frame can be drawn, with live light on what
+    /// comes from pages. Later calls return the same error and try again once the pool changed.
     pub fn prepare_pages(
         &mut self,
         device: &w::Device,
@@ -63,7 +93,12 @@ impl BakedLighting {
     ) -> Result<(), BufferTooLarge> {
         let lit = scene.paged_levels != 0 || self.pages_scene.is_some();
         if !lit || self.pages_scene == Some(scene.version) {
+            self.pages_full = None;
             return Ok(());
+        }
+        let content = PoolContent::of(pool);
+        if let Some(full) = self.pages_full.filter(|full| full.content == content) {
+            return Err(full.error);
         }
         let mut planes = Vec::with_capacity(scene.paged_levels * MAX_ACTIVE_LAYERS);
         let mut counts = KeyMap::default();
@@ -80,7 +115,13 @@ impl BakedLighting {
         for (geometry, _) in planes {
             *counts.entry(geometry).or_default() += 1;
         }
-        pool.set_page_light(device, queue, counts)?;
+        let result = pool.set_page_light(device, queue, counts);
+        let full = result.err().map(|error| PagesFull { error, content });
+        if full.is_some() != self.pages_full.is_some() {
+            self.built = None;
+        }
+        self.pages_full = full;
+        result?;
         self.pages_scene = Some(scene.version);
         Ok(())
     }

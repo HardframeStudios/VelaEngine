@@ -1,8 +1,6 @@
 //! GPU volumetric & fog pipeline resources (`VolumetricGpuState`), dynamic-resolution 3D
 //! froxel ping-pong textures, half-resolution god-ray compute targets, and pass encoding.
 
-#[cfg(feature = "volumetric-fog")]
-use crate::gpu_timers::{SLOT_FROXEL_FOG, SLOT_GOD_RAYS};
 use crate::{
     STAGE_CLUSTERED_LIGHTS, STAGE_CSM, STAGE_FROXEL_FOG, STAGE_GOD_RAYS, STAGE_SHADOW_CACHE,
     STAGE_VOLUMETRICS,
@@ -17,6 +15,7 @@ use crate::{
     },
 };
 use glam::Mat4;
+use std::num::NonZeroU32;
 #[cfg(feature = "volumetric-fog")]
 use vela_shader::LazyCompute;
 use wgpu as w;
@@ -34,25 +33,7 @@ pub const VOL_FORMAT: w::TextureFormat = w::TextureFormat::Rgba16Float;
 
 /// Create a 1x1x1 dummy `Rgba16Float` 3D texture view so `@group(0)` bindings are always valid.
 pub fn create_dummy_3d_tex(device: &w::Device) -> (w::Texture, w::TextureView) {
-    let tex = device.create_texture(&w::TextureDescriptor {
-        label: Some("vela-lighting dummy 3d"),
-        size: w::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: w::TextureDimension::D3,
-        format: VOL_FORMAT,
-        usage: w::TextureUsages::TEXTURE_BINDING | w::TextureUsages::STORAGE_BINDING,
-        view_formats: &[],
-    });
-    let view = tex.create_view(&w::TextureViewDescriptor {
-        dimension: Some(w::TextureViewDimension::D3),
-        ..Default::default()
-    });
-    (tex, view)
+    create_froxel_tex(device, "vela-lighting dummy 3d", [1, 1, 1])
 }
 
 /// Create a 2D `Rgba16Float` texture (`TEXTURE_BINDING | STORAGE_BINDING`) for half-res god-rays.
@@ -144,15 +125,19 @@ pub struct FroxelHistoryKey {
     pub stages: u32,
     pub sun: crate::SunLight,
     pub volume_count: usize,
+    /// What the heights of the fog may be off by after a shift of the origin, else zero.
+    pub height_slack: f32,
+    /// How far the sun may be off after a shift of the origin, in radians, else zero.
+    pub sun_slack: f32,
 }
 
 impl FroxelHistoryKey {
     pub fn compatible(&self, next: &Self) -> bool {
         self.stages == next.stages
             && self.grid == next.grid
-            && self.fog == next.fog
+            && self.same_fog(&next.fog)
             && self.volume_count == next.volume_count
-            && self.sun.direction == next.sun.direction
+            && self.same_sun(next.sun.direction)
             && self.sun.radiance == next.sun.radiance
             && self.sun.sky == next.sun.sky
             && self.sun.ground == next.sun.ground
@@ -184,6 +169,10 @@ pub struct VolumetricGpuState {
     pub god_rays_size: [u32; 2],
     pub scatter_current: Option<w::TextureView>,
     pub history_key: Option<FroxelHistoryKey>,
+    /// Projection of the next frame without its temporal jitter, taken by
+    /// [`LitRenderer::upload_volumetrics`]. `None`: the camera's own. Without it a jittered
+    /// projection looks like another camera and no froxel history survives a frame.
+    pub history_projection: Option<Mat4>,
     pub scatter_history: Option<[w::Texture; 2]>,
     pub scatter_views: Option<[w::TextureView; 2]>,
     pub integrated_tex: Option<w::Texture>,
@@ -195,6 +184,8 @@ pub struct VolumetricGpuState {
     pub vol_pyramid_full_view: Option<w::TextureView>,
     pub prev_clip: Mat4,
     pub history_valid: bool,
+    /// Scene id and origin whose coordinates `prev_clip` and `history_key` are in.
+    pub history_origin: Option<(NonZeroU32, [f64; 3])>,
     pub god_rays_bgl: w::BindGroupLayout,
     pub froxel_scatter_bgl: w::BindGroupLayout,
     pub froxel_integrate_bgl: w::BindGroupLayout,
@@ -210,6 +201,10 @@ pub struct VolumetricGpuState {
     pub active_vol_mask: u32,
     pub last_lfv_count: u32,
     pub last_lfv_tiles_dims: [u32; 4],
+    pub keep_frames: u32,
+    pub god_rays_idle_frames: u32,
+    pub froxel_idle_frames: u32,
+    pub last_fog_uniform: GpuFogUniform,
 }
 
 impl VolumetricGpuState {
@@ -339,6 +334,7 @@ impl VolumetricGpuState {
             god_rays_size: [0, 0],
             scatter_current: None,
             history_key: None,
+            history_projection: None,
             scatter_history: None,
             scatter_views: None,
             integrated_tex: None,
@@ -350,6 +346,7 @@ impl VolumetricGpuState {
             vol_pyramid_full_view: None,
             prev_clip: Mat4::IDENTITY,
             history_valid: false,
+            history_origin: None,
             god_rays_bgl,
             froxel_scatter_bgl,
             froxel_integrate_bgl,
@@ -365,6 +362,10 @@ impl VolumetricGpuState {
             active_vol_mask: 0,
             last_lfv_count: 0,
             last_lfv_tiles_dims: [1, 1, 5, 0],
+            keep_frames: crate::gpu_targets::IDLE_KEEP_FRAMES,
+            god_rays_idle_frames: 0,
+            froxel_idle_frames: 0,
+            last_fog_uniform: GpuFogUniform::default(),
         }
     }
 
@@ -429,6 +430,7 @@ impl VolumetricGpuState {
         }
 
         if (vol_mask & STAGE_GOD_RAYS) != 0 {
+            self.god_rays_idle_frames = 0;
             let h = halved([inputs.width.max(1), inputs.height.max(1)]);
             if self.god_rays_size != h || self.god_rays_tex.is_none() {
                 let (tex, view) = create_god_rays_tex(device, h[0], h[1]);
@@ -437,9 +439,17 @@ impl VolumetricGpuState {
                 self.god_rays_size = h;
                 dirty = true;
             }
+        } else if self.god_rays_tex.is_some() {
+            self.god_rays_idle_frames = self.god_rays_idle_frames.saturating_add(1);
+            if self.god_rays_idle_frames > self.keep_frames {
+                (self.god_rays_tex, self.god_rays_view, self.god_rays_bg) = (None, None, None);
+                self.god_rays_size = [0, 0];
+                dirty = true;
+            }
         }
 
         if (vol_mask & STAGE_FROXEL_FOG) != 0 {
+            self.froxel_idle_frames = 0;
             let dims = inputs
                 .settings
                 .froxel_fog
@@ -464,202 +474,34 @@ impl VolumetricGpuState {
             }
         } else {
             self.history_valid = false;
+            if self.integrated_tex.is_some() {
+                self.froxel_idle_frames = self.froxel_idle_frames.saturating_add(1);
+                if self.froxel_idle_frames > self.keep_frames {
+                    self.scatter_current = None;
+                    (self.scatter_history, self.scatter_views) = (None, None);
+                    (self.integrated_tex, self.integrated_view) = (None, None);
+                    (self.froxel_scatter_bgs, self.froxel_integrate_bgs) = (None, None);
+                    self.history_key = None;
+                    self.froxel_alloc = [1, 1, 1];
+                    dirty = true;
+                }
+            }
+        }
+        if !need_pyramid
+            && !shared_pyramid
+            && self.god_rays_tex.is_none()
+            && self.integrated_tex.is_none()
+            && self.vol_pyramid.texture.is_some()
+        {
+            self.vol_pyramid.clear();
+            self.vol_pyramid_full_view = None;
+            dirty = true;
         }
         dirty
     }
 }
 
 impl LitRenderer {
-    /// Rebuild volumetric compute bind groups whenever screen targets, shadows, lights, or volumetric buffers change.
-    pub fn rebuild_volumetric_bind_groups(&mut self) {
-        #[cfg(feature = "clustered-lights")]
-        let (lb, hb, ib) = (&self.lights_buffer, &self.cell_headers, &self.cell_indices);
-        #[cfg(not(feature = "clustered-lights"))]
-        let (lb, hb, ib) = (
-            &self.fallback.dummy_lights,
-            &self.fallback.dummy_headers,
-            &self.fallback.dummy_indices,
-        );
-
-        let occ_half = self
-            .occlusion
-            .as_ref()
-            .and_then(|o| o.pyramid.levels.first());
-        let half_depth = occ_half.unwrap_or_else(|| self.volumetric.half_depth_view());
-        if let Some(gr_out) = self.volumetric.god_rays_view.as_ref() {
-            self.volumetric.god_rays_bg =
-                Some(self.device.create_bind_group(&w::BindGroupDescriptor {
-                    label: Some("vela-lighting god rays bg"),
-                    layout: &self.volumetric.god_rays_bgl,
-                    entries: &[
-                        w::BindGroupEntry {
-                            binding: 0,
-                            resource: self.volumetric.god_ray_ubo.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 1,
-                            resource: w::BindingResource::TextureView(
-                                &self.shadow_targets.array_view,
-                            ),
-                        },
-                        w::BindGroupEntry {
-                            binding: 3,
-                            resource: w::BindingResource::Sampler(&self.shadow_sampler),
-                        },
-                        w::BindGroupEntry {
-                            binding: 4,
-                            resource: w::BindingResource::TextureView(half_depth),
-                        },
-                        w::BindGroupEntry {
-                            binding: 5,
-                            resource: lb.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 6,
-                            resource: hb.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 7,
-                            resource: ib.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 8,
-                            resource: w::BindingResource::TextureView(gr_out),
-                        },
-                        #[cfg(feature = "local-shadows")]
-                        w::BindGroupEntry {
-                            binding: 9,
-                            resource: w::BindingResource::TextureView(
-                                &self.local_shadows.array_view,
-                            ),
-                        },
-                        #[cfg(feature = "local-shadows")]
-                        w::BindGroupEntry {
-                            binding: 10,
-                            resource: self.local_shadows.uniform.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 13,
-                            resource: self.volumetric.fog_ubo.as_entire_binding(),
-                        },
-                    ],
-                }));
-        }
-
-        let hiz_full = self
-            .occlusion
-            .as_ref()
-            .and_then(|o| o.pyramid.full_view.as_ref())
-            .or(self.volumetric.vol_pyramid_full_view.as_ref())
-            .unwrap_or(&self.volumetric.dummy_r32_view);
-        if let (Some(current), Some(sv), Some(iv)) = (
-            self.volumetric.scatter_current.as_ref(),
-            self.volumetric.scatter_views.as_ref(),
-            self.volumetric.integrated_view.as_ref(),
-        ) {
-            let scatter = {
-                self.device.create_bind_group(&w::BindGroupDescriptor {
-                    label: Some("vela-lighting froxel scatter bg"),
-                    layout: &self.volumetric.froxel_scatter_bgl,
-                    entries: &[
-                        w::BindGroupEntry {
-                            binding: 0,
-                            resource: self.volumetric.froxel_ubo.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 1,
-                            resource: w::BindingResource::TextureView(
-                                &self.shadow_targets.array_view,
-                            ),
-                        },
-                        w::BindGroupEntry {
-                            binding: 3,
-                            resource: w::BindingResource::Sampler(&self.shadow_sampler),
-                        },
-                        w::BindGroupEntry {
-                            binding: 4,
-                            resource: w::BindingResource::TextureView(hiz_full),
-                        },
-                        #[cfg(feature = "local-shadows")]
-                        w::BindGroupEntry {
-                            binding: 5,
-                            resource: w::BindingResource::TextureView(
-                                &self.local_shadows.array_view,
-                            ),
-                        },
-                        #[cfg(feature = "local-shadows")]
-                        w::BindGroupEntry {
-                            binding: 6,
-                            resource: self.local_shadows.uniform.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 7,
-                            resource: lb.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 8,
-                            resource: hb.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 9,
-                            resource: ib.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 10,
-                            resource: self.volumetric.lfv_instances.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 11,
-                            resource: self.volumetric.lfv_tiles.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 12,
-                            resource: w::BindingResource::TextureView(current),
-                        },
-                        w::BindGroupEntry {
-                            binding: 13,
-                            resource: self.volumetric.fog_ubo.as_entire_binding(),
-                        },
-                    ],
-                })
-            };
-            let make_integ = |out_idx: usize| {
-                self.device.create_bind_group(&w::BindGroupDescriptor {
-                    label: Some("vela-lighting froxel integrate bg"),
-                    layout: &self.volumetric.froxel_integrate_bgl,
-                    entries: &[
-                        w::BindGroupEntry {
-                            binding: 0,
-                            resource: self.volumetric.froxel_ubo.as_entire_binding(),
-                        },
-                        w::BindGroupEntry {
-                            binding: 1,
-                            resource: w::BindingResource::TextureView(current),
-                        },
-                        w::BindGroupEntry {
-                            binding: 2,
-                            resource: w::BindingResource::TextureView(iv),
-                        },
-                        w::BindGroupEntry {
-                            binding: 3,
-                            resource: w::BindingResource::TextureView(&sv[out_idx ^ 1]),
-                        },
-                        w::BindGroupEntry {
-                            binding: 4,
-                            resource: w::BindingResource::Sampler(&self.linear_sampler),
-                        },
-                        w::BindGroupEntry {
-                            binding: 5,
-                            resource: w::BindingResource::TextureView(&sv[out_idx]),
-                        },
-                    ],
-                })
-            };
-            self.volumetric.froxel_scatter_bgs = Some([scatter.clone(), scatter]);
-            self.volumetric.froxel_integrate_bgs = Some([make_integ(0), make_integ(1)]);
-        }
-    }
-
     /// Upload all volumetric uniforms and tile-culled Local Fog Volumes for the current frame.
     pub fn upload_volumetrics(
         &mut self,
@@ -671,6 +513,7 @@ impl LitRenderer {
         let vol_mask = self.active_stages & STAGE_VOLUMETRICS;
         let s = &inputs.settings;
         let cam = &inputs.camera;
+        let history_projection = self.volumetric.history_projection.take();
         let froxel_dims = s.froxel_fog.grid_dims(inputs.width, inputs.height);
         self.volumetric.froxel_active_dims = froxel_dims;
 
@@ -715,6 +558,7 @@ impl LitRenderer {
             camera_far: cam.far,
             orthographic: cam.orthographic,
         });
+        self.volumetric.last_fog_uniform = fog_u;
         queue.write_buffer(&self.volumetric.fog_ubo, 0, bytemuck::bytes_of(&fog_u));
 
         let phase = PrecomputedPhase::from_model(s.fog.phase);
@@ -799,12 +643,17 @@ impl LitRenderer {
             let hiz_mip = (froxel_dims[3].saturating_sub(1))
                 .min(pyramid.levels.len().saturating_sub(1) as u32);
             let key = FroxelHistoryKey {
-                camera: *cam,
+                camera: crate::CameraSliceInput {
+                    projection: history_projection.unwrap_or(cam.projection),
+                    ..*cam
+                },
                 fog: s.fog,
                 grid: s.froxel_fog,
                 stages: self.active_stages,
                 sun: inputs.sun,
                 volume_count: inputs.fog_volumes.len(),
+                height_slack: 0.,
+                sun_slack: 0.,
             };
             let hist_flag = u32::from(
                 self.volumetric.history_valid
@@ -886,94 +735,6 @@ impl LitRenderer {
             self.volumetric.prev_clip = clip;
         } else {
             self.volumetric.history_valid = false;
-        }
-    }
-
-    /// Encode volumetric compute passes (`DepthPyramid` reduction, half-res God-Rays, and 3D Froxels).
-    /// Zero-cost no-op when `STAGE_GOD_RAYS | STAGE_FROXEL_FOG` are disabled.
-    #[cfg(feature = "volumetric-fog")]
-    pub fn encode_volumetrics(&mut self, encoder: &mut w::CommandEncoder) {
-        let vol_mask = self.active_stages & (STAGE_GOD_RAYS | STAGE_FROXEL_FOG);
-        if vol_mask == 0 {
-            return;
-        }
-
-        // Late visibility draws can change depth after occlusion. Reduce the
-        // final depth only as far as the active volume passes sample it, in
-        // the pass of its first reader: each dispatch is its own usage scope.
-        let source = (
-            &self.screen.depth_view,
-            [self.screen.width.max(1), self.screen.height.max(1)],
-            self.screen.generation,
-        );
-        let clip = self.frame_cam.clip;
-        let froxels = (vol_mask & STAGE_FROXEL_FOG) != 0;
-        let mut pyramid_levels = if froxels {
-            self.volumetric.froxel_active_dims[3] as usize
-        } else {
-            1
-        };
-
-        if froxels {
-            let ping = self.volumetric.ping & 1;
-            let [nx, ny, nz, _] = self.volumetric.froxel_active_dims;
-            let ts = self
-                .timers
-                .as_mut()
-                .and_then(|t| t.compute_writes(SLOT_FROXEL_FOG));
-            let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                label: Some("vela-lighting froxel fog"),
-                timestamp_writes: ts,
-            });
-            let volumetric = &mut self.volumetric;
-            let pyr = self
-                .occlusion
-                .as_mut()
-                .map_or(&mut volumetric.vol_pyramid, |o| &mut o.pyramid);
-            pyr.build_levels_in(
-                &self.device,
-                &mut pass,
-                source,
-                clip,
-                std::mem::take(&mut pyramid_levels),
-            );
-            if let (Some(sbgs), Some(ibgs)) = (
-                volumetric.froxel_scatter_bgs.as_ref(),
-                volumetric.froxel_integrate_bgs.as_ref(),
-            ) {
-                pass.set_pipeline(&volumetric.froxel_scatter_pipeline);
-                pass.set_bind_group(0, &sbgs[ping], &[]);
-                pass.dispatch_workgroups(nx.div_ceil(4), ny.div_ceil(4), nz.div_ceil(4));
-                pass.set_pipeline(&volumetric.froxel_integrate_pipeline);
-                pass.set_bind_group(0, &ibgs[ping], &[]);
-                pass.dispatch_workgroups(nx.div_ceil(8), ny.div_ceil(8), 1);
-                volumetric.ping ^= 1;
-                volumetric.history_valid = true;
-            }
-        }
-
-        if (vol_mask & STAGE_GOD_RAYS) != 0 {
-            let wx = self.volumetric.god_rays_size[0].div_ceil(8).max(1);
-            let wy = self.volumetric.god_rays_size[1].div_ceil(8).max(1);
-            let ts = self
-                .timers
-                .as_mut()
-                .and_then(|t| t.compute_writes(SLOT_GOD_RAYS));
-            let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
-                label: Some("vela-lighting god rays"),
-                timestamp_writes: ts,
-            });
-            let volumetric = &mut self.volumetric;
-            let pyr = self
-                .occlusion
-                .as_mut()
-                .map_or(&mut volumetric.vol_pyramid, |o| &mut o.pyramid);
-            pyr.build_levels_in(&self.device, &mut pass, source, clip, pyramid_levels);
-            if let Some(bg) = volumetric.god_rays_bg.as_ref() {
-                pass.set_pipeline(&volumetric.god_rays_pipeline);
-                pass.set_bind_group(0, bg, &[]);
-                pass.dispatch_workgroups(wx, wy, 1);
-            }
         }
     }
 }

@@ -110,6 +110,18 @@ impl DepthPyramid {
             ],
         })
     }
+    /// Drop the pyramid texture and cached views/bind groups when no longer needed.
+    pub fn clear(&mut self) {
+        self.texture = None;
+        self.full_view = None;
+        self.levels.clear();
+        self.groups.clear();
+        self.cached_first = None;
+        self.source = [0; 2];
+        self.valid = false;
+        self.texture_generation = self.texture_generation.wrapping_add(1);
+    }
+
     /// Make the levels for a depth texture of `source` texels, down to one texel.
     pub fn resize(&mut self, device: &w::Device, source: [u32; 2]) {
         let size = halved(source);

@@ -47,5 +47,8 @@ pub fn publish(bridge: &mut LiveBridge, paused: bool, snap: &VolumetricDevtoolsS
             .metric("GPU Froxel fog ms", t.froxel_fog_ms)
             .metric("GPU Forward+ Lit ms", t.lighting_ms)
             .metric("GPU Total ms", t.total_ms());
+        if snap.telemetry.lost_fog_volumes > 0 {
+            frame.metric("Fog volumes lost", snap.telemetry.lost_fog_volumes);
+        }
     });
 }

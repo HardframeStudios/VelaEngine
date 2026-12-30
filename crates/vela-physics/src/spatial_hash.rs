@@ -9,6 +9,8 @@
 use glam::{Vec3, Vec3A};
 use std::ops::Range;
 
+pub mod scan;
+
 /// 13 forward half-shell neighbor offsets in 3D (`(dz, dy, dx) > (0, 0, 0)`).
 /// Combined with self-cell `b > a`, every unordered pair `(i, j)` in adjacent
 /// cells is visited strictly once.
@@ -319,7 +321,13 @@ impl SpatialHash3D {
         self.cell_size = cell_size;
         self.inv_cell_size = cell_size.recip();
         let needed = (n.max(8) * 2).next_power_of_two();
-        if self.counts.len() < needed {
+        let table = self.counts.len();
+        // The fields are public: start over if the tables no longer match.
+        let whole = self.starts.len() == table
+            && self.ends.len() == table
+            && self.state.len() == table
+            && self.bucket_cell.len() == table;
+        if table < needed || !whole {
             self.counts.clear();
             self.counts.resize(needed, 0);
             self.starts.clear();
@@ -335,7 +343,10 @@ impl SpatialHash3D {
         } else {
             for &b in &self.non_empty {
                 let idx = b as usize;
-                // SAFETY: Every index pushed into `non_empty` is `< self.counts.len()`.
+                if idx >= table {
+                    continue;
+                }
+                // SAFETY: `idx < table`, the length of all four.
                 unsafe {
                     *self.counts.get_unchecked_mut(idx) = 0;
                     *self.starts.get_unchecked_mut(idx) = 0;
@@ -344,7 +355,7 @@ impl SpatialHash3D {
                 }
             }
             self.non_empty.clear();
-            self.mask = self.counts.len() - 1;
+            self.mask = table - 1;
         }
         self.in_bucket.resize(n, 0);
         self.in_cx.resize(n, 0);
@@ -384,68 +395,32 @@ impl SpatialHash3D {
         let mut cursor = 0u32;
         for &b in &self.non_empty {
             let h = b as usize;
-            // SAFETY: Every `b` in `non_empty` is `< counts.len() == starts.len() == ends.len()`.
-            unsafe {
-                let c = *self.counts.get_unchecked(h);
-                *self.starts.get_unchecked_mut(h) = cursor;
-                *self.ends.get_unchecked_mut(h) = cursor;
-                cursor += c;
-            }
+            self.starts[h] = cursor;
+            self.ends[h] = cursor;
+            cursor += self.counts[h];
         }
     }
 
     /// Build the compact CSR structure from `Vec3` positions.
     pub fn build(&mut self, positions: &[Vec3], cell_size: f32) {
-        let n = positions.len();
-        if !self.prepare_table(n, cell_size) {
+        if !self.prepare_table(positions.len(), cell_size) {
             return;
         }
         let inv = self.inv_cell_size;
-        let mask = self.mask;
-        for (i, &p) in positions.iter().enumerate() {
-            let cx = (p.x * inv).floor() as i32;
-            let cy = (p.y * inv).floor() as i32;
-            let cz = (p.z * inv).floor() as i32;
-            let h = hash_cell(cx, cy, cz, mask);
-            // SAFETY: `i < n` and `h <= mask < counts.len()`.
-            unsafe {
-                *self.in_cx.get_unchecked_mut(i) = cx;
-                *self.in_cy.get_unchecked_mut(i) = cy;
-                *self.in_cz.get_unchecked_mut(i) = cz;
-                *self.in_bucket.get_unchecked_mut(i) = h as u32;
-                let st = self.state.get_unchecked_mut(h);
-                if *st == BUCKET_EMPTY {
-                    *st = BUCKET_PURE;
-                    *self.bucket_cell.get_unchecked_mut(h) = [cx, cy, cz];
-                    self.non_empty.push(h as u32);
-                } else if *st == BUCKET_PURE && *self.bucket_cell.get_unchecked(h) != [cx, cy, cz] {
-                    *st = BUCKET_MIXED;
-                }
-                *self.counts.get_unchecked_mut(h) += 1;
-            }
+        let xy = self.in_cx.iter_mut().zip(&mut self.in_cy);
+        let cells = xy.zip(&mut self.in_cz).zip(&mut self.in_bucket);
+        for ((((x, y), z), h), &p) in cells.zip(positions) {
+            *x = (p.x * inv).floor() as i32;
+            *y = (p.y * inv).floor() as i32;
+            *z = (p.z * inv).floor() as i32;
+            *h = hash_cell(*x, *y, *z, self.mask) as u32;
         }
-        self.prefix_sum();
-        for (i, &p) in positions.iter().enumerate() {
-            // SAFETY: `i < n`, `h < ends.len()`, and `dst < n` by exact prefix sum.
-            unsafe {
-                let h = *self.in_bucket.get_unchecked(i) as usize;
-                let dst = *self.ends.get_unchecked(h) as usize;
-                *self.ends.get_unchecked_mut(h) = (dst + 1) as u32;
-                *self.sx.get_unchecked_mut(dst) = p.x;
-                *self.sy.get_unchecked_mut(dst) = p.y;
-                *self.sz.get_unchecked_mut(dst) = p.z;
-                *self.scx.get_unchecked_mut(dst) = *self.in_cx.get_unchecked(i);
-                *self.scy.get_unchecked_mut(dst) = *self.in_cy.get_unchecked(i);
-                *self.scz.get_unchecked_mut(dst) = *self.in_cz.get_unchecked(i);
-                *self.sorig.get_unchecked_mut(dst) = i as u32;
-            }
-        }
+        self.place(positions.iter().map(|p| p.to_array()));
     }
 
     /// Build the compact CSR structure from `Vec3A` positions.
     pub fn build_a(&mut self, positions: &[Vec3A], cell_size: f32) {
-        let n = positions.len();
-        if !self.prepare_table(n, cell_size) {
+        if !self.prepare_table(positions.len(), cell_size) {
             return;
         }
         hash_positions_a(
@@ -457,13 +432,29 @@ impl SpatialHash3D {
             &mut self.in_cz,
             &mut self.in_bucket,
         );
+        self.place(positions.iter().map(|p| p.to_array()));
+    }
+
+    /// Sort the positions, whose cells and buckets are in the `in_*` arrays, into empty tables.
+    ///
+    /// # Panics
+    /// If the tables or arrays do not match the positions.
+    #[inline]
+    pub fn place(&mut self, positions: impl ExactSizeIterator<Item = [f32; 3]>) {
+        let n = positions.len();
+        let cells = self.in_cx.len().min(self.in_cy.len()).min(self.in_cz.len());
+        let room = cells.min(self.in_bucket.len()).min(self.sorted_len());
+        assert!(n <= room, "a hash has no room for its particles");
+        let states = self.state.len().min(self.bucket_cell.len());
+        let table = self.counts.len().min(states);
         for i in 0..n {
-            // SAFETY: `i < n` and `h <= mask < counts.len()`.
+            // SAFETY: `i < n`, which all `in_*` arrays reach, and `h < table` is checked.
             unsafe {
                 let cx = *self.in_cx.get_unchecked(i);
                 let cy = *self.in_cy.get_unchecked(i);
                 let cz = *self.in_cz.get_unchecked(i);
                 let h = *self.in_bucket.get_unchecked(i) as usize;
+                assert!(h < table, "a hash has no such bucket");
                 let st = self.state.get_unchecked_mut(h);
                 if *st == BUCKET_EMPTY {
                     *st = BUCKET_PURE;
@@ -476,15 +467,18 @@ impl SpatialHash3D {
             }
         }
         self.prefix_sum();
-        for (i, &p) in positions.iter().enumerate() {
-            // SAFETY: `i < n`, `h < ends.len()`, and `dst < n`.
+        let ends = self.ends.as_mut_slice();
+        for (i, p) in positions.take(n).enumerate() {
+            // SAFETY: `i < n`, and `dst < n` is checked: a count that was changed from outside
+            // would move it. All arrays reach `n`.
             unsafe {
-                let h = *self.in_bucket.get_unchecked(i) as usize;
-                let dst = *self.ends.get_unchecked(h) as usize;
-                *self.ends.get_unchecked_mut(h) = (dst + 1) as u32;
-                *self.sx.get_unchecked_mut(dst) = p.x;
-                *self.sy.get_unchecked_mut(dst) = p.y;
-                *self.sz.get_unchecked_mut(dst) = p.z;
+                let end = &mut ends[*self.in_bucket.get_unchecked(i) as usize];
+                let dst = *end as usize;
+                assert!(dst < n, "the counts of a hash do not match its particles");
+                *end += 1;
+                *self.sx.get_unchecked_mut(dst) = p[0];
+                *self.sy.get_unchecked_mut(dst) = p[1];
+                *self.sz.get_unchecked_mut(dst) = p[2];
                 *self.scx.get_unchecked_mut(dst) = *self.in_cx.get_unchecked(i);
                 *self.scy.get_unchecked_mut(dst) = *self.in_cy.get_unchecked(i);
                 *self.scz.get_unchecked_mut(dst) = *self.in_cz.get_unchecked(i);
@@ -581,6 +575,69 @@ impl SpatialHash3D {
         active
     }
 
+    /// Length that all sorted arrays reach.
+    #[inline]
+    pub fn sorted_len(&self) -> usize {
+        let cells = self.scx.len().min(self.scy.len()).min(self.scz.len());
+        let points = self.sx.len().min(self.sy.len()).min(self.sz.len());
+        points.min(cells).min(self.sorig.len())
+    }
+
+    /// [`Self::sorted_len`] of a hash whose tables have a bucket for every masked cell.
+    ///
+    /// # Panics
+    /// If a table is shorter than `mask` allows.
+    #[inline]
+    pub fn checked_len(&self) -> usize {
+        let ranges = self.starts.len().min(self.ends.len());
+        let tables = ranges.min(self.state.len()).min(self.bucket_cell.len());
+        assert!(self.mask < tables, "a hash table is shorter than its mask");
+        self.sorted_len()
+    }
+
+    /// Particles of bucket `h`, if it can hold any of `cell`, and whether it holds no others.
+    /// The range is as the tables have it: compare its end with [`Self::checked_len`].
+    ///
+    /// # Safety
+    /// `h <= self.mask`, and [`Self::checked_len`] has returned.
+    #[inline(always)]
+    pub unsafe fn bucket(&self, h: usize, cell: [i32; 3]) -> Option<(Range<usize>, bool)> {
+        // SAFETY: promised by the caller.
+        unsafe {
+            let st = *self.state.get_unchecked(h);
+            let pure = st == BUCKET_PURE;
+            if st == BUCKET_EMPTY || (pure && *self.bucket_cell.get_unchecked(h) != cell) {
+                return None;
+            }
+            let mut start = *self.starts.get_unchecked(h) as usize;
+            let end = *self.ends.get_unchecked(h) as usize;
+            // Only where `usize` is as wide as the table can a scan wrap from a start too large.
+            if usize::BITS <= u32::BITS {
+                start = start.min(end);
+            }
+            Some((start..end, pure))
+        }
+    }
+
+    /// Position and original index of the sorted particle `k`.
+    ///
+    /// # Safety
+    /// `k < self.sorted_len()`.
+    #[inline(always)]
+    pub unsafe fn particle(&self, k: usize) -> ([f32; 3], usize) {
+        // SAFETY: promised by the caller.
+        unsafe {
+            (
+                [
+                    *self.sx.get_unchecked(k),
+                    *self.sy.get_unchecked(k),
+                    *self.sz.get_unchecked(k),
+                ],
+                *self.sorig.get_unchecked(k) as usize,
+            )
+        }
+    }
+
     /// Query all built particles within `radius` of `point`.
     pub fn query_radius(&self, point: Vec3, radius: f32, mut visit: impl FnMut(usize, Vec3, f32)) {
         if self.sx.is_empty() || !radius.is_finite() || radius <= 0. || self.inv_cell_size <= 0. {
@@ -589,6 +646,7 @@ impl SpatialHash3D {
         let r2 = radius * radius;
         let inv = self.inv_cell_size;
         let mask = self.mask;
+        let len = self.checked_len();
         let p = point.to_array();
         let cx = (p[0] * inv).floor() as i32;
         let cy = (p[1] * inv).floor() as i32;
@@ -616,27 +674,23 @@ impl SpatialHash3D {
                         cz.wrapping_add(dz),
                     ];
                     let h = hash_cell(cell[0], cell[1], cell[2], mask);
-                    // SAFETY: `h <= mask < state.len()`.
-                    let st = unsafe { *self.state.get_unchecked(h) };
-                    if st == BUCKET_EMPTY {
-                        continue;
-                    }
-                    let range = unsafe {
-                        *self.starts.get_unchecked(h) as usize..*self.ends.get_unchecked(h) as usize
-                    };
-                    if st == BUCKET_PURE {
-                        if unsafe { *self.bucket_cell.get_unchecked(h) } != cell {
+                    // SAFETY: `h <= mask` and `checked_len` ran. `range` ends by `len`.
+                    unsafe {
+                        let Some((range, pure)) = self.bucket(h, cell) else {
                             continue;
+                        };
+                        assert!(range.end <= len, "a bucket ends past its particles");
+                        if pure {
+                            self.scan_pure_range_unchecked(p, r2, range, |b, d, d2| {
+                                let orig = *self.sorig.get_unchecked(b) as usize;
+                                visit(orig, Vec3::from_array(d), d2);
+                            });
+                        } else {
+                            self.scan_mixed_range_unchecked(p, cell, r2, range, |b, d, d2| {
+                                let orig = *self.sorig.get_unchecked(b) as usize;
+                                visit(orig, Vec3::from_array(d), d2);
+                            });
                         }
-                        self.scan_pure_range(p, r2, range, |b, d, d2| {
-                            let orig = unsafe { *self.sorig.get_unchecked(b) } as usize;
-                            visit(orig, Vec3::from_array(d), d2);
-                        });
-                    } else {
-                        self.scan_mixed_range(p, cell, r2, range, |b, d, d2| {
-                            let orig = unsafe { *self.sorig.get_unchecked(b) } as usize;
-                            visit(orig, Vec3::from_array(d), d2);
-                        });
                     }
                 }
             }
@@ -654,117 +708,74 @@ impl SpatialHash3D {
         r2: f32,
         mut visit: impl FnMut(usize, usize, [f32; 3], f32),
     ) -> usize {
+        if self.non_empty.is_empty() {
+            return 0;
+        }
         let mask = self.mask;
+        let len = self.checked_len();
         let mut pairs = 0usize;
 
         for &b_u32 in &self.non_empty {
             let h = b_u32 as usize;
-            // SAFETY: `h < starts.len() == ends.len() == state.len()`.
-            let (start, end, st) = unsafe {
-                (
-                    *self.starts.get_unchecked(h) as usize,
-                    *self.ends.get_unchecked(h) as usize,
-                    *self.state.get_unchecked(h),
-                )
-            };
-            if st == BUCKET_PURE {
-                // SAFETY: `h < bucket_cell.len()`.
-                let [cx, cy, cz] = unsafe { *self.bucket_cell.get_unchecked(h) };
-                for a in start..end.saturating_sub(1) {
-                    // SAFETY: `a < end <= sx.len()`.
-                    let (pa, ia) = unsafe {
-                        (
-                            [
-                                *self.sx.get_unchecked(a),
-                                *self.sy.get_unchecked(a),
-                                *self.sz.get_unchecked(a),
-                            ],
-                            *self.sorig.get_unchecked(a) as usize,
-                        )
-                    };
-                    self.scan_pure_range(pa, r2, a + 1..end, |b, d, d2| {
-                        let ib = unsafe { *self.sorig.get_unchecked(b) as usize };
-                        pairs += 1;
-                        visit(ia, ib, d, d2);
-                    });
-                }
-                for [ox, oy, oz] in FORWARD_OFFSETS {
-                    let ncell = [
-                        cx.wrapping_add(ox),
-                        cy.wrapping_add(oy),
-                        cz.wrapping_add(oz),
-                    ];
-                    let nh = hash_cell(ncell[0], ncell[1], ncell[2], mask);
-                    let nst = unsafe { *self.state.get_unchecked(nh) };
-                    if nst == BUCKET_EMPTY {
-                        continue;
+            assert!(h <= mask, "a hash lists a bucket that it does not have");
+            // SAFETY: `h` and every `nh` are `<= mask` and `checked_len` ran. `end` and
+            // `near.end` do not pass `len`, so every `a` and `b` is below it.
+            unsafe {
+                let home = *self.bucket_cell.get_unchecked(h);
+                let start = *self.starts.get_unchecked(h) as usize;
+                let end = *self.ends.get_unchecked(h) as usize;
+                assert!(end <= len, "a bucket ends past its particles");
+                if *self.state.get_unchecked(h) == BUCKET_PURE {
+                    for a in start..end.saturating_sub(1) {
+                        let (pa, ia) = self.particle(a);
+                        self.scan_pure_range_unchecked(pa, r2, a + 1..end, |b, d, d2| {
+                            pairs += 1;
+                            visit(ia, *self.sorig.get_unchecked(b) as usize, d, d2);
+                        });
                     }
-                    let nrange = unsafe {
-                        *self.starts.get_unchecked(nh) as usize
-                            ..*self.ends.get_unchecked(nh) as usize
-                    };
-                    if nst == BUCKET_PURE {
-                        if unsafe { *self.bucket_cell.get_unchecked(nh) } != ncell {
+                    for [ox, oy, oz] in FORWARD_OFFSETS {
+                        let ncell = [
+                            home[0].wrapping_add(ox),
+                            home[1].wrapping_add(oy),
+                            home[2].wrapping_add(oz),
+                        ];
+                        let nh = hash_cell(ncell[0], ncell[1], ncell[2], mask);
+                        let Some((near, pure)) = self.bucket(nh, ncell) else {
                             continue;
-                        }
-                        for a in start..end {
-                            let (pa, ia) = unsafe {
-                                (
-                                    [
-                                        *self.sx.get_unchecked(a),
-                                        *self.sy.get_unchecked(a),
-                                        *self.sz.get_unchecked(a),
-                                    ],
-                                    *self.sorig.get_unchecked(a) as usize,
-                                )
-                            };
-                            self.scan_pure_range(pa, r2, nrange.clone(), |b, d, d2| {
-                                let ib = unsafe { *self.sorig.get_unchecked(b) as usize };
-                                pairs += 1;
-                                visit(ia, ib, d, d2);
-                            });
-                        }
-                    } else {
-                        for a in start..end {
-                            let (pa, ia) = unsafe {
-                                (
-                                    [
-                                        *self.sx.get_unchecked(a),
-                                        *self.sy.get_unchecked(a),
-                                        *self.sz.get_unchecked(a),
-                                    ],
-                                    *self.sorig.get_unchecked(a) as usize,
-                                )
-                            };
-                            self.scan_mixed_range(pa, ncell, r2, nrange.clone(), |b, d, d2| {
-                                let ib = unsafe { *self.sorig.get_unchecked(b) as usize };
-                                pairs += 1;
-                                visit(ia, ib, d, d2);
-                            });
+                        };
+                        // Cut, not refused: a panic here made the whole visit 4 % slower.
+                        let near = near.start..near.end.min(len);
+                        if pure {
+                            for a in start..end {
+                                let (pa, ia) = self.particle(a);
+                                self.scan_pure_range_unchecked(pa, r2, near.clone(), |b, d, d2| {
+                                    pairs += 1;
+                                    visit(ia, *self.sorig.get_unchecked(b) as usize, d, d2);
+                                });
+                            }
+                        } else {
+                            for a in start..end {
+                                let (pa, ia) = self.particle(a);
+                                let near = near.clone();
+                                self.scan_mixed_range_unchecked(pa, ncell, r2, near, |b, d, d2| {
+                                    pairs += 1;
+                                    visit(ia, *self.sorig.get_unchecked(b) as usize, d, d2);
+                                });
+                            }
                         }
                     }
+                    continue;
                 }
-            } else {
                 for a in start..end {
-                    let (pa, cell, ia) = unsafe {
-                        (
-                            [
-                                *self.sx.get_unchecked(a),
-                                *self.sy.get_unchecked(a),
-                                *self.sz.get_unchecked(a),
-                            ],
-                            [
-                                *self.scx.get_unchecked(a),
-                                *self.scy.get_unchecked(a),
-                                *self.scz.get_unchecked(a),
-                            ],
-                            *self.sorig.get_unchecked(a) as usize,
-                        )
-                    };
-                    self.scan_mixed_range(pa, cell, r2, a + 1..end, |b, d, d2| {
-                        let ib = unsafe { *self.sorig.get_unchecked(b) as usize };
+                    let (pa, ia) = self.particle(a);
+                    let cell = [
+                        *self.scx.get_unchecked(a),
+                        *self.scy.get_unchecked(a),
+                        *self.scz.get_unchecked(a),
+                    ];
+                    self.scan_mixed_range_unchecked(pa, cell, r2, a + 1..end, |b, d, d2| {
                         pairs += 1;
-                        visit(ia, ib, d, d2);
+                        visit(ia, *self.sorig.get_unchecked(b) as usize, d, d2);
                     });
                     for [ox, oy, oz] in FORWARD_OFFSETS {
                         let ncell = [
@@ -773,28 +784,19 @@ impl SpatialHash3D {
                             cell[2].wrapping_add(oz),
                         ];
                         let nh = hash_cell(ncell[0], ncell[1], ncell[2], mask);
-                        let nst = unsafe { *self.state.get_unchecked(nh) };
-                        if nst == BUCKET_EMPTY {
+                        let Some((near, pure)) = self.bucket(nh, ncell) else {
                             continue;
-                        }
-                        let nrange = unsafe {
-                            *self.starts.get_unchecked(nh) as usize
-                                ..*self.ends.get_unchecked(nh) as usize
                         };
-                        if nst == BUCKET_PURE {
-                            if unsafe { *self.bucket_cell.get_unchecked(nh) } != ncell {
-                                continue;
-                            }
-                            self.scan_pure_range(pa, r2, nrange, |b, d, d2| {
-                                let ib = unsafe { *self.sorig.get_unchecked(b) as usize };
+                        let near = near.start..near.end.min(len);
+                        if pure {
+                            self.scan_pure_range_unchecked(pa, r2, near, |b, d, d2| {
                                 pairs += 1;
-                                visit(ia, ib, d, d2);
+                                visit(ia, *self.sorig.get_unchecked(b) as usize, d, d2);
                             });
                         } else {
-                            self.scan_mixed_range(pa, ncell, r2, nrange, |b, d, d2| {
-                                let ib = unsafe { *self.sorig.get_unchecked(b) as usize };
+                            self.scan_mixed_range_unchecked(pa, ncell, r2, near, |b, d, d2| {
                                 pairs += 1;
-                                visit(ia, ib, d, d2);
+                                visit(ia, *self.sorig.get_unchecked(b) as usize, d, d2);
                             });
                         }
                     }
@@ -802,194 +804,5 @@ impl SpatialHash3D {
             }
         }
         pairs
-    }
-
-    /// SIMD squared-distance scan over a contiguous pure bucket slice `range`.
-    #[inline(always)]
-    pub fn scan_pure_range(
-        &self,
-        a: [f32; 3],
-        r2: f32,
-        range: Range<usize>,
-        mut on_hit: impl FnMut(usize, [f32; 3], f32),
-    ) {
-        let [ax, ay, az] = a;
-        let mut b = range.start;
-        let end = range.end;
-        let sx = self.sx.as_slice();
-        let sy = self.sy.as_slice();
-        let sz = self.sz.as_slice();
-
-        #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
-        {
-            use std::arch::aarch64::*;
-            // SAFETY: NEON is enabled at compile time; `b + 4 <= end <= sx.len() == sy.len() == sz.len()`.
-            unsafe {
-                let vax = vdupq_n_f32(ax);
-                let vay = vdupq_n_f32(ay);
-                let vaz = vdupq_n_f32(az);
-                let vr2 = vdupq_n_f32(r2);
-                let weights: uint32x4_t = vld1q_u32([1u32, 2, 4, 8].as_ptr());
-                let px = sx.as_ptr();
-                let py = sy.as_ptr();
-                let pz = sz.as_ptr();
-                while b + 4 <= end {
-                    let dx = vsubq_f32(vax, vld1q_f32(px.add(b)));
-                    let dy = vsubq_f32(vay, vld1q_f32(py.add(b)));
-                    let dz = vsubq_f32(vaz, vld1q_f32(pz.add(b)));
-                    let d2 = vfmaq_f32(vfmaq_f32(vmulq_f32(dx, dx), dy, dy), dz, dz);
-                    let mut mask = vaddvq_u32(vandq_u32(vcltq_f32(d2, vr2), weights));
-                    if mask != 0 {
-                        let mut adx = [0.0f32; 4];
-                        let mut ady = [0.0f32; 4];
-                        let mut adz = [0.0f32; 4];
-                        let mut ad2 = [0.0f32; 4];
-                        vst1q_f32(adx.as_mut_ptr(), dx);
-                        vst1q_f32(ady.as_mut_ptr(), dy);
-                        vst1q_f32(adz.as_mut_ptr(), dz);
-                        vst1q_f32(ad2.as_mut_ptr(), d2);
-                        while mask != 0 {
-                            let lane = mask.trailing_zeros() as usize;
-                            mask &= mask - 1;
-                            on_hit(b + lane, [adx[lane], ady[lane], adz[lane]], ad2[lane]);
-                        }
-                    }
-                    b += 4;
-                }
-            }
-        }
-
-        #[cfg(all(feature = "simd", target_arch = "x86_64", target_feature = "avx2"))]
-        {
-            use std::arch::x86_64::*;
-            // SAFETY: AVX2 is enabled at compile time; `b + 8 <= end <= sx.len() == sy.len() == sz.len()`.
-            unsafe {
-                let vax = _mm256_set1_ps(ax);
-                let vay = _mm256_set1_ps(ay);
-                let vaz = _mm256_set1_ps(az);
-                let vr2 = _mm256_set1_ps(r2);
-                let px = sx.as_ptr();
-                let py = sy.as_ptr();
-                let pz = sz.as_ptr();
-                while b + 8 <= end {
-                    let dx = _mm256_sub_ps(vax, _mm256_loadu_ps(px.add(b)));
-                    let dy = _mm256_sub_ps(vay, _mm256_loadu_ps(py.add(b)));
-                    let dz = _mm256_sub_ps(vaz, _mm256_loadu_ps(pz.add(b)));
-                    let d2 = _mm256_add_ps(
-                        _mm256_add_ps(_mm256_mul_ps(dx, dx), _mm256_mul_ps(dy, dy)),
-                        _mm256_mul_ps(dz, dz),
-                    );
-                    let mut mask = _mm256_movemask_ps(_mm256_cmp_ps::<_CMP_LT_OQ>(d2, vr2)) as u32;
-                    if mask != 0 {
-                        let mut adx = [0.0f32; 8];
-                        let mut ady = [0.0f32; 8];
-                        let mut adz = [0.0f32; 8];
-                        let mut ad2 = [0.0f32; 8];
-                        _mm256_storeu_ps(adx.as_mut_ptr(), dx);
-                        _mm256_storeu_ps(ady.as_mut_ptr(), dy);
-                        _mm256_storeu_ps(adz.as_mut_ptr(), dz);
-                        _mm256_storeu_ps(ad2.as_mut_ptr(), d2);
-                        while mask != 0 {
-                            let lane = mask.trailing_zeros() as usize;
-                            mask &= mask - 1;
-                            on_hit(b + lane, [adx[lane], ady[lane], adz[lane]], ad2[lane]);
-                        }
-                    }
-                    b += 8;
-                }
-            }
-        }
-
-        #[cfg(all(
-            feature = "simd",
-            target_arch = "x86_64",
-            target_feature = "sse2",
-            not(target_feature = "avx2")
-        ))]
-        {
-            use std::arch::x86_64::*;
-            // SAFETY: SSE2 is enabled at compile time; `b + 4 <= end <= sx.len() == sy.len() == sz.len()`.
-            unsafe {
-                let vax = _mm_set1_ps(ax);
-                let vay = _mm_set1_ps(ay);
-                let vaz = _mm_set1_ps(az);
-                let vr2 = _mm_set1_ps(r2);
-                let px = sx.as_ptr();
-                let py = sy.as_ptr();
-                let pz = sz.as_ptr();
-                while b + 4 <= end {
-                    let dx = _mm_sub_ps(vax, _mm_loadu_ps(px.add(b)));
-                    let dy = _mm_sub_ps(vay, _mm_loadu_ps(py.add(b)));
-                    let dz = _mm_sub_ps(vaz, _mm_loadu_ps(pz.add(b)));
-                    let d2 = _mm_add_ps(
-                        _mm_add_ps(_mm_mul_ps(dx, dx), _mm_mul_ps(dy, dy)),
-                        _mm_mul_ps(dz, dz),
-                    );
-                    let mut mask = _mm_movemask_ps(_mm_cmplt_ps(d2, vr2)) as u32;
-                    if mask != 0 {
-                        let mut adx = [0.0f32; 4];
-                        let mut ady = [0.0f32; 4];
-                        let mut adz = [0.0f32; 4];
-                        let mut ad2 = [0.0f32; 4];
-                        _mm_storeu_ps(adx.as_mut_ptr(), dx);
-                        _mm_storeu_ps(ady.as_mut_ptr(), dy);
-                        _mm_storeu_ps(adz.as_mut_ptr(), dz);
-                        _mm_storeu_ps(ad2.as_mut_ptr(), d2);
-                        while mask != 0 {
-                            let lane = mask.trailing_zeros() as usize;
-                            mask &= mask - 1;
-                            on_hit(b + lane, [adx[lane], ady[lane], adz[lane]], ad2[lane]);
-                        }
-                    }
-                    b += 4;
-                }
-            }
-        }
-
-        while b < end {
-            // SAFETY: `b < end <= sx.len() == sy.len() == sz.len()`.
-            unsafe {
-                let dx = ax - *sx.get_unchecked(b);
-                let dy = ay - *sy.get_unchecked(b);
-                let dz = az - *sz.get_unchecked(b);
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 < r2 {
-                    on_hit(b, [dx, dy, dz], d2);
-                }
-            }
-            b += 1;
-        }
-    }
-
-    /// Cell-checked distance scan for rare hash-collision (`BUCKET_MIXED`) buckets.
-    #[inline(always)]
-    pub fn scan_mixed_range(
-        &self,
-        a: [f32; 3],
-        cell: [i32; 3],
-        r2: f32,
-        range: Range<usize>,
-        mut on_hit: impl FnMut(usize, [f32; 3], f32),
-    ) {
-        let [ax, ay, az] = a;
-        let [nx, ny, nz] = cell;
-        for b in range {
-            // SAFETY: `b < end <= all SoA slices`.
-            unsafe {
-                if *self.scx.get_unchecked(b) != nx
-                    || *self.scy.get_unchecked(b) != ny
-                    || *self.scz.get_unchecked(b) != nz
-                {
-                    continue;
-                }
-                let dx = ax - *self.sx.get_unchecked(b);
-                let dy = ay - *self.sy.get_unchecked(b);
-                let dz = az - *self.sz.get_unchecked(b);
-                let d2 = dx * dx + dy * dy + dz * dz;
-                if d2 < r2 {
-                    on_hit(b, [dx, dy, dz], d2);
-                }
-            }
-        }
     }
 }

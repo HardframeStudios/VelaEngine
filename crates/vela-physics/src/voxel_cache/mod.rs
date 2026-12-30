@@ -99,7 +99,7 @@ impl PlanePatchCache {
             || self.filter_layers != filter.layers
             || self.filter_ignore != filter.ignore
         {
-            self.clear();
+            self.clear_static();
             self.world_epoch = world.epoch;
             self.filter_layers = filter.layers;
             self.filter_ignore = filter.ignore;
@@ -775,6 +775,7 @@ impl PlanePatchCache {
         if n == 0 {
             return 0;
         }
+        self.sync_world(world, filter);
         if !world.dynamic.is_empty() {
             let mut bmin = Vec3A::splat(f32::INFINITY);
             let mut bmax = Vec3A::splat(f32::NEG_INFINITY);
@@ -843,6 +844,7 @@ impl PlanePatchCache {
         if n == 0 {
             return;
         }
+        self.sync_world(world, filter);
         if !world.dynamic.is_empty() && skin > 0. && skin.is_finite() {
             let mut bmin = Vec3A::splat(f32::INFINITY);
             let mut bmax = Vec3A::splat(f32::NEG_INFINITY);

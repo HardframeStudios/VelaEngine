@@ -1,5 +1,5 @@
-use super::{Align, Node, Role};
-use crate::Point;
+use super::{Align, DragPhase, Node, Role};
+use crate::{Point, Rect};
 
 /// Host-owned state for a vertically scrolling viewport (`scroll_y`).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -298,5 +298,174 @@ impl<M: Copy + Eq> super::Surface<M> {
             return None;
         };
         ((next - offset).abs() > 1e-4).then_some(super::Event::Scroll(scroll_id, next))
+    }
+}
+
+/// Typed scrollbar geometry constants shared between [`super::Surface::paint_scrollbar`]
+/// and [`ScrollState`] hit/drag interaction (no duplicated magic numbers).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarStyle {
+    /// Top and bottom inset inside the viewport rectangle.
+    pub inset_y: f32,
+    /// Distance between the right edge of the thumb and the right edge of the viewport.
+    pub right_inset: f32,
+    /// Visual thumb thickness in logical pixels.
+    pub width: f32,
+    /// Corner radius of the thumb capsule.
+    pub radius: f32,
+    /// Minimum thumb height in logical pixels.
+    pub min_thumb: f32,
+    /// Minimum `[width, height]` viewport size required to show a scrollbar.
+    pub min_viewport: [f32; 2],
+    /// Minimum content overflow beyond viewport height required to show a scrollbar.
+    pub overflow_epsilon: f32,
+}
+
+impl Default for ScrollbarStyle {
+    fn default() -> Self {
+        Self {
+            inset_y: 2.0,
+            right_inset: 1.5,
+            width: 3.5,
+            radius: 1.75,
+            min_thumb: 16.0,
+            min_viewport: [8.0, 12.0],
+            overflow_epsilon: 1.0,
+        }
+    }
+}
+
+/// Computed logical track and thumb rectangles for a scrollable viewport.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrollbarGeometry {
+    pub track: Rect,
+    pub thumb: Rect,
+    /// Movable vertical range (`track[3] - thumb[3]`) in logical pixels.
+    pub travel: f32,
+    /// Maximum scroll offset (`content_h - viewport_h`).
+    pub max_offset: f32,
+}
+
+/// Persistent grab state for [`ScrollState::reduce_drag`].
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ScrollbarDrag {
+    /// Pointer Y offset relative to the top of the thumb while dragging.
+    pub anchor: Option<f32>,
+}
+
+/// Compute logical scrollbar track and thumb rectangles using `style`.
+/// Returns `None` when the content fits inside the viewport or the viewport is too small.
+pub fn scrollbar_geometry(
+    [x, y, w, h]: Rect,
+    offset: f32,
+    content_h: f32,
+    style: ScrollbarStyle,
+) -> Option<ScrollbarGeometry> {
+    if !content_h.is_finite()
+        || !h.is_finite()
+        || content_h <= h + style.overflow_epsilon
+        || w < style.min_viewport[0]
+        || h < style.min_viewport[1]
+    {
+        return None;
+    }
+    let track_h = (h - 2.0 * style.inset_y).max(4.0);
+    let thumb_h = (track_h * (h / content_h)).clamp(style.min_thumb.min(track_h), track_h);
+    let max_offset = (content_h - h).max(1.0);
+    let frac = if offset.is_finite() {
+        (offset / max_offset).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let travel = (track_h - thumb_h).max(0.0);
+    let thumb_x = x + w - style.right_inset - style.width;
+    let track = [thumb_x, y + style.inset_y, style.width, track_h];
+    let thumb = [thumb_x, track[1] + frac * travel, style.width, thumb_h];
+    Some(ScrollbarGeometry {
+        track,
+        thumb,
+        travel,
+        max_offset,
+    })
+}
+
+impl ScrollState {
+    /// Compute the scrollbar track and thumb geometry matching [`super::Surface::paint_scrollbar`].
+    pub fn scrollbar(&self, rect: Rect) -> Option<ScrollbarGeometry> {
+        self.scrollbar_with(rect, ScrollbarStyle::default())
+    }
+
+    /// Variant of [`Self::scrollbar`] accepting a custom [`ScrollbarStyle`].
+    pub fn scrollbar_with(&self, rect: Rect, style: ScrollbarStyle) -> Option<ScrollbarGeometry> {
+        scrollbar_geometry(rect, self.offset, self.content, style)
+    }
+
+    /// Return the painted scrollbar thumb rectangle in logical pixels, if scrollable.
+    pub fn thumb_rect(&self, rect: Rect) -> Option<Rect> {
+        self.scrollbar(rect).map(|g| g.thumb)
+    }
+
+    /// Reduce a pointer drag (`DragPhase::Start` / `Move` / `End`) over the scrollbar gutter into
+    /// `self.offset` using the painter's exact geometry. Grabbing the thumb preserves the pointer's
+    /// grab point without jumping; clicking the track centers the thumb on `pointer_y` and drags
+    /// smoothly from there. Returns `true` when `self.offset` changed.
+    pub fn reduce_drag(
+        &mut self,
+        drag: &mut ScrollbarDrag,
+        rect: Rect,
+        phase: DragPhase,
+        pointer_y: f32,
+    ) -> bool {
+        self.reduce_drag_with(drag, rect, phase, pointer_y, ScrollbarStyle::default())
+    }
+
+    /// Variant of [`Self::reduce_drag`] accepting a custom [`ScrollbarStyle`].
+    pub fn reduce_drag_with(
+        &mut self,
+        drag: &mut ScrollbarDrag,
+        rect: Rect,
+        phase: DragPhase,
+        pointer_y: f32,
+        style: ScrollbarStyle,
+    ) -> bool {
+        if matches!(phase, DragPhase::End | DragPhase::Cancel) {
+            drag.anchor = None;
+            return false;
+        }
+        if !pointer_y.is_finite() {
+            return false;
+        }
+        let Some(geom) = self.scrollbar_with(rect, style) else {
+            drag.anchor = None;
+            return false;
+        };
+        let prev = self.offset;
+        match phase {
+            DragPhase::Start => {
+                let on_thumb =
+                    pointer_y >= geom.thumb[1] && pointer_y <= geom.thumb[1] + geom.thumb[3];
+                if on_thumb {
+                    drag.anchor = Some(pointer_y - geom.thumb[1]);
+                    return false;
+                }
+                let anchor = geom.thumb[3] * 0.5;
+                drag.anchor = Some(anchor);
+                if geom.travel > 0.0 {
+                    let frac = ((pointer_y - anchor - geom.track[1]) / geom.travel).clamp(0.0, 1.0);
+                    self.offset = frac * geom.max_offset;
+                    self.clamp();
+                }
+            }
+            DragPhase::Move => {
+                let anchor = drag.anchor.unwrap_or(geom.thumb[3] * 0.5);
+                if geom.travel > 0.0 {
+                    let frac = ((pointer_y - anchor - geom.track[1]) / geom.travel).clamp(0.0, 1.0);
+                    self.offset = frac * geom.max_offset;
+                    self.clamp();
+                }
+            }
+            DragPhase::End | DragPhase::Cancel => {}
+        }
+        (self.offset - prev).abs() > 1e-4
     }
 }

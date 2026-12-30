@@ -89,6 +89,13 @@ pub fn write_with_options(
         | (u32::from(dag.is_some()) * DAG);
     #[cfg(feature = "baked-light")]
     let attrs = attrs | (u32::from(g.light_uvs().is_some()) * vela::asset::LIGHT_UV);
+    #[cfg(feature = "volume")]
+    let remapped_volume = g
+        .volume()
+        .map(|vol| remap_volume(g.vertices(), vol, &remap, order.len()))
+        .transpose()?;
+    #[cfg(feature = "volume")]
+    let attrs = attrs | (u32::from(remapped_volume.is_some()) * vela::asset::VOLUME);
     let bounds = written_bounds(g, &order);
     let h = MeshHeader {
         vertices: order.len().try_into()?,
@@ -130,6 +137,10 @@ pub fn write_with_options(
         }
         if let Some(dag) = dag {
             write_dag(dst, dag)?;
+        }
+        #[cfg(feature = "volume")]
+        if let Some(vol) = remapped_volume.as_ref() {
+            write_volume(dst, vol)?;
         }
         Ok(())
     };
@@ -280,4 +291,66 @@ pub fn reordered<T: Pod>(out: &mut Vec<u8>, data: &[T], order: &[usize]) {
     for &i in order {
         out.extend_from_slice(bytemuck::bytes_of(&data[i]));
     }
+}
+
+#[cfg(feature = "volume")]
+pub fn remap_volume(
+    mesh_vertices: &[vela::geometry::Vertex],
+    vol: &vela::geometry::TetraVolume,
+    remap: &[Option<u32>],
+    written_vertices: usize,
+) -> Result<vela::geometry::TetraVolume> {
+    let mut extra_positions = vol.extra_positions.clone();
+    let mut unref_map: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    let mut map_index = |orig: u32| -> Result<u32> {
+        let i = orig as usize;
+        if i < mesh_vertices.len() {
+            if let Some(mapped) = remap[i] {
+                Ok(mapped)
+            } else {
+                let slot = *unref_map.entry(orig).or_insert_with(|| {
+                    let next = (written_vertices + extra_positions.len()) as u32;
+                    extra_positions.push(mesh_vertices[i].position);
+                    next
+                });
+                Ok(slot)
+            }
+        } else {
+            let extra_idx = i - mesh_vertices.len();
+            anyhow::ensure!(
+                extra_idx < vol.extra_positions.len(),
+                "volume vertex index {orig} out of bounds"
+            );
+            Ok(u32::try_from(written_vertices + extra_idx)?)
+        }
+    };
+    let mut tets = Vec::with_capacity(vol.tetrahedra.len());
+    for &t in &vol.tetrahedra {
+        tets.push([
+            map_index(t[0])?,
+            map_index(t[1])?,
+            map_index(t[2])?,
+            map_index(t[3])?,
+        ]);
+    }
+    Ok(vela::geometry::TetraVolume::new(extra_positions, tets))
+}
+
+#[cfg(feature = "volume")]
+pub fn write_volume(out: &mut Vec<u8>, vol: &vela::geometry::TetraVolume) -> Result<()> {
+    let vh = vela::asset::VolumeHeader {
+        tetrahedra: u32::try_from(vol.tetrahedra.len())?,
+        extra_vertices: u32::try_from(vol.extra_positions.len())?,
+        flags: 0,
+        reserved: 0,
+    };
+    out.reserve(
+        size_of::<vela::asset::VolumeHeader>()
+            + vol.extra_positions.len() * size_of::<[f32; 3]>()
+            + vol.tetrahedra.len() * size_of::<[u32; 4]>(),
+    );
+    out.extend_from_slice(bytemuck::bytes_of(&vh));
+    out.extend_from_slice(bytemuck::cast_slice(&vol.extra_positions));
+    out.extend_from_slice(bytemuck::cast_slice(&vol.tetrahedra));
+    Ok(())
 }

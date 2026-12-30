@@ -16,6 +16,10 @@ use glam::{Affine3A, Mat3A, Mat4, Vec3, Vec4};
 use std::collections::HashMap;
 use std::{fmt, ops::Range};
 
+/// Default depth bias of the single shadow map of `gpu::Renderer` and `software::ShadowMap`. Under a
+/// light with perspective it stands for half a texel of the map at any distance.
+pub const SHADOW_BIAS: f32 = 0.0008;
+
 #[path = "view_kinds.rs"]
 pub mod kinds;
 #[path = "view_lod.rs"]
@@ -282,6 +286,8 @@ pub struct ViewStats {
     /// before device culling. This is not a GPU readback.
     pub triangles: u64,
     pub spheres_considered: usize,
+    /// Spheres in visible [`SphereCloud`] instances, or CPU frustum-tested spheres when
+    /// [`RenderList::count_visible_spheres`] is enabled.
     pub spheres_visible: usize,
     pub cloud_instances_visible: usize,
     /// Rows of the retained [`InstanceTable`] rewritten by this extraction.
@@ -368,6 +374,9 @@ pub struct RenderList {
     /// When `true`, GPU-only extraction skips copying 80-byte [`Instance`] records into
     /// `self.instances`, leaving `self.rows` + `self.table.instances` as the source of truth.
     pub skip_cpu_instances: bool,
+    /// When `true`, [`ViewStats::spheres_visible`] tests every sphere of visible clouds against
+    /// the frustum on the CPU; otherwise it sums the spheres of visible cloud instances.
+    pub count_visible_spheres: bool,
     /// SphereCloud key to cloud batch index.
     #[cfg(feature = "clouds")]
     pub cloud_groups: HashMap<usize, usize>,
@@ -387,6 +396,13 @@ impl RenderList {
     #[inline]
     pub fn with_skip_cpu_instances(mut self, skip: bool) -> Self {
         self.skip_cpu_instances = skip;
+        self
+    }
+    /// Configure whether extraction frustum-tests every sphere on the CPU for
+    /// [`ViewStats::spheres_visible`] instead of summing spheres of visible cloud instances.
+    #[inline]
+    pub fn with_count_visible_spheres(mut self, count: bool) -> Self {
+        self.count_visible_spheres = count;
         self
     }
     /// Return the packed [`Instance`] for draw slot `draw_index`, transparently falling back
@@ -951,7 +967,7 @@ impl RenderList {
 /// Unnormalized planes are exact for AABB tests via [`in_frustum`] and [`simd::cull_boxes`].
 #[inline]
 pub fn frustum_planes(clip: Mat4) -> [Vec4; 6] {
-    let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
+    let [x, y, z, w] = crate::simd::mat4_rows(clip);
     [w + x, w - x, w + y, w - y, z, w - z]
 }
 

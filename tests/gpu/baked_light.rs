@@ -815,6 +815,8 @@ fn light_of_an_asset_follows_folded_levels() -> Result<()> {
         materials: vec![Default::default()],
         geometries,
         nodes: vec![node(1), node(2)],
+        #[cfg(feature = "asset-volume")]
+        volumes: Vec::new(),
         #[cfg(feature = "asset-scene")]
         components: Vec::new(),
         images: Default::default(),

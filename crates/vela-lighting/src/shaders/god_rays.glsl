@@ -257,13 +257,25 @@ void main() {
             vec2 sigma_step = vec2(ext, 0.0);
             vec2 sigma_sun = vec2(0.0);
             vec2 ratio = vec2(1.0);
+            float dy_dt = ray_dir.y * dt;
+            float y_step = obs_y + ray_dir.y * (ta + ((ray_dir.y < 0.0) ? dt : 0.0));
+            float y_sun = obs_y + ray_dir.y * (ta + dt * jitter);
+            bool geom_ok = false;
             if (shared_fog) {
                 vec2 falloff = vec2(fog_u.layer0.z, fog_u.layer1.z);
+                vec2 heights = vec2(fog_u.layer0.y, fog_u.layer1.y);
                 float dh = abs(ray_dir.y) * dt;
                 step_depth = dt * vec2(phi1_neg(falloff.x * dh), phi1_neg(falloff.y * dh));
-                sigma_step = height_density(obs_y + ray_dir.y * (ta + ((ray_dir.y < 0.0) ? dt : 0.0)));
-                sigma_sun = height_density(obs_y + ray_dir.y * (ta + dt * jitter));
-                ratio = exp(clamp(-falloff * (ray_dir.y * dt), vec2(-85.0), vec2(40.0)));
+                // Only use the multiplicative recurrence when the entire interval stays
+                // strictly inside height_density's unclamped exponent range, avoiding
+                // anchor-clamp drift, FTZ underflow lock-in, and Inf * 0 NaNs.
+                vec2 e_a = -falloff * (vec2(obs_y + ray_dir.y * ta) - heights);
+                vec2 e_b = -falloff * (vec2(obs_y + ray_dir.y * tb) - heights);
+                geom_ok = all(greaterThanEqual(min(e_a, e_b), vec2(-80.0)))
+                    && all(lessThanEqual(max(e_a, e_b), vec2(35.0)));
+                sigma_step = height_density(y_step);
+                sigma_sun = height_density(y_sun);
+                ratio = geom_ok ? exp(-falloff * dy_dt) : vec2(1.0);
             }
             float sun_fade = exp(-ext * max_dist);
             for (uint s = 0u; s < steps_c; s = s + 1u) {
@@ -276,9 +288,17 @@ void main() {
                 float vis = mapped ? volume_shadow(c, uvw + offset, live + offset * live_scale, layers) : 1.0;
                 float tau = dot(sigma_step, step_depth);
                 if (shared_fog) {
-                    sun_fade = exp(-(dot(sigma_sun, sun_scale) + sun_floor));
-                    sigma_step *= ratio;
-                    sigma_sun *= ratio;
+                    // Guard blocked/dark sun explicitly so extreme densities never hit Inf * 0.0.
+                    sun_fade = (sun_floor > 0.0) ? 0.0 : exp(-dot(sigma_sun, sun_scale));
+                    if (geom_ok) {
+                        sigma_step *= ratio;
+                        sigma_sun *= ratio;
+                    } else {
+                        y_step += dy_dt;
+                        y_sun += dy_dt;
+                        sigma_step = height_density(y_step);
+                        sigma_sun = height_density(y_sun);
+                    }
                 }
                 // tau * phi1(-tau) is 1 - exp(-tau): share the exponential with the transmittance.
                 float fade = exp(-tau);

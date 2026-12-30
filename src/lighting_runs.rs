@@ -18,6 +18,10 @@ pub fn material_key(kind: &crate::view::kinds::MeshKind) -> u32 {
 /// are fewer visible rows, or keys disagree, let the run scan handle them.
 #[cfg(feature = "gpu-driven")]
 pub fn shared_material(view: &RenderList, rows: usize) -> Option<u32> {
+    #[cfg(feature = "pbr")]
+    if !view.table.material_ids.is_empty() {
+        return None;
+    }
     let kinds = &view.table.kinds.kinds;
     if kinds.len() >= rows {
         return None;
@@ -38,10 +42,12 @@ pub fn split(
     mut emit: impl FnMut(u32, u32, u32),
 ) {
     let material = |row: u32| {
-        material_key(
-            view.table
-                .kind_of((row & crate::view::lod::ROW_MASK) as usize),
-        )
+        let row_idx = (row & crate::view::lod::ROW_MASK) as usize;
+        #[cfg(feature = "pbr")]
+        if let Some(id) = view.table.row_material_id(row_idx) {
+            return id;
+        }
+        material_key(view.table.kind_of(row_idx))
     };
     let mut start = instances.start;
     let rows = &crate::gpu::StreamInput::from(view).rows[start as usize..instances.end as usize];

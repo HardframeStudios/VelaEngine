@@ -29,6 +29,8 @@ pub struct KindKey {
     #[cfg(feature = "pbr")]
     pub material_id: Option<u32>,
     pub geometry: usize,
+    /// Address of the optional shadow proxy geometry, zero when unset.
+    pub shadow_geometry: usize,
     /// Address of the level list, zero without levels.
     pub levels: usize,
     pub radius: u32,
@@ -49,6 +51,7 @@ impl KindKey {
             #[cfg(feature = "pbr")]
             material_id: mesh.material_id,
             geometry: mesh.geometry.key(),
+            shadow_geometry: mesh.shadow_geometry.as_ref().map_or(0, Geometry::key),
             levels: mesh
                 .levels
                 .as_ref()
@@ -92,6 +95,7 @@ impl Hash for KindKey {
                 .map_or(0, |id| (u64::from(id) + 1).rotate_left(36));
         state.write_u64(
             self.geometry as u64
+                ^ (self.shadow_geometry as u64).rotate_left(43)
                 ^ (self.levels as u64).rotate_left(21)
                 ^ (u64::from(self.radius) << 32 | u64::from(self.layers)).rotate_left(7)
                 ^ (u64::from(self.max_distance) << 32 | u64::from(self.min_screen_pixels))
@@ -122,6 +126,7 @@ pub struct MeshKind {
     pub key: KindKey,
     /// The base geometry, then every level by ascending error. Empty once released.
     pub levels: Box<[KindLevel]>,
+    pub shadow_geometry: Option<Geometry>,
     /// Keeps the address in `key` from naming another list, and the list from
     /// changing in place: `Arc::make_mut` copies while this clone exists.
     pub owner: Option<Arc<Vec<Level>>>,
@@ -162,6 +167,7 @@ impl MeshKind {
         Self {
             key: KindKey::default(),
             levels: Box::default(),
+            shadow_geometry: None,
             owner: None,
             first_slot: 0,
             rows: 0,
@@ -236,6 +242,7 @@ impl MeshKinds {
         self.push(MeshKind {
             key,
             levels,
+            shadow_geometry: mesh.shadow_geometry.clone(),
             owner: mesh.levels.clone(),
             first_slot: 0,
             rows: 0,
@@ -285,6 +292,7 @@ impl MeshKinds {
         self.live_slots -= kind.levels.len() as u32;
         kind.levels = Box::default();
         kind.owner = None;
+        kind.shadow_geometry = None;
         self.map.remove(&kind.key);
         self.free.push(index);
         self.last = None;
@@ -324,6 +332,19 @@ impl InstanceTable {
     #[inline]
     pub fn kind_of(&self, row: usize) -> &MeshKind {
         &self.kinds.kinds[self.kind[row] as usize]
+    }
+    /// Effective PBR material ID for `row`: explicit per-instance override if active,
+    /// otherwise the row's interned `MeshKind::key.material_id`.
+    #[cfg(feature = "pbr")]
+    #[inline]
+    pub fn row_material_id(&self, row: usize) -> Option<u32> {
+        if !self.material_ids.is_empty() {
+            let id = self.material_ids[row];
+            if id != u32::MAX {
+                return Some(id);
+            }
+        }
+        self.kind_of(row).key.material_id
     }
     /// Kind, level cut and first coverage tag, or `None` for a filtered row.
     #[inline]

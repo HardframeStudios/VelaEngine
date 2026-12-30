@@ -22,7 +22,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, RwLock,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU64, AtomicUsize, Ordering},
         mpsc,
     },
     time::Duration,
@@ -55,6 +55,31 @@ pub struct CustomCommandSpec {
     pub read_only: bool,
 }
 
+/// Thread-safe callback invoked whenever new remote/local Inspector demand arrives
+/// (HTTP/MCP watch, queued command, or screenshot/video subscription), allowing a
+/// parked desktop event loop (`ControlFlow::Wait`) to wake immediately.
+#[derive(Default)]
+pub struct WakeHook {
+    pub callback: RwLock<Option<Arc<dyn Fn() + Send + Sync>>>,
+}
+
+impl WakeHook {
+    pub fn set(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        *self.callback.write().unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    pub fn wake(&self) {
+        let cb = self
+            .callback
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb();
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Hub {
     #[cfg(feature = "capture")]
@@ -63,6 +88,8 @@ pub struct Hub {
     pub commands: mpsc::SyncSender<Request>,
     pub watch: Arc<Audience>,
     pub custom_commands: Arc<RwLock<Vec<CustomCommandSpec>>>,
+    pub wake: Arc<WakeHook>,
+    pub pending_commands: Arc<AtomicUsize>,
 }
 
 /// When a remote client last asked for anything. A host nobody watches can
@@ -73,21 +100,31 @@ pub struct Audience {
     pub epoch: Instant,
     /// Milliseconds after `epoch` of the latest request, plus one. Zero before the first.
     pub last_request: AtomicU64,
+    pub wake: Arc<WakeHook>,
 }
 impl Default for Audience {
     fn default() -> Self {
         Self {
             epoch: Instant::now(),
             last_request: AtomicU64::new(0),
+            wake: Arc::default(),
         }
     }
 }
 impl Audience {
     /// How long a host keeps capturing after the latest request.
     pub const WINDOW: Duration = Duration::from_secs(2);
+    pub fn with_wake(wake: Arc<WakeHook>) -> Self {
+        Self {
+            epoch: Instant::now(),
+            last_request: AtomicU64::new(0),
+            wake,
+        }
+    }
     pub fn touch(&self) {
         let now = self.epoch.elapsed().as_millis() as u64 + 1;
         self.last_request.store(now, Ordering::Relaxed);
+        self.wake.wake();
     }
     /// Whether a client asked for something within [`Self::WINDOW`].
     pub fn watched(&self) -> bool {
@@ -118,10 +155,11 @@ pub struct Recorder {
 impl Recorder {
     pub fn new(capacity: usize) -> Self {
         let (tx, rx) = mpsc::sync_channel(16);
+        let wake = Arc::new(WakeHook::default());
         Self {
             hub: Hub {
                 #[cfg(feature = "capture")]
-                media: Arc::default(),
+                media: Arc::new(media::Media::with_wake(Arc::clone(&wake))),
                 history: Arc::new(RwLock::new(History {
                     capacity: capacity.max(1),
                     paused: false,
@@ -130,8 +168,10 @@ impl Recorder {
                     published: None,
                 })),
                 commands: tx,
-                watch: Arc::default(),
+                watch: Arc::new(Audience::with_wake(Arc::clone(&wake))),
                 custom_commands: Arc::new(RwLock::new(Vec::new())),
+                wake,
+                pending_commands: Arc::new(AtomicUsize::new(0)),
             },
             commands: rx,
             sequence: 0,
@@ -180,9 +220,18 @@ impl Recorder {
     }
     /// Do not apply requests left in the queue by a timed-out caller.
     pub fn pending(&self) -> Option<Request> {
-        self.commands
-            .try_iter()
-            .find(|r| r.deadline > Instant::now())
+        while let Ok(r) = self.commands.try_recv() {
+            self.hub
+                .pending_commands
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                    Some(n.saturating_sub(1))
+                })
+                .ok();
+            if r.deadline > Instant::now() {
+                return Some(r);
+            }
+        }
+        None
     }
 }
 impl Hub {
@@ -260,6 +309,20 @@ impl Hub {
     }
     /// Queue a command for the host and return at once. Only the host can acknowledge a
     /// mutation: its reply arrives after it handled the command, or never if it was late.
+    /// Register or clear a callback invoked immediately whenever new client demand arrives.
+    pub fn set_wake_hook(&self, hook: Option<Arc<dyn Fn() + Send + Sync>>) {
+        self.wake.set(hook);
+    }
+
+    /// True while a client has an active capture subscription, pending command, or active watch.
+    pub fn has_active_demand(&self) -> bool {
+        #[cfg(feature = "capture")]
+        if self.media.active.load(Ordering::Acquire) {
+            return true;
+        }
+        self.pending_commands.load(Ordering::Acquire) > 0 || self.watch.watched()
+    }
+
     pub fn submit(&self, command: Command) -> anyhow::Result<mpsc::Receiver<Reply>> {
         let (tx, rx) = mpsc::sync_channel(1);
         self.commands
@@ -269,6 +332,8 @@ impl Hub {
                 reply: tx,
             })
             .map_err(|e| anyhow!("{e}"))?;
+        self.pending_commands.fetch_add(1, Ordering::Release);
+        self.wake.wake();
         Ok(rx)
     }
     /// [`Hub::submit`] and wait for the reply, from a client thread. A browser runs the

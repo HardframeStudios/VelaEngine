@@ -49,6 +49,19 @@ pub fn scene_textured_contract() -> ShaderContract {
         )
 }
 
+/// Built-in textured forward shader contract (appends `uv_phases` when `instance-uv-phase` is enabled).
+/// Custom 3-binding textured shaders continue using [`scene_textured_contract`].
+#[cfg(feature = "textures")]
+pub fn scene_textured_builtin_contract() -> ShaderContract {
+    let contract = scene_textured_contract();
+    #[cfg(feature = "instance-uv-phase")]
+    {
+        contract.storage_ro(1, 21, "uv_phases", StageMask::VERTEX, Some(4))
+    }
+    #[cfg(not(feature = "instance-uv-phase"))]
+    contract
+}
+
 #[cfg(feature = "pbr")]
 pub fn scene_pbr_contract() -> ShaderContract {
     use vela_shader::{BindingKind, BindingSpec, SampleKind, TextureDim};
@@ -367,6 +380,24 @@ pub fn debug_lines_contract() -> ShaderContract {
         .fragment_entry("fs")
 }
 
+#[cfg(feature = "texture-mip-gen")]
+pub fn mip_gen_contract() -> ShaderContract {
+    ShaderContract::new("mip_gen")
+        .vertex_entry("vertex")
+        .fragment_entry("fragment")
+        .texture_2d(0, 0, "src_tex", StageMask::FRAGMENT, false)
+        .override_const("MIP_MODE", Some(0), vela_shader::ScalarKind::U32)
+}
+
+#[cfg(feature = "forward-ao")]
+pub fn forward_ao_contract() -> ShaderContract {
+    ShaderContract::new("forward_ao")
+        .vertex_entry("vertex")
+        .fragment_entry("fragment")
+        .uniform(0, 0, "u", StageMask::FRAGMENT, Some(192))
+        .texture_2d(0, 1, "depth_tex", StageMask::FRAGMENT, false)
+}
+
 /// All root crate shader contracts in build compilation order.
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
@@ -380,7 +411,7 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         #[cfg(feature = "particle-sprites")]
         sprites_contract(),
         #[cfg(feature = "textures")]
-        scene_textured_contract(),
+        scene_textured_builtin_contract(),
         #[cfg(feature = "pbr")]
         scene_pbr_contract(),
         #[cfg(feature = "gpu-skinning")]
@@ -400,5 +431,9 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         hud_image_contract(),
         #[cfg(feature = "debug-draw")]
         debug_lines_contract(),
+        #[cfg(feature = "forward-ao")]
+        forward_ao_contract(),
+        #[cfg(feature = "texture-mip-gen")]
+        mip_gen_contract(),
     ]
 }

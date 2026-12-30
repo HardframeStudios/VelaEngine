@@ -782,3 +782,149 @@ fn write_png_rgb_streaming_matches_encode_png_rgb_and_parallel_fill_with() -> Re
     assert_eq!(out, indexed);
     Ok(())
 }
+
+#[test]
+fn live_bridge_publication_due_try_publish_world_and_wake_hook() -> anyhow::Result<()> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use std::time::Duration;
+    use vela::{
+        devtools::{Action, Command, LiveBridge, LiveWorldTarget},
+        prelude::*,
+    };
+
+    let mut bridge = LiveBridge::start(4, None, true, Duration::from_millis(50))?;
+    let wakes = Arc::new(AtomicUsize::new(0));
+    let w_clone = Arc::clone(&wakes);
+    bridge.set_wake_hook(Some(Arc::new(move || {
+        w_clone.fetch_add(1, Ordering::Relaxed);
+    })));
+
+    // Unwatched headless bridge with no server/reply is not due.
+    assert!(!bridge.publication_due(false));
+
+    // Touching watch wakes the hook and makes initial sequence-0 publish due.
+    let hub = bridge.inspector.hub();
+    hub.watch.touch();
+    assert_eq!(wakes.load(Ordering::Relaxed), 1);
+    assert!(bridge.publication_due(false));
+
+    // Submitting a command also triggers wake hook and marks demand active.
+    let _rx = hub.submit(Command::Control(Action::Pause))?;
+    assert_eq!(wakes.load(Ordering::Relaxed), 2);
+    assert!(bridge.inspector.has_active_demand());
+    let mut dummy_scene = Scene::new();
+    let mut paused = false;
+    let _ = bridge.poll_command(&mut dummy_scene, &mut paused);
+    assert!(paused);
+    assert!(bridge.publication_due(paused));
+
+    // Clear pending reply so we test watched-hub + removed camera + NO pending command.
+    bridge.pending_reply = None;
+    bridge.force_publish = false;
+    let mut world = World::default();
+    let cam = world
+        .scene
+        .add("cam")
+        .with(Camera::perspective(50.0, 0.1, 100.0))
+        .id();
+    world.scene.update_world();
+    let mut list = RenderList::default();
+    list.capture(&mut world.scene, cam, 64, 64)?;
+    world.scene.remove(cam)?;
+    world.scene.update_world();
+
+    assert!(bridge.publication_due(false));
+    let res = bridge.try_publish_world(
+        LiveWorldTarget {
+            world: &world,
+            camera: cam,
+            view: &list,
+            paused: false,
+            stats: None,
+            systems: Vec::new(),
+        },
+        |_| {},
+    );
+    assert!(
+        res.is_err(),
+        "try_publish_world must report probe failure on removed camera"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "devtools-capture")]
+#[test]
+fn readback_png_rgba8_and_gray_alpha_and_simd_parity() -> Result<()> {
+    use vela::devtools::readback::{
+        encode_png_gray_alpha, encode_png_rgba8, rgba8_to_gray_alpha_simd, write_png_gray_alpha,
+        write_png_rgba8,
+    };
+
+    // Verify SIMD RGBA8 -> GrayAlpha parity across non-aligned lengths (1, 15, 16, 17, 63, 65).
+    for count in [1usize, 15, 16, 17, 63, 64, 65] {
+        let mut rgba = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            rgba.push(((i * 37 + 13) & 255) as u8);
+            rgba.push(((i * 73 + 41) & 255) as u8);
+            rgba.push(((i * 19 + 97) & 255) as u8);
+            rgba.push(((i * 53 + 7) & 255) as u8);
+        }
+        let mut simd_out = Vec::new();
+        rgba8_to_gray_alpha_simd(&rgba, &mut simd_out);
+        assert_eq!(simd_out.len(), count * 2);
+        for i in 0..count {
+            let r = u16::from(rgba[i * 4]);
+            let g = u16::from(rgba[i * 4 + 1]);
+            let b = u16::from(rgba[i * 4 + 2]);
+            let a = rgba[i * 4 + 3];
+            let expected_gray = ((77 * r + 150 * g + 29 * b + 128) >> 8) as u8;
+            assert_eq!(
+                simd_out[i * 2],
+                expected_gray,
+                "luma mismatch at {i} (count={count})"
+            );
+            assert_eq!(
+                simd_out[i * 2 + 1],
+                a,
+                "alpha mismatch at {i} (count={count})"
+            );
+        }
+    }
+
+    // Encode RGBA8 and GrayscaleAlpha PNGs and verify PNG signature + IHDR color type bytes.
+    // PNG layout: 8-byte sig, 4-byte len, "IHDR" (4), width (4), height (4), bit_depth (1), color_type (1) -> byte 25.
+    let rgba = [
+        255u8, 0, 128, 64, 0, 255, 64, 200, 10, 20, 30, 0, 200, 200, 200, 255,
+    ];
+    let png_rgba = encode_png_rgba8(2, 2, &rgba)?;
+    assert_eq!(&png_rgba[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&png_rgba[12..16], b"IHDR");
+    assert_eq!(
+        png_rgba[25], 6,
+        "RGBA8 PNG IHDR color type must be 6 (Truecolor+Alpha)"
+    );
+
+    let mut ga = Vec::new();
+    rgba8_to_gray_alpha_simd(&rgba, &mut ga);
+    let png_ga = encode_png_gray_alpha(2, 2, &ga)?;
+    assert_eq!(&png_ga[..8], b"\x89PNG\r\n\x1a\n");
+    assert_eq!(&png_ga[12..16], b"IHDR");
+    assert_eq!(
+        png_ga[25], 4,
+        "GrayscaleAlpha PNG IHDR color type must be 4"
+    );
+
+    // Verify streaming writers accept any Write sink and reject mismatched buffer lengths.
+    let mut sink = Vec::new();
+    write_png_rgba8(&mut sink, 2, 2, &rgba)?;
+    assert_eq!(sink, png_rgba);
+    let mut sink2 = Vec::new();
+    write_png_gray_alpha(&mut sink2, 2, 2, &ga)?;
+    assert_eq!(sink2, png_ga);
+    assert!(write_png_gray_alpha(&mut Vec::new(), 2, 2, &ga[..2]).is_err());
+    assert!(write_png_rgba8(&mut Vec::new(), 2, 2, &rgba[..4]).is_err());
+    Ok(())
+}

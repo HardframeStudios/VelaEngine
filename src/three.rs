@@ -16,6 +16,9 @@ use crate::{
         pick::{PickRay, intersects, intersects_inv, pick_triangles_mapped},
     },
 };
+#[path = "three_raycast.rs"]
+pub mod raycast;
+
 use glam::{Affine3A, Mat4, Vec2, Vec3};
 pub use vela_time::Clock;
 
@@ -334,6 +337,9 @@ pub struct InstancedMesh {
     /// Optional per-instance UV translation (repeat-addressed) for repeated PBR stock.
     #[cfg(feature = "instance-uv-phase")]
     pub uv_phases: Option<Vec<glam::Vec2>>,
+    /// Optional per-instance PBR material slot overrides (`u32::MAX` inherits `mesh.material_id`).
+    #[cfg(feature = "pbr")]
+    pub material_ids: Option<Vec<u32>>,
 }
 
 impl InstancedMesh {
@@ -344,6 +350,8 @@ impl InstancedMesh {
             colors: None,
             #[cfg(feature = "instance-uv-phase")]
             uv_phases: None,
+            #[cfg(feature = "pbr")]
+            material_ids: None,
         }
     }
 
@@ -424,6 +432,51 @@ impl InstancedMesh {
     pub fn packed_uv_phase_at(&self, index: usize) -> u32 {
         self.uv_phase_at(index)
             .map_or(0, crate::simd::pack::pack_uv_phase)
+    }
+
+    /// Override the PBR material slot for instance `index` without splitting batches
+    /// (lazily allocates the per-instance material array with `u32::MAX` inheriting `mesh.material_id`).
+    #[cfg(feature = "pbr")]
+    pub fn set_material_id_at(&mut self, index: usize, material_id: u32) -> bool {
+        if index >= self.transforms.len() || material_id == u32::MAX {
+            return false;
+        }
+        let len = self.transforms.len();
+        let ids = self.material_ids.get_or_insert_with(|| vec![u32::MAX; len]);
+        if ids.len() < len {
+            ids.resize(len, u32::MAX);
+        }
+        ids[index] = material_id;
+        true
+    }
+
+    /// Clear any per-instance material override for `index`, reverting to `mesh.material_id`.
+    #[cfg(feature = "pbr")]
+    pub fn clear_material_id_at(&mut self, index: usize) -> bool {
+        let Some(ids) = self.material_ids.as_mut() else {
+            return false;
+        };
+        let Some(slot) = ids.get_mut(index) else {
+            return false;
+        };
+        *slot = u32::MAX;
+        true
+    }
+
+    /// Explicit per-instance PBR material override for `index`, if set.
+    #[cfg(feature = "pbr")]
+    pub fn material_id_at(&self, index: usize) -> Option<u32> {
+        self.material_ids
+            .as_ref()?
+            .get(index)
+            .copied()
+            .filter(|&id| id != u32::MAX)
+    }
+
+    /// Effective PBR material slot for `index` (explicit override or fallback `mesh.material_id`).
+    #[cfg(feature = "pbr")]
+    pub fn effective_material_id_at(&self, index: usize) -> Option<u32> {
+        self.material_id_at(index).or(self.mesh.material_id)
     }
 }
 
@@ -608,18 +661,30 @@ impl Raycaster {
                     continue;
                 };
                 let geom = im.mesh.geometry();
-                for (inst_idx, &local) in im.transforms.iter().enumerate() {
-                    let world = parent_world * local;
-                    if !world.is_finite() || world.matrix3.determinant() == 0.0 {
-                        continue;
-                    }
-                    let mut best = max_dist;
-                    let mut hit = None;
-                    raycast_geometry(geom, world, (id, inst_idx), start, dir, &mut best, &mut hit);
-                    if let Some(h) = hit {
-                        hits.push((best, h));
-                    }
-                }
+                let mut limit = max_dist;
+                raycast::visit_instanced_candidates(
+                    im,
+                    parent_world,
+                    start,
+                    dir,
+                    &mut limit,
+                    |inst_idx, world, _| {
+                        let mut best = max_dist;
+                        let mut hit = None;
+                        raycast_geometry(
+                            geom,
+                            world,
+                            (id, inst_idx),
+                            start,
+                            dir,
+                            &mut best,
+                            &mut hit,
+                        );
+                        if let Some(h) = hit {
+                            hits.push((best, h));
+                        }
+                    },
+                );
             }
         }
         #[cfg(feature = "clouds")]

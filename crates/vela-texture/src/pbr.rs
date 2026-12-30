@@ -24,6 +24,9 @@ pub struct PbrMaterial {
     pub alpha: AlphaMode,
     /// Parallax occlusion mapping depth scale in UV height units (`0.0` = disabled; height stored in `orm.a`).
     pub parallax_scale: f32,
+    /// Optional linear RGB tint for back-lit diffuse transmission on [`AlphaMode::Glass`]
+    /// (`[0.0, 0.0, 0.0]` = disabled; packed into word 7 as R5G6B5 with zero struct growth).
+    pub diffuse_transmission: [f32; 3],
     /// Along U and V, for all maps of the material. The shader turns the coordinate, so it
     /// takes no sampler and materials with [`Wrap::Repeat`] do not pay for it. For a
     /// table whose sampler repeats, as the default one does.
@@ -42,6 +45,7 @@ impl Default for PbrMaterial {
             opacity: 1.,
             alpha: AlphaMode::Opaque,
             parallax_scale: 0.,
+            diffuse_transmission: [0.0; 3],
             wrap: [Wrap::Repeat; 2],
         }
     }
@@ -50,6 +54,18 @@ impl Default for PbrMaterial {
 impl PbrMaterial {
     pub fn with_parallax_scale(mut self, scale: f32) -> Self {
         self.parallax_scale = scale.clamp(0., 0.25);
+        self
+    }
+
+    /// Set a linear RGB back-lit diffuse transmission tint for [`AlphaMode::Glass`] materials.
+    pub fn with_diffuse_transmission(mut self, tint: [f32; 3]) -> Self {
+        self.diffuse_transmission = tint.map(|c| {
+            if c.is_finite() {
+                c.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        });
         self
     }
 
@@ -213,15 +229,43 @@ impl MaterialTable {
             entry.occlusion_strength.clamp(0., 1.).to_bits(),
             entry.opacity.clamp(0., 1.).to_bits(),
             {
+                let glass_rgb565 = if mode == 3 {
+                    let [r, g, b] = entry.diffuse_transmission.map(|c| {
+                        if c.is_finite() {
+                            c.clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        }
+                    });
+                    let r5 = (r * 31.0 + 0.5) as u32;
+                    let g6 = (g * 63.0 + 0.5) as u32;
+                    let b5 = (b * 31.0 + 0.5) as u32;
+                    (r5 << 11) | (g6 << 5) | b5
+                } else {
+                    0
+                };
                 #[cfg(feature = "parallax")]
                 {
-                    let c = (cutoff.clamp(0., 1.) * 65535. + 0.5) as u32;
+                    let low = if mode == 3 {
+                        glass_rgb565
+                    } else {
+                        (cutoff.clamp(0., 1.) * 65535. + 0.5) as u32
+                    };
                     let p = ((entry.parallax_scale.clamp(0., 0.25) * 4.0) * 65535. + 0.5) as u32;
-                    (p << 16) | c
+                    (p << 16) | low
                 }
                 #[cfg(not(feature = "parallax"))]
                 {
-                    cutoff.to_bits()
+                    if mode == 3 {
+                        // OR with +1.0f exponent (0x3f80_0000) so low-16 payload is strictly normal.
+                        if glass_rgb565 != 0 {
+                            0x3f80_0000 | glass_rgb565
+                        } else {
+                            0
+                        }
+                    } else {
+                        cutoff.to_bits()
+                    }
                 }
             },
         ]

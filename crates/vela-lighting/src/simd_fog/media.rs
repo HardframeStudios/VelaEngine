@@ -182,6 +182,17 @@ pub fn eval_height_fog_paths<const SIMD: bool>(
         }
         return;
     }
+    #[cfg(target_arch = "aarch64")]
+    if SIMD {
+        super::neon_height::eval_height_fog_paths_neon(
+            ctx,
+            rays,
+            paths,
+            out_inscatter,
+            out_transmittance,
+        );
+        return;
+    }
     let s = &ctx.settings;
     let min_t = 1.0 - s.max_opacity.clamp(0.0, 1.0);
     let default_origin = Vec3::Y * ctx.eye_y;

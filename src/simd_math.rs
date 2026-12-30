@@ -201,70 +201,16 @@ pub fn epos14_extremals(points: &[[f32; 3]]) -> [usize; 14] {
         // SAFETY: both the CPU and the index range were checked above.
         return unsafe { epos14_extremals_avx2(points) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if points.len() >= 4 && u32::try_from(points.len() / 4).is_ok() {
+        return bounds_neon::epos14_extremals_neon(points);
+    }
     let mut min_v = [f32::INFINITY; 7];
     let mut max_v = [f32::NEG_INFINITY; 7];
     let mut min_i = [0usize; 7];
     let mut max_i = [0usize; 7];
 
     let mut i = 0usize;
-    #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on aarch64; slice indexing is bounds-checked via `i + 4 <= len`.
-        unsafe {
-            use core::arch::aarch64::{vaddq_f32, vld1q_f32, vsubq_f32};
-            while i + 4 <= points.len() {
-                let px_arr = [
-                    points[i][0],
-                    points[i + 1][0],
-                    points[i + 2][0],
-                    points[i + 3][0],
-                ];
-                let py_arr = [
-                    points[i][1],
-                    points[i + 1][1],
-                    points[i + 2][1],
-                    points[i + 3][1],
-                ];
-                let pz_arr = [
-                    points[i][2],
-                    points[i + 1][2],
-                    points[i + 2][2],
-                    points[i + 3][2],
-                ];
-                let vx = vld1q_f32(px_arr.as_ptr());
-                let vy = vld1q_f32(py_arr.as_ptr());
-                let vz = vld1q_f32(pz_arr.as_ptr());
-                let xy_add = vaddq_f32(vx, vy);
-                let xy_sub = vsubq_f32(vx, vy);
-                let d3 = vaddq_f32(xy_add, vz); //  x + y + z
-                let d4 = vsubq_f32(xy_add, vz); //  x + y - z
-                let d5 = vaddq_f32(xy_sub, vz); //  x - y + z
-                let d6 = vsubq_f32(vz, xy_sub); // -x + y + z
-                let mut proj = [[0.0_f32; 4]; 7];
-                proj[0] = px_arr;
-                proj[1] = py_arr;
-                proj[2] = pz_arr;
-                core::arch::aarch64::vst1q_f32(proj[3].as_mut_ptr(), d3);
-                core::arch::aarch64::vst1q_f32(proj[4].as_mut_ptr(), d4);
-                core::arch::aarch64::vst1q_f32(proj[5].as_mut_ptr(), d5);
-                core::arch::aarch64::vst1q_f32(proj[6].as_mut_ptr(), d6);
-                for a in 0..7 {
-                    for (lane, &v) in proj[a].iter().enumerate() {
-                        let idx = i + lane;
-                        if v < min_v[a] {
-                            min_v[a] = v;
-                            min_i[a] = idx;
-                        }
-                        if v > max_v[a] {
-                            max_v[a] = v;
-                            max_i[a] = idx;
-                        }
-                    }
-                }
-                i += 4;
-            }
-        }
-    }
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is mandatory on x86_64; `i + 4 <= points.len()`.
@@ -457,67 +403,10 @@ pub fn sphere_from_extremals(points: &[[f32; 3]], indices: [usize; 14]) -> Bound
     let mut radius_sq = radius * radius;
 
     // Pass 2: sqrt-free squared-distance Ritter refinement with SIMD fast skip.
-    let mut i = 0usize;
     #[cfg(target_arch = "aarch64")]
-    {
-        // SAFETY: NEON is mandatory on aarch64; `i + 4 <= points.len()`.
-        unsafe {
-            use core::arch::aarch64::{
-                vaddq_f32, vcgtq_f32, vdupq_n_f32, vld1q_f32, vmaxvq_u32, vmulq_f32, vsubq_f32,
-            };
-            let mut vcx = vdupq_n_f32(center.x);
-            let mut vcy = vdupq_n_f32(center.y);
-            let mut vcz = vdupq_n_f32(center.z);
-            let mut vr2 = vdupq_n_f32(radius_sq);
-            while i + 4 <= points.len() {
-                let px = [
-                    points[i][0],
-                    points[i + 1][0],
-                    points[i + 2][0],
-                    points[i + 3][0],
-                ];
-                let py = [
-                    points[i][1],
-                    points[i + 1][1],
-                    points[i + 2][1],
-                    points[i + 3][1],
-                ];
-                let pz = [
-                    points[i][2],
-                    points[i + 1][2],
-                    points[i + 2][2],
-                    points[i + 3][2],
-                ];
-                let dx = vsubq_f32(vld1q_f32(px.as_ptr()), vcx);
-                let dy = vsubq_f32(vld1q_f32(py.as_ptr()), vcy);
-                let dz = vsubq_f32(vld1q_f32(pz.as_ptr()), vcz);
-                let d2 = vaddq_f32(
-                    vaddq_f32(vmulq_f32(dx, dx), vmulq_f32(dy, dy)),
-                    vmulq_f32(dz, dz),
-                );
-                if vmaxvq_u32(vcgtq_f32(d2, vr2)) != 0 {
-                    for p_arr in &points[i..i + 4] {
-                        let p = Vec3::from(*p_arr);
-                        let delta = p - center;
-                        let dist_sq = delta.length_squared();
-                        if dist_sq > radius_sq {
-                            let dist = dist_sq.sqrt();
-                            let new_r = (radius + dist) * 0.5;
-                            let step = (new_r - radius) * rcp_nr_f32(dist);
-                            center += delta * step;
-                            radius = new_r;
-                            radius_sq = new_r * new_r;
-                        }
-                    }
-                    vcx = vdupq_n_f32(center.x);
-                    vcy = vdupq_n_f32(center.y);
-                    vcz = vdupq_n_f32(center.z);
-                    vr2 = vdupq_n_f32(radius_sq);
-                }
-                i += 4;
-            }
-        }
-    }
+    let mut i = bounds_neon::ritter_refine_neon(points, &mut center, &mut radius, &mut radius_sq);
+    #[cfg(not(target_arch = "aarch64"))]
+    let mut i = 0usize;
     #[cfg(target_arch = "x86_64")]
     {
         // SAFETY: SSE2 is mandatory on x86_64; `i + 4 <= points.len()`.
@@ -735,6 +624,11 @@ pub fn enclosing_radius(points: &[[f32; 3]], center: Vec3, radius_sq: f32) -> f3
         let max = unsafe { max_distance_sq_avx2(points, center, radius_sq) };
         return max.sqrt() * (1.0 + 4.0 * f32::EPSILON);
     }
+    #[cfg(target_arch = "aarch64")]
+    if points.len() >= 8 && radius_sq.is_finite() {
+        let max = bounds_neon::max_distance_sq_neon(points, center, radius_sq);
+        return max.sqrt() * (1.0 + 4.0 * f32::EPSILON);
+    }
     let (blocks, tail) = points.as_chunks::<4>();
     let mut maxima = [radius_sq; 4];
     for block in blocks {
@@ -839,6 +733,9 @@ impl NormalCone {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+#[path = "simd_bounds_neon.rs"]
+pub mod bounds_neon;
 #[path = "simd_cone.rs"]
 pub mod cone;
 

@@ -122,3 +122,105 @@ pub fn ggx_interval(center: f32, half_width: f32, alpha: f32) -> f32 {
         (0.5 * (hi / s_hi - lo / s_lo)).clamp(0.0, 1.0)
     }
 }
+
+/// 1D GGX weight of `[center - half_width, center + half_width]` minus the clamped overlap with
+/// `[cut_center - cut_half_width, cut_center + cut_half_width]`, matching `lighting.glsl`.
+#[inline]
+pub fn ggx_interval_subtract(
+    center: f32,
+    half_width: f32,
+    cut_center: f32,
+    cut_half_width: f32,
+    alpha: f32,
+) -> f32 {
+    let outer_w = ggx_interval(center, half_width, alpha);
+    if !cut_center.is_finite()
+        || !cut_half_width.is_finite()
+        || half_width <= 0.0
+        || cut_half_width <= 0.0
+        || outer_w <= 0.0
+    {
+        return outer_w;
+    }
+    let lo = (center - half_width).max(cut_center - cut_half_width);
+    let hi = (center + half_width).min(cut_center + cut_half_width);
+    if hi <= lo {
+        return outer_w;
+    }
+    let cut_w = ggx_interval(0.5 * (lo + hi), 0.5 * (hi - lo), alpha);
+    (outer_w - cut_w).max(0.0)
+}
+
+/// Separable projected rectangle GGX weight with independently filtered U/V axes.
+#[inline]
+pub fn ggx_rect(center: [f32; 2], half_extent: [f32; 2], alpha: [f32; 2]) -> f32 {
+    ggx_interval(center[0], half_extent[0], alpha[0])
+        * ggx_interval(center[1], half_extent[1], alpha[1])
+}
+
+/// Projected rectangle GGX weight minus the clamped overlap with an inner cutout rectangle.
+#[inline]
+pub fn ggx_rect_cutout(
+    center: [f32; 2],
+    half_extent: [f32; 2],
+    cut_center: [f32; 2],
+    cut_half_extent: [f32; 2],
+    alpha: [f32; 2],
+) -> f32 {
+    let outer_w = ggx_rect(center, half_extent, alpha);
+    if outer_w <= 0.0 || cut_half_extent[0] <= 0.0 || cut_half_extent[1] <= 0.0 {
+        return outer_w;
+    }
+    let lo_x = (center[0] - half_extent[0]).max(cut_center[0] - cut_half_extent[0]);
+    let hi_x = (center[0] + half_extent[0]).min(cut_center[0] + cut_half_extent[0]);
+    let lo_y = (center[1] - half_extent[1]).max(cut_center[1] - cut_half_extent[1]);
+    let hi_y = (center[1] + half_extent[1]).min(cut_center[1] + cut_half_extent[1]);
+    if hi_x <= lo_x || hi_y <= lo_y {
+        return outer_w;
+    }
+    let cut_w = ggx_rect(
+        [0.5 * (lo_x + hi_x), 0.5 * (lo_y + hi_y)],
+        [0.5 * (hi_x - lo_x), 0.5 * (hi_y - lo_y)],
+        alpha,
+    );
+    (outer_w - cut_w).max(0.0)
+}
+
+/// Projected rectangle minus optional vertical (`rail_u = [center, half_width]`) and horizontal
+/// (`rail_v = [center, half_width]`) sash rails without double-counting their crossing.
+#[inline]
+pub fn ggx_rect_sash(
+    center: [f32; 2],
+    half_extent: [f32; 2],
+    rail_u: [f32; 2],
+    rail_v: [f32; 2],
+    alpha: [f32; 2],
+) -> f32 {
+    ggx_interval_subtract(center[0], half_extent[0], rail_u[0], rail_u[1], alpha[0])
+        * ggx_interval_subtract(center[1], half_extent[1], rail_v[0], rail_v[1], alpha[1])
+}
+
+/// Box-filtered signed edge coverage (`signed_dist > 0` inside, `0` at boundary -> `0.5`).
+#[inline]
+pub fn signed_edge_coverage_width(signed_dist: f32, filter_width: f32) -> f32 {
+    if !signed_dist.is_finite() || !filter_width.is_finite() {
+        return 0.0;
+    }
+    (0.5 + signed_dist / filter_width.max(1.0e-5)).clamp(0.0, 1.0)
+}
+
+/// Energy-preserving subpixel band/rim coverage centered on `signed_dist == 0`.
+#[inline]
+pub fn signed_band_coverage_width(signed_dist: f32, half_width: f32, filter_width: f32) -> f32 {
+    if !signed_dist.is_finite()
+        || !half_width.is_finite()
+        || !filter_width.is_finite()
+        || half_width <= 0.0
+    {
+        return 0.0;
+    }
+    let w = filter_width.max(1.0e-5);
+    (signed_edge_coverage_width(half_width - signed_dist, w)
+        - signed_edge_coverage_width(-half_width - signed_dist, w))
+    .clamp(0.0, 1.0)
+}

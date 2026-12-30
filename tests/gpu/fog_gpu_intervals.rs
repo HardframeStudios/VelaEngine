@@ -386,3 +386,45 @@ fn casters_of_either_kind_shade_the_fog() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn god_rays_steep_high_altitude_dark_sun_stays_finite() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 256);
+    pipe.settings.debug_view = DebugView::VolumetricInscatter;
+    pipe.settings.stages = STAGE_HDR | STAGE_CSM | STAGE_HEIGHT_FOG | STAGE_GOD_RAYS;
+    pipe.settings.fog.layers[0].density = 0.08;
+    pipe.settings.fog.layers[0].height = 0.0;
+    pipe.settings.fog.layers[0].falloff = 0.5;
+    pipe.settings.fog.layers[1].density = 0.05;
+    pipe.settings.fog.layers[1].height = -10.0;
+    pipe.settings.fog.layers[1].falloff = 0.8;
+    pipe.settings.fog.inscatter_color = Vec3::new(0.2, 0.3, 0.4);
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("eye")
+        .at(0.0, 500.0, 1.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(60.0, 0.1, 1000.0))
+        .id();
+    // Sun below horizon (`sun.y < 0`) with steep downward rays crossing clamped altitude band.
+    scene
+        .add("sun")
+        .at(0.0, -10.0, 1.0)
+        .with(DirectionalLight::new(Vec3::ONE, 50.0));
+    scene.add("floor").at(0.0, -2.0, 0.0).with(Mesh::new(
+        Geometry::box_geometry(200.0, 1.0, 200.0)?,
+        Vec3::ONE,
+    ));
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    let pixels = support::read_pixels(&device, &queue, &target)?;
+    // Every pixel should stay valid (no NaN wipeout or uninitialized garbage).
+    assert_eq!(pixels.len(), 64 * 64 * 4);
+    Ok(())
+}

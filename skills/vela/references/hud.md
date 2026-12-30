@@ -26,3 +26,7 @@ hud.draw_without_depth(&device, &queue, &mut pass);
 - **Scissor clipping (`hud`):** `hud.set_clip(Some([x, y, w, h]))` / `set_clip(None)` clamps physical scissor rects to `viewport` (skipping empty clips).
 - **Registered HUD textures (`hud-images`, opt-in):** `let id: u32 = hud.register_texture(&device, &view, sampler: Option<&w::Sampler>)` (returns sentinel **`u32::MAX`** on failure; or `register_ui_texture` → `vela::ui::TextureId`), `hud.update_texture(&device, id, &view, Option<&w::Sampler>) -> bool`, `hud.unregister_texture(id)`, and `hud.image(rect, id /* u32 */, [u0, v0, du, dv], tint)` (also implements `Painter::image` for `kit::image`).
 - **Software HUD (`software`+`hud`+`ui`):** `vela::hud::software::SoftwareHud<'a, const WIDTH: usize>(&mut rows)` draws into packed **`0x00RRGGBB` `u32`** rows; call `hud.clipped()` for scissor-capable `ClippedSoftwareHud`.
+
+## Batched Polylines (`hud`)
+
+- `hud.polyline(points: &[[f32; 2]], thickness: f32, color: [u8; 4])` encodes anti-aliased round-capped segments directly into the unified 28-byte glyph stream (respects `hud.set_clip`, zero extra pipelines or draw-call splits).

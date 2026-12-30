@@ -289,10 +289,14 @@ impl ClusterDag {
         };
         let [added_c, added_t] = prefix(if immediate { hi.max(lo) } else { f32::MAX }).generated;
         let [removed_c, removed_t] = prefix(lo).stored;
-        (
-            self.leaf_clusters + added_c - removed_c,
-            self.leaf_triangles + added_t - removed_t,
-        )
+        // Subtract retired counts in u64 before clamping to u32 so malformed DAG data never wraps.
+        let clusters = (u64::from(self.leaf_clusters) + u64::from(added_c))
+            .saturating_sub(u64::from(removed_c))
+            .min(u64::from(u32::MAX)) as u32;
+        let triangles = (u64::from(self.leaf_triangles) + u64::from(added_t))
+            .saturating_sub(u64::from(removed_t))
+            .min(u64::from(u32::MAX)) as u32;
+        (clusters, triangles)
     }
 
     pub fn build_cut_events(&mut self) {
@@ -304,8 +308,8 @@ impl ClusterDag {
         }));
         for c in &self.clusters {
             if let Some(event) = self.cut_events.get_mut(c.generating_group as usize) {
-                event.generated[0] += 1;
-                event.generated[1] += u32::from(c.tri_count);
+                event.generated[0] = event.generated[0].saturating_add(1);
+                event.generated[1] = event.generated[1].saturating_add(u32::from(c.tri_count));
             }
         }
         // Pinned terminal pages never exit, regardless of projected scale.
@@ -543,7 +547,16 @@ pub fn morton3d_10bit(p: Vec3, min: Vec3, inv_extent: Vec3) -> u32 {
 pub fn radix_sort_morton(items: &mut Vec<(u32, u32)>) {
     let n = items.len();
     if n <= 64 {
-        items.sort_unstable_by_key(|&(k, _)| k);
+        // Stable zero-allocation insertion sort matches the 4-pass radix sort's tie order.
+        for i in 1..n {
+            let item = items[i];
+            let mut j = i;
+            while j > 0 && items[j - 1].0 > item.0 {
+                items[j] = items[j - 1];
+                j -= 1;
+            }
+            items[j] = item;
+        }
         return;
     }
     let mut scratch = vec![(0u32, 0u32); n];

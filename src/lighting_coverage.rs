@@ -52,7 +52,7 @@ impl RowCoverages<'_> {
         };
         #[cfg(feature = "advanced-lighting")]
         if let Some(materials) = self.materials
-            && let Some(id) = (self.table.kind_of((packed & ROW_MASK) as usize).key).material_id
+            && let Some(id) = self.table.row_material_id((packed & ROW_MASK) as usize)
             && let Some(entry) = materials.entries.get(id as usize)
         {
             return match entry.alpha {

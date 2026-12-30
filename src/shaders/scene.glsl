@@ -41,7 +41,7 @@ layout(location = 6) flat out uint v_map;
 layout(std430, set = 1, binding = 2) readonly buffer MapsBuf {
     uint map_ids[];
 };
-#if defined(VELA_PBR) && defined(VELA_UV_PHASE)
+#if defined(VELA_TEXTURES) && defined(VELA_UV_PHASE)
 layout(constant_id = 101) const bool INSTANCE_UV_PHASE = false;
 layout(std430, set = 1, binding = 21) readonly buffer UvPhasesBuf {
     uint uv_phases[];
@@ -95,7 +95,7 @@ void main() {
     v_draw = i_row;
 #ifdef VELA_TEXTURES
     uint row_idx = i_row & 0x03ffffffu;
-#if defined(VELA_PBR) && defined(VELA_UV_PHASE)
+#if defined(VELA_TEXTURES) && defined(VELA_UV_PHASE)
     v_uv = INSTANCE_UV_PHASE ? (i_uv + unpackUnorm2x16(uv_phases[row_idx])) : i_uv;
 #else
     v_uv = i_uv;
@@ -146,6 +146,26 @@ float visibility(vec3 p, vec3 n, float nl) {
         vec3(uv, min(ndc.z + frame.sun.w * 0.5, 1.0))
     );
 }
+
+#ifdef VELA_FORWARD_SURFACE_HOOK
+struct ForwardSurface {
+    uint material_id;
+    vec3 world_pos;
+    vec3 normal;
+    vec3 geom_normal;
+    vec2 uv;
+    vec3 base_color;
+    float roughness;
+    float metallic;
+    float ao;
+    vec3 emission;
+    float opacity;
+};
+#endif
+
+#if defined(VELA_FORWARD_SURFACE_HOOK) || defined(VELA_FORWARD_TRANSMITTANCE_HOOK)
+VELA_FORWARD_HOOK_SOURCE
+#endif
 
 void main() {
     vec3 base_color = v_base.rgb;
@@ -207,6 +227,31 @@ void main() {
     }
 #endif
     vec3 n = flip ? -front : front;
+#if defined(VELA_PBR) && defined(VELA_FORWARD_SURFACE_HOOK)
+    {
+        ForwardSurface fs_in;
+        fs_in.material_id = (v_map > 0u) ? (v_map - 1u) : 0xffffffffu;
+        fs_in.world_pos = v_p;
+        fs_in.normal = n;
+        fs_in.geom_normal = (dot(ng, ng) > 1e-20) ? normalize(ng) : n;
+        fs_in.uv = pbr_uv;
+        fs_in.base_color = base_color;
+        fs_in.roughness = rough;
+        fs_in.metallic = metal;
+        fs_in.ao = ao;
+        fs_in.emission = emission;
+        fs_in.opacity = opacity;
+        app_forward_surface(fs_in);
+        float n_len2 = dot(fs_in.normal, fs_in.normal);
+        n = (n_len2 > 1e-12) ? (fs_in.normal * inversesqrt(n_len2)) : n;
+        base_color = max(fs_in.base_color, vec3(0.0));
+        rough = clamp(fs_in.roughness, 0.08, 1.0);
+        metal = clamp(fs_in.metallic, 0.0, 1.0);
+        ao = clamp(fs_in.ao, 0.0, 1.0);
+        emission = max(fs_in.emission, vec3(0.0));
+        opacity = clamp(fs_in.opacity, 0.0, 1.0);
+    }
+#endif
     vec3 l = frame.sun.xyz;
     vec3 h = normalize(v + l);
     float nl = max(dot(n, l), 0.0);
@@ -223,7 +268,12 @@ void main() {
     vec3 f = mix(f0, vec3(1.0), pow(1.0 - clamp(dot(v, h), 0.0, 1.0), 5.0));
     vec3 albedo = base_color * (1.0 - metal);
     BrdfEnergy energy = brdf_energy(albedo, f0, nv, rough);
-    vec3 light_irrad = frame.radiance.rgb * nl * visibility(v_p, n, nl);
+    float scalar_vis = visibility(v_p, n, nl);
+    vec3 light_vis = vec3(scalar_vis);
+#if defined(VELA_PBR) && defined(VELA_FORWARD_TRANSMITTANCE_HOOK)
+    light_vis *= max(app_directional_transmittance(v_p, n, l, scalar_vis), vec3(0.0));
+#endif
+    vec3 light_irrad = frame.radiance.rgb * nl * light_vis;
     vec3 direct_diff = (energy.diffuse / 3.14159265) * light_irrad;
     vec3 direct_spec = (f * energy.gain * d * smith) * light_irrad;
     vec3 direct = direct_diff + direct_spec;
@@ -234,6 +284,12 @@ void main() {
     vec3 ambient_spec = hemi_spec * energy.specular;
     vec3 ambient = ambient_diff + ambient_spec;
 #if defined(VELA_PBR) && defined(VELA_FORWARD_GLASS)
+    // Keep back-face shadow sampling in uniform control flow (override constant `FORWARD_GLASS`).
+    float nl_back = max(dot(-n, l), 0.0);
+    float vis_back = 1.0;
+    if (FORWARD_GLASS) {
+        vis_back = visibility(v_p, -n, nl_back);
+    }
     if (FORWARD_GLASS) {
         uint mode = mat.layers.x >> 30u;
         if (mode == 3u) {
@@ -242,7 +298,21 @@ void main() {
             float mirrored = kept * dot(energy.specular, vec3(1.0 / 3.0));
             float glass_alpha = clamp(mix(mirrored, 1.0, body_opacity), 0.0, 1.0);
             float spec_scale = mix(body_opacity, 1.0, kept);
+            vec3 back_trans = mat_diffuse_transmission(mat);
+            vec3 trans_rad = vec3(0.0);
+            if (max(back_trans.r, max(back_trans.g, back_trans.b)) > 0.0) {
+                vec3 back_vis = vec3(vis_back);
+#ifdef VELA_FORWARD_TRANSMITTANCE_HOOK
+                back_vis *= max(app_directional_transmittance(v_p, -n, l, vis_back), vec3(0.0));
+#endif
+                vec3 trans_direct = (albedo * back_trans / 3.14159265)
+                    * (frame.radiance.rgb * nl_back * back_vis);
+                vec3 back_hemi = mix(frame.ground.rgb, frame.sky.rgb, (-n.y) * 0.5 + 0.5);
+                vec3 trans_ambient = back_hemi * albedo * back_trans * 0.35;
+                trans_rad = (trans_direct + trans_ambient * ao) * kept;
+            }
             vec3 glass_rad = (emission + ambient_diff * ao + direct_diff) * body_opacity
+                + trans_rad
                 + (ambient_spec * ao + direct_spec) * spec_scale;
             o_color = vec4(tonemap(glass_rad) * color.a, color.a * glass_alpha);
         } else {

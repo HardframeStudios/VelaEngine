@@ -39,7 +39,11 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 - `pbr` pulls `textures`, **not** `texture-rgba8`; `LightingPipeline::set_materials` requires `advanced-lighting`.
 - `volumetric-fog` and `aerial-perspective` imply `height-fog`; enable standalone `height-fog` when you want `STAGE_HEIGHT_FOG` without `VELA_AERIAL` or froxel shaders.
 - `pbr-parallax` (`pbr`, `vela-texture/parallax`) enables POM in forward `gpu::Renderer` without `advanced-lighting`/`hdr`; `parallax` composes `pbr-parallax` + `advanced-lighting` (`vela-lighting/parallax`). Both compile `VELA_PARALLAX` into lit fragment shaders even when `default_parallax_scale == 0.0` — enable only when using height relief.
-- `pbr-glass` (`pbr`) enables forward `AlphaMode::Glass` sky-hemisphere dielectric reflection via `override FORWARD_GLASS` (zero cost on opaque/mask); `instance-uv-phase` (zero deps) enables per-instance `InstancedMesh` UV phase on CPU and forward `PbrBindings` (zero SSBO when unused); `texture-render-target` (`textures`, `vela-texture/render-target`) enables GPU-renderable `D2Array` allocation.
+- `pbr-glass` (`pbr`) enables forward `AlphaMode::Glass` dielectric reflection and optional back-lit `PbrMaterial::diffuse_transmission` via `override FORWARD_GLASS` (zero cost on opaque/mask); `instance-uv-phase` (zero deps) enables per-instance `InstancedMesh` UV phase on CPU, forward `TextureBindings`, and `PbrBindings` (zero SSBO when unused); `texture-render-target` (`textures`, `vela-texture/render-target`) enables GPU-renderable `D2Array` allocation.
+- `forward-ao` (`gpu`): opt-in depth-only forward AO & contact-shadow pass (`Renderer::set_forward_ao`).
+- `texture-mip-gen` (`texture-render-target`): opt-in GPU single-layer mipmap generator (`gpu::mip_gen::MipGenerator`, no `STORAGE_BINDING`).
+- `pbr-hooks` (`pbr`, `glsl`): opt-in forward PBR fragment hooks (`app_forward_surface`, `app_directional_transmittance`, optional `@group(2)`).
+- `surface-clip` (zero deps): indexed surface clipper and Marching-Tetrahedra volume slicer (`vela::geometry::clip`); `asset-volume` (`asset`, `surface-clip`): `.vela` conforming positive-tetrahedra stream (`VOLUME = 64`, `vela-bake --volume`).
 - `dag_cull.glsl` compiles under `gpu`; `gpu-driven` gates `MULTI_DRAW_INDIRECT_COUNT` for both whole-instance Hi-Z culling and DAGs.
 - `showcase` = `texture-rgba8, textured-geometry, ibl, hdr-transparency`; `gameplay` = `character, input, events, prefab, navigation, ui`.
 - `water`/`fluid` enable explicit SIMD kernels in `vela-water`/`vela-fluid`.

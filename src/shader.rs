@@ -5,17 +5,21 @@
 pub use crate::shader_contracts::debug_lines_contract;
 #[cfg(all(feature = "gpu-skinning", feature = "post"))]
 pub use crate::shader_contracts::deformation_contract;
+#[cfg(feature = "forward-ao")]
+pub use crate::shader_contracts::forward_ao_contract;
 #[cfg(feature = "hud")]
 pub use crate::shader_contracts::hud_contract;
+#[cfg(feature = "texture-mip-gen")]
+pub use crate::shader_contracts::mip_gen_contract;
 #[cfg(feature = "pbr")]
 pub use crate::shader_contracts::scene_pbr_contract;
-#[cfg(feature = "textures")]
-pub use crate::shader_contracts::scene_textured_contract;
 #[cfg(feature = "gpu-skinning")]
 pub use crate::shader_contracts::skinning_contract;
 pub use crate::shader_contracts::{all_root_contracts, instance_scatter_contract, scene_contract};
 #[cfg(feature = "clouds")]
 pub use crate::shader_contracts::{cloud_compute_contract, cloud_render_contract};
+#[cfg(feature = "textures")]
+pub use crate::shader_contracts::{scene_textured_builtin_contract, scene_textured_contract};
 pub use vela_shader::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, MaterialContext,
     NodeMaterial, OverrideSpec, ReflectedBlock, ReflectedMember, SampleKind, SamplerKind,

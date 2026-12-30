@@ -1012,3 +1012,280 @@ fn dropdown_focuses_and_scrolls_selected_option_once_and_leaves_unmatched_unfocu
         assert_eq!(state.selected, unmatched);
     }
 }
+
+#[cfg(feature = "editor")]
+#[test]
+fn modal_keeps_background_scroll_clipped_and_dropdown_clamps_child_scroll_above_anchor() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Msg {
+        Scroll,
+        Item(usize),
+        ModalDismiss,
+        ModalOk,
+        Trigger,
+        MenuScroll,
+        MenuClose,
+        Option(usize),
+    }
+
+    struct ClipProbe {
+        clips: Vec<Option<Rect>>,
+    }
+    impl Painter for ClipProbe {
+        fn rect(&mut self, _: Rect, _: Color) {}
+        fn text(&mut self, _: Point, _: f32, _: Color, _: &str) {}
+        fn set_clip(&mut self, rect: Option<Rect>) {
+            self.clips.push(rect);
+        }
+    }
+
+    // C1: scroll_y rack + non-scrolling modal sibling in layers must keep `has_scroll` true and clip paint.
+    let mut s = Surface::<Msg>::default();
+    s.build_scaled(
+        [0., 0., 400., 300.],
+        1.0,
+        layers((
+            scroll_y(
+                Msg::Scroll,
+                40.,
+                120.,
+                each((0..12).map(|i| button("row", Msg::Item(i)).height(30.))),
+            ),
+            dialog(Msg::ModalDismiss, button("OK", Msg::ModalOk)),
+        )),
+    );
+    assert!(
+        s.has_scroll,
+        "modal must not clear has_scroll for background scroll_y"
+    );
+    let mut probe = ClipProbe { clips: Vec::new() };
+    s.paint(&mut probe);
+    assert!(
+        probe.clips.iter().any(|c| c.is_some()),
+        "paint_with must keep scissor clipping active for background scroll_y behind modal"
+    );
+
+    // C2: Dormitory repro — 1250x720 right-docked dropdown with 12 options & 384px limit flipping above anchor.
+    let mut ds = Surface::<Msg>::default();
+    let items: Vec<DropdownItem<'_>> = (0..12)
+        .map(|i| DropdownItem::Option {
+            label: "Facade option",
+            value: i,
+            disabled: false,
+        })
+        .collect();
+    let mut state = DropdownState::new(0);
+    state.open = true;
+    ds.build_scaled(
+        [0., 0., 1250., 720.],
+        1.0,
+        layers((
+            row((
+                spacer(),
+                column((
+                    spacer().height(420.),
+                    dropdown_trigger("Option 0", true, Msg::Trigger),
+                    spacer().height(250.),
+                ))
+                .width(240.),
+            )),
+            dropdown_popup(
+                Msg::Trigger,
+                Msg::MenuClose,
+                Msg::MenuScroll,
+                384.,
+                state,
+                &items,
+                Msg::Option,
+            ),
+        )),
+    );
+    let trigger_rect = ds
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.id == Some(Msg::Trigger))
+        .map(|n| n.rect)
+        .unwrap_or([0.; 4]);
+    let popup_rect = ds
+        .tree
+        .nodes
+        .iter()
+        .find(|n| matches!(n.role, Role::Popup { .. }))
+        .map(|n| n.rect)
+        .unwrap_or([0.; 4]);
+    let scroll_rect = ds
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.id == Some(Msg::MenuScroll))
+        .map(|n| n.rect)
+        .unwrap_or([0.; 4]);
+    assert!(
+        popup_rect[1] + popup_rect[3] <= trigger_rect[1],
+        "flipped popup {popup_rect:?} must stay above trigger {trigger_rect:?}"
+    );
+    assert!(
+        scroll_rect[1] + scroll_rect[3] <= popup_rect[1] + popup_rect[3] + 0.5,
+        "child scroll_y {scroll_rect:?} must be clamped inside popup {popup_rect:?}"
+    );
+    // Every hit rect inside the popup must stay clipped above the trigger.
+    for b in &ds.ui.buttons {
+        assert!(
+            b.1[1] + b.1[3] <= trigger_rect[1] + 0.5,
+            "popup option hit rect {:?} overlapped trigger {trigger_rect:?}",
+            b.1
+        );
+    }
+}
+
+#[cfg(feature = "editor")]
+#[test]
+fn scrollbar_drag_reducer_native_drag_and_color_input_grid_readouts() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Msg {
+        Scroll,
+        Row(usize),
+        Chan(usize),
+        Pal(usize),
+        Cancel,
+        Apply,
+    }
+
+    // C3: ScrollState::scrollbar_geometry & reduce_scrollbar_drag
+    let mut st = ScrollState {
+        offset: 0.,
+        content: 600.,
+        viewport: 150.,
+        line_height: 30.,
+    };
+    let vp = [10., 20., 200., 150.];
+    let geom = ScrollState::scrollbar_geometry(vp, st.offset, st.content);
+    assert!(geom.is_some());
+    let g = geom.unwrap_or(ScrollbarGeometry {
+        track: [0.; 4],
+        thumb: [0.; 4],
+        hit: [0.; 4],
+        max_scroll: 0.,
+        travel: 0.,
+    });
+    let mut grab = None;
+    // Click near bottom of track jumps offset near max_offset.
+    assert!(st.reduce_scrollbar_drag(
+        vp,
+        Some([g.hit[0] + 4., g.track[1] + g.track[3] - 2.]),
+        true,
+        true,
+        &mut grab
+    ));
+    assert!(grab.is_some());
+    assert!(
+        st.offset > 300.,
+        "track click should scroll near bottom, got {}",
+        st.offset
+    );
+    // Drag back to top of track.
+    assert!(st.reduce_scrollbar_drag(
+        vp,
+        Some([g.hit[0] + 4., g.track[1]]),
+        false,
+        true,
+        &mut grab
+    ));
+    assert!(
+        st.offset < 1.0,
+        "dragging thumb to top should return to 0, got {}",
+        st.offset
+    );
+
+    // Native Surface scrollbar drag emits Event::Scroll before child buttons.
+    let mut surf = Surface::<Msg>::default();
+    let build = |surf: &mut Surface<Msg>, off: f32| {
+        surf.build_scaled(
+            [0., 0., 220., 160.],
+            1.0,
+            scroll_y(
+                Msg::Scroll,
+                off,
+                140.,
+                each((0..16).map(|i| button("item", Msg::Row(i)).height(30.))),
+            ),
+        );
+    };
+    build(&mut surf, 0.);
+    let snode = surf
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.id == Some(Msg::Scroll))
+        .map(inner_rect)
+        .unwrap_or([0.; 4]);
+    let sg = ScrollState::scrollbar_geometry(snode, 0., 480.);
+    assert!(sg.is_some());
+    let sg = sg.unwrap_or(g);
+    let ev = surf.update(UiInput {
+        pointer: Some([sg.hit[0] + 4., sg.track[1] + sg.track[3] - 4.]),
+        pressed: true,
+        released: false,
+        ..Default::default()
+    });
+    match ev {
+        Some(Event::Scroll(Msg::Scroll, off)) => assert!(off > 100.),
+        other => panic!("expected Event::Scroll from scrollbar track press, got {other:?}"),
+    }
+
+    // C4: color_input_with multi-column palette grid + numeric sRGB readouts
+    let mut cs = Surface::<Msg>::default();
+    let palette: Vec<[u8; 3]> = (0..12).map(|i| [i * 20, 128, 255 - i * 20]).collect();
+    let mut ed = ColorEditor::new([18, 52, 86]);
+    ed.srgb = [171, 205, 239];
+    let ids = ColorInputIds {
+        channels: [Msg::Chan(0), Msg::Chan(1), Msg::Chan(2)],
+        palette: Msg::Pal,
+        cancel: Msg::Cancel,
+        apply: Msg::Apply,
+    };
+    cs.build_scaled(
+        [0., 0., 400., 500.],
+        1.0,
+        color_input_with(
+            ed,
+            &palette,
+            ids,
+            ColorInputOptions {
+                palette_columns: 4,
+                show_srgb_readouts: true,
+            },
+        ),
+    );
+    assert!(
+        cs.tree.labels.contains("#123456"),
+        "missing Before hex readout"
+    );
+    assert!(
+        cs.tree.labels.contains("#ABCDEF"),
+        "missing After hex readout"
+    );
+    assert!(cs.tree.labels.contains("171"), "missing R byte readout");
+    assert!(cs.tree.labels.contains("205"), "missing G byte readout");
+    assert!(cs.tree.labels.contains("239"), "missing B byte readout");
+    // Swatch 0 and swatch 4 should be on different Y rows (4 columns).
+    let y0 = cs
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.id == Some(Msg::Pal(0)))
+        .map(|n| n.rect[1])
+        .unwrap_or(0.);
+    let y4 = cs
+        .tree
+        .nodes
+        .iter()
+        .find(|n| n.id == Some(Msg::Pal(4)))
+        .map(|n| n.rect[1])
+        .unwrap_or(0.);
+    assert!(
+        y4 > y0 + 20.,
+        "palette_columns=4 should wrap swatch 4 onto row 2: y0={y0}, y4={y4}"
+    );
+}

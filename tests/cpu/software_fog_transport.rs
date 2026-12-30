@@ -511,3 +511,20 @@ fn height_fog_infinite_ray_with_dark_sun_stays_finite() {
         assert_eq!(dst, [[0.0f32; 8]; 4]);
     }
 }
+
+#[test]
+fn fast_exp_upper_bound_stays_finite_across_saturation_edge() {
+    use vela::lighting::simd_fog::fast_exp_x4;
+    let hi = fast_exp_x4([88.37, 88.38, 88.722_84, 120.0]);
+    for (i, &v) in hi.iter().enumerate() {
+        assert!(
+            v.is_finite() && v > 1.0e37,
+            "lane {i} not finite large exp: {v}"
+        );
+    }
+    let lo = fast_exp_x4([-87.336_55, -88.0, -200.0, 0.0]);
+    assert_eq!(lo[0], 0.0);
+    assert_eq!(lo[1], 0.0);
+    assert_eq!(lo[2], 0.0);
+    assert!((lo[3] - 1.0).abs() < 1e-6);
+}

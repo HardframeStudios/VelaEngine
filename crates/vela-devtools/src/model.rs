@@ -195,3 +195,58 @@ pub fn write_png_rgb<W: std::io::Write>(
         .map_err(std::io::Error::other)?;
     png_writer.finish().map_err(std::io::Error::other)
 }
+
+/// Stream packed top-down RGBA8 bytes as a PNG directly into `writer` (ColorType::Rgba).
+pub fn write_png_rgba8<W: std::io::Write>(
+    writer: W,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> std::io::Result<()> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4));
+    if width == 0 || height == 0 || expected != Some(rgba.len()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid RGBA8 dimensions",
+        ));
+    }
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fastest);
+    let mut png_writer = encoder.write_header().map_err(std::io::Error::other)?;
+    png_writer
+        .write_image_data(rgba)
+        .map_err(std::io::Error::other)?;
+    png_writer.finish().map_err(std::io::Error::other)
+}
+
+/// Stream packed top-down Grayscale+Alpha (2 bytes/pixel: `[gray, alpha]`) as a PNG
+/// (`ColorType::GrayscaleAlpha`) preserving both luminance and alpha channels for OBJ `map_d`.
+pub fn write_png_gray_alpha<W: std::io::Write>(
+    writer: W,
+    width: u32,
+    height: u32,
+    gray_alpha: &[u8],
+) -> std::io::Result<()> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(2));
+    if width == 0 || height == 0 || expected != Some(gray_alpha.len()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "invalid Grayscale+Alpha dimensions",
+        ));
+    }
+    let mut encoder = png::Encoder::new(writer, width, height);
+    encoder.set_color(png::ColorType::GrayscaleAlpha);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fastest);
+    let mut png_writer = encoder.write_header().map_err(std::io::Error::other)?;
+    png_writer
+        .write_image_data(gray_alpha)
+        .map_err(std::io::Error::other)?;
+    png_writer.finish().map_err(std::io::Error::other)
+}

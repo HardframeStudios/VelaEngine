@@ -1,6 +1,7 @@
 //! A single instanced draw for native-pass overlays. Coordinates in physical
 //! pixels from the top left, colors in linear RGBA8. No texture or font uploads
 //! unless `hud-images` is enabled and textures are registered.
+pub mod polyline;
 #[cfg(all(feature = "software", feature = "ui"))]
 pub mod software;
 use crate::{
@@ -286,6 +287,9 @@ impl crate::ui::Painter for Hud {
     ) {
         Hud::image(self, rect, texture.0, uv, tint);
     }
+    fn polyline(&mut self, points: &[crate::ui::Point], thickness: f32, color: crate::ui::Color) {
+        Hud::polyline(self, points, thickness, color);
+    }
 }
 
 impl Hud {
@@ -467,10 +471,42 @@ impl Hud {
         });
     }
 
-    pub fn push(&mut self, [x, y, w, h]: [f32; 4], color: [u8; 4], rows: [u32; 2]) {
-        if self.clip_empty {
+    pub fn record_glyph_range(&mut self, start: usize, end: usize) {
+        if start >= end || (self.clip.is_none() && self.batches.is_empty()) {
             return;
         }
+        if self.batches.is_empty() && start > 0 {
+            self.batches.push(HudBatch {
+                clip: None,
+                kind: HudBatchKind::Glyphs {
+                    start: 0,
+                    end: start as u32,
+                },
+            });
+        }
+        let s = start as u32;
+        let e = end as u32;
+        if let Some(HudBatch {
+            clip,
+            kind: HudBatchKind::Glyphs { end: batch_end, .. },
+        }) = self.batches.last_mut()
+            && *clip == self.clip
+            && *batch_end == s
+        {
+            *batch_end = e;
+            return;
+        }
+        self.batches.push(HudBatch {
+            clip: self.clip,
+            kind: HudBatchKind::Glyphs { start: s, end: e },
+        });
+    }
+
+    pub fn push(&mut self, [x, y, w, h]: [f32; 4], color: [u8; 4], rows: [u32; 2]) {
+        if self.clip_empty || w == 0. || h == 0. {
+            return;
+        }
+        let (y, h) = if h < 0. { (y + h, -h) } else { (y, h) };
         #[cfg(feature = "ui-kit")]
         let (x, w, rows) = if w < 0. {
             (x + w, -w, rows.map(|bits| bits.reverse_bits().swap_bytes()))
@@ -489,6 +525,36 @@ impl Hud {
 
     pub fn rect(&mut self, rect: [f32; 4], color: [u8; 4]) {
         self.push(rect, color, [u32::MAX; 2]);
+    }
+
+    /// Single antialiased round-capped line segment in physical pixels, batched into the
+    /// primary HUD draw with active hardware scissor clipping.
+    pub fn line(&mut self, a: [f32; 2], b: [f32; 2], thickness: f32, color: [u8; 4]) {
+        self.polyline(&[a, b], thickness, color);
+    }
+
+    /// Clipped, batched, analytically antialiased polyline with physical pixel `thickness`.
+    /// Encodes oriented round-capped capsule segments directly into [`Self::glyphs`] using
+    /// SIMD 4-segment packing (NEON / SSE2) with zero extra GPU pipelines or draw breaks.
+    pub fn polyline(&mut self, points: &[[f32; 2]], thickness: f32, color: [u8; 4]) {
+        if self.clip_empty
+            || points.len() < 2
+            || !thickness.is_finite()
+            || thickness <= 0.
+            || color[3] == 0
+        {
+            return;
+        }
+        let start = self.glyphs.len();
+        polyline::pack_polyline_segments(
+            &mut self.glyphs,
+            points,
+            self.pixel,
+            self.viewport,
+            thickness,
+            color,
+        );
+        self.record_glyph_range(start, self.glyphs.len());
     }
 
     /// ASCII bitmap text. `scale` is the pixel size per font texel.

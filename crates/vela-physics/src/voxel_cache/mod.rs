@@ -70,11 +70,16 @@ impl PlanePatchCache {
         }
     }
 
-    pub fn clear(&mut self) {
+    /// Clear only cached static voxels while preserving freshly synced [`Self::dynamic_blocks`].
+    pub fn clear_static(&mut self) {
         self.occupied.fill(0);
         self.occupied_count = 0;
         self.blocks.clear();
         self.extras.clear();
+    }
+
+    pub fn clear(&mut self) {
+        self.clear_static();
         self.dynamic_blocks.clear();
     }
 
@@ -94,7 +99,7 @@ impl PlanePatchCache {
             || self.filter_layers != filter.layers
             || self.filter_ignore != filter.ignore
         {
-            self.clear();
+            self.clear_static();
             self.world_epoch = world.epoch;
             self.filter_layers = filter.layers;
             self.filter_ignore = filter.ignore;
@@ -238,7 +243,8 @@ impl PlanePatchCache {
         if self.occupied_count >= self.config.max_voxels.max(16)
             || self.blocks.len() >= self.config.max_cached_blocks.max(64)
         {
-            self.clear();
+            // Evict only static voxels so pre-synced dynamic blocks survive across narrowphase.
+            self.clear_static();
         }
         let cell = self.config.cell_size.max(1e-4);
         let pad = self.config.query_pad.max(0.);
@@ -530,6 +536,20 @@ impl PlanePatchCache {
                     normal_sum += r2.normal.unwrap_or(Vec3::ZERO) * r2.hits as f32;
                 }
             }
+            if old_range.extra_count > 0 {
+                let estart = old_range.extra_start as usize;
+                let eend = estart + old_range.extra_count as usize;
+                for extra in &self.extras[estart..eend] {
+                    if let Some((contact, _)) =
+                        sphere_contact_shape(res.position, radius, extra.shape)
+                        && contact.depth > 0.0
+                    {
+                        res.position += contact.normal * contact.depth;
+                        normal_sum += contact.normal;
+                        res.hits += 1;
+                    }
+                }
+            }
         }
         if use_synced_dynamic {
             visit_dynamic_blocks(&self.dynamic_blocks, res.position, radius, |di| {
@@ -767,13 +787,21 @@ impl PlanePatchCache {
         if n == 0 {
             return 0;
         }
+        self.sync_world(world, filter);
         if !world.dynamic.is_empty() {
             let mut bmin = Vec3A::splat(f32::INFINITY);
             let mut bmax = Vec3A::splat(f32::NEG_INFINITY);
             let mut max_r = 0.0_f32;
             for (i, &pt) in points[..n].iter().enumerate() {
-                bmin = bmin.min(pt);
-                bmax = bmax.max(pt);
+                if pt.is_finite() {
+                    bmin = bmin.min(pt);
+                    bmax = bmax.max(pt);
+                }
+                let prev = previous[i];
+                if prev.is_finite() {
+                    bmin = bmin.min(prev);
+                    bmax = bmax.max(prev);
+                }
                 let r = radii
                     .get(i)
                     .copied()
@@ -835,6 +863,7 @@ impl PlanePatchCache {
         if n == 0 {
             return;
         }
+        self.sync_world(world, filter);
         if !world.dynamic.is_empty() && skin > 0. && skin.is_finite() {
             let mut bmin = Vec3A::splat(f32::INFINITY);
             let mut bmax = Vec3A::splat(f32::NEG_INFINITY);

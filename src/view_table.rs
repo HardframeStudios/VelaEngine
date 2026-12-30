@@ -116,6 +116,10 @@ pub struct InstanceTable {
     /// defines per-instance UV phases.
     #[cfg(feature = "instance-uv-phase")]
     pub uv_phases: Vec<u32>,
+    /// Optional per-row PBR material ID overrides (`u32::MAX` = inherit `kind.key.material_id`).
+    /// Stays empty (zero bytes) when no `InstancedMesh` uses per-instance materials.
+    #[cfg(feature = "pbr")]
+    pub material_ids: Vec<u32>,
     /// Per-row double-sided flag (`1` = two-sided default, `0` = single-sided backface cone culling).
     pub double_sided: Vec<u8>,
     /// Index into `kinds` of every row: its geometry, levels, layers and flags.
@@ -170,6 +174,8 @@ impl InstanceTable {
             instances: Vec::with_capacity(rows),
             #[cfg(feature = "instance-uv-phase")]
             uv_phases: Vec::new(),
+            #[cfg(feature = "pbr")]
+            material_ids: Vec::new(),
             double_sided: Vec::with_capacity(rows),
             kind: Vec::with_capacity(rows),
             lod_scale: Vec::with_capacity(rows),
@@ -378,6 +384,8 @@ impl InstanceTable {
             self.instanced_epoch = 0;
             #[cfg(feature = "instance-uv-phase")]
             self.uv_phases.clear();
+            #[cfg(feature = "pbr")]
+            self.material_ids.clear();
             self.any_clustered = false;
             self.any_lod = false;
             self.incremental_move_sync = false;
@@ -442,6 +450,8 @@ impl InstanceTable {
         self.instanced_epoch = 0;
         #[cfg(feature = "instance-uv-phase")]
         self.uv_phases.clear();
+        #[cfg(feature = "pbr")]
+        self.material_ids.clear();
         self.stamp(scene, meshes.epoch);
         self.refreshed
     }
@@ -533,6 +543,19 @@ impl InstanceTable {
         } else {
             self.uv_phases.clear();
         }
+        #[cfg(feature = "pbr")]
+        let has_material_ids = instanced.is_some_and(|col| {
+            col.values
+                .iter()
+                .any(|im| !im.is_empty() && im.material_ids.is_some())
+        });
+        #[cfg(feature = "pbr")]
+        if has_material_ids {
+            self.material_ids.clear();
+            self.material_ids.resize(total, u32::MAX);
+        } else {
+            self.material_ids.clear();
+        }
         let mut cursor = base_rows;
         if let Some(col) = instanced {
             for (im_row, (&id, im)) in col.ids.iter().zip(&col.values).enumerate() {
@@ -546,6 +569,11 @@ impl InstanceTable {
                         &mut self.uv_phases[cursor..cursor + count],
                         &phases[..count],
                     );
+                }
+                #[cfg(feature = "pbr")]
+                if has_material_ids && let Some(mids) = &im.material_ids {
+                    let count = im.transforms.len().min(mids.len());
+                    self.material_ids[cursor..cursor + count].copy_from_slice(&mids[..count]);
                 }
                 let slot = id.index();
                 let visible = graph.inherited.get(slot).is_some_and(|&v| v != 0);

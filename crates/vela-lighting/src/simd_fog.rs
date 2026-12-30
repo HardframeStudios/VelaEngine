@@ -62,6 +62,8 @@ impl VolumetricSimdIsa {
 
 #[cfg(target_arch = "aarch64")]
 pub mod neon;
+#[cfg(target_arch = "aarch64")]
+pub mod neon_height;
 
 // ---------------------------------------------------------------------------
 // Hardware SIMD Intrinsics: x86_64 AVX2+FMA (8-wide) & SSE2 (4-wide)
@@ -153,22 +155,22 @@ pub fn fast_exp_x4(x: [f32; 4]) -> [f32; 4] {
             if x[0] <= -87.336_55 {
                 0.0
             } else {
-                x[0].min(88.722_84).exp()
+                x[0].min(88.376_25).exp()
             },
             if x[1] <= -87.336_55 {
                 0.0
             } else {
-                x[1].min(88.722_84).exp()
+                x[1].min(88.376_25).exp()
             },
             if x[2] <= -87.336_55 {
                 0.0
             } else {
-                x[2].min(88.722_84).exp()
+                x[2].min(88.376_25).exp()
             },
             if x[3] <= -87.336_55 {
                 0.0
             } else {
-                x[3].min(88.722_84).exp()
+                x[3].min(88.376_25).exp()
             },
         ]
     }

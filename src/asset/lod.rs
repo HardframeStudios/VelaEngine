@@ -5,7 +5,7 @@
 //! which; it needs no scene, so the baker reports the same result it gets at run time.
 use super::{AssetData, Node, Surface};
 use crate::{
-    geometry::Mesh,
+    geometry::{GeometryError, Mesh},
     scene::{Object, Scene, SceneError},
 };
 use glam::{Affine3A, Quat, Vec3, Vec3A};
@@ -43,6 +43,82 @@ impl Default for LodInstantiateOptions<'_> {
         }
     }
 }
+
+/// Why a single LOD carrier level was rejected during strict instantiation.
+#[derive(Clone, Debug, PartialEq)]
+pub enum LodAttachCause {
+    /// A custom threshold was non-finite or non-positive (`<= 0`).
+    InvalidThreshold(f32),
+    /// A custom or computed bias multiplier was non-finite or non-positive (`<= 0`).
+    InvalidBias(f32),
+    /// Computed geometric error was non-finite or non-positive (`<= 0`).
+    InvalidError(f32),
+    /// Resolved tier error was not strictly greater than the previous tier on the same base mesh.
+    NonIncreasingThreshold { previous: f32, current: f32 },
+    /// The planned base node had no [`Mesh`] component to receive the level.
+    MissingBaseMesh,
+    /// [`Mesh::add_level`] rejected the level geometry or error value.
+    Geometry(GeometryError),
+}
+
+impl std::fmt::Display for LodAttachCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidThreshold(v) => write!(f, "invalid LOD threshold {v}"),
+            Self::InvalidBias(v) => write!(f, "invalid LOD bias {v}"),
+            Self::InvalidError(v) => write!(f, "invalid resolved LOD error {v}"),
+            Self::NonIncreasingThreshold { previous, current } => write!(
+                f,
+                "non-increasing LOD threshold {current} (previous tier was {previous})"
+            ),
+            Self::MissingBaseMesh => write!(f, "base node has no Mesh component"),
+            Self::Geometry(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+/// Identifying detail for a rejected LOD attachment in strict mode.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LodAttachError {
+    /// Name of the rejected LOD carrier mesh node.
+    pub mesh: String,
+    /// 1-based LOD tier (`1` = LOD1, `2` = LOD2, ...).
+    pub tier: usize,
+    /// Specific validation or attachment failure cause.
+    pub cause: LodAttachCause,
+}
+
+impl std::fmt::Display for LodAttachError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LOD{} mesh `{}`: {}", self.tier, self.mesh, self.cause)
+    }
+}
+
+impl std::error::Error for LodAttachError {}
+
+/// Failure returned by [`AssetData::instantiate_with_lod_options_strict`].
+#[derive(Debug)]
+pub enum LodInstantiateError {
+    Scene(SceneError),
+    Level(LodAttachError),
+}
+
+impl From<SceneError> for LodInstantiateError {
+    fn from(error: SceneError) -> Self {
+        Self::Scene(error)
+    }
+}
+
+impl std::fmt::Display for LodInstantiateError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Scene(e) => write!(f, "{e}"),
+            Self::Level(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl std::error::Error for LodInstantiateError {}
 
 /// Output of [`AssetData::instantiate_with_lod_options`].
 #[derive(Clone, Debug)]
@@ -552,26 +628,105 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
         scene: &mut Scene,
         options: LodInstantiateOptions<'_>,
     ) -> Result<LodInstantiation, SceneError> {
+        match self.instantiate_lods_inner(scene, options, false) {
+            Ok(res) => Ok(res),
+            Err(LodInstantiateError::Scene(e)) => Err(e),
+            Err(LodInstantiateError::Level(_)) => {
+                // Non-strict mode never emits `LodInstantiateError::Level`.
+                unreachable!()
+            }
+        }
+    }
+
+    /// Strict variant of [`Self::instantiate_with_lod_options`] that validates custom
+    /// thresholds, biases, strictly increasing per-mesh tier errors, and [`Mesh::add_level`],
+    /// returning the rejected mesh name, 1-based tier, and cause on the first failure.
+    pub fn instantiate_with_lod_options_strict(
+        &self,
+        scene: &mut Scene,
+        options: LodInstantiateOptions<'_>,
+    ) -> Result<LodInstantiation, LodInstantiateError> {
+        self.instantiate_lods_inner(scene, options, true)
+    }
+
+    pub fn instantiate_lods_inner(
+        &self,
+        scene: &mut Scene,
+        options: LodInstantiateOptions<'_>,
+        strict: bool,
+    ) -> Result<LodInstantiation, LodInstantiateError> {
         let plan = self.lod_plan();
         let mut resolved = self.instantiate(scene)?;
         let mut objects: Vec<Option<Object>> = resolved.iter().copied().map(Some).collect();
         // All parts of an object switch at the same distance.
         let mut radii: HashMap<usize, f32> = HashMap::with_capacity(plan.folds.len());
         for fold in &plan.folds {
-            if let Some(mesh) = scene.get::<Mesh>(resolved[fold.base]) {
+            if let Some(mesh) = scene.get::<Mesh>(resolved[fold.base])
+                && mesh.radius.is_finite()
+            {
                 let radius = radii.entry(fold.object).or_insert(1e-4);
                 *radius = radius.max(mesh.radius);
             }
         }
         let mut attached_levels = 0;
-        for fold in &plan.folds {
+        let mut attached_fold = vec![false; plan.folds.len()];
+        let mut prev_error_by_base: HashMap<usize, f32> = HashMap::with_capacity(plan.folds.len());
+        for (fi, fold) in plan.folds.iter().enumerate() {
             let geometry = self.geometries[(self.nodes[fold.node].0.geometry - 1) as usize].clone();
             let radius = radii.get(&fold.object).copied().unwrap_or(1e-4);
-            let error = options.error(fold.rank, radius);
-            if let Some(mesh) = scene.get_mut::<Mesh>(resolved[fold.base])
-                && mesh.add_level(geometry, error).is_ok()
-            {
-                attached_levels += 1;
+            let error = if strict {
+                match options.error_checked(fold.rank, radius) {
+                    Ok(e) => {
+                        if let Some(&prev) = prev_error_by_base.get(&fold.base)
+                            && e <= prev
+                        {
+                            return Err(LodInstantiateError::Level(LodAttachError {
+                                mesh: self.nodes[fold.node].1.as_ref().to_owned(),
+                                tier: fold.rank,
+                                cause: LodAttachCause::NonIncreasingThreshold {
+                                    previous: prev,
+                                    current: e,
+                                },
+                            }));
+                        }
+                        e
+                    }
+                    Err(cause) => {
+                        return Err(LodInstantiateError::Level(LodAttachError {
+                            mesh: self.nodes[fold.node].1.as_ref().to_owned(),
+                            tier: fold.rank,
+                            cause,
+                        }));
+                    }
+                }
+            } else {
+                options.error(fold.rank, radius)
+            };
+            let Some(mesh) = scene.get_mut::<Mesh>(resolved[fold.base]) else {
+                if strict {
+                    return Err(LodInstantiateError::Level(LodAttachError {
+                        mesh: self.nodes[fold.node].1.as_ref().to_owned(),
+                        tier: fold.rank,
+                        cause: LodAttachCause::MissingBaseMesh,
+                    }));
+                }
+                continue;
+            };
+            match mesh.add_level(geometry, error) {
+                Ok(_) => {
+                    attached_levels += 1;
+                    attached_fold[fi] = true;
+                    prev_error_by_base.insert(fold.base, error);
+                }
+                Err(cause) => {
+                    if strict {
+                        return Err(LodInstantiateError::Level(LodAttachError {
+                            mesh: self.nodes[fold.node].1.as_ref().to_owned(),
+                            tier: fold.rank,
+                            cause: LodAttachCause::Geometry(cause),
+                        }));
+                    }
+                }
             }
         }
         // Children of a folded mesh move to the base. Those of a hidden one stay: it
@@ -580,11 +735,18 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
             .map(|(n, _)| (n.parent as usize).checked_sub(1))
             .collect();
         let mut base_of = vec![None; self.nodes.len()];
-        for fold in &plan.folds {
-            base_of[fold.node] = Some(fold.base);
+        for (fi, fold) in plan.folds.iter().enumerate() {
+            if attached_fold[fi] {
+                base_of[fold.node] = Some(fold.base);
+            }
         }
         let mut goes = vec![false; self.nodes.len()];
-        for fold in plan.folds.iter().chain(&plan.hidden) {
+        for (fi, fold) in plan.folds.iter().enumerate() {
+            if attached_fold[fi] {
+                goes[fold.node] = true;
+            }
+        }
+        for fold in &plan.hidden {
             goes[fold.node] = true;
         }
         for (child, parent) in parents.iter_mut().enumerate() {
@@ -607,7 +769,13 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
                 above = parents[node];
             }
         }
-        for fold in plan.folds.iter().chain(&plan.hidden) {
+        let remove_nodes = plan
+            .folds
+            .iter()
+            .enumerate()
+            .filter_map(|(fi, fold)| attached_fold[fi].then_some(fold))
+            .chain(&plan.hidden);
+        for fold in remove_nodes {
             let object = resolved[fold.node];
             if stays[fold.node] {
                 scene.take::<Mesh>(object);
@@ -615,9 +783,6 @@ impl<N: AsRef<str>, I> AssetData<N, I> {
                 scene.remove(object)?;
             }
             objects[fold.node] = None;
-        }
-        // A base is never a level itself, so its handle is final.
-        for fold in plan.folds.iter().chain(&plan.hidden) {
             resolved[fold.node] = resolved[fold.base];
         }
         Ok(LodInstantiation {
@@ -644,5 +809,39 @@ impl LodInstantiateOptions<'_> {
         // dividing by a `bias` above one switches to it earlier.
         let bias = or_one(self.bias) * self.tier_biases.get(tier).copied().map_or(1., or_one);
         (base / bias).max(1e-6)
+    }
+
+    /// Checked variant of [`Self::error`] used by strict LOD validation.
+    pub fn error_checked(&self, rank: usize, radius: f32) -> Result<f32, LodAttachCause> {
+        let positive = |x: f32| x.is_finite() && x > 0.;
+        let tier = rank.saturating_sub(1);
+        let base = match self.thresholds.get(tier).copied() {
+            Some(LodTierThreshold::Absolute(e)) => {
+                if !positive(e) {
+                    return Err(LodAttachCause::InvalidThreshold(e));
+                }
+                e
+            }
+            Some(LodTierThreshold::RelativeToRadius(r)) => {
+                if !positive(r) {
+                    return Err(LodAttachCause::InvalidThreshold(r));
+                }
+                r * radius
+            }
+            None => 0.02 * radius * (1u32 << tier.min(12)) as f32,
+        };
+        if !positive(self.bias) {
+            return Err(LodAttachCause::InvalidBias(self.bias));
+        }
+        let tier_bias = match self.tier_biases.get(tier).copied() {
+            Some(tb) if !positive(tb) => return Err(LodAttachCause::InvalidBias(tb)),
+            Some(tb) => tb,
+            None => 1.0,
+        };
+        let resolved = base / (self.bias * tier_bias);
+        if !positive(resolved) {
+            return Err(LodAttachCause::InvalidError(resolved));
+        }
+        Ok(resolved.max(1e-6))
     }
 }

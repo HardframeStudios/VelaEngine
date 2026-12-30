@@ -162,20 +162,110 @@ pub struct ColorInputIds<M, F> {
     pub apply: M,
 }
 
+/// Display options for [`color_input_with`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ColorInputOptions {
+    /// Maximum swatches per row in the palette grid (`0` keeps a single unbounded row).
+    pub palette_columns: usize,
+    /// Show numeric sRGB byte (`0..=255`) and `#RRGGBB` hex readouts alongside sliders and preview.
+    pub show_srgb_readouts: bool,
+}
+
+impl Default for ColorInputOptions {
+    fn default() -> Self {
+        Self {
+            palette_columns: 8,
+            show_srgb_readouts: true,
+        }
+    }
+}
+
+/// Zero-allocation stack-formatted byte (`0..=255`) caption view.
+#[derive(Clone, Copy)]
+pub struct ByteReadout(pub u8);
+
+impl<M> View<M> for ByteReadout {
+    fn mount(self, tree: &mut super::Tree<M>) {
+        let mut buf = [b' '; 3];
+        let v = self.0;
+        let len = if v >= 100 {
+            buf[0] = b'0' + (v / 100);
+            buf[1] = b'0' + ((v / 10) % 10);
+            buf[2] = b'0' + (v % 10);
+            3
+        } else if v >= 10 {
+            buf[0] = b'0' + (v / 10);
+            buf[1] = b'0' + (v % 10);
+            2
+        } else {
+            buf[0] = b'0' + v;
+            1
+        };
+        if let Ok(s) = core::str::from_utf8(&buf[..len]) {
+            caption(s).width(28.).mount(tree);
+        }
+    }
+}
+
+/// Zero-allocation stack-formatted `#RRGGBB` sRGB hex readout view.
+#[derive(Clone, Copy)]
+pub struct HexReadout(pub [u8; 3]);
+
+impl<M> View<M> for HexReadout {
+    fn mount(self, tree: &mut super::Tree<M>) {
+        const HEX: &[u8; 16] = b"0123456789ABCDEF";
+        let [r, g, b] = self.0;
+        let buf = [
+            b'#',
+            HEX[(r >> 4) as usize],
+            HEX[(r & 0x0f) as usize],
+            HEX[(g >> 4) as usize],
+            HEX[(g & 0x0f) as usize],
+            HEX[(b >> 4) as usize],
+            HEX[(b & 0x0f) as usize],
+        ];
+        if let Ok(s) = core::str::from_utf8(&buf) {
+            caption(s).mount(tree);
+        }
+    }
+}
+
 /// Composable pigment editor with before/after linear HUD preview, stepped sRGB byte sliders,
-/// preset palette swatches, and cancel/apply actions.
+/// preset palette swatches, and cancel/apply actions using [`ColorInputOptions::default`].
 pub fn color_input<'a, M: Copy + 'a, F: Fn(usize) -> M + Copy + 'a>(
     editor: ColorEditor,
     palette: &'a [[u8; 3]],
     ids: ColorInputIds<M, F>,
 ) -> impl View<M> + 'a {
+    color_input_with(editor, palette, ids, ColorInputOptions::default())
+}
+
+/// Configurable [`color_input`] supporting multi-row palette grids (`options.palette_columns`)
+/// and optional numeric sRGB byte + `#RRGGBB` hex readouts (`options.show_srgb_readouts`).
+pub fn color_input_with<'a, M: Copy + 'a, F: Fn(usize) -> M + Copy + 'a>(
+    editor: ColorEditor,
+    palette: &'a [[u8; 3]],
+    ids: ColorInputIds<M, F>,
+    options: ColorInputOptions,
+) -> impl View<M> + 'a {
     const NAMES: [&str; 3] = ["R", "G", "B"];
     const ACCENTS: [Color; 3] = [[220, 48, 48, 255], [48, 200, 72, 255], [64, 132, 240, 255]];
     let step = 1. / 255.;
+    let cols = if options.palette_columns == 0 {
+        palette.len().max(1)
+    } else {
+        options.palette_columns
+    };
+    let show_readouts = options.show_srgb_readouts;
     column((
         row((
             column((
-                caption("Before"),
+                row((
+                    caption("Before"),
+                    spacer(),
+                    show_readouts.then_some(HexReadout(editor.saved)),
+                ))
+                .gap(4.),
                 text("")
                     .width(96.)
                     .height(28.)
@@ -184,7 +274,12 @@ pub fn color_input<'a, M: Copy + 'a, F: Fn(usize) -> M + Copy + 'a>(
             .gap(4.)
             .grow(1.),
             column((
-                caption("After"),
+                row((
+                    caption("After"),
+                    spacer(),
+                    show_readouts.then_some(HexReadout(editor.srgb)),
+                ))
+                .gap(4.),
                 text("")
                     .width(96.)
                     .height(28.)
@@ -201,17 +296,24 @@ pub fn color_input<'a, M: Copy + 'a, F: Fn(usize) -> M + Copy + 'a>(
                     .step(step)
                     .accent(ACCENTS[c])
                     .grow(1.),
+                show_readouts.then_some(ByteReadout(editor.srgb[c])),
             ))
             .gap(8.)
         })),
         (!palette.is_empty()).then(move || {
-            row(each(palette.iter().copied().enumerate().map(
-                move |(i, rgb)| {
-                    swatch(
-                        srgb_to_linear_rgb(rgb),
-                        editor.srgb == rgb,
-                        (ids.palette)(i),
-                    )
+            column(each(palette.chunks(cols).enumerate().map(
+                move |(row_idx, chunk)| {
+                    let base = row_idx * cols;
+                    row(each(chunk.iter().copied().enumerate().map(
+                        move |(col_idx, rgb)| {
+                            swatch(
+                                srgb_to_linear_rgb(rgb),
+                                editor.srgb == rgb,
+                                (ids.palette)(base + col_idx),
+                            )
+                        },
+                    )))
+                    .gap(6.)
                 },
             )))
             .gap(6.)

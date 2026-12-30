@@ -334,6 +334,8 @@ fn extra_bc7_layers_append_into_two_bucket_asset_preserving_mips() -> Result<()>
         ],
         geometries: Vec::new(),
         nodes: Vec::new(),
+        #[cfg(feature = "asset-volume")]
+        volumes: Vec::new(),
         #[cfg(feature = "asset-scene")]
         components: Vec::new(),
         #[cfg(feature = "asset-light")]
@@ -587,6 +589,8 @@ fn owned_extra_parallax_spot_cookies_and_screen_views() -> Result<()> {
         materials: Vec::new(),
         geometries: Vec::new(),
         nodes: Vec::new(),
+        #[cfg(feature = "asset-volume")]
+        volumes: Vec::new(),
         #[cfg(feature = "asset-scene")]
         components: Vec::new(),
         #[cfg(feature = "asset-light")]

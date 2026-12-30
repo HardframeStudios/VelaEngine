@@ -46,3 +46,12 @@ if let Some(m) = scene.get_mut::<Mesh>(cube) { m.material.color = Vec3::ONE; m.m
 - `material_id` wins over `base_map`; invalid IDs fall back to scalar `Material`.
 - `SurfaceDetail::{Foliage, Bark, WeatheredStone, Soil}` applies only to dielectrics (`metalness == 0`) when `settings.surface_grain > 0`; `SurfaceDetail::App(u8)` routes opaque pixels to a custom `surface-shader`.
 - Forward `gpu::Renderer`: update single entries with `PbrBindings::set_material(queue, id, entry)`.
+
+## Prewarmed Forward PBR Pipelines, Per-Instance Materials, Frosted Glass & Forward Hooks
+
+- **Decoupled pipeline prewarming (`pbr`):** `let pipes = gpu::pbr::PbrPipelines::new(&device, format, wraps).with_blend(&device);` compiles forward PBR pipelines before allocating texture arrays; bind later with `gpu::Renderer::with_materials_and_pipelines(&device, shadow_size, table, &pipes, scene_gpu)?`.
+- **Per-instance material overrides (`pbr`):** `instanced.set_material_id_at(idx, mat_id)` / `clear_material_id_at(idx)` / `material_id_at(idx)` / `effective_material_id_at(idx)` select per-instance slots (including mixed opaque/blended partitioning) without splitting `InstancedMesh` batches; `InstanceTable::material_ids` stays empty (zero cost) when unused.
+- **Back-lit diffuse transmission (`pbr-glass`):** `PbrMaterial { alpha: AlphaMode::Glass, .. }.with_diffuse_transmission([r, g, b])` adds entrance-shadowed back-lit diffuse transmission packed into word 7 (zero struct growth).
+- **Forward PBR fragment hooks (`pbr-hooks`):** compile with `gpu::pbr::compile_forward_pbr_hooks(ForwardPbrHookSpec { glsl, surface_hook, transmittance_hook, app_bindings })`, build via `PbrPipelines::with_hooks(&device, format, wraps, &compiled)`, and bind optional `@group(2)` with `renderer.set_pbr_app_bind_group(Some(group2))`.
+  - `void app_forward_surface(inout ForwardSurface s)` runs pre-BRDF (`material_id`, `world_pos`, `normal`, `geom_normal`, `uv`, `base_color`, `roughness`, `metallic`, `ao`, `emission`, `opacity`).
+  - `vec3 app_directional_transmittance(vec3 world_pos, vec3 normal, vec3 light_dir, float scalar_vis)` filters direct sunlight RGB before composition while preserving ambient fill and specular.

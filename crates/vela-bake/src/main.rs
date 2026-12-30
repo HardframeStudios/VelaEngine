@@ -9,7 +9,7 @@ const USAGE: &str = "usage: vela-bake INPUT [OUTPUT.vela|OUTPUT.vanim|OUTPUT.vau
 [--max-texture-size N] [--max-base N] [--max-normal N] [--max-orm N] [--max-emissive N] \
 [--role color|data|normal|light] [--light-range F] [--flip-y] [--zstd] \
 [--light-units compat|photometric] [--strip-tangents] [--fold-constants] [--preserve-orm-height] [--toksvig F] \
-[--scene-sidecar FILE.json] [--strict] [--dag|--virtualize] [--dag-quality] [--compress-bc1] [--compress-geometry] [--buckets N] [--linear] [--slot base|normal|orm|emissive] \
+[--scene-sidecar FILE.json] [--strict] [--dag|--virtualize] [--dag-quality] [--compress-bc1] [--compress-geometry] [--volume] [--buckets N] [--linear] [--slot base|normal|orm|emissive] \
 [--audio-rate HZ] [--audio-codec i16|qoa|f32|v1] [--audio-channels auto|mono|stereo] \
 [--base-color FILE] [--environment FILE] [--size N] [--samples N] [--report FILE.json] [--benchmark]";
 
@@ -280,6 +280,14 @@ pub fn main() -> Result<()> {
                 #[cfg(feature = "compress-geometry")]
                 {
                     opts.compress_geometry = true;
+                }
+            }
+            "--volume" => {
+                #[cfg(not(feature = "volume"))]
+                bail!("--volume requires building vela-bake with `--features volume`");
+                #[cfg(feature = "volume")]
+                {
+                    opts.build_volume = true;
                 }
             }
             "--buckets" => opts.max_buckets = value()?.parse()?,

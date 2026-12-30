@@ -8,13 +8,25 @@ use std::{mem::MaybeUninit, sync::Arc};
 /// Fill `u * v * 6` quad indices (`[a, a + 1, b, b, a + 1, b + 1]` per quad) for a `(u+1)×(v+1)`
 /// vertex grid starting at `base` using 4-wide SIMD where available and scalar tail fallback.
 pub fn push_grid_indices_simd(out: &mut Vec<u32>, base: u32, u: u32, v: u32) {
-    let total = (u as usize) * (v as usize) * 6;
-    if total == 0 {
+    let Some(stride) = u.checked_add(1) else {
+        return;
+    };
+    let Some(total) = usize::try_from(u)
+        .ok()
+        .and_then(|ux| usize::try_from(v).ok().and_then(|vx| ux.checked_mul(vx)))
+        .and_then(|quads| quads.checked_mul(6))
+    else {
+        return;
+    };
+    if total == 0
+        || v.checked_mul(stride)
+            .and_then(|s| base.checked_add(s))
+            .is_none()
+    {
         return;
     }
     let start_len = out.len();
     out.reserve(total);
-    let stride = u + 1;
     let dst = out.spare_capacity_mut();
     let mut write_idx = 0usize;
 
@@ -545,22 +557,28 @@ pub fn validate_vertices_and_bounds_simd(vertices: &[Vertex]) -> Option<Bounds> 
 }
 
 impl Geometry {
-    /// A regular grid on `[0, 1]²` writing caller-provided UVs directly into the same
-    /// preallocated buffer (`du × dv` is the outward winding). Keeps duplicate boundary
-    /// vertices whose positions and normals coincide while UVs differ (e.g. wrap repeats).
-    pub fn surface_with_uvs(
+    /// A regular grid indexed by integer `(column, row)` in `(0..=u, 0..=v)`, avoiding
+    /// floating-point recovery of profile stations (`round(t * rows)`) and making seam
+    /// reuse explicit while keeping boundary vertices (`x = 0` vs `x = u`, `y = 0` vs `y = v`)
+    /// distinct for independent seam UVs (`du × dv` outward winding).
+    pub fn surface_grid_with_uvs(
         u: u32,
         v: u32,
-        mut sample: impl FnMut(f32, f32) -> (Vertex, [f32; 2]),
+        mut sample: impl FnMut(u32, u32) -> (Vertex, [f32; 2]),
     ) -> Result<Self, GeometryError> {
         if u == 0 || v == 0 {
             return Err(GeometryError::Empty);
         }
-        if u as u64 * v as u64 > u32::MAX as u64 / 6 {
-            return Err(GeometryError::TooLarge);
-        }
-        let vert_count = ((u + 1) * (v + 1)) as usize;
-        let index_count = (u * v * 6) as usize;
+        let vert_u32 = u
+            .checked_add(1)
+            .and_then(|a| v.checked_add(1).and_then(|b| a.checked_mul(b)))
+            .ok_or(GeometryError::TooLarge)?;
+        let index_u32 = u
+            .checked_mul(v)
+            .and_then(|q| q.checked_mul(6))
+            .ok_or(GeometryError::TooLarge)?;
+        let vert_count = usize::try_from(vert_u32).map_err(|_| GeometryError::TooLarge)?;
+        let index_count = usize::try_from(index_u32).map_err(|_| GeometryError::TooLarge)?;
         let mut vertices = Vec::new();
         let mut uvs = Vec::new();
         let mut indices = Vec::new();
@@ -572,13 +590,9 @@ impl Geometry {
         indices
             .try_reserve_exact(index_count)
             .map_err(|_| GeometryError::TooLarge)?;
-        let inv_u = 1.0 / u as f32;
-        let inv_v = 1.0 / v as f32;
         for y in 0..=v {
-            let vf = if y == v { 1.0 } else { y as f32 * inv_v };
             for x in 0..=u {
-                let uf = if x == u { 1.0 } else { x as f32 * inv_u };
-                let (vert, uv) = sample(uf, vf);
+                let (vert, uv) = sample(x, y);
                 vertices.push(vert);
                 uvs.push(uv);
             }
@@ -603,5 +617,22 @@ impl Geometry {
             #[cfg(feature = "virtual-geometry")]
             clusters: None,
         })))
+    }
+
+    /// A regular grid on `[0, 1]²` writing caller-provided UVs directly into the same
+    /// preallocated buffer (`du × dv` is the outward winding). Keeps duplicate boundary
+    /// vertices whose positions and normals coincide while UVs differ (e.g. wrap repeats).
+    pub fn surface_with_uvs(
+        u: u32,
+        v: u32,
+        mut sample: impl FnMut(f32, f32) -> (Vertex, [f32; 2]),
+    ) -> Result<Self, GeometryError> {
+        let inv_u = 1.0 / u.max(1) as f32;
+        let inv_v = 1.0 / v.max(1) as f32;
+        Self::surface_grid_with_uvs(u, v, |x, y| {
+            let uf = if x == u { 1.0 } else { x as f32 * inv_u };
+            let vf = if y == v { 1.0 } else { y as f32 * inv_v };
+            sample(uf, vf)
+        })
     }
 }

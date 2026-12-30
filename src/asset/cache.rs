@@ -215,6 +215,8 @@ impl ResourceCache {
         Ok(CachedAsset {
             materials: asset.materials,
             geometries,
+            #[cfg(feature = "asset-volume")]
+            volumes: asset.volumes,
             images,
             diffuse: asset.diffuse,
             #[cfg(feature = "asset-light")]

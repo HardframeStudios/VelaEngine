@@ -806,6 +806,7 @@ impl RenderList {
 
 #[path = "view_extract.rs"]
 pub mod extract;
+pub use extract::ShadowExtractOptions;
 
 #[path = "view_pick.rs"]
 pub mod pick;

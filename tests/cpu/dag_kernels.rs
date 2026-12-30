@@ -324,3 +324,28 @@ fn meshlet_order_is_a_permutation_that_grows_one_connected_front() -> Result<()>
     );
     Ok(())
 }
+
+#[test]
+fn morton_sort_is_stable_and_worker_count_invariant() {
+    // Descending payloads verify true stability (not merely ascending `(key, idx)` order).
+    let mut small: Vec<(u32, u32)> = (0..48u32).rev().map(|i| ((i % 7) * 13, i)).collect();
+    let mut expected = small.clone();
+    expected.sort_by_key(|&(k, _)| k);
+    vela::dag::radix_sort_morton(&mut small);
+    assert_eq!(small, expected);
+
+    // Parallel sort with >= 65_536 items where some top-byte buckets hold <= 64 duplicate keys.
+    let mut items = Vec::with_capacity(66_000);
+    for i in 0..65_800u32 {
+        items.push((((i % 200) << 22) | (i % 19), i));
+    }
+    for j in 0..200u32 {
+        let bucket = 200 + (j / 20);
+        items.push(((bucket << 22) | (j % 4), 100_000 - j));
+    }
+    let mut single = items.clone();
+    let mut multi = items;
+    vela::dag::sort_morton(&mut single, 1);
+    vela::dag::sort_morton(&mut multi, 8);
+    assert_eq!(single, multi);
+}

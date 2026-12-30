@@ -43,3 +43,7 @@ let hit = list.pick(Vec2::ZERO); // NDC [-1,1]^2 (+Y up); picks Mesh + Instanced
   - `scene.spawn_at_world(name, world_pos)`, `scene.set_world_pos(id, world_pos)`, `scene.world_pos(id) -> Option<[f64; 3]>`.
   - `scene.rebase_origin(anchor: [f64; 3], quantum: f64) -> bool` (dead band `<= quantum * 0.6` avoids oscillation).
   - `WorldPos` anchors must be scene roots (parenting returns `SceneError::ParentedAnchor`). Use `list.world_hit_position(&hit, &scene)` for double-precision pick results.
+
+## Allocation-Free Nearest Scene Raycast
+
+- `Raycaster::intersect_scene_nearest(&self, &scene) -> Option<Hit>` returns the closest hit across `Mesh`, `InstancedMesh`, and `SphereCloud` with the exact mesh-local `Hit::instance` index and zero heap allocations (unlike `RenderList::pick`, whose index addresses the extracted render list).

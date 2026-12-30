@@ -61,3 +61,16 @@ wasm_bindgen_futures::spawn_local(pipe.pipelines().compile_each()); // warm the 
 - **Cutouts (`AlphaMode::Mask`)** prevent tile GPUs from skipping hidden pixels: prefer geometry where holes are few and large.
 - **`settings.split_cutouts` (default `false`):** splits solid and cutout prepasses (faster on tile GPUs with heavy overdraw, but edge pixels may flicker — keep off for pixel-exact comparisons on Metal). `split_shadow_cutouts` (default `true`) splits shadow passes without that flicker.
 - **Measure:** `list.stats()`, `pipe.uploaded_bytes`, `pipe.extractor.telemetry`, `renderer.buffer_stats()`, `pipe.extractor.telemetry.timings` (`PassTimings`, 4-slot non-blocking ring with TBDR overlap clamping on `post_ms`/`composite_ms`: `total_ms()`, `active_ms`, `elapsed_ms`, `frame_ms`, `local_shadows_ms`, `mip_blur_ms`, `optics_ms`, `post_ms`, `extent`, `reallocated`).
+
+## Forward Renderer Hooks, Shadow Cache & Forward AO
+
+- **Primary directional light:** `gpu::Renderer::render` selects the first **visible** `DirectionalLight` in ascending slot order (`DirectionalLight::primary_from_scene`). Toggle visibility via `Scene::set_visible` rather than zeroing intensity to switch active shadow sources.
+- **Forward pass hooks & depth-equal pipelines:**
+  - `renderer.render_with_opaque_hook(&queue, &mut scene, cam, &target, |pass, ctx: &OpaqueHookContext| ...)` runs inside the main pass right after `draw_opaque` and before clouds/`draw_blended`; `ctx` exposes `uniform`, `group`, `shadow_map`, `shadow_sampler`, `color`, `scene_gpu`, `list`, `light`, `target_size`.
+  - `renderer.render_with_post_opaque_hook(&queue, &mut scene, cam, &target, |encoder, ctx: &PostOpaqueHookContext| ...)` runs after the opaque pass closes with read-only `ctx.depth` and `ctx.target` before clouds/`draw_blended`.
+  - `renderer.depth_view() -> Option<&w::TextureView>` returns the retained reverse-Z depth view.
+  - `ScenePipelineSpec::{depth_compare: Option<w::CompareFunction>, depth_write: Option<bool>}` supports `CompareFunction::Equal` / `depth_write: Some(false)` for depth-equal overlays.
+- **Forward shadow-map cache (`ForwardShadowCache`):** `renderer.set_shadow_cache(true)` reuses the shadow map on camera-only flythroughs, skipping caster extraction, upload, and `draw_shadows`.
+  - Auto-invalidates on caster moves (`InstanceTable::caster_version`), mesh/instance/material edits, light VP changes, or explicit `set_shadow_caster_revision(rev)` / `invalidate_shadow_cache()`. Manual path: `prepare_with_cached_shadow(&queue, &list, light, shadow_vp, texel_per_w)?`.
+- **Light-space shadow filtering:** `ShadowExtractOptions { texel_size, min_texel_radius, layers }` with `RenderList::extract_casters_from_table_with` or `renderer.set_shadow_extract(opts)` selects coarser LODs / skips sub-texel casters independently of camera culling.
+- **Forward AO (`forward-ao`):** `renderer.set_forward_ao(Some(gpu::forward_ao::ForwardAoOptions::default()))` runs a depth-only orthographic/perspective AO + directional contact-shadow pass after opaque geometry (zero cost when `None`).

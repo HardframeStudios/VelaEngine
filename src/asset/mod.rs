@@ -148,6 +148,8 @@ pub const DAG: u32 = 8;
 pub const LIGHT_UV: u32 = 16;
 /// Compressed geometry payload immediately follows [`MeshHeader`] via [`CompressedMeshHeader`].
 pub const COMPRESSED: u32 = 32;
+/// Conforming positive-tetrahedra volume payload follows optional `DAG` via [`VolumeHeader`].
+pub const VOLUME: u32 = 64;
 /// [`CompressedMeshHeader::codec`] tag: 4-byte SIMD byte-shuffle + raw DEFLATE.
 pub const COMPRESS_SHUFFLE4_DEFLATE: u32 = 1;
 /// Default upper bound on a single compressed mesh's decoded byte length checked before allocation.
@@ -204,6 +206,22 @@ pub struct CompressedMeshHeader {
     pub decoded_bytes: u32,
     pub packed_bytes: u32,
     pub flags: u32,
+}
+
+/// POD header placed after optional `DAG` when `attributes & VOLUME != 0`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Pod, Zeroable)]
+pub struct VolumeHeader {
+    pub extra_positions: u32,
+    pub tetrahedra: u32,
+}
+
+impl VolumeHeader {
+    pub fn payload_bytes(self) -> Option<u64> {
+        let pos = u64::from(self.extra_positions).checked_mul(12)?;
+        let tets = u64::from(self.tetrahedra).checked_mul(16)?;
+        pos.checked_add(tets)
+    }
 }
 
 /// Exact uncompressed byte length of the meshlet streams following [`MeshHeader`]
@@ -451,6 +469,9 @@ pub type Asset<'a> = AssetData<&'a str, Image<'a>>;
 pub struct AssetData<N, I> {
     pub materials: Vec<Surface>,
     pub geometries: Vec<Geometry>,
+    /// Optional conforming positive-tetrahedra volume per geometry (1-to-1 with `geometries`).
+    #[cfg(feature = "asset-volume")]
+    pub volumes: Vec<Option<crate::geometry::volume::VolumeMesh>>,
     pub nodes: Vec<(Node, N)>,
     #[cfg(feature = "asset-scene")]
     pub components: Vec<components::Component>,
@@ -462,6 +483,11 @@ pub struct AssetData<N, I> {
 }
 
 impl<N, I> AssetData<N, I> {
+    /// Conforming positive-tetrahedra volume for `geometry_index`, when baked with `--volume`.
+    #[cfg(feature = "asset-volume")]
+    pub fn volume(&self, geometry_index: usize) -> Option<&crate::geometry::volume::VolumeMesh> {
+        self.volumes.get(geometry_index).and_then(Option::as_ref)
+    }
     /// 1-based node index of the V4 `CAMERA` component marked with [`components::FLAG_ACTIVE`].
     #[cfg(feature = "asset-scene")]
     pub fn active_camera_node(&self) -> Option<u32> {

@@ -7,6 +7,11 @@ use crate::{
 use AssetError::{Geometry as BadMesh, Size, Truncated};
 use std::sync::Arc;
 
+#[cfg(feature = "asset-volume")]
+pub type ParsedVolume = Option<crate::geometry::volume::VolumeMesh>;
+#[cfg(not(feature = "asset-volume"))]
+pub type ParsedVolume = ();
+
 /// Attribute bits this build reads.
 pub const KNOWN_ATTRIBUTES: u32 = UV
     | COLOR
@@ -19,6 +24,11 @@ pub const KNOWN_ATTRIBUTES: u32 = UV
     }
     | if cfg!(feature = "asset-compress") {
         COMPRESSED
+    } else {
+        0
+    }
+    | if cfg!(feature = "asset-volume") {
+        VOLUME
     } else {
         0
     };
@@ -79,6 +89,13 @@ impl<'a> Reader<'a> {
     }
 
     pub fn geometry_with_limit(&mut self, max_decoded: usize) -> Result<Geometry, AssetError> {
+        Ok(self.geometry_and_volume_with_limit(max_decoded)?.0)
+    }
+
+    pub fn geometry_and_volume_with_limit(
+        &mut self,
+        max_decoded: usize,
+    ) -> Result<(Geometry, ParsedVolume), AssetError> {
         let h: MeshHeader = self.pod()?;
         if h.vertices == 0
             || h.triangles == 0
@@ -99,22 +116,29 @@ impl<'a> Reader<'a> {
                 ch,
                 packed,
                 min_decoded,
-                h.attributes & DAG == 0,
+                h.attributes & (DAG | VOLUME) == 0,
                 max_decoded,
             )?;
             let mut sub = Reader(&decoded);
-            let geom = sub.mesh_body(h)?;
+            let geom_vol = sub.mesh_body_with_volume(h)?;
             if !sub.0.is_empty() {
                 return Err(Size);
             }
-            return Ok(geom);
+            return Ok(geom_vol);
         }
         #[cfg(not(feature = "asset-compress"))]
         let _ = max_decoded;
-        self.mesh_body(h)
+        self.mesh_body_with_volume(h)
     }
 
     pub fn mesh_body(&mut self, h: MeshHeader) -> Result<Geometry, AssetError> {
+        Ok(self.mesh_body_with_volume(h)?.0)
+    }
+
+    pub fn mesh_body_with_volume(
+        &mut self,
+        h: MeshHeader,
+    ) -> Result<(Geometry, ParsedVolume), AssetError> {
         let n = h.vertices;
         let vertices = self.shared::<Vertex>(n)?;
         if vertices.iter().any(|v| {
@@ -197,18 +221,41 @@ impl<'a> Reader<'a> {
         if h.attributes & DAG != 0 {
             c.dag = Some(Arc::new(self.dag(h.attributes & LIGHT_UV != 0)?));
         }
-        Ok(Geometry(Arc::new(Data {
-            #[cfg(feature = "gpu-skinning")]
-            pose_bounds: None,
-            vertices,
-            indices,
-            attributes,
-            clusters: Some(c),
-            bounds: Bounds {
-                center: h.center.into(),
-                half_size: h.half.into(),
-            },
-        })))
+        #[cfg(feature = "asset-volume")]
+        let volume = if h.attributes & VOLUME != 0 {
+            let vh: VolumeHeader = self.pod()?;
+            if vh.tetrahedra == 0 {
+                return Err(BadMesh);
+            }
+            let extra_positions = self.array::<[f32; 3]>(vh.extra_positions)?;
+            let tetrahedra = self.array::<[u32; 4]>(vh.tetrahedra)?;
+            let surf_pos: Vec<[f32; 3]> = vertices.iter().map(|v| v.position).collect();
+            let vol = crate::geometry::volume::VolumeMesh {
+                extra_positions,
+                tetrahedra,
+            };
+            vol.validate(&surf_pos).map_err(|_| BadMesh)?;
+            Some(vol)
+        } else {
+            None
+        };
+        #[cfg(not(feature = "asset-volume"))]
+        let volume = ();
+        Ok((
+            Geometry(Arc::new(Data {
+                #[cfg(feature = "gpu-skinning")]
+                pose_bounds: None,
+                vertices,
+                indices,
+                attributes,
+                clusters: Some(c),
+                bounds: Bounds {
+                    center: h.center.into(),
+                    half_size: h.half.into(),
+                },
+            })),
+            volume,
+        ))
     }
 
     /// `light_uvs`: every page ends with the UV set of the light maps.
@@ -452,8 +499,13 @@ impl<'a> Asset<'a> {
             return Err(Truncated);
         }
         let mut geometries = Vec::with_capacity(h.geometries as usize);
+        #[cfg(feature = "asset-volume")]
+        let mut volumes = Vec::with_capacity(h.geometries as usize);
         for _ in 0..h.geometries {
-            geometries.push(r.geometry_with_limit(max_decoded_mesh_bytes)?);
+            let (geom, _vol) = r.geometry_and_volume_with_limit(max_decoded_mesh_bytes)?;
+            geometries.push(geom);
+            #[cfg(feature = "asset-volume")]
+            volumes.push(_vol);
         }
         #[cfg(feature = "asset-light")]
         if h.version < LIGHT_VERSION && geometries.iter().any(|g| g.light_uvs().is_some()) {
@@ -604,6 +656,8 @@ impl<'a> Asset<'a> {
         Ok(Self {
             materials,
             geometries,
+            #[cfg(feature = "asset-volume")]
+            volumes,
             nodes,
             #[cfg(feature = "asset-scene")]
             components,

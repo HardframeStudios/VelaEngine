@@ -80,6 +80,102 @@ float ggx_interval(float center, float half_width, float alpha) {
     return clamp(0.5 * (hi / s_hi - lo / s_lo), 0.0, 1.0);
 }
 
+// 1D GGX weight of outer interval `[center - half_width, center + half_width]` minus the
+// clamped overlap with an inner occluder/rail `[cut_center - cut_half_width, cut_center + cut_half_width]`.
+float ggx_interval_subtract(
+    float center,
+    float half_width,
+    float cut_center,
+    float cut_half_width,
+    float alpha
+) {
+    float outer_w = ggx_interval(center, half_width, alpha);
+    if (half_width <= 0.0 || cut_half_width <= 0.0 || outer_w <= 0.0) {
+        return outer_w;
+    }
+    float lo = max(center - half_width, cut_center - cut_half_width);
+    float hi = min(center + half_width, cut_center + cut_half_width);
+    if (hi <= lo) {
+        return outer_w;
+    }
+    float cut_w = ggx_interval(0.5 * (lo + hi), 0.5 * (hi - lo), alpha);
+    return max(outer_w - cut_w, 0.0);
+}
+
+// Separable projected rectangle GGX weight with independently filtered U and V axes.
+float ggx_rect(vec2 center, vec2 half_extent, vec2 alpha) {
+    return ggx_interval(center.x, half_extent.x, alpha.x)
+        * ggx_interval(center.y, half_extent.y, alpha.y);
+}
+
+// Projected rectangle minus the clamped overlap with an arbitrary inner cutout rectangle.
+float ggx_rect_cutout(
+    vec2 center,
+    vec2 half_extent,
+    vec2 cut_center,
+    vec2 cut_half_extent,
+    vec2 alpha
+) {
+    float outer_w = ggx_rect(center, half_extent, alpha);
+    if (outer_w <= 0.0 || cut_half_extent.x <= 0.0 || cut_half_extent.y <= 0.0) {
+        return outer_w;
+    }
+    vec2 lo = max(center - half_extent, cut_center - cut_half_extent);
+    vec2 hi = min(center + half_extent, cut_center + cut_half_extent);
+    if (hi.x <= lo.x || hi.y <= lo.y) {
+        return outer_w;
+    }
+    float cut_w = ggx_rect(0.5 * (lo + hi), 0.5 * (hi - lo), alpha);
+    return max(outer_w - cut_w, 0.0);
+}
+
+// Projected rectangle with optional vertical (`rail_u = vec2(center, half_width)`) and horizontal
+// (`rail_v = vec2(center, half_width)`) sash rails subtracted without double-counting their crossing.
+float ggx_rect_sash(
+    vec2 center,
+    vec2 half_extent,
+    vec2 rail_u,
+    vec2 rail_v,
+    vec2 alpha
+) {
+    float u = ggx_interval_subtract(center.x, half_extent.x, rail_u.x, rail_u.y, alpha.x);
+    float v = ggx_interval_subtract(center.y, half_extent.y, rail_v.x, rail_v.y, alpha.y);
+    return u * v;
+}
+
+// Box-filtered signed edge coverage (`signed_dist > 0` inside, `0` at boundary -> `0.5`) for
+// explicit `filter_width` (usable in any shader stage).
+float signed_edge_coverage_width(float signed_dist, float filter_width) {
+    return clamp(0.5 + signed_dist / max(filter_width, 1.0e-5), 0.0, 1.0);
+}
+
+// Energy-preserving subpixel band/rim coverage centered on `signed_dist == 0` with half-width
+// `half_width` and pixel footprint `filter_width` (drying fronts, wet grout, thin borders).
+float signed_band_coverage_width(float signed_dist, float half_width, float filter_width) {
+    if (half_width <= 0.0) {
+        return 0.0;
+    }
+    float w = max(filter_width, 1.0e-5);
+    return clamp(
+        signed_edge_coverage_width(half_width - signed_dist, w)
+            - signed_edge_coverage_width(-half_width - signed_dist, w),
+        0.0,
+        1.0
+    );
+}
+
+#ifdef STAGE_FRAGMENT
+// Screen-space derivative signed edge coverage (call from uniform control flow for WebGPU).
+float signed_edge_coverage(float signed_dist) {
+    return signed_edge_coverage_width(signed_dist, fwidth(signed_dist));
+}
+
+// Screen-space derivative energy-preserving subpixel rim/band coverage.
+float signed_band_coverage(float signed_dist, float half_width) {
+    return signed_band_coverage_width(signed_dist, half_width, fwidth(signed_dist));
+}
+#endif
+
 // A projected GGX slope has CDF 0.5 * (1 + y / sqrt(y^2 + width^2)).
 // Broaden the horizon with roughness, then approach cosine weighting as
 // the lobe spreads. Horizontal surfaces see exactly one hemisphere.

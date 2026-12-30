@@ -60,33 +60,43 @@ impl Source {
         let mut planes = Vec::with_capacity(h.geometries.min(1 << 16) as usize);
         for _ in 0..h.geometries {
             let g: MeshHeader = index.record()?;
-            let stride = size_of::<Vertex>()
-                + 8 * usize::from(g.attributes & UV != 0)
-                + 16 * usize::from(g.attributes & COLOR != 0)
-                + 16 * usize::from(g.attributes & TANGENT != 0)
-                + 4 * usize::from(g.attributes & LIGHT_UV != 0);
             #[cfg(feature = "asset-light")]
             planes.push(u64::from(g.vertices));
-            index.append(
-                u64::from(g.vertices) * stride as u64
-                    + u64::from(g.clusters) * size_of::<GpuClusterDesc>() as u64
-                    + u64::from(g.local_vertices) * 4
-                    + u64::from(g.triangles) * 8,
-            )?;
-            if g.attributes & DAG != 0 {
-                let dh: DagHeader = index.record()?;
-                let bytes = dh.payload_bytes().ok_or(io::ErrorKind::InvalidData)?;
-                #[cfg(feature = "asset-light")]
-                let start = index.bytes.len();
-                index.append(bytes)?;
-                #[cfg(feature = "asset-light")]
-                if let Some(plane) = planes.last_mut() {
-                    let records =
-                        index.bytes[start..].as_chunks::<{ size_of::<DagClusterRecord>() }>();
-                    *plane += (records.0.iter().take(dh.clusters as usize))
-                        .map(|record| bytemuck::pod_read_unaligned::<DagClusterRecord>(record))
-                        .map(|cluster| u64::from(cluster.vert_count))
-                        .sum::<u64>();
+            if g.attributes & COMPRESSED != 0 {
+                let ch: CompressedMeshHeader = index.record()?;
+                index.append(u64::from(ch.packed_bytes))?;
+            } else {
+                let stride = size_of::<Vertex>()
+                    + 8 * usize::from(g.attributes & UV != 0)
+                    + 16 * usize::from(g.attributes & COLOR != 0)
+                    + 16 * usize::from(g.attributes & TANGENT != 0)
+                    + 4 * usize::from(g.attributes & LIGHT_UV != 0);
+                index.append(
+                    u64::from(g.vertices) * stride as u64
+                        + u64::from(g.clusters) * size_of::<GpuClusterDesc>() as u64
+                        + u64::from(g.local_vertices) * 4
+                        + u64::from(g.triangles) * 8,
+                )?;
+                if g.attributes & DAG != 0 {
+                    let dh: DagHeader = index.record()?;
+                    let bytes = dh.payload_bytes().ok_or(io::ErrorKind::InvalidData)?;
+                    #[cfg(feature = "asset-light")]
+                    let start = index.bytes.len();
+                    index.append(bytes)?;
+                    #[cfg(feature = "asset-light")]
+                    if let Some(plane) = planes.last_mut() {
+                        let records =
+                            index.bytes[start..].as_chunks::<{ size_of::<DagClusterRecord>() }>();
+                        *plane += (records.0.iter().take(dh.clusters as usize))
+                            .map(|record| bytemuck::pod_read_unaligned::<DagClusterRecord>(record))
+                            .map(|cluster| u64::from(cluster.vert_count))
+                            .sum::<u64>();
+                    }
+                }
+                if g.attributes & VOLUME != 0 {
+                    let vh: VolumeHeader = index.record()?;
+                    let bytes = vh.payload_bytes().ok_or(io::ErrorKind::InvalidData)?;
+                    index.append(bytes)?;
                 }
             }
         }
@@ -146,6 +156,8 @@ impl Source {
             images,
             materials: asset.materials,
             geometries: asset.geometries,
+            #[cfg(feature = "asset-volume")]
+            volumes: asset.volumes,
             diffuse: asset.diffuse,
             #[cfg(feature = "asset-light")]
             light: asset.light,

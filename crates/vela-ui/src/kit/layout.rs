@@ -73,6 +73,7 @@ pub struct Layout<M> {
 pub struct Tree<M> {
     pub nodes: Vec<Layout<M>>,
     pub dialog: Option<usize>,
+    pub has_scroll: bool,
     #[cfg(feature = "editor")]
     pub popup: Option<(usize, Option<usize>, M)>,
     #[cfg(feature = "editor")]
@@ -93,6 +94,7 @@ impl<M> Tree<M> {
         Self {
             nodes: Vec::with_capacity(nodes),
             dialog: None,
+            has_scroll: false,
             #[cfg(feature = "editor")]
             popup: None,
             #[cfg(feature = "editor")]
@@ -106,6 +108,7 @@ impl<M> Tree<M> {
     pub fn clear(&mut self) {
         self.nodes.clear();
         self.dialog = None;
+        self.has_scroll = false;
         #[cfg(feature = "editor")]
         {
             self.popup = None;
@@ -120,6 +123,13 @@ impl<M> Tree<M> {
         let index = self.nodes.len();
         if role == Role::Dialog {
             self.dialog = Some(index);
+        }
+        if super::is_scroll_role(role) {
+            self.has_scroll = true;
+        }
+        #[cfg(feature = "editor")]
+        if matches!(role, Role::Popup { .. }) {
+            self.has_scroll = true;
         }
         let start = self.labels.len();
         self.labels.push_str(label);
@@ -376,6 +386,10 @@ impl<M> Tree<M> {
             }
             return;
         }
+        #[cfg(feature = "editor")]
+        let is_popup = matches!(role, Role::Popup { .. });
+        #[cfg(not(feature = "editor"))]
+        let is_popup = false;
         let a = usize::from(!is_horizontal(role));
         let b = 1 - a;
         let extra = if weight > 0. {
@@ -383,11 +397,17 @@ impl<M> Tree<M> {
         } else {
             0.
         };
+        let mut used_main = 0.0_f32;
         while i < end {
             let child = &self.nodes[i];
             let next = child.end;
             let mut size = child.size;
             size[a] += child.style.grow * extra;
+            if is_popup {
+                let remaining = (inner[a] - used_main).max(0.);
+                size[a] = size[a].min(remaining);
+                size[b] = size[b].min(inner[b]);
+            }
             let mut at = pos;
             let slack = (inner[b] - size[b]).max(0.);
             match style.align {
@@ -398,6 +418,7 @@ impl<M> Tree<M> {
             }
             self.arrange(i, [at[0], at[1], size[0], size[1]], disabled, accent);
             pos[a] += size[a] + style.gap;
+            used_main += size[a] + style.gap;
             i = next;
         }
     }
@@ -427,11 +448,21 @@ impl<M> Tree<M> {
         let above_space = (ay - 4. - vy).max(0.);
         let desired_h = child_size[1].min(max_height);
         let (py, ph) = if desired_h <= below_space || below_space >= above_space {
-            let h = desired_h.min(below_space.max(48.)).min(vh);
+            let cap = if below_space >= 16. {
+                below_space
+            } else {
+                below_space.max(48.)
+            };
+            let h = desired_h.min(cap).min(vh);
             let y = (ay + ah + 4.).min(vy + vh - h).max(vy);
             (y, h)
         } else {
-            let h = desired_h.min(above_space.max(48.)).min(vh);
+            let cap = if above_space >= 16. {
+                above_space
+            } else {
+                above_space.max(48.)
+            };
+            let h = desired_h.min(cap).min(vh);
             let y = (ay - 4. - h).max(vy);
             (y, h)
         };

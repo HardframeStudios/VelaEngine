@@ -142,3 +142,42 @@ fn bilateral_filter_matches_clamped_neighbourhoods_at_both_resolutions() -> anyh
     }
     Ok(())
 }
+
+#[test]
+fn gtao_nonpositive_reject_power_stays_finite_on_flat_depth() -> anyhow::Result<()> {
+    use vela::prelude::*;
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+    let mut pipe = vela::lighting::LightingPipeline::new(&device, &queue, format, 64, 64, 256);
+    pipe.settings.stages = vela::lighting::STAGE_HDR | vela::lighting::STAGE_GTAO;
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("cam")
+        .at(0.0, 0.0, 5.0)
+        .with(Camera::perspective(50.0, 0.1, 100.0))
+        .id();
+    scene
+        .add("sun")
+        .at(1.0, 2.0, 3.0)
+        .with(DirectionalLight::new(Vec3::ONE, 3.0));
+    scene.add("wall").with(Mesh::new(
+        Geometry::box_geometry(20.0, 20.0, 0.5)?,
+        Vec3::splat(0.8),
+    ));
+    for rp in [0.0f32, -2.0, f32::NAN] {
+        pipe.settings.gtao.reject_power = rp;
+        pipe.render(&queue, &mut scene, cam, &view)?;
+        let pixels = support::read_pixels(&device, &queue, &target)?;
+        let center = &pixels[(32 * 64 + 32) * 4..][..4];
+        assert!(
+            center[0] > 0 && center[1] > 0 && center[2] > 0,
+            "reject_power={rp} blackened/NaN'd flat surface: {center:?}"
+        );
+    }
+    Ok(())
+}

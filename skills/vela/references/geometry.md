@@ -53,3 +53,10 @@ let dag = terrain.virtualized_fast(128)?; // fast QEM-only, or .virtualized(128)
 
 - **Hi-Z occlusion culling:** enabled by default on GPU-cull adapters; manually opt in with `pipe.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device))` (needs HDR prepass; shares the Hi-Z depth pyramid with volumetrics).
 - **Packed streams (`packed-vertices`):** `vela::geometry::packed::{pack_positions /*Uint16x4 8B*/, pack_normals /*Snorm8x4 4B*/, pack_uvs /*Float16x2 4B*/}`. `SphereCloud`/`CloudSphere` (`prelude::Sphere`) = analytic sphere clouds.
+
+## Discrete Grids, Topology-Sharing Edits & Surface Clipping
+
+- **Discrete grid with seam UVs:** `Geometry::surface_grid_with_uvs(u, v, |col, row| (Vertex, [f32; 2])) -> Result<Geometry, GeometryError>` indexes `(0..=u, 0..=v)` directly and keeps seam boundary vertices distinct for independent seam UVs.
+- **Same-topology vertex swap:** `geometry.with_vertices(vertices) -> Result<Geometry, GeometryError>` requires equal vertex count, shares the index `Arc` and vertex attributes, recomputes bounds, and invalidates `clusters`.
+- **Shadow proxy:** `Mesh::with_shadow_geometry(proxy)` substitutes a coarser geometry during shadow extraction.
+- **Indexed surface clipping (`surface-clip`):** `vela::geometry::clip::{ClipPlane, VolumeMesh, SurfacePart, ClippedPart, CutFaceInfo, CutFaceStyle, SurfaceClipResult, clip_geometry, clip_surface_with_volume}` clips indexed multi-material shells preserving UV seams and attributes, and slices conforming positive-tetrahedra `VolumeMesh` volumes into watertight planar cut caps via `FnMut(CutFaceInfo) -> CutFaceStyle`.

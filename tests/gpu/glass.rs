@@ -239,6 +239,8 @@ fn a_file_names_every_alpha_mode() -> Result<()> {
             .into(),
         geometries: Vec::new(),
         nodes: Vec::new(),
+        #[cfg(feature = "asset-volume")]
+        volumes: Vec::new(),
         #[cfg(feature = "asset-scene")]
         components: Vec::new(),
         images: Default::default(),

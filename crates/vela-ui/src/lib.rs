@@ -54,6 +54,38 @@ pub trait Painter {
     fn set_clip(&mut self, _rect: Option<Rect>) {}
     /// Draw a registered texture with normalized UV rectangle `[u, v, du, dv]` and linear RGBA8 tint.
     fn image(&mut self, _rect: Rect, _texture: TextureId, _uv: Rect, _tint: Color) {}
+    /// Draw a connected polyline with pixel `thickness`. GPU backends override this with
+    /// an analytically antialiased batched capsule primitive; fallback painters step rects.
+    fn polyline(&mut self, points: &[Point], thickness: f32, color: Color) {
+        if points.len() < 2 || thickness <= 0. || color[3] == 0 {
+            return;
+        }
+        let t = thickness.max(1.);
+        let half = t * 0.5;
+        for seg in points.windows(2) {
+            let [x0, y0] = seg[0];
+            let [x1, y1] = seg[1];
+            let dx = x1 - x0;
+            let dy = y1 - y0;
+            let len = (dx * dx + dy * dy).sqrt();
+            if len <= 1e-4 {
+                self.rect([x0 - half, y0 - half, t, t], color);
+                continue;
+            }
+            if dx.abs() <= 1e-3 {
+                self.rect([x0 - half, y0.min(y1), t, dy.abs().max(t)], color);
+            } else if dy.abs() <= 1e-3 {
+                self.rect([x0.min(x1), y0 - half, dx.abs().max(t), t], color);
+            } else {
+                let steps = (len / (t * 0.5).max(1.)).ceil().max(1.) as usize;
+                let inv = 1. / steps as f32;
+                for s in 0..=steps {
+                    let f = s as f32 * inv;
+                    self.rect([x0 + dx * f - half, y0 + dy * f - half, t, t], color);
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy)]

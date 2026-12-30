@@ -20,9 +20,19 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 /// Package and features, without the default ones. Each set has broken before. One costs
 /// a few seconds: add the one that breaks next.
-const REDUCED: [(&str, &str); 8] = [
+const REDUCED: [(&str, &str); 13] = [
     // Shadows without HDR: no visibility buffer, no prepass, no resolve.
     ("vela-engine", "gpu csm clouds"),
+    // Forward AO standalone without lighting or PBR.
+    ("vela-engine", "forward-ao"),
+    // GPU dirty-layer mipmap generation standalone.
+    ("vela-engine", "texture-mip-gen"),
+    // Forward PBR hooks standalone without lighting.
+    ("vela-engine", "pbr-hooks pbr-glass"),
+    // Standalone indexed surface clipper without physics or GPU.
+    ("vela-engine", "surface-clip"),
+    // Asset volume stream without GPU.
+    ("vela-engine", "asset-volume"),
     // HDR without any of the passes that ask whether it is on.
     ("vela-engine", "gpu hdr"),
     // Transparency without baked light: its own branch of the blended pass.

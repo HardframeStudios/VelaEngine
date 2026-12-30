@@ -12,8 +12,8 @@ use crate::{
     pacing::FramePacer,
     winit::{
         application::ApplicationHandler,
-        event::WindowEvent,
-        event_loop::{ActiveEventLoop, EventLoop},
+        event::{DeviceEvent, DeviceId, WindowEvent},
+        event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
         window::{Window, WindowAttributes, WindowId},
     },
 };
@@ -109,6 +109,8 @@ pub trait Preview: Sized {
     fn on_scale_factor(&mut self, _scale: f64) {}
     /// Optional post-creation hook with direct access to the native `winit::window::Window`.
     fn on_window_ready(&mut self, _window: &Arc<Window>) {}
+    /// Optional raw device event hook (e.g. `DeviceEvent::MouseMotion` for unlimited fly-camera look).
+    fn device_event(&mut self, _event: DeviceEvent) {}
 }
 
 #[cfg(feature = "devtools")]
@@ -143,6 +145,7 @@ pub fn run<P: Preview>(
     if opts.headless {
         return headless::<P>(title, size, setup, opts);
     }
+    let event_loop = EventLoop::new()?;
     let mut host = Host::<P> {
         title: title.to_owned(),
         size,
@@ -150,8 +153,9 @@ pub fn run<P: Preview>(
         options: Some(opts),
         session: None,
         error: None,
+        wake_proxy: Some(event_loop.create_proxy()),
     };
-    EventLoop::new()?.run_app(&mut host)?;
+    event_loop.run_app(&mut host)?;
     if let Some(error) = host.error {
         return Err(error);
     }
@@ -401,17 +405,50 @@ impl<P: Preview> Session<P> {
         use w::CurrentSurfaceTexture::*;
         let size = self.window.inner_size();
         if size.width == 0 || size.height == 0 {
-            if self.frame_limit.is_none() {
-                self.pacer.park();
-            } else {
+            if self.config.width > 0 && self.config.height > 0 {
+                #[cfg(feature = "devtools-capture")]
+                if self.frame_limit.is_none() {
+                    self.occluded()?;
+                }
+                if self.frame_limit.is_some() {
+                    let view = self.fallback.get_or_insert_with(|| {
+                        offscreen(
+                            &self.device,
+                            [self.config.width, self.config.height],
+                            self.config.format,
+                            "minimized preview",
+                        )
+                    });
+                    let now = Instant::now();
+                    self.demo.draw(view, now - self.last)?;
+                    self.last = now;
+                    #[cfg(feature = "devtools-capture")]
+                    self.demo.inspector().capture_surface(
+                        &self.device,
+                        &self.queue,
+                        view.texture(),
+                    );
+                    self.rendered = self.rendered.saturating_add(1);
+                    if self.frame_limit == Some(self.rendered) {
+                        events.exit();
+                    }
+                }
+            }
+            if self.frame_limit.is_some() || self.demo.inspector().has_active_demand() {
                 self.pacer.starved(&self.window);
+            } else {
+                self.pacer.park();
             }
             return Ok(());
         }
         if self.pacer.occluded && self.frame_limit.is_none() {
             #[cfg(feature = "devtools-capture")]
             self.occluded()?;
-            self.pacer.park();
+            if self.demo.inspector().has_active_demand() {
+                self.pacer.starved(&self.window);
+            } else {
+                self.pacer.park();
+            }
             return Ok(());
         }
         match self.surface.get_current_texture() {
@@ -433,7 +470,7 @@ impl<P: Preview> Session<P> {
             }
             Lost | Outdated => {
                 self.surface.configure(&self.device, &self.config);
-                if (self.pacer.occluded || self.pacer.hidden) && self.frame_limit.is_none() {
+                if self.pacer.occluded && self.frame_limit.is_none() {
                     self.pacer.park();
                 } else {
                     self.window.request_redraw();
@@ -446,7 +483,9 @@ impl<P: Preview> Session<P> {
                 if self.frame_limit.is_none() {
                     #[cfg(feature = "devtools-capture")]
                     self.occluded()?;
-                    if matches!(tex, Occluded) || self.pacer.occluded {
+                    if (matches!(tex, Occluded) || self.pacer.occluded)
+                        && !self.demo.inspector().has_active_demand()
+                    {
                         self.pacer.park();
                     } else {
                         self.pacer.starved(&self.window);
@@ -507,6 +546,7 @@ impl<P: Preview> Session<P> {
                 self.surface.configure(&self.device, &self.config);
                 self.window.request_redraw();
             }
+            WindowEvent::Resized(_) => {}
             WindowEvent::Occluded(false) => self.window.request_redraw(),
             WindowEvent::Occluded(true) => {}
             WindowEvent::RedrawRequested => self.draw(events)?,
@@ -529,19 +569,46 @@ pub struct Host<P: Preview> {
     pub options: Option<Options>,
     pub session: Option<Session<P>>,
     pub error: Option<anyhow::Error>,
+    pub wake_proxy: Option<EventLoopProxy<()>>,
 }
 
 #[cfg(feature = "devtools")]
 impl<P: Preview> ApplicationHandler for Host<P> {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         if let (Some(setup), Some(options)) = (self.setup.take(), self.options.take()) {
-            match Session::new(events, &self.title, self.size, setup, options) {
-                Ok(session) => self.session = Some(session),
+            match Session::<P>::new(events, &self.title, self.size, setup, options) {
+                Ok(mut session) => {
+                    if let Some(proxy) = &self.wake_proxy {
+                        let proxy = proxy.clone();
+                        session
+                            .demo
+                            .inspector()
+                            .set_wake_hook(Some(Arc::new(move || {
+                                let _ = proxy.send_event(());
+                            })));
+                    }
+                    self.session = Some(session);
+                }
                 Err(error) => {
                     self.error = Some(error);
                     events.exit();
                 }
             }
+        }
+    }
+
+    fn user_event(&mut self, events: &ActiveEventLoop, _: ()) {
+        let Some(session) = &mut self.session else {
+            return;
+        };
+        let size = session.window.inner_size();
+        if size.width == 0 || size.height == 0 || session.pacer.occluded || session.pacer.hidden {
+            if let Err(error) = session.draw(events) {
+                self.error = Some(error);
+                events.exit();
+            }
+        } else {
+            session.window.request_redraw();
         }
     }
 
@@ -551,6 +618,12 @@ impl<P: Preview> ApplicationHandler for Host<P> {
         {
             self.error = Some(error);
             events.exit();
+        }
+    }
+
+    fn device_event(&mut self, _: &ActiveEventLoop, _: DeviceId, event: DeviceEvent) {
+        if let Some(session) = &mut self.session {
+            session.demo.device_event(event);
         }
     }
 

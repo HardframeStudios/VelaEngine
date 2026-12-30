@@ -329,6 +329,7 @@ impl<N, I> AssetData<N, I> {
                         _ => AlphaMode::Opaque,
                     },
                     parallax_scale: 0.,
+                    diffuse_transmission: [0.0; 3],
                     wrap: s.wrap.map(|code| Wrap::from_code(code).unwrap_or_default()),
                 }
             })

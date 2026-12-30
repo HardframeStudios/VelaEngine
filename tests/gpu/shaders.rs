@@ -228,7 +228,9 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
         + usize::from(cfg!(all(feature = "gpu-skinning", feature = "post")))
         + usize::from(cfg!(feature = "crawler-view"))
         + usize::from(cfg!(feature = "hud-images"))
-        + usize::from(cfg!(feature = "debug-draw"));
+        + usize::from(cfg!(feature = "debug-draw"))
+        + usize::from(cfg!(feature = "forward-ao"))
+        + usize::from(cfg!(feature = "texture-mip-gen"));
     assert_eq!(root.len(), total);
     let mut checked = 0usize;
     for contract in root {
@@ -236,6 +238,10 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             "scene" => Cow::Borrowed(gpu::SHADER),
             #[cfg(feature = "debug-draw")]
             "debug_lines" => Cow::Borrowed(vela::debug_draw::DEBUG_LINES_SHADER),
+            #[cfg(feature = "forward-ao")]
+            "forward_ao" => Cow::Borrowed(gpu::forward_ao::SHADER),
+            #[cfg(feature = "texture-mip-gen")]
+            "mip_gen" => Cow::Borrowed(gpu::mip_gen::SHADER),
             #[cfg(feature = "hud-images")]
             "hud_image" => Cow::Borrowed(vela::hud::HUD_IMAGE_SHADER),
             #[cfg(feature = "particle-sprites")]

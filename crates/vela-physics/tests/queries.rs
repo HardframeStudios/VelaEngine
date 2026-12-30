@@ -2622,3 +2622,74 @@ fn oriented_capsule_ray_narrowphase_sweep_long_and_soa_clamp() {
     let mask = test_soa_queries_64([9998.0, -2.0, -2.0], [10002.0, 2.0, 2.0], 0b11, 999, &q);
     assert_eq!(mask, 0b01);
 }
+
+#[cfg(feature = "voxel-cache")]
+#[test]
+fn voxel_cache_static_eviction_preserves_dynamic_blocks_in_synced_and_batch_queries() {
+    use glam::Vec3A;
+    use vela_physics::voxel_cache::{PlanePatchCache, PlanePatchConfig};
+
+    let mut world = SpatialWorld::default();
+    world.dynamic.push(Collider::new(
+        1,
+        Shape::Box(Aabb {
+            center: Vec3::ZERO,
+            half: Vec3::ONE,
+        }),
+    ));
+    world.rebuild();
+
+    let cfg = PlanePatchConfig {
+        max_voxels: 16,
+        cell_size: 1.0,
+        ..PlanePatchConfig::default()
+    };
+    let mut cache = PlanePatchCache::new(cfg);
+    let filter = Filter::default();
+
+    // Exact Corridor-42 repro: sync_world + sync_dynamic + 16 distinct static cells + synced probe.
+    cache.sync_world(&world, filter);
+    cache.sync_dynamic(&world, filter);
+    for i in 0..16 {
+        let _ = cache.support_for_sphere_synced(
+            &world,
+            filter,
+            Vec3A::new(i as f32 * 2.0, -10.0, 0.0),
+            0.1,
+            0.5,
+        );
+    }
+    let hit = cache.support_for_sphere_synced(&world, filter, Vec3A::new(0.0, 1.05, 0.0), 0.1, 0.5);
+    assert!(
+        hit.is_some(),
+        "static eviction must not wipe dynamic_blocks before support_for_sphere_synced"
+    );
+
+    // Batch support_for_spheres_a crossing >16 cells with dynamic target at end of batch.
+    let mut fresh = PlanePatchCache::new(cfg);
+    let mut pts = Vec::with_capacity(20);
+    for i in 0..19 {
+        pts.push(Vec3A::new(i as f32 * 2.0, -20.0, 0.0));
+    }
+    pts.push(Vec3A::new(0.0, 1.05, 0.0));
+    let mut out = vec![None; pts.len()];
+    fresh.support_for_spheres_a(&world, filter, &pts, 0.1, 0.5, &mut out);
+    assert!(
+        out[19].is_some(),
+        "support_for_spheres_a must preserve dynamic_blocks across static eviction"
+    );
+
+    // Batch resolve_spheres_a crossing >16 cells with dynamic penetration at end of batch.
+    let mut fresh2 = PlanePatchCache::new(cfg);
+    let mut prev = pts.clone();
+    prev[19] = Vec3A::new(0.0, 1.3, 0.0);
+    let mut cur = pts;
+    cur[19] = Vec3A::new(0.0, 0.95, 0.0);
+    let radii = vec![0.1f32; cur.len()];
+    let hits = fresh2.resolve_spheres_a(&world, filter, &prev, &mut cur, &radii, None);
+    assert!(
+        hits > 0 && cur[19].y >= 1.09,
+        "resolve_spheres_a must preserve dynamic_blocks across static eviction: hits={hits}, y={}",
+        cur[19].y
+    );
+}

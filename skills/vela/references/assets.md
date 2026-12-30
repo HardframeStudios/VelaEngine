@@ -92,3 +92,8 @@ let bytes = import_with_options(&glb, None, &opts)?.encode()?;
 - **Runtime containers:** `.ktx2` → `Ktx2::parse(&bytes)?.upload(&device, &queue, budget)?`; `.obj` → `vela::obj::decode_groups(&bytes)?`.
 - **Levels by node name (`asset::lod::plan`):** `X_LOD1`, `X.LOD1`, `LOD1/X` fold into `X`, else `X_LOD0`, else finest rank present (closest common parent first). Parts match by material (or order on equal count) with matching rotation, size, and local offset. `LodInstantiation::plan` reports `folds`, `hidden` (unmatched carrier), and `stray` (duplicate rank). Plain `instantiate` folds nothing.
 - **LOD bias (`LodInstantiateOptions`):** `bias` and per-tier `tier_biases` divide projected error (`base_err / (bias * tier_bias)`), so `> 1.0` switches coarser earlier and `< 1.0` holds finer longer. `upload_materials_with_extra` / `combine_resident_with_extra` share `SamplerCache` samplers across buckets.
+
+## Strict LOD Instantiation & Conforming Volume Streams (`asset-volume`)
+
+- `AssetData::instantiate_with_lod_options_strict(&self, &mut scene, opts) -> Result<LodInstantiation, LodInstantiateError>` (or `LodInstantiateOptions { error_checked: true, .. }`) reports offending mesh name, 1-based tier, and `LodAttachCause` instead of dropping invalid LOD thresholds.
+- **Conforming tetrahedral volume (`asset-volume`, `vela-bake --volume`):** `VOLUME = 64` stores a `VolumeHeader` + optional Steiner `extra_positions` + strictly positive `tetrahedra` sharing the meshlet-reordered vertex positions (compatible with `COMPRESSED = 32` and range streaming). Read via `asset.volume(geometry_index)` and pass to `vela::geometry::clip::clip_surface_with_volume`.

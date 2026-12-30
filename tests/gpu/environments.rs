@@ -264,6 +264,8 @@ fn files_bring_their_environments() -> Result<()> {
             materials: Vec::new(),
             geometries: Vec::new(),
             nodes: Vec::new(),
+            #[cfg(feature = "asset-volume")]
+            volumes: Vec::new(),
             #[cfg(feature = "asset-scene")]
             components: Vec::new(),
             #[cfg(feature = "asset-light")]

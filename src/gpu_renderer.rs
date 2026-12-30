@@ -1,22 +1,24 @@
 //! Core single-pass GPU [`Renderer`] and render-pass helpers.
 
+#[path = "gpu_pipelines.rs"]
+pub mod pipelines;
+pub use pipelines::*;
+
 use super::{
-    BufferTooLarge, DEPTH_FORMAT, GpuScene, ROW_ATTRIBUTES, RenderError, SHADER, SharedGpuScene,
-    Stream, VERTEX_ATTRIBUTES, lock_scene, wgpu as w,
+    BufferTooLarge, GpuScene, RenderError, SHADER, SharedGpuScene, Stream, lock_scene, wgpu as w,
 };
 #[cfg(feature = "clouds")]
 use super::{CloudEncode, CloudRenderer};
 use crate::{
-    geometry::Vertex,
     lights::DirectionalLight,
     scene::{Object, Scene},
     shader::{
-        CompiledShader, FAST_PIPELINE_OPTIONS, NodeMaterial, ShaderError,
-        create_checked_shader_module, create_trusted_shader_module, scene_contract,
+        CompiledShader, NodeMaterial, ShaderError, create_checked_shader_module,
+        create_trusted_shader_module, scene_contract,
     },
-    view::{Camera, Light, RenderList},
+    view::{Light, RenderList, ShadowExtractOptions},
 };
-use glam::{Affine3A, Mat4, Vec3};
+use glam::Mat4;
 
 pub struct Renderer {
     pub device: w::Device,
@@ -46,12 +48,22 @@ pub struct Renderer {
     pub list: RenderList,
     /// Reusable caster list for automatic directional shadows in [`Renderer::render`].
     pub shadow_list: RenderList,
+    /// Opt-in shadow-map cache for camera-only flythroughs in [`Renderer::render`].
+    pub shadow_cache: ForwardShadowCache,
+    /// Light-space caster LOD / texel-radius filtering for automatic shadows in [`Renderer::render`].
+    pub shadow_extract: ShadowExtractOptions,
     /// Lazily constructed sphere-cloud renderer used when [`Renderer::render`] sees [`crate::cloud::SphereCloud`]s.
     #[cfg(feature = "clouds")]
     pub cloud: Option<CloudRenderer>,
+    /// Opt-in orthographic contact-shadow / ambient-occlusion pass settings.
+    #[cfg(feature = "forward-ao")]
+    pub forward_ao: Option<super::forward_ao::ForwardAoOptions>,
+    /// Lazily built pipeline for [`Self::forward_ao`].
+    #[cfg(feature = "forward-ao")]
+    pub forward_ao_pass: Option<super::forward_ao::ForwardAoPass>,
     /// Depth target of [`Renderer::render`] and the size it was created for.
     pub depth: Option<(w::TextureView, [u32; 2])>,
-    /// Whether the last `prepare` received a light view.
+    /// Whether the last `prepare` received a light view (or reused a cached shadow map).
     pub shadows: bool,
     /// Dimension of the square light depth texture in texels.
     pub shadow_size: u32,
@@ -78,17 +90,12 @@ impl Renderer {
         let _ = clouds;
         #[cfg(feature = "pbr")]
         if let Some(pbr) = &mut self.pbr {
-            let options = pbr.options();
-            pbr.blend_pipeline.get_or_insert_with(|| {
-                scene_pipeline(
-                    &self.device,
-                    &pbr.shader,
-                    Some(self.surface_format),
-                    true,
-                    Some(&pbr.layout),
-                    true,
-                    options,
-                )
+            pbr.ensure_blend_pipeline(&self.device, self.surface_format);
+        }
+        #[cfg(feature = "forward-ao")]
+        if self.forward_ao.is_some() {
+            self.forward_ao_pass.get_or_insert_with(|| {
+                super::forward_ao::ForwardAoPass::new(&self.device, self.surface_format)
             });
         }
         self
@@ -104,7 +111,7 @@ impl Renderer {
             GpuScene::shared(device),
         )
     }
-    /// Construct a renderer sharing an existing [`SharedGpuScene`] with another renderer.
+    /// Like [`Renderer::new`], sharing an existing [`SharedGpuScene`].
     pub fn with_gpu_scene(
         device: &w::Device,
         format: w::TextureFormat,
@@ -113,9 +120,8 @@ impl Renderer {
     ) -> Self {
         Self::with_trusted_shader_and_scene(device, format, shadow_size, SHADER, scene_gpu)
     }
-    /// Supply a compiled WGSL shader matching [`scene_contract`] (runs with safe bounds checks).
-    /// The text is not validated first, so a mistake in it panics inside `wgpu`;
-    /// [`CompiledShader::from_wgsl`] with [`Self::with_compiled_shader`] returns an error instead.
+    /// Supply a custom WGSL shader matching [`scene_contract`]. The module is validated by `wgpu`.
+    /// Callers who want contract checking first can compile via [`Self::with_compiled_shader`].
     pub fn with_shader(
         device: &w::Device,
         format: w::TextureFormat,
@@ -275,8 +281,14 @@ impl Renderer {
             casters: Stream::default(),
             list: RenderList::new(),
             shadow_list: RenderList::new(),
+            shadow_cache: ForwardShadowCache::default(),
+            shadow_extract: ShadowExtractOptions::default(),
             #[cfg(feature = "clouds")]
             cloud: None,
+            #[cfg(feature = "forward-ao")]
+            forward_ao: None,
+            #[cfg(feature = "forward-ao")]
+            forward_ao_pass: None,
             depth: None,
             shadows: false,
             shadow_size,
@@ -288,11 +300,56 @@ impl Renderer {
     pub fn share_gpu_scene(&mut self, scene_gpu: SharedGpuScene) {
         self.scene_gpu = scene_gpu;
         self.bound_instances = u64::MAX;
+        self.shadow_cache.invalidate();
+    }
+    /// Retained reverse-Z depth texture view of the last [`Renderer::render`].
+    pub fn depth_view(&self) -> Option<&w::TextureView> {
+        self.depth.as_ref().map(|(view, _)| view)
+    }
+    /// Enable or disable shadow-map caching in [`Renderer::render`].
+    pub fn set_shadow_cache(&mut self, enabled: bool) -> &mut Self {
+        self.shadow_cache.enabled = enabled;
+        if !enabled {
+            self.shadow_cache.invalidate();
+        }
+        self
+    }
+    /// Update the explicit caller caster revision for [`ForwardShadowCache`].
+    pub fn set_shadow_caster_revision(&mut self, revision: u64) -> &mut Self {
+        self.shadow_cache.caster_revision = revision;
+        self
+    }
+    /// Force the next [`Renderer::render`] frame to rebuild and re-draw the shadow map.
+    pub fn invalidate_shadow_cache(&mut self) -> &mut Self {
+        self.shadow_cache.invalidate();
+        self
+    }
+    /// Inspect shadow-cache state and hit/miss counters.
+    pub fn shadow_cache(&self) -> &ForwardShadowCache {
+        &self.shadow_cache
+    }
+    /// Configure light-space shadow LOD / texel-radius filtering for [`Renderer::render`].
+    pub fn set_shadow_extract(&mut self, options: ShadowExtractOptions) -> &mut Self {
+        if self.shadow_extract != options {
+            self.shadow_extract = options;
+            self.shadow_cache.invalidate();
+        }
+        self
+    }
+    /// Enable or disable the opt-in screen-space contact-shadow / ambient-occlusion pass.
+    #[cfg(feature = "forward-ao")]
+    pub fn set_forward_ao(
+        &mut self,
+        options: Option<super::forward_ao::ForwardAoOptions>,
+    ) -> &mut Self {
+        self.forward_ao = options;
+        self
     }
     /// Draw the scene into `target` as `camera` sees it and submit, like three.js
     /// `renderer.render(scene, camera)`: world matrices are updated, lights come from
-    /// [`crate::lights`], the clear color is `scene.background`, directional shadows run
-    /// automatically when the primary [`DirectionalLight`] has `cast_shadow = true` and
+    /// [`crate::lights`] (the first visible [`DirectionalLight`] in ascending slot order drives
+    /// the directional sun and shadow pass), the clear color is `scene.background`, directional
+    /// shadows run automatically when that primary sun has `cast_shadow = true` and
     /// `shadow_size > 1`, and [`crate::cloud::SphereCloud`] objects render lazily in the same pass.
     pub fn render(
         &mut self,
@@ -300,6 +357,57 @@ impl Renderer {
         scene: &mut Scene,
         camera: Object,
         target: &w::TextureView,
+    ) -> Result<(), RenderError> {
+        self.render_with_hooks(queue, scene, camera, target, (None, None))
+    }
+    /// Like [`Renderer::render`], invoking `hook` inside the opaque render pass right after
+    /// [`Renderer::draw_opaque`] and before clouds / blended draws (ideal for custom depth-`Equal`
+    /// receivers or overlays sharing the scene depth buffer and uniforms).
+    pub fn render_with_opaque_hook<F>(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut Scene,
+        camera: Object,
+        target: &w::TextureView,
+        mut hook: F,
+    ) -> Result<(), RenderError>
+    where
+        F: FnMut(&mut w::RenderPass<'_>, &OpaqueHookContext<'_>),
+    {
+        self.render_with_hooks(queue, scene, camera, target, (Some(&mut hook), None))
+    }
+    /// Like [`Renderer::render`], invoking `hook` on the command encoder right after the opaque
+    /// pass completes and before clouds / blended draws, with read-only access to the retained
+    /// forward depth view (ideal for world-space weather/contact passes without a G-buffer).
+    pub fn render_with_post_opaque_hook<F>(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut Scene,
+        camera: Object,
+        target: &w::TextureView,
+        mut hook: F,
+    ) -> Result<(), RenderError>
+    where
+        F: FnMut(&mut w::CommandEncoder, &PostOpaqueHookContext<'_>),
+    {
+        self.render_with_hooks(queue, scene, camera, target, (None, Some(&mut hook)))
+    }
+
+    pub fn current_material_shadow_revision(&self) -> u64 {
+        #[cfg(feature = "pbr")]
+        if let Some(pbr) = &self.pbr {
+            return pbr.shadow_revision;
+        }
+        0
+    }
+
+    pub fn render_with_hooks(
+        &mut self,
+        queue: &w::Queue,
+        scene: &mut Scene,
+        camera: Object,
+        target: &w::TextureView,
+        mut hooks: super::pipelines::RenderHooks<'_>,
     ) -> Result<(), RenderError> {
         let size = target.texture().size();
         let extent = [size.width, size.height];
@@ -313,23 +421,102 @@ impl Renderer {
         } else {
             Light::BLACK
         };
+        let mut draw_shadow_pass = false;
         if prepared.is_ok() {
-            let use_shadow = DirectionalLight::primary_from_scene(scene).is_some_and(|(_, sun)| {
-                sun.cast_shadow
-                    && self.shadow_size > 1
-                    && light.radiance.max_element() > 0.0
-                    && build_auto_shadow_view(
-                        &mut shadow_list,
-                        scene,
-                        &list,
+            let mat_rev = self.current_material_shadow_revision();
+            let sun_opt = DirectionalLight::primary_from_scene(scene).map(|(_, sun)| sun);
+            let want_shadow = sun_opt.is_some_and(|sun| {
+                sun.cast_shadow && self.shadow_size > 1 && light.radiance.max_element() > 0.0
+            });
+            let shadow_frame = if want_shadow && let Some(sun) = sun_opt {
+                let bounds_key_match = self.shadow_cache.bounds_valid
+                    && self.shadow_cache.table_id == list.table.id
+                    && self.shadow_cache.caster_version == list.table.caster_version
+                    && self.shadow_cache.mesh_epoch == list.mesh_epoch
+                    && self.shadow_cache.instanced_epoch == list.instanced_epoch;
+                let bounds = if bounds_key_match {
+                    Some((self.shadow_cache.bounds_min, self.shadow_cache.bounds_max))
+                } else {
+                    table_scene_bounds(&list.table)
+                };
+                if let Some((min_pt, max_pt)) = bounds {
+                    self.shadow_cache.bounds_valid = true;
+                    self.shadow_cache.bounds_min = min_pt;
+                    self.shadow_cache.bounds_max = max_pt;
+                } else {
+                    self.shadow_cache.bounds_valid = false;
+                }
+                let frustum = bounds.and_then(|(min_pt, max_pt)| {
+                    compute_auto_shadow_frustum_from_bounds(
+                        min_pt,
+                        max_pt,
                         light.direction,
                         sun.shadow_extent,
                         self.shadow_size,
                     )
-            });
-            let shadow_ref = use_shadow.then_some(&shadow_list);
+                });
+                if let Some(frustum) = frustum {
+                    let cache_hit = self.shadow_cache.enabled
+                        && self.shadow_cache.valid
+                        && bounds_key_match
+                        && self.shadow_cache.material_revision == mat_rev
+                        && self.shadow_cache.cached_caster_revision
+                            == self.shadow_cache.caster_revision
+                        && self.shadow_cache.shadow_size == self.shadow_size
+                        && mat4_bits_eq(self.shadow_cache.shadow_vp, frustum.shadow_vp);
+                    if cache_hit {
+                        self.shadow_cache.hits = self.shadow_cache.hits.wrapping_add(1);
+                        ShadowFrame::Cached {
+                            shadow_vp: self.shadow_cache.shadow_vp,
+                            texel_per_w: self.shadow_cache.shadow_texel_per_w,
+                        }
+                    } else {
+                        let mut opts = self.shadow_extract;
+                        if opts.texel_size <= 0.0 && opts.min_texel_radius > 0.0 {
+                            opts.texel_size = frustum.texel;
+                        }
+                        let extracted = shadow_list
+                            .extract_casters_from_table_with(
+                                scene,
+                                &list.table,
+                                frustum.light_world,
+                                frustum.projection,
+                                (frustum.near, frustum.far),
+                                opts,
+                            )
+                            .is_ok()
+                            && (!shadow_list.rows().is_empty()
+                                || !shadow_list.instances().is_empty());
+                        if extracted {
+                            draw_shadow_pass = true;
+                            self.shadow_cache.valid = self.shadow_cache.enabled;
+                            self.shadow_cache.table_id = list.table.id;
+                            self.shadow_cache.caster_version = list.table.caster_version;
+                            self.shadow_cache.mesh_epoch = list.mesh_epoch;
+                            self.shadow_cache.instanced_epoch = list.instanced_epoch;
+                            self.shadow_cache.material_revision = mat_rev;
+                            self.shadow_cache.cached_caster_revision =
+                                self.shadow_cache.caster_revision;
+                            self.shadow_cache.shadow_vp = frustum.shadow_vp;
+                            self.shadow_cache.shadow_texel_per_w = frustum.texel_per_w;
+                            self.shadow_cache.shadow_size = self.shadow_size;
+                            self.shadow_cache.misses = self.shadow_cache.misses.wrapping_add(1);
+                            ShadowFrame::Render(&shadow_list)
+                        } else {
+                            self.shadow_cache.valid = false;
+                            ShadowFrame::None
+                        }
+                    }
+                } else {
+                    self.shadow_cache.valid = false;
+                    ShadowFrame::None
+                }
+            } else {
+                self.shadow_cache.valid = false;
+                ShadowFrame::None
+            };
             prepared = self
-                .prepare_with_mode(queue, &list, light, shadow_ref, true)
+                .prepare_frame(queue, &list, light, shadow_frame, true)
                 .map_err(RenderError::from);
         }
         self.list = list;
@@ -365,16 +552,109 @@ impl Renderer {
         } else if let Some(cloud) = &mut self.cloud {
             cloud.active_batches = 0;
         }
-        self.draw_shadows(&mut encoder);
+        if draw_shadow_pass {
+            self.draw_shadows(&mut encoder);
+        }
+        #[cfg(feature = "forward-ao")]
+        let run_ao = self
+            .forward_ao
+            .filter(|o| o.strength > 0.0 || o.contact_strength > 0.0);
+        #[cfg(feature = "forward-ao")]
+        if run_ao.is_some() {
+            self.forward_ao_pass.get_or_insert_with(|| {
+                super::forward_ao::ForwardAoPass::new(&self.device, self.surface_format)
+            });
+        }
+        #[cfg(feature = "forward-ao")]
+        let split_after_opaque = run_ao.is_some() || hooks.1.is_some();
+        #[cfg(not(feature = "forward-ao"))]
+        let split_after_opaque = hooks.1.is_some();
+
+        #[cfg(feature = "pbr")]
+        let has_blended = self
+            .pbr
+            .as_deref()
+            .is_some_and(|pbr| !pbr.blended.is_empty());
+        #[cfg(not(feature = "pbr"))]
+        let has_blended = false;
+        #[cfg(feature = "clouds")]
+        let has_late_draws = has_clouds || has_blended;
+        #[cfg(not(feature = "clouds"))]
+        let has_late_draws = has_blended;
+
         if let Some((depth, _)) = &self.depth {
-            let mut pass = begin_pass(&mut encoder, target, depth, scene.background);
-            self.draw_opaque(&mut pass);
-            #[cfg(feature = "clouds")]
-            if has_clouds && let Some(cloud) = &self.cloud {
-                cloud.draw(&mut pass);
+            {
+                let mut pass = begin_pass(&mut encoder, target, depth, scene.background);
+                self.draw_opaque(&mut pass);
+                if let Some(opaque_hook) = hooks.0.as_mut() {
+                    let ctx = OpaqueHookContext {
+                        device: &self.device,
+                        queue,
+                        list: &self.list,
+                        light,
+                        target_size: extent,
+                        uniform: &self.uniform,
+                        group: &self.group,
+                        shadow_map: &self.map,
+                        shadow_sampler: &self.sampler,
+                        color: &self.color,
+                        scene_gpu: &self.scene_gpu,
+                    };
+                    opaque_hook(&mut pass, &ctx);
+                }
+                if !split_after_opaque {
+                    #[cfg(feature = "clouds")]
+                    if has_clouds && let Some(cloud) = &self.cloud {
+                        cloud.draw(&mut pass);
+                    }
+                    #[cfg(feature = "pbr")]
+                    self.draw_blended(&mut pass);
+                }
             }
-            #[cfg(feature = "pbr")]
-            self.draw_blended(&mut pass);
+            if split_after_opaque {
+                #[cfg(feature = "forward-ao")]
+                if let (Some(options), Some(ao_pass)) = (run_ao, &self.forward_ao_pass) {
+                    ao_pass.encode(super::forward_ao::ForwardAoDraw {
+                        device: &self.device,
+                        queue,
+                        encoder: &mut encoder,
+                        target,
+                        depth,
+                        size: extent,
+                        view: self.list.view,
+                        projection: self.list.projection,
+                        sun_dir: light.direction,
+                        options,
+                    });
+                }
+                if let Some(post_hook) = hooks.1.as_mut() {
+                    let ctx = PostOpaqueHookContext {
+                        device: &self.device,
+                        queue,
+                        target,
+                        depth,
+                        list: &self.list,
+                        light,
+                        target_size: extent,
+                        uniform: &self.uniform,
+                        group: &self.group,
+                        scene_gpu: &self.scene_gpu,
+                    };
+                    post_hook(&mut encoder, &ctx);
+                }
+                #[cfg(any(feature = "clouds", feature = "pbr"))]
+                if has_late_draws {
+                    let mut pass = begin_pass_load(&mut encoder, target, depth);
+                    #[cfg(feature = "clouds")]
+                    if has_clouds && let Some(cloud) = &self.cloud {
+                        cloud.draw(&mut pass);
+                    }
+                    #[cfg(feature = "pbr")]
+                    self.draw_blended(&mut pass);
+                }
+                #[cfg(not(any(feature = "clouds", feature = "pbr")))]
+                let _ = has_late_draws;
+            }
         }
         queue.submit([encoder.finish()]);
         Ok(())
@@ -390,6 +670,27 @@ impl Renderer {
     ) -> Result<(), BufferTooLarge> {
         self.prepare_with_mode(queue, view, light, shadow, false)
     }
+    /// Upload one frame while reusing the previously rendered shadow map with `shadow_vp` and
+    /// `texel_per_w`, skipping caster upload and `draw_shadows`.
+    pub fn prepare_with_cached_shadow(
+        &mut self,
+        queue: &w::Queue,
+        view: &RenderList,
+        light: Light,
+        shadow_vp: Mat4,
+        texel_per_w: f32,
+    ) -> Result<(), BufferTooLarge> {
+        self.prepare_frame(
+            queue,
+            view,
+            light,
+            ShadowFrame::Cached {
+                shadow_vp,
+                texel_per_w,
+            },
+            false,
+        )
+    }
     /// Upload one frame, optionally using GPU compute scatter for sparse instance edits
     /// (requires `gpu.instances.flush_scatter(&mut encoder)` before rendering).
     pub fn prepare_with_mode(
@@ -400,16 +701,43 @@ impl Renderer {
         shadow: Option<&RenderList>,
         allow_scatter: bool,
     ) -> Result<(), BufferTooLarge> {
+        let shadow_frame = match shadow {
+            Some(s) => ShadowFrame::Render(s),
+            None => ShadowFrame::None,
+        };
+        self.prepare_frame(queue, view, light, shadow_frame, allow_scatter)
+    }
+
+    pub fn prepare_frame(
+        &mut self,
+        queue: &w::Queue,
+        view: &RenderList,
+        light: Light,
+        shadow: ShadowFrame<'_>,
+        allow_scatter: bool,
+    ) -> Result<(), BufferTooLarge> {
         // A light view extracted from another scene state has rows of another table.
-        let shadow = shadow.filter(|s| {
-            (s.scene_id, s.graph_epoch, s.mesh_epoch, s.instanced_epoch)
-                == (
-                    view.scene_id,
-                    view.graph_epoch,
-                    view.mesh_epoch,
-                    view.instanced_epoch,
-                )
-        });
+        let shadow = match shadow {
+            ShadowFrame::Render(s)
+                if (s.scene_id, s.graph_epoch, s.mesh_epoch, s.instanced_epoch)
+                    == (
+                        view.scene_id,
+                        view.graph_epoch,
+                        view.mesh_epoch,
+                        view.instanced_epoch,
+                    ) =>
+            {
+                ShadowFrame::Render(s)
+            }
+            ShadowFrame::Render(_) | ShadowFrame::None => ShadowFrame::None,
+            ShadowFrame::Cached {
+                shadow_vp,
+                texel_per_w,
+            } => ShadowFrame::Cached {
+                shadow_vp,
+                texel_per_w,
+            },
+        };
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
         gpu.pool.release_dead();
@@ -423,7 +751,14 @@ impl Renderer {
         #[cfg(feature = "textures")]
         if let Some(textures) = &mut self.textures {
             gpu.pool.enable_uvs(&self.device, queue);
-            textures.sync(&self.device, queue, &self.main, &view.table);
+            textures.sync(
+                &self.device,
+                queue,
+                &self.main,
+                #[cfg(feature = "instance-uv-phase")]
+                self.surface_format,
+                &view.table,
+            );
         }
         #[cfg(feature = "pbr")]
         if let Some(pbr) = &mut self.pbr {
@@ -450,8 +785,8 @@ impl Renderer {
         }
         self.color
             .upload_with_culling(&self.device, queue, view.into(), &mut gpu.pool, false)?;
-        self.shadows = shadow.is_some();
-        if let Some(s) = shadow {
+        self.shadows = !matches!(shadow, ShadowFrame::None);
+        if let ShadowFrame::Render(s) = shadow {
             self.casters.upload_with_culling(
                 &self.device,
                 queue,
@@ -476,11 +811,22 @@ impl Renderer {
         }
         let mut data = [[0_f32; 4]; 14];
         data[..4].copy_from_slice(&view.view_projection().to_cols_array_2d());
-        data[4..8].copy_from_slice(
-            &shadow
-                .map_or(Mat4::IDENTITY, RenderList::view_projection)
-                .to_cols_array_2d(),
-        );
+        let (shadow_mat, shadow_texel_per_w) = match shadow {
+            ShadowFrame::None => (Mat4::IDENTITY, 0.0),
+            ShadowFrame::Render(s) => {
+                let p = s.projection_matrix();
+                let scale = p.x_axis.x.abs().min(p.y_axis.y.abs()).max(1e-6);
+                (
+                    s.view_projection(),
+                    2.0 / (scale * self.shadow_size.max(1) as f32),
+                )
+            }
+            ShadowFrame::Cached {
+                shadow_vp,
+                texel_per_w,
+            } => (shadow_vp, texel_per_w),
+        };
+        data[4..8].copy_from_slice(&shadow_mat.to_cols_array_2d());
         data[8] = view.eye().extend(self.time_seconds).to_array();
         if let Some(dir) = view.parallel() {
             data[9] = dir.extend(1.).to_array()
@@ -494,11 +840,6 @@ impl Renderer {
             .radiance
             .extend(if self.shadows { 1. } else { 0. })
             .to_array();
-        let shadow_texel_per_w = shadow.map_or(0.0, |s| {
-            let p = s.projection_matrix();
-            let scale = p.x_axis.x.abs().min(p.y_axis.y.abs()).max(1e-6);
-            2.0 / (scale * self.shadow_size.max(1) as f32)
-        });
         data[12] = light.sky.extend(shadow_texel_per_w).to_array();
         data[13] = light.ground.extend(0.).to_array();
         queue.write_buffer(&self.uniform, 0, bytemuck::cast_slice(&data));
@@ -548,13 +889,20 @@ impl Renderer {
     /// Draw solids and cutouts before other depth-writing passes.
     pub fn draw_opaque(&self, pass: &mut w::RenderPass<'_>) {
         #[cfg(all(feature = "pbr", feature = "instance-uv-phase"))]
-        let main_pipe = self
+        let pbr_phase = self
             .pbr
             .as_deref()
-            .and_then(|pbr| pbr.phase_main_pipeline())
-            .unwrap_or(&self.main);
+            .and_then(|pbr| pbr.phase_main_pipeline());
         #[cfg(not(all(feature = "pbr", feature = "instance-uv-phase")))]
-        let main_pipe = &self.main;
+        let pbr_phase: Option<&w::RenderPipeline> = None;
+        #[cfg(all(feature = "textures", feature = "instance-uv-phase"))]
+        let tex_phase = self
+            .textures
+            .as_ref()
+            .and_then(|tex| tex.phase_main_pipeline());
+        #[cfg(not(all(feature = "textures", feature = "instance-uv-phase")))]
+        let tex_phase: Option<&w::RenderPipeline> = None;
+        let main_pipe = pbr_phase.or(tex_phase).unwrap_or(&self.main);
         pass.set_pipeline(main_pipe);
         pass.set_bind_group(0, &self.group, &[]);
         let gpu = lock_scene(&self.scene_gpu);
@@ -565,368 +913,8 @@ impl Renderer {
         }
         #[cfg(feature = "pbr")]
         if let Some(pbr) = &self.pbr {
-            pbr.bind_pass(pass, &gpu.pool);
+            pbr.bind_color_pass(pass, &gpu.pool);
         }
         self.color.draw(pass, &gpu.pool);
     }
-}
-
-/// Fit a texel-snapped orthographic shadow frustum around `main_list.table` and extract casters.
-pub fn build_auto_shadow_view(
-    shadow_list: &mut RenderList,
-    scene: &Scene,
-    main_list: &RenderList,
-    dir: Vec3,
-    shadow_extent: f32,
-    shadow_size: u32,
-) -> bool {
-    let table = &main_list.table;
-    let mut min_pt = Vec3::splat(f32::INFINITY);
-    let mut max_pt = Vec3::splat(f32::NEG_INFINITY);
-    let mut any = false;
-    for i in 0..table.len() {
-        let cx = table.cx[i];
-        if !cx.is_finite() {
-            continue;
-        }
-        let c = Vec3::new(cx, table.cy[i], table.cz[i]);
-        let h = Vec3::new(table.hx[i], table.hy[i], table.hz[i]);
-        min_pt = min_pt.min(c - h);
-        max_pt = max_pt.max(c + h);
-        any = true;
-    }
-    if !any || !min_pt.is_finite() || !max_pt.is_finite() {
-        return false;
-    }
-    let center = 0.5 * (min_pt + max_pt);
-    let radius = if shadow_extent > 0.0 {
-        shadow_extent.max(0.25)
-    } else {
-        ((0.5 * (max_pt - min_pt)).length() * 1.05).max(0.5)
-    };
-    let dir = dir.normalize_or(Vec3::Y);
-    let up_ref = if dir.y.abs() < 0.99 { Vec3::Y } else { Vec3::X };
-    let right = up_ref.cross(dir).normalize();
-    let up = dir.cross(right);
-    let texel = (2.0 * radius) / (shadow_size.max(1) as f32);
-    let snapped_center = right * ((center.dot(right) / texel).round() * texel)
-        + up * ((center.dot(up) / texel).round() * texel)
-        + dir * center.dot(dir);
-    let near = 0.1_f32;
-    let far = (radius * 4.0 + 2.0).max(1.0);
-    let eye = snapped_center + dir * (radius * 2.0 + 1.0);
-    let light_world = Affine3A::from_cols(right.into(), up.into(), dir.into(), eye.into());
-    let Ok(proj) = Camera::orthographic(radius * 2.0, near, far).projection_matrix(1.0) else {
-        return false;
-    };
-    shadow_list
-        .extract_casters_from_table(scene, table, light_world, proj, (near, far))
-        .is_ok()
-        && (!shadow_list.rows().is_empty() || !shadow_list.instances().is_empty())
-}
-
-/// The scene bind group of the main pipeline and the depth-only one of the
-/// shadow pipeline, both over the frame uniform and the instance storage buffer.
-pub fn bind_groups(
-    device: &w::Device,
-    (main, shadow): (&w::RenderPipeline, &w::RenderPipeline),
-    (uniform, instances): (&w::Buffer, &w::Buffer),
-    (map, sampler): (&w::TextureView, &w::Sampler),
-) -> (w::BindGroup, w::BindGroup) {
-    let entries = [
-        w::BindGroupEntry {
-            binding: 0,
-            resource: uniform.as_entire_binding(),
-        },
-        w::BindGroupEntry {
-            binding: 3,
-            resource: instances.as_entire_binding(),
-        },
-        w::BindGroupEntry {
-            binding: 1,
-            resource: w::BindingResource::TextureView(map),
-        },
-        w::BindGroupEntry {
-            binding: 2,
-            resource: w::BindingResource::Sampler(sampler),
-        },
-    ];
-    let group = device.create_bind_group(&w::BindGroupDescriptor {
-        label: Some("vela scene"),
-        layout: &main.get_bind_group_layout(0),
-        entries: &entries,
-    });
-    let shadow_group = device.create_bind_group(&w::BindGroupDescriptor {
-        label: Some("vela depth"),
-        layout: &shadow.get_bind_group_layout(0),
-        entries: &entries[..2],
-    });
-    (group, shadow_group)
-}
-
-pub fn depth_texture(device: &w::Device, width: u32, height: u32) -> w::TextureView {
-    device
-        .create_texture(&w::TextureDescriptor {
-            label: Some("vela depth"),
-            size: w::Extent3d {
-                width,
-                height,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: w::TextureDimension::D2,
-            format: DEPTH_FORMAT,
-            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        })
-        .create_view(&Default::default())
-}
-
-pub fn depth_attachment(view: &w::TextureView) -> w::RenderPassDepthStencilAttachment<'_> {
-    w::RenderPassDepthStencilAttachment {
-        view,
-        depth_ops: Some(w::Operations {
-            load: w::LoadOp::Clear(0.),
-            store: w::StoreOp::Store,
-        }),
-        stencil_ops: None,
-    }
-}
-
-/// Convenience for a standalone frame. The returned pass is still yours to extend.
-pub fn begin_pass<'a>(
-    encoder: &'a mut w::CommandEncoder,
-    target: &w::TextureView,
-    depth: &w::TextureView,
-    clear: Vec3,
-) -> w::RenderPass<'a> {
-    begin_pass_timed(encoder, target, depth, clear, None)
-}
-
-/// Like `begin_pass`, with native pass-boundary timestamps.
-pub fn begin_pass_timed<'a>(
-    encoder: &'a mut w::CommandEncoder,
-    target: &w::TextureView,
-    depth: &w::TextureView,
-    clear: Vec3,
-    timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
-) -> w::RenderPass<'a> {
-    begin_pass_opts(
-        encoder,
-        target,
-        depth,
-        clear,
-        timestamp_writes,
-        w::StoreOp::Store,
-    )
-}
-
-/// TBDR-friendly pass that discards transient depth after rendering (avoids DRAM writeback).
-pub fn begin_pass_fast<'a>(
-    encoder: &'a mut w::CommandEncoder,
-    target: &w::TextureView,
-    depth: &w::TextureView,
-    clear: Vec3,
-    timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
-) -> w::RenderPass<'a> {
-    begin_pass_opts(
-        encoder,
-        target,
-        depth,
-        clear,
-        timestamp_writes,
-        w::StoreOp::Discard,
-    )
-}
-
-pub fn begin_pass_opts<'a>(
-    encoder: &'a mut w::CommandEncoder,
-    target: &w::TextureView,
-    depth: &w::TextureView,
-    clear: Vec3,
-    timestamp_writes: Option<w::RenderPassTimestampWrites<'_>>,
-    depth_store: w::StoreOp,
-) -> w::RenderPass<'a> {
-    let color = w::Color {
-        r: clear.x as f64,
-        g: clear.y as f64,
-        b: clear.z as f64,
-        a: 1.,
-    };
-    encoder.begin_render_pass(&w::RenderPassDescriptor {
-        label: Some("vela color"),
-        timestamp_writes,
-        color_attachments: &[Some(w::RenderPassColorAttachment {
-            view: target,
-            depth_slice: None,
-            resolve_target: None,
-            ops: w::Operations {
-                load: w::LoadOp::Clear(color),
-                store: w::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
-            view: depth,
-            depth_ops: Some(w::Operations {
-                load: w::LoadOp::Clear(0.),
-                store: depth_store,
-            }),
-            stencil_ops: None,
-        }),
-        ..Default::default()
-    })
-}
-
-/// The opaque pipeline for a color format, or the depth-only shadow pipeline for `None`.
-pub fn pipeline(
-    device: &w::Device,
-    shader: &w::ShaderModule,
-    format: Option<w::TextureFormat>,
-) -> w::RenderPipeline {
-    pipeline_with_uv(device, shader, format, false)
-}
-
-pub fn pipeline_with_uv(
-    device: &w::Device,
-    shader: &w::ShaderModule,
-    format: Option<w::TextureFormat>,
-    textured: bool,
-) -> w::RenderPipeline {
-    scene_pipeline(
-        device,
-        shader,
-        format,
-        textured,
-        None,
-        false,
-        FAST_PIPELINE_OPTIONS,
-    )
-}
-
-/// Parameters for [`scene_pipeline_with`], supporting optional vertex/fragment override
-/// constants and custom blend states (e.g. premultiplied forward glass or UV phase).
-pub struct ScenePipelineSpec<'a> {
-    pub format: Option<w::TextureFormat>,
-    pub textured: bool,
-    pub layout: Option<&'a w::PipelineLayout>,
-    pub blend: Option<w::BlendState>,
-    pub vertex_options: w::PipelineCompilationOptions<'static>,
-    pub fragment_options: w::PipelineCompilationOptions<'static>,
-}
-
-/// Build a forward scene or shadow pipeline from a typed [`ScenePipelineSpec`].
-pub fn scene_pipeline_with(
-    device: &w::Device,
-    shader: &w::ShaderModule,
-    spec: ScenePipelineSpec<'_>,
-) -> w::RenderPipeline {
-    let is_blend = spec.blend.is_some();
-    let targets = [spec.format.map(|format| w::ColorTargetState {
-        format,
-        blend: spec.blend,
-        write_mask: w::ColorWrites::ALL,
-    })];
-    device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some(if is_blend {
-            "vela blend"
-        } else {
-            "vela opaque"
-        }),
-        layout: spec.layout,
-        vertex: w::VertexState {
-            module: shader,
-            entry_point: Some(if spec.format.is_some() {
-                "vertex"
-            } else {
-                "depth"
-            }),
-            compilation_options: spec.vertex_options,
-            buffers: &[
-                Some(w::VertexBufferLayout {
-                    array_stride: size_of::<Vertex>() as u64,
-                    step_mode: w::VertexStepMode::Vertex,
-                    attributes: &VERTEX_ATTRIBUTES,
-                }),
-                Some(w::VertexBufferLayout {
-                    array_stride: 4,
-                    step_mode: w::VertexStepMode::Instance,
-                    attributes: &ROW_ATTRIBUTES,
-                }),
-                Some(w::VertexBufferLayout {
-                    array_stride: 8,
-                    step_mode: w::VertexStepMode::Vertex,
-                    attributes: &w::vertex_attr_array![3 => Float32x2],
-                }),
-            ][..if spec.textured { 3 } else { 2 }],
-        },
-        primitive: Default::default(),
-        depth_stencil: Some(w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(!is_blend),
-            depth_compare: Some(w::CompareFunction::Greater),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: Default::default(),
-        fragment: (spec.format.is_some() || (spec.textured && spec.layout.is_some())).then_some(
-            w::FragmentState {
-                module: shader,
-                entry_point: Some(if spec.format.is_some() {
-                    "fragment"
-                } else {
-                    "coverage"
-                }),
-                compilation_options: spec.fragment_options,
-                targets: if spec.format.is_some() { &targets } else { &[] },
-            },
-        ),
-        multiview_mask: None,
-        cache: vela_shader::pipeline_cache!(device),
-    })
-}
-
-/// Explicit layouts let the PBR coverage, opaque and blend passes share the
-/// same material group. The legacy shaders retain automatic layout inference.
-pub fn scene_pipeline(
-    device: &w::Device,
-    shader: &w::ShaderModule,
-    format: Option<w::TextureFormat>,
-    textured: bool,
-    layout: Option<&w::PipelineLayout>,
-    blend: bool,
-    options: w::PipelineCompilationOptions<'static>,
-) -> w::RenderPipeline {
-    scene_pipeline_with(
-        device,
-        shader,
-        ScenePipelineSpec {
-            format,
-            textured,
-            layout,
-            blend: blend.then_some(w::BlendState::ALPHA_BLENDING),
-            vertex_options: FAST_PIPELINE_OPTIONS,
-            fragment_options: options,
-        },
-    )
-}
-
-/// Select a cross-platform surface present mode (`Fifo` with vsync, `Immediate`/`Mailbox`/`AutoNoVsync` unlocked).
-pub fn pick_present_mode(modes: &[w::PresentMode], vsync: bool) -> w::PresentMode {
-    if vsync {
-        if modes.contains(&w::PresentMode::Fifo) {
-            return w::PresentMode::Fifo;
-        }
-    } else {
-        for pref in [
-            w::PresentMode::Immediate,
-            w::PresentMode::Mailbox,
-            w::PresentMode::AutoNoVsync,
-        ] {
-            if modes.contains(&pref) {
-                return pref;
-            }
-        }
-    }
-    modes.first().copied().unwrap_or(w::PresentMode::Fifo)
 }

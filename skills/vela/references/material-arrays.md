@@ -59,3 +59,15 @@ let base = Texture::allocate_renderable(&device, unorm_layout, opts)?; // or all
 let rt_view = base.layer_view(layer, mip)?;
 let hud_view = base.layer_view_with_format(layer, 0, TextureFormat::Rgba8UnormSrgb)?;
 ```
+
+## GPU Dirty-Layer Mipmap Generation (`texture-mip-gen`)
+
+```rust
+use vela::gpu::mip_gen::{MipFilter, MipGenerator};
+let mut mip_gen = MipGenerator::new(&device);
+mip_gen.generate_layer(&device, &mut encoder, &base, dirty_layer, MipFilter::SrgbBase)?;
+mip_gen.generate_layer(&device, &mut encoder, &normal, dirty_layer, MipFilter::Normal)?;
+mip_gen.generate_layer(&device, &mut encoder, &orm, dirty_layer, MipFilter::LinearOrm { preserve_roughness: true })?;
+```
+
+- Encodes fullscreen render passes for mips `1..mip_count` on `RENDER_ATTACHMENT | TEXTURE_BINDING` arrays (no `STORAGE_BINDING`, no CPU readback, safe to batch multiple layers/textures into one `CommandEncoder`, exact 2×2 even / 3×3 polyphase odd weights, `r^4` roughness energy preservation when `preserve_roughness: true`).

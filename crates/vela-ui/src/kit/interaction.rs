@@ -182,6 +182,7 @@ pub struct Surface<M> {
     pub dialog: Option<(M, Option<M>)>,
     /// Active captured `canvas_drag` gesture, if any.
     pub drag: Option<DragState<M>>,
+    pub scroll_drag: Option<super::ScrollbarDrag<M>>,
     /// Focus observed at the end of the previous `update`, used for reveal-on-focus.
     pub last_focus: Option<M>,
     /// Reusable clip stack populated during `build_scaled`.
@@ -206,6 +207,7 @@ impl<M> Surface<M> {
             origin: [0.; 2],
             dialog: None,
             drag: None,
+            scroll_drag: None,
             last_focus: None,
             clip_stack: Vec::with_capacity(4),
             has_scroll: false,
@@ -226,8 +228,8 @@ impl<M: Copy + Eq> Surface<M> {
         self.ui.buttons.clear();
         self.stops.clear();
         self.clip_stack.clear();
-        self.has_scroll = false;
         column(view).mount(&mut self.tree);
+        self.has_scroll = self.tree.has_scroll;
         let nodes = &mut self.tree.nodes;
         let [mw, mh] = nodes[0].size;
         self.origin = [x, y];
@@ -266,6 +268,7 @@ impl<M: Copy + Eq> Surface<M> {
             self.ui.capture = None;
             self.ui.hover = None;
             self.drag = None;
+            self.scroll_drag = None;
             self.ui.focus = if dismiss.is_none() {
                 self.dialog.and_then(|(_, focus)| focus)
             } else {
@@ -286,8 +289,12 @@ impl<M: Copy + Eq> Surface<M> {
                 self.clip_stack.pop();
             }
             let node = &self.tree.nodes[index];
-            if is_scroll_role(node.role) {
-                self.has_scroll = true;
+            #[cfg(feature = "editor")]
+            let clip_container =
+                is_scroll_role(node.role) || matches!(node.role, Role::Popup { .. });
+            #[cfg(not(feature = "editor"))]
+            let clip_container = is_scroll_role(node.role);
+            if clip_container {
                 let inner = inner_rect(node);
                 let clipped = match self.clip_stack.last() {
                     Some(&(_, parent)) => intersect_rect(parent, inner),
@@ -432,6 +439,7 @@ impl<M: Copy + Eq> Surface<M> {
         {
             self.ui.capture = None;
             self.drag = None;
+            self.scroll_drag = None;
             return Some(Event::Click(dismiss));
         }
 
@@ -481,6 +489,11 @@ impl<M: Copy + Eq> Surface<M> {
                     },
                 ));
             }
+        }
+
+        // 3b. Native scrollbar thumb grab & track click/drag (runs before child buttons).
+        if let Some(ev) = self.handle_scrollbar_drag(&ui) {
+            return ev;
         }
 
         // 4. PageUp/PageDown and popup Home/End handling.
@@ -838,10 +851,24 @@ impl<M: Copy + Eq> Surface<M> {
                 } else {
                     inner
                 };
-                stack[depth] = (node.end, clipped, node.rect, offset, content_h);
+                stack[depth] = (node.end, clipped, inner, offset, content_h);
                 depth += 1;
                 scaled.set_clip(Some(clipped));
                 clip_active = true;
+            } else {
+                #[cfg(feature = "editor")]
+                if matches!(node.role, Role::Popup { .. }) && depth < stack.len() {
+                    let inner = inner_rect(node);
+                    let clipped = if depth > 0 {
+                        intersect_rect(stack[depth - 1].1, inner)
+                    } else {
+                        inner
+                    };
+                    stack[depth] = (node.end, clipped, [0.; 4], 0., 0.);
+                    depth += 1;
+                    scaled.set_clip(Some(clipped));
+                    clip_active = true;
+                }
             }
         }
         while depth > 0 {

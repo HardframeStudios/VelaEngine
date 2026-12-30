@@ -113,3 +113,11 @@ void main() {
 }
 #endif
 ```
+
+## Projected Rectangle & Signed Coverage Helpers (`lighting.glsl` / `vela_shader::ggx`)
+
+- `ggx_interval_subtract(center, half_width, cut_center, cut_half_width, alpha)` — 1D GGX weight minus clamped inner rail.
+- `ggx_rect(center, half_extent, alpha)` — separable U/V projected rectangle GGX weight.
+- `ggx_rect_cutout(center, half_extent, cut_center, cut_half_extent, alpha)` — outer rectangle minus clamped inner cutout.
+- `ggx_rect_sash(center, half_extent, rail_u, rail_v, alpha)` — subtracts vertical `rail_u = vec2(center, half)` and horizontal `rail_v = vec2(center, half)` rails without double-counting their crossing.
+- `signed_edge_coverage_width(signed_dist, filter_width)` / `signed_band_coverage_width(signed_dist, half_width, filter_width)` (all stages + CPU `vela_shader::ggx`), plus fragment-stage `signed_edge_coverage(signed_dist)` / `signed_band_coverage(signed_dist, half_width)` using `fwidth` (call in uniform control flow).

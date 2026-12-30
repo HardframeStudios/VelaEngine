@@ -37,6 +37,23 @@ float mat_cutoff(SurfaceMaps mat) {
 #endif
 }
 
+// Linear RGB back-lit diffuse transmission tint unpacked from word 7 for AlphaMode::Glass.
+vec3 mat_diffuse_transmission(SurfaceMaps mat) {
+#ifdef VELA_PARALLAX
+    uint bits = mat.extra & 0xffffu;
+#else
+    uint bits = floatBitsToUint(mat.factors.w) & 0xffffu;
+#endif
+    if (bits == 0u) {
+        return vec3(0.0);
+    }
+    return vec3(
+        float((bits >> 11u) & 31u) * (1.0 / 31.0),
+        float((bits >> 5u) & 63u) * (1.0 / 63.0),
+        float(bits & 31u) * (1.0 / 31.0)
+    );
+}
+
 #ifdef VELA_PARALLAX
 float mat_parallax(SurfaceMaps mat) {
     return float(mat.extra >> 16u) * (0.25 / 65535.0);

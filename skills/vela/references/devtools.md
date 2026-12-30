@@ -60,3 +60,8 @@ curl -fsS -H 'Content-Type: application/json' -d '{"action":"step"}' "$base/api/
 | `comic` | `{"frames":6,"columns":3,"skip":4}` | Row-major PNG collage (1–32 panels, auto-downscales above 64 Mi px) |
 | `video` (`devtools-video`) | `{"frames":90,"fps":30,"skip":1}` | Silent H.264 MP4 via `ffmpeg` (1–600 frames, ≤32 MiB) |
 | `timeline`/`frame`/`scene`/`inspect`/`diff`/`pick`/`command` | `scene {"parent":"<node_id>","recursive":true}` (`parent` is `Option<String>` matching `Node::id`, not int), `frame {"include_batches":true}`, `command {"name":...,"args":...}` | Live inspection + custom commands via `hub.register_command(spec)` & `update_with_commands` / `poll_command_with_custom` |
+
+## Fallible `LiveBridge` Publication & Wake Hooks
+
+- `bridge.publication_due(paused) -> bool` checks cadence before capturing a scene; `bridge.try_publish(...)` and `bridge.try_publish_world(LiveWorldTarget { .. }, |frame| ..) -> Result<bool, ViewError>` propagate probe/camera failures instead of ignoring them.
+- `Hub::set_wake_hook` / `Audience::set_wake_hook` / `Media::set_wake_hook` register an `Arc<dyn Fn() + Send + Sync>` callback invoked when commands arrive or viewers subscribe.

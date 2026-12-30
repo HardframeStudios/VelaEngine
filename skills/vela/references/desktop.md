@@ -72,3 +72,8 @@ window.request_redraw();
    - `Success(f) | Suboptimal(f)` → advance once, render, `inspector.capture_surface(&device, &queue, &f.texture)`, `window.pre_present_notify(); queue.present(f); pacer.presented(&window, vsync);`
    - `Lost | Outdated` → reconfigure + redraw · `Timeout | Occluded` → `pacer.hidden = true` · `Validation` → record error + `events.exit()`.
 5. **FPS grab:** `let g = window.set_cursor_grab(CursorGrabMode::Locked).or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined)).is_ok(); window.set_cursor_visible(!g);` — read `DeviceEvent::MouseMotion { delta }` while focused; release + `actions.cancel()` on Esc/`Focused(false)`.
+
+## Preview Device Events & Background Devtools Wake
+
+- Override `Preview::device_event(&mut self, event: &winit::event::DeviceEvent)` to receive `DeviceEvent::MouseMotion` (forwarded by `Host<P>` for locked-cursor fly-camera look without a custom `WindowHost`).
+- `Preview` installs a wake hook on `devtools::Hub` via `EventLoopProxy<()>` so commands, live frame pulls, or capture subscriptions wake minimized/occluded windows immediately via `occluded_target` while staying parked at 0% CPU when idle.

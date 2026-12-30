@@ -13,6 +13,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let name = contract.name.clone();
             compile(&name, contract)?;
         }
+        #[cfg(feature = "pbr-hooks")]
+        {
+            let pp = vela_shader::preprocess_file("src/shaders/scene_pbr.glsl")?;
+            for file in &pp.included_files {
+                println!("cargo::rerun-if-changed={}", file.display());
+            }
+            let out =
+                std::path::Path::new(&std::env::var("OUT_DIR")?).join("scene_pbr_template.glsl");
+            std::fs::write(out, pp.source)?;
+        }
     }
     Ok(())
 }
@@ -47,7 +57,8 @@ pub fn compile(
             "VELA_FORWARD_GLASS",
         ),
         (
-            cfg!(feature = "instance-uv-phase") && name == "scene_pbr",
+            cfg!(feature = "instance-uv-phase")
+                && (name == "scene_pbr" || name == "scene_textured"),
             "VELA_UV_PHASE",
         ),
     ]);

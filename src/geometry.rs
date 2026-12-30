@@ -8,8 +8,12 @@ pub use crate::surface::SurfaceDetail;
 pub mod beveled;
 pub mod grid;
 pub use beveled::{BeveledBoxOptions, BoxFace};
+#[cfg(feature = "surface-clip")]
+pub mod clip;
 #[cfg(feature = "packed-vertices")]
 pub mod packed;
+#[cfg(any(feature = "surface-clip", feature = "asset-volume"))]
+pub mod volume;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
@@ -225,13 +229,35 @@ impl Geometry {
             clusters: self.0.clusters.clone(),
         }))
     }
+    /// Replace positions and normals for the same topology, sharing the existing
+    /// index `Arc` and vertex attributes without rebuilding or scanning indices.
+    /// Requires identical vertex count, validates & recomputes bounds via SIMD,
+    /// and invalidates cached clusters/DAG metadata.
+    pub fn with_vertices(&self, vertices: Vec<Vertex>) -> Result<Self, GeometryError> {
+        if self.deformable() {
+            return Err(GeometryError::Deformable);
+        }
+        if vertices.len() != self.0.vertices.len() {
+            return Err(GeometryError::InvalidVertex);
+        }
+        let bounds = grid::validate_vertices_and_bounds_simd(&vertices)
+            .ok_or(GeometryError::InvalidVertex)?;
+        Ok(Self(Arc::new(Data {
+            #[cfg(feature = "gpu-skinning")]
+            pose_bounds: None,
+            vertices: Arc::from(vertices),
+            indices: Arc::clone(&self.0.indices),
+            bounds,
+            attributes: self.0.attributes.clone(),
+            #[cfg(feature = "virtual-geometry")]
+            clusters: None,
+        })))
+    }
     pub fn with_uvs(&self, uvs: Vec<[f32; 2]>) -> Result<Self, GeometryError> {
         if self.deformable() {
             return Err(GeometryError::Deformable);
         }
-        if uvs.len() != self.0.vertices.len()
-            || uvs.iter().any(|u| !u[0].is_finite() || !u[1].is_finite())
-        {
+        if uvs.len() != self.0.vertices.len() || !grid::all_finite_f32_simd(uvs.as_flattened()) {
             return Err(GeometryError::InvalidVertex);
         }
         let mut attrs = self.0.attributes.clone();
@@ -243,7 +269,7 @@ impl Geometry {
             return Err(GeometryError::Deformable);
         }
         if colors.len() != self.0.vertices.len()
-            || colors.iter().any(|c| c.iter().any(|x| !x.is_finite()))
+            || !grid::all_finite_f32_simd(colors.as_flattened())
         {
             return Err(GeometryError::InvalidVertex);
         }
@@ -256,7 +282,7 @@ impl Geometry {
             return Err(GeometryError::Deformable);
         }
         if tangents.len() != self.0.vertices.len()
-            || tangents.iter().any(|t| t.iter().any(|x| !x.is_finite()))
+            || !grid::all_finite_f32_simd(tangents.as_flattened())
         {
             return Err(GeometryError::InvalidVertex);
         }
@@ -672,6 +698,8 @@ pub struct Mesh {
     /// Tight object-space bounding sphere enclosing `geometry` and all LOD levels.
     pub sphere: crate::simd::BoundingSphere,
     pub levels: Option<Arc<Vec<Level>>>,
+    /// Optional simplified geometry substituted when extracting directional shadow casters.
+    pub shadow_geometry: Option<Geometry>,
     /// Whether this mesh casts directional shadows.
     pub cast_shadows: bool,
     /// Whether this mesh contributes full strength to screen-space contact shadows.
@@ -714,6 +742,7 @@ impl Mesh {
             material_id: None,
             layers: 1,
             levels: None,
+            shadow_geometry: None,
             cast_shadows: true,
             cast_contact_shadows: true,
             static_caster: false,
@@ -734,6 +763,11 @@ impl Mesh {
     #[cfg(feature = "pbr")]
     pub fn with_material_id(mut self, id: u32) -> Self {
         self.material_id = Some(id);
+        self
+    }
+    /// Attach an explicit shadow-proxy geometry used in place of LOD 0 during caster extraction.
+    pub fn with_shadow_geometry(mut self, geometry: Geometry) -> Self {
+        self.shadow_geometry = Some(geometry);
         self
     }
     /// Mark this mesh as a static shadow caster for cached static shadow maps.

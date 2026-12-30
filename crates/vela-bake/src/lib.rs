@@ -28,6 +28,8 @@ pub mod mesh;
 pub mod meshopt;
 #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
 pub mod mobile;
+#[cfg(feature = "volume")]
+pub mod volume;
 pub mod warning;
 #[cfg(feature = "gltf")]
 pub mod weld;
@@ -98,6 +100,8 @@ pub struct BakeOptions {
     pub compress_bc1: bool,
     /// Compress mesh geometry payloads with 4-byte SIMD byte-shuffle + raw DEFLATE (requires `asset-compress` to read).
     pub compress_geometry: bool,
+    /// Build an offline conforming positive-tetrahedra volume stream (`VOLUME = 64`) per mesh.
+    pub build_volume: bool,
     /// Maximum resolution buckets per material slot (`1..=4`, default `4` with `texture-buckets-4`, else `2`).
     pub max_buckets: u8,
     /// Far distance of glTF cameras without `zfar`. The camera and the file need a
@@ -146,6 +150,7 @@ impl Default for BakeOptions {
             dag_quality: false,
             compress_bc1: false,
             compress_geometry: false,
+            build_volume: false,
             max_buckets: if cfg!(feature = "texture-buckets-4") {
                 4
             } else {
@@ -203,6 +208,8 @@ pub struct Bake {
     pub dag_quality: bool,
     /// When `true`, [`Bake::write`] compresses mesh payloads using 4-byte SIMD shuffle + DEFLATE.
     pub compress_geometry: bool,
+    /// When `true`, [`Bake::write`] bakes conforming positive-tetrahedra volume streams (`VOLUME = 64`).
+    pub build_volume: bool,
     pub materials: Vec<Surface>,
     pub material_names: Vec<String>,
     pub geometries: Vec<Geometry>,
@@ -263,6 +270,7 @@ impl Bake {
             bake.build_dag = opts.build_dag;
             bake.dag_quality = opts.dag_quality;
             bake.compress_geometry = opts.compress_geometry;
+            bake.build_volume = opts.build_volume;
             #[cfg(feature = "baked-light")]
             {
                 bake.light_metres_per_unit = opts.light_metres_per_unit;
@@ -570,11 +578,12 @@ impl Bake {
                 config,
                 light: &light,
             };
-            written.push(mesh::write_with_options(
+            written.push(mesh::write_with_all_options(
                 out,
                 g,
                 self.build_dag.then_some(input),
                 self.compress_geometry,
+                self.build_volume,
             )?);
         }
         for (node, name) in &self.nodes {

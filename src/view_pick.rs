@@ -645,9 +645,15 @@ impl RenderList {
         {
             return None;
         }
+        if !self.clip.is_finite() || self.clip.determinant() == 0.0 {
+            return None;
+        }
         let inverse = self.clip.inverse();
         let start = inverse.project_point3(ndc.extend(1.));
         let ray = inverse.project_point3(ndc.extend(0.)) - start;
+        if !start.is_finite() || !ray.is_finite() {
+            return None;
+        }
         let mut best = 1.;
         let mut hit = None;
         for b in &self.batches {

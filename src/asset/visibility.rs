@@ -186,8 +186,9 @@ impl ResidencyManager {
         let mut demand = [0; IMAGE_SLOTS];
         projected(view, height, |row, pixels| {
             let key = view.table.kind_of(row).key;
-            if let Some(surface) = key
-                .material_id
+            if let Some(surface) = view
+                .table
+                .row_material_id(row)
                 .and_then(|id| asset.materials.get(id as usize))
             {
                 for (slot, &map) in surface.maps.iter().enumerate().filter(|(_, m)| **m != 0) {

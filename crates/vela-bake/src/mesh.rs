@@ -55,6 +55,17 @@ pub fn write_with_options(
     build: Option<DagInput<'_>>,
     compress: bool,
 ) -> Result<Written> {
+    write_with_all_options(out, g, build, compress, false)
+}
+
+/// Like [`write_with_options`], optionally baking a conforming positive-tetrahedra volume stream (`VOLUME = 64`).
+pub fn write_with_all_options(
+    out: &mut Vec<u8>,
+    g: &Geometry,
+    build: Option<DagInput<'_>>,
+    compress: bool,
+    build_volume: bool,
+) -> Result<Written> {
     let (_, _, mut clusters) = build_lod0_meshlets(
         g.vertices(),
         g.indices(),
@@ -89,6 +100,30 @@ pub fn write_with_options(
         | (u32::from(dag.is_some()) * DAG);
     #[cfg(feature = "baked-light")]
     let attrs = attrs | (u32::from(g.light_uvs().is_some()) * vela::asset::LIGHT_UV);
+    #[cfg(feature = "volume")]
+    let volume = if build_volume {
+        // Build volume directly in the stored meshlet-reordered vertex index space!
+        let reordered_pos: Vec<[f32; 3]> = order
+            .iter()
+            .map(|&orig| g.vertices()[orig].position)
+            .collect();
+        let mut reordered_idx = Vec::with_capacity(g.indices().len());
+        for &orig in g.indices() {
+            if let Some(mapped) = remap.get(orig as usize).copied().flatten() {
+                reordered_idx.push(mapped);
+            }
+        }
+        Some(crate::volume::tetrahedralize_indexed(
+            &reordered_pos,
+            &reordered_idx,
+        )?)
+    } else {
+        None
+    };
+    #[cfg(not(feature = "volume"))]
+    let _ = build_volume;
+    #[cfg(feature = "volume")]
+    let attrs = attrs | (u32::from(volume.is_some()) * vela::asset::VOLUME);
     let bounds = written_bounds(g, &order);
     let h = MeshHeader {
         vertices: order.len().try_into()?,
@@ -130,6 +165,18 @@ pub fn write_with_options(
         }
         if let Some(dag) = dag {
             write_dag(dst, dag)?;
+        }
+        #[cfg(feature = "volume")]
+        if let Some(vol) = volume.as_ref() {
+            let vh = vela::asset::VolumeHeader {
+                extra_positions: vol.extra_positions.len().try_into()?,
+                tetrahedra: vol.tetrahedra.len().try_into()?,
+            };
+            let payload = usize::try_from(vh.payload_bytes().context("volume payload overflow")?)?;
+            dst.reserve(size_of::<vela::asset::VolumeHeader>() + payload);
+            dst.extend_from_slice(bytemuck::bytes_of(&vh));
+            dst.extend_from_slice(bytemuck::cast_slice(&vol.extra_positions));
+            dst.extend_from_slice(bytemuck::cast_slice(&vol.tetrahedra));
         }
         Ok(())
     };

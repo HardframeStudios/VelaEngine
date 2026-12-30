@@ -44,7 +44,7 @@ pub unsafe fn expq(x: float32x4_t) -> float32x4_t {
     // SAFETY: NEON is mandatory on aarch64; register-only math.
     unsafe {
         let min_x = vdupq_n_f32(-87.336_55);
-        let max_x = vdupq_n_f32(88.722_84);
+        let max_x = vdupq_n_f32(88.376_25);
         let valid = vcgtq_f32(x, min_x);
         let xc = vminq_f32(vmaxq_f32(x, min_x), max_x);
         let fx = vrndnq_f32(vmulq_f32(xc, vdupq_n_f32(LOG2_E)));

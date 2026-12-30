@@ -53,6 +53,10 @@ pub fn least_aligned(normals: &[[f32; 3]], axis: Vec3) -> (f32, Vec3) {
         // SAFETY: runtime detection guarantees AVX2.
         return unsafe { least_aligned_avx2(normals, axis) };
     }
+    #[cfg(target_arch = "aarch64")]
+    if normals.len() >= 8 {
+        return least_aligned_neon(normals, axis);
+    }
     scan(normals, axis, (2., Vec3::ZERO))
 }
 
@@ -116,4 +120,81 @@ pub fn least_aligned_avx2(normals: &[[f32; 3]], axis: Vec3) -> (f32, Vec3) {
         Vec3::ZERO
     };
     scan(tail, axis, (min_dot, worst))
+}
+
+/// Scan eight normals per iteration on `aarch64` NEON using `vld3q_f32` and
+/// preserve the first normal on ties while ignoring NaN dot products.
+#[cfg(target_arch = "aarch64")]
+pub fn least_aligned_neon(normals: &[[f32; 3]], axis: Vec3) -> (f32, Vec3) {
+    use core::arch::aarch64::{
+        vaddq_f32, vaddq_u32, vbslq_f32, vbslq_u32, vcltq_f32, vdupq_n_f32, vdupq_n_u32, vld3q_f32,
+        vmulq_f32, vst1q_f32, vst1q_u32,
+    };
+    let (blocks8, rem) = normals.as_chunks::<8>();
+    if u32::try_from(normals.len() / 4).is_err() {
+        return scan(normals, axis, (2., Vec3::ZERO));
+    }
+    // SAFETY: NEON is mandatory on `aarch64`; each 8-normal chunk holds two contiguous
+    // 4-normal (`12 * f32`) blocks for `vld3q_f32`.
+    let (min_dot, first) = unsafe {
+        let ax = vdupq_n_f32(axis.x);
+        let ay = vdupq_n_f32(axis.y);
+        let az = vdupq_n_f32(axis.z);
+        let mut low0 = vdupq_n_f32(2.0);
+        let mut low1 = vdupq_n_f32(2.0);
+        let mut ids0 = vdupq_n_u32(0);
+        let mut ids1 = vdupq_n_u32(0);
+        let mut b0 = vdupq_n_u32(0);
+        let one = vdupq_n_u32(1);
+        let two = vdupq_n_u32(2);
+        for block in blocks8 {
+            let p = block.as_ptr().cast::<f32>();
+            let a = vld3q_f32(p);
+            let b = vld3q_f32(p.add(12));
+            let d0 = vaddq_f32(
+                vaddq_f32(vmulq_f32(a.0, ax), vmulq_f32(a.1, ay)),
+                vmulq_f32(a.2, az),
+            );
+            let d1 = vaddq_f32(
+                vaddq_f32(vmulq_f32(b.0, ax), vmulq_f32(b.1, ay)),
+                vmulq_f32(b.2, az),
+            );
+            let lt0 = vcltq_f32(d0, low0);
+            let lt1 = vcltq_f32(d1, low1);
+            ids0 = vbslq_u32(lt0, b0, ids0);
+            ids1 = vbslq_u32(lt1, vaddq_u32(b0, one), ids1);
+            low0 = vbslq_f32(lt0, d0, low0);
+            low1 = vbslq_f32(lt1, d1, low1);
+            b0 = vaddq_u32(b0, two);
+        }
+        let mut v0 = [0.0f32; 4];
+        let mut v1 = [0.0f32; 4];
+        let mut i0 = [0u32; 4];
+        let mut i1 = [0u32; 4];
+        vst1q_f32(v0.as_mut_ptr(), low0);
+        vst1q_f32(v1.as_mut_ptr(), low1);
+        vst1q_u32(i0.as_mut_ptr(), ids0);
+        vst1q_u32(i1.as_mut_ptr(), ids1);
+        let mut min_dot = 2.0f32;
+        let mut first = usize::MAX;
+        for lane in 0..4 {
+            let idx0 = i0[lane] as usize * 4 + lane;
+            if v0[lane] < min_dot || (v0[lane] == min_dot && idx0 < first) {
+                min_dot = v0[lane];
+                first = idx0;
+            }
+            let idx1 = i1[lane] as usize * 4 + lane;
+            if v1[lane] < min_dot || (v1[lane] == min_dot && idx1 < first) {
+                min_dot = v1[lane];
+                first = idx1;
+            }
+        }
+        (min_dot, first)
+    };
+    let worst = if min_dot < 2.0 {
+        Vec3::from(normals[first])
+    } else {
+        Vec3::ZERO
+    };
+    scan(rem, axis, (min_dot, worst))
 }

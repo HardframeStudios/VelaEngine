@@ -77,3 +77,29 @@ fn ortho_scratch_counts_both_sides_of_the_fade() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn orthographic_cut_bound_saturates_on_malformed_events() {
+    let mut dag = dag::ClusterDag::default();
+    dag.leaf_clusters = 10;
+    dag.leaf_triangles = 100;
+    dag.cut_events = vec![
+        dag::CutEvent {
+            error: 1.0,
+            stored: [50, 500],
+            generated: [5, 20],
+        },
+        dag::CutEvent {
+            error: 2.0,
+            stored: [50, 500],
+            generated: [u32::MAX, u32::MAX],
+        },
+    ];
+    // Underflow case: removed > leaf + added saturates cleanly to 0 without wrapping.
+    assert_eq!(dag.orthographic_cut_bound(1.0, 1.0, true), (0, 0));
+    // Overflow + retire case: subtracts retired counts in u64 before clamping to u32::MAX.
+    assert_eq!(
+        dag.orthographic_cut_bound(1.0, 2.0, true),
+        (u32::MAX - 40, u32::MAX - 400)
+    );
+}

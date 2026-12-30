@@ -47,3 +47,8 @@ for r in mapped.chunks_exact(stride as usize) {
 }
 // Drop mapped view before staging.unmap(). Lock camera/exposure/TAA warmup for A/B comparisons.
 ```
+
+## RGBA8 & Grayscale+Alpha PNG Writers (`devtools-capture`)
+
+- `vela::devtools::readback::{write_png_rgba8, write_png_gray_alpha, encode_png_rgba8, encode_png_gray_alpha}` write `ColorType::Rgba` and `ColorType::GrayscaleAlpha` PNGs directly (preserving both luminance and alpha for Blender OBJ `map_d` opacity masks).
+- `rgba8_to_gray_alpha_simd(rgba, &mut dst)` converts packed RGBA8 into `[luma, alpha]` using BT.601 integer weights.

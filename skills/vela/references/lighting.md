@@ -124,3 +124,7 @@ Surface app_surface(Surface s, uint id) { // s.p world, s.object_p, s.n, s.base 
 - **Dielectrics only:** `App(id)` shares the metalness slot, so `Material::metalness` must be `0.0` (the function may write `s.base.w`). Without an installed shader, `App` draws as `Standard`.
 - **One function per renderer:** branch on `id`; pass `None` to restore untouched pipelines. Precompile with `pipe.frame_pipelines(&scene).compile().await`.
 - **Texture limit & zero-compiler builds:** 16 sampled textures hold all features together except `texture-buckets*` (up to 28 with `texture-buckets-4`; check `gpu::required_resources()`). For zero runtime compiler, run `SurfaceShader::compile` in `build.rs` with matching `vela-lighting` features and embed its public WGSL fields.
+
+## Primary `DirectionalLight` Selection
+
+`DirectionalLight::primary_from_scene(&scene)` and `Light::from_scene(&scene)` pick the first **visible** `DirectionalLight` in ascending component slot order (skipping hidden objects and hidden subtrees). Switch active directional sun/shadow sources with `scene.set_visible(light_obj, bool)`.

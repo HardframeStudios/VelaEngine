@@ -1,4 +1,25 @@
 //! Secondary extraction helpers for [`RenderList`]: [`InstancedMesh`] rows and [`SphereCloud`]s.
+/// Light-space caster filtering & LOD options for [`RenderList::extract_casters_from_table_with`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShadowExtractOptions {
+    /// World units per shadow-map texel (`0.0` = always LOD 0 / disable light-space LOD switching).
+    pub texel_size: f32,
+    /// Skip casters whose world bounding radius is smaller than `min_texel_radius * texel_size` (`0.0` = keep all).
+    pub min_texel_radius: f32,
+    /// Layer bitmask filter for casters (`u32::MAX` = all layers).
+    pub layers: u32,
+}
+
+impl Default for ShadowExtractOptions {
+    fn default() -> Self {
+        Self {
+            texel_size: 0.0,
+            min_texel_radius: 0.0,
+            layers: u32::MAX,
+        }
+    }
+}
+
 use super::{Batch, Instance, InstanceTable, RenderList, ViewError, ViewStats, lod};
 #[cfg(feature = "clouds")]
 use super::{CloudBatch, in_frustum};
@@ -274,7 +295,28 @@ impl RenderList {
         table: &InstanceTable,
         light_world: Affine3A,
         projection: Mat4,
+        depth: (f32, f32),
+    ) -> Result<(), ViewError> {
+        self.extract_casters_from_table_with(
+            scene,
+            table,
+            light_world,
+            projection,
+            depth,
+            ShadowExtractOptions::default(),
+        )
+    }
+
+    /// Opt-in light-space LOD threshold and shadow-proxy caster extraction, independent
+    /// of camera frustum culling so offscreen geometry still casts shadows cleanly.
+    pub fn extract_casters_from_table_with(
+        &mut self,
+        scene: &Scene,
+        table: &InstanceTable,
+        light_world: Affine3A,
+        projection: Mat4,
         (near, far): (f32, f32),
+        options: ShadowExtractOptions,
     ) -> Result<(), ViewError> {
         if scene.is_dirty() {
             return Err(ViewError::DirtyScene);
@@ -330,13 +372,49 @@ impl RenderList {
         let base = table.base_mesh_rows;
         let mask = std::mem::take(&mut self.mask);
         let mut last = (usize::MAX, 0usize);
+        let texel_size = if options.texel_size.is_finite() && options.texel_size > 0.0 {
+            options.texel_size
+        } else {
+            0.0
+        };
+        let min_world_radius =
+            if options.min_texel_radius.is_finite() && options.min_texel_radius > 0.0 {
+                options.min_texel_radius * texel_size
+            } else {
+                0.0
+            };
+        let layer_mask = options.layers;
         simd::for_each_bit(&mask, |row| {
             // The blank kind of an unwritten row casts nothing.
             let kind = &table.kinds.kinds[table.kind[row] as usize];
-            let Some(level) = kind.levels.first().filter(|_| kind.cast_shadows) else {
+            if !kind.cast_shadows || (kind.layers & layer_mask) == 0 {
                 return;
+            }
+            if min_world_radius > 0.0 && kind.radius * table.lod_scale[row] < min_world_radius {
+                return;
+            }
+            let g = if let Some(proxy) = &kind.shadow_geometry {
+                proxy
+            } else {
+                let Some(base_level) = kind.levels.first() else {
+                    return;
+                };
+                if texel_size > 0.0 && kind.levels.len() > 1 {
+                    let scale = table.lod_scale[row].max(1e-6);
+                    let budget = (texel_size / scale) * kind.lod_bias.max(1e-4);
+                    let mut chosen = base_level;
+                    for level in &kind.levels[1..] {
+                        if level.error <= budget {
+                            chosen = level;
+                        } else {
+                            break;
+                        }
+                    }
+                    &chosen.geometry
+                } else {
+                    &base_level.geometry
+                }
             };
-            let g = &level.geometry;
             let key = g.key();
             let batch = if last.0 == key {
                 last.1

@@ -21,16 +21,23 @@ impl Inspector {
         device: &w::Device,
         config: &w::SurfaceConfiguration,
     ) -> Option<w::TextureView> {
+        if config.width == 0 || config.height == 0 {
+            return None;
+        }
         let seed_frame_zero = self.recorder.sequence == 0 && !self.occluded_seeded;
-        if !seed_frame_zero
-            && !self
-                .recorder
-                .hub
-                .media
-                .active
-                .load(std::sync::atomic::Ordering::Acquire)
-            && !self.recorder.hub.watch.watched()
-        {
+        let has_cmd = self
+            .recorder
+            .hub
+            .pending_commands
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0;
+        let has_media = self
+            .recorder
+            .hub
+            .media
+            .active
+            .load(std::sync::atomic::Ordering::Acquire);
+        if !seed_frame_zero && !has_cmd && !has_media && !self.recorder.hub.watch.watched() {
             self.fallback = None;
             return None;
         }
@@ -39,7 +46,10 @@ impl Inspector {
         }
         let now = Instant::now();
         if let Some((last, view)) = &mut self.fallback {
-            if now.duration_since(*last) < Duration::from_secs_f64(1. / 60.) {
+            if !has_cmd
+                && !has_media
+                && now.duration_since(*last) < Duration::from_secs_f64(1. / 60.)
+            {
                 return None;
             }
             let texture = view.texture();
@@ -583,5 +593,90 @@ pub use vela_devtools::write_png_rgb;
 pub fn encode_png_rgb(width: u32, height: u32, rgb: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut out = Vec::with_capacity((rgb.len() / 2).max(1024));
     write_png_rgb(&mut out, width, height, rgb)?;
+    Ok(out)
+}
+
+/// Convert packed RGBA8 pixels into Grayscale+Alpha (`[luma, alpha]`, 2 bytes/pixel) using
+/// BT.601 integer weights `(77*R + 150*G + 29*B + 128) >> 8` accelerated with NEON SIMD.
+pub fn rgba8_to_gray_alpha_simd(rgba: &[u8], dst: &mut Vec<u8>) {
+    let pixels = rgba.len() / 4;
+    dst.clear();
+    dst.resize(pixels * 2, 0);
+    let mut i = 0usize;
+    #[cfg(target_arch = "aarch64")]
+    {
+        use core::arch::aarch64::{
+            uint8x16x2_t, vaddq_u16, vcombine_u8, vdup_n_u8, vdupq_n_u16, vget_high_u8,
+            vget_low_u8, vld4q_u8, vmlal_u8, vmull_u8, vshrn_n_u16, vst2q_u8,
+        };
+        // SAFETY: NEON is mandatory on `aarch64`; `i + 16 <= pixels` bounds 64-byte reads & 32-byte writes.
+        unsafe {
+            let wr = vdup_n_u8(77);
+            let wg = vdup_n_u8(150);
+            let wb = vdup_n_u8(29);
+            let bias = vdupq_n_u16(128);
+            let sp = rgba.as_ptr();
+            let dp = dst.as_mut_ptr();
+            while i + 16 <= pixels {
+                let p = vld4q_u8(sp.add(i * 4));
+                let lo = vaddq_u16(
+                    vmlal_u8(
+                        vmlal_u8(vmull_u8(vget_low_u8(p.0), wr), vget_low_u8(p.1), wg),
+                        vget_low_u8(p.2),
+                        wb,
+                    ),
+                    bias,
+                );
+                let hi = vaddq_u16(
+                    vmlal_u8(
+                        vmlal_u8(vmull_u8(vget_high_u8(p.0), wr), vget_high_u8(p.1), wg),
+                        vget_high_u8(p.2),
+                        wb,
+                    ),
+                    bias,
+                );
+                let gray = vcombine_u8(vshrn_n_u16::<8>(lo), vshrn_n_u16::<8>(hi));
+                vst2q_u8(dp.add(i * 2), uint8x16x2_t(gray, p.3));
+                i += 16;
+            }
+        }
+    }
+    while i < pixels {
+        let base = i * 4;
+        let r = u32::from(rgba[base]);
+        let g = u32::from(rgba[base + 1]);
+        let b = u32::from(rgba[base + 2]);
+        dst[i * 2] = ((r * 77 + g * 150 + b * 29 + 128) >> 8) as u8;
+        dst[i * 2 + 1] = rgba[base + 3];
+        i += 1;
+    }
+}
+
+/// Stream packed RGBA8 bytes as a PNG (`ColorType::Rgba`) without intermediate copies.
+#[cfg(feature = "devtools-capture")]
+pub use vela_devtools::write_png_rgba8;
+
+/// Stream packed Grayscale+Alpha bytes as a PNG (`ColorType::GrayscaleAlpha`) preserving both
+/// luminance and alpha channels (e.g. for Blender OBJ `map_d` mask interoperability).
+#[cfg(feature = "devtools-capture")]
+pub use vela_devtools::write_png_gray_alpha;
+
+/// Standalone PNG encoder for packed RGBA8 bytes.
+#[cfg(feature = "devtools-capture")]
+pub fn encode_png_rgba8(width: u32, height: u32, rgba: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity((rgba.len() / 2).max(1024));
+    write_png_rgba8(&mut out, width, height, rgba)?;
+    Ok(out)
+}
+
+/// Standalone PNG encoder for packed Grayscale+Alpha (`[gray, alpha]`) bytes.
+#[cfg(feature = "devtools-capture")]
+pub fn encode_png_gray_alpha(
+    width: u32,
+    height: u32,
+    gray_alpha: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let mut out = Vec::with_capacity((gray_alpha.len() / 2).max(1024));
+    write_png_gray_alpha(&mut out, width, height, gray_alpha)?;
     Ok(out)
 }

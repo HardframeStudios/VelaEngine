@@ -3122,3 +3122,908 @@ fn preview_headless_benchmark_retains_cold_first_draw_ms_with_same_draw_count() 
     );
     Ok(())
 }
+
+#[cfg(feature = "hud")]
+#[test]
+fn hud_polyline_renders_diagonal_and_clipped_strokes_in_single_batch() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8Unorm;
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+    let mut hud = vela::hud::Hud::with_depth_format(&device, format, None);
+    hud.begin(64, 64);
+    // Unclipped diagonal from (4, 4) to (60, 60) with 3px width.
+    hud.polyline(
+        &[[4.0, 4.0], [32.0, 32.0], [60.0, 60.0]],
+        3.0,
+        [255, 64, 32, 255],
+    );
+    // Clipped horizontal stroke restricted to x in [16..48].
+    hud.set_clip(Some([16.0, 0.0, 32.0, 64.0]));
+    hud.polyline(&[[0.0, 56.0], [64.0, 56.0]], 4.0, [32, 255, 64, 255]);
+    hud.set_clip(None);
+    let mut encoder = device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+            label: Some("hud polyline test"),
+            color_attachments: &[Some(w::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: w::Operations {
+                    load: w::LoadOp::Clear(w::Color::BLACK),
+                    store: w::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            ..Default::default()
+        });
+        hud.draw_without_depth(&device, &queue, &mut pass);
+    }
+    queue.submit([encoder.finish()]);
+    let px = support::read_pixels(&device, &queue, &target)?;
+    let at = |x: usize, y: usize| &px[(y * 64 + x) * 4..][..4];
+    // Center of diagonal should be strongly lit red.
+    assert!(
+        at(32, 32)[0] > 200,
+        "diagonal center unlit: {:?}",
+        at(32, 32)
+    );
+    // Far off diagonal should stay black.
+    assert_eq!(at(8, 40)[0], 0, "off-diagonal bled: {:?}", at(8, 40));
+    // Clipped green stroke lit inside clip (x=32, y=56) and zero outside clip (x=8, y=56).
+    assert!(
+        at(32, 56)[1] > 200,
+        "clipped line inside unlit: {:?}",
+        at(32, 56)
+    );
+    assert_eq!(
+        at(8, 56)[1],
+        0,
+        "clipped line bled outside scissor: {:?}",
+        at(8, 56)
+    );
+    Ok(())
+}
+
+#[cfg(all(feature = "textures", feature = "instance-uv-phase"))]
+#[test]
+fn textured_renderer_supports_per_instance_uv_phase() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    // 4x2 texture: left half (u in 0..0.5) is bright red, right half (u in 0.5..1.0) is bright blue.
+    let mut pixels = Vec::with_capacity(4 * 2 * 4);
+    for _y in 0..2 {
+        for x in 0..4 {
+            if x < 2 {
+                pixels.extend_from_slice(&[255, 16, 16, 255]);
+            } else {
+                pixels.extend_from_slice(&[16, 16, 255, 255]);
+            }
+        }
+    }
+    let tex = vela::texture::Texture::upload(
+        &device,
+        &queue,
+        vela::texture::TextureLayout {
+            size: w::Extent3d {
+                width: 4,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            format: w::TextureFormat::Rgba8UnormSrgb,
+            mip_count: 1,
+        },
+        &[&pixels],
+    )?;
+    let mut renderer = gpu::Renderer::with_textures(&device, format, 1, tex);
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    scene
+        .add("amb")
+        .with(HemisphereLight::new(Vec3::ONE, Vec3::ONE, 1.0));
+    let cam = scene
+        .add("cam")
+        .at(0.0, 0.0, 5.0)
+        .with(Camera::orthographic(4.0, 0.1, 20.0))
+        .id();
+    // Quad with U in [0.1, 0.4] (samples left/red half when phase=0, right/blue half when phase.x=0.5).
+    let quad = Geometry::plane_geometry(1.5, 1.5)?.with_uvs(vec![
+        [0.1, 0.25],
+        [0.4, 0.25],
+        [0.4, 0.75],
+        [0.1, 0.75],
+    ])?;
+    let mut inst = InstancedMesh::new(quad, Vec3::ONE, 2);
+    inst.mesh = inst.mesh.with_base_map(0);
+    inst.transforms[0] = Affine3A::from_translation(Vec3::new(-1.0, 0.0, 0.0));
+    inst.transforms[1] = Affine3A::from_translation(Vec3::new(1.0, 0.0, 0.0));
+    inst.set_uv_phase_at(0, Vec2::new(0.0, 0.0));
+    inst.set_uv_phase_at(1, Vec2::new(0.5, 0.0));
+    scene.add("boards").with(inst);
+
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    let px = support::read_pixels(&device, &queue, &target)?;
+    let at = |x: usize, y: usize| &px[(y * 64 + x) * 4..][..4];
+    let left = at(16, 32);
+    let right = at(48, 32);
+    assert!(
+        left[0] > 180 && left[2] < 80,
+        "left instance (phase 0.0) should be red: {left:?}"
+    );
+    assert!(
+        right[2] > 180 && right[0] < 80,
+        "right instance (phase 0.5) should be blue: {right:?}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "forward-ao")]
+#[test]
+fn forward_ao_darkens_orthographic_crease_and_preserves_background() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut scene = Scene::new();
+    scene.background = Vec3::new(0.2, 0.4, 0.6);
+    scene
+        .add("amb")
+        .with(HemisphereLight::new(Vec3::ONE, Vec3::ONE, 0.8));
+    scene
+        .add("sun")
+        .at(4.0, 6.0, 4.0)
+        .with(DirectionalLight::new(Vec3::ONE, 0.6).with_shadows(false));
+    let cam = scene
+        .add("cam")
+        .at(0.0, 3.0, 5.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::orthographic(4.0, 0.1, 20.0))
+        .id();
+    // Floor + vertical back wall forming a sharp crease along z = 0, y = 0.
+    scene.add("floor").at(0.0, -0.5, 0.5).with(Mesh::new(
+        Geometry::box_geometry(3.0, 1.0, 2.0)?,
+        Vec3::splat(0.85),
+    ));
+    scene.add("wall").at(0.0, 0.75, -0.5).with(Mesh::new(
+        Geometry::box_geometry(3.0, 2.0, 1.0)?,
+        Vec3::splat(0.85),
+    ));
+
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+    let mut renderer = gpu::Renderer::new(&device, format, 1);
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    let base_px = support::read_pixels(&device, &queue, &target)?;
+
+    renderer.set_forward_ao(Some(gpu::forward_ao::ForwardAoOptions {
+        radius: 0.35,
+        strength: 0.9,
+        contact_strength: 0.6,
+        ..Default::default()
+    }));
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    let ao_px = support::read_pixels(&device, &queue, &target)?;
+
+    // Background corner pixel must remain identical (depth == 0.0 bypasses AO).
+    assert_eq!(
+        &base_px[0..4],
+        &ao_px[0..4],
+        "background pixel should not be darkened by forward AO"
+    );
+    // Crease near center should darken measurably with AO enabled.
+    let mut darkened = 0usize;
+    for y in 20..44 {
+        for x in 20..44 {
+            let idx = (y * 64 + x) * 4;
+            if ao_px[idx] + 3 < base_px[idx] {
+                darkened += 1;
+            }
+        }
+    }
+    assert!(
+        darkened >= 16,
+        "expected orthographic crease pixels to darken with forward AO (darkened={darkened})"
+    );
+    Ok(())
+}
+
+#[test]
+fn opaque_and_post_opaque_hooks_with_depth_equal_pipeline() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    scene
+        .add("amb")
+        .with(HemisphereLight::new(Vec3::ONE, Vec3::ONE, 1.0));
+    let cam = scene
+        .add("cam")
+        .at(0.0, 0.0, 5.0)
+        .with(Camera::orthographic(4.0, 0.1, 20.0))
+        .id();
+    scene.add("box").at(0.0, 0.0, 0.0).with(Mesh::new(
+        Geometry::box_geometry(2.0, 2.0, 0.2)?,
+        Vec3::new(0.2, 0.2, 0.2),
+    ));
+
+    // Build a depth-Equal additive pipeline using ScenePipelineSpec.
+    let shader = device.create_shader_module(w::ShaderModuleDescriptor {
+        label: Some("depth equal test"),
+        source: w::ShaderSource::Wgsl(gpu::SHADER.into()),
+    });
+    let eq_pipe = gpu::scene_pipeline_with(
+        &device,
+        &shader,
+        gpu::ScenePipelineSpec {
+            format: Some(format),
+            textured: false,
+            layout: None,
+            blend: Some(w::BlendState {
+                color: w::BlendComponent {
+                    src_factor: w::BlendFactor::One,
+                    dst_factor: w::BlendFactor::One,
+                    operation: w::BlendOperation::Add,
+                },
+                alpha: w::BlendComponent::OVER,
+            }),
+            vertex_options: vela::shader::FAST_PIPELINE_OPTIONS,
+            fragment_options: vela::shader::FAST_PIPELINE_OPTIONS,
+            depth_compare: Some(w::CompareFunction::Equal),
+            depth_write: Some(false),
+        },
+    );
+    let mut renderer = gpu::Renderer::new(&device, format, 1);
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    let base_px = support::read_pixels(&device, &queue, &target)?;
+
+    let mut hook_called = false;
+    renderer.render_with_opaque_hook(&queue, &mut scene, cam, &view, |pass, ctx| {
+        hook_called = true;
+        let gpu_scene = gpu::lock_scene(ctx.scene_gpu);
+        let group = device.create_bind_group(&w::BindGroupDescriptor {
+            label: Some("eq group"),
+            layout: &eq_pipe.get_bind_group_layout(0),
+            entries: &[
+                w::BindGroupEntry {
+                    binding: 0,
+                    resource: ctx.uniform.as_entire_binding(),
+                },
+                w::BindGroupEntry {
+                    binding: 1,
+                    resource: w::BindingResource::TextureView(ctx.shadow_map),
+                },
+                w::BindGroupEntry {
+                    binding: 2,
+                    resource: w::BindingResource::Sampler(ctx.shadow_sampler),
+                },
+                w::BindGroupEntry {
+                    binding: 3,
+                    resource: gpu_scene.instances.buffer.as_entire_binding(),
+                },
+            ],
+        });
+        pass.set_pipeline(&eq_pipe);
+        pass.set_bind_group(0, &group, &[]);
+        ctx.color.draw(pass, &gpu_scene.pool);
+    })?;
+    assert!(hook_called);
+    let hooked_px = support::read_pixels(&device, &queue, &target)?;
+    let center = (32 * 64 + 32) * 4;
+    assert!(
+        hooked_px[center] > base_px[center] + 10,
+        "depth-Equal additive opaque hook should brighten box center: base={:?} hooked={:?}",
+        &base_px[center..center + 4],
+        &hooked_px[center..center + 4]
+    );
+    assert_eq!(
+        &hooked_px[0..4],
+        &[0, 0, 0, 255],
+        "background must stay untouched"
+    );
+
+    // Also verify post_opaque_hook receives retained read-only depth view and encoder.
+    let mut post_called = false;
+    renderer.render_with_post_opaque_hook(&queue, &mut scene, cam, &view, |_encoder, ctx| {
+        post_called = true;
+        assert_eq!(ctx.target_size, [64, 64]);
+        let _depth: &w::TextureView = ctx.depth;
+    })?;
+    assert!(post_called);
+    assert!(renderer.depth_view().is_some());
+    Ok(())
+}
+
+#[test]
+fn forward_shadow_cache_reuses_on_camera_orbit_and_invalidates_on_edits() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    scene
+        .add("amb")
+        .with(HemisphereLight::new(Vec3::ONE, Vec3::ONE, 0.15));
+    let sun = scene
+        .add("sun")
+        .at(2.0, 5.0, 2.0)
+        .with(DirectionalLight::new(Vec3::ONE, 1.0).with_shadows(true))
+        .id();
+    let cam = scene
+        .add("cam")
+        .at(0.0, 4.0, 6.0)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(50.0, 0.1, 50.0))
+        .id();
+    scene.add("ground").at(0.0, -0.5, 0.0).with(Mesh::new(
+        Geometry::box_geometry(8.0, 1.0, 8.0)?,
+        Vec3::splat(0.8),
+    ));
+    let pillar = scene
+        .add("pillar")
+        .at(0.0, 1.0, 0.0)
+        .with(Mesh::new(
+            Geometry::box_geometry(1.0, 2.0, 1.0)?,
+            Vec3::splat(0.8),
+        ))
+        .id();
+
+    let mut renderer = gpu::Renderer::new(&device, format, 128);
+    renderer.set_shadow_cache(true);
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+
+    // Frame 1: cold miss renders shadow map.
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(renderer.shadow_cache().misses, 1);
+    assert_eq!(renderer.shadow_cache().hits, 0);
+    assert!(renderer.shadows);
+
+    // Frames 2 & 3: camera-only orbit -> cache hits (zero shadow rebuilds).
+    scene.transform_mut(cam)?.position = Vec3::new(2.0, 4.0, 6.0);
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    scene.transform_mut(cam)?.position = Vec3::new(-2.0, 4.0, 6.0);
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(renderer.shadow_cache().misses, 1);
+    assert_eq!(renderer.shadow_cache().hits, 2);
+
+    // Moving a caster automatically invalidates via caster_version.
+    scene.transform_mut(pillar)?.position = Vec3::new(1.5, 1.0, 0.0);
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(renderer.shadow_cache().misses, 2);
+
+    // Explicit caster_revision bump invalidates.
+    renderer.set_shadow_caster_revision(1);
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(renderer.shadow_cache().misses, 3);
+
+    // Rotating the directional light invalidates via light VP matrix comparison.
+    scene.transform_mut(sun)?.position = Vec3::new(-4.0, 5.0, 2.0);
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    assert_eq!(renderer.shadow_cache().misses, 4);
+    Ok(())
+}
+
+#[cfg(feature = "pbr")]
+#[test]
+fn pbr_prewarmed_pipelines_and_per_instance_material_ids() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+
+    // Prewarm pipelines BEFORE allocating any texture arrays or MaterialTable.
+    let prewarmed = gpu::pbr::PbrPipelines::new(&device, format, false).with_blend(&device);
+    assert!(prewarmed.blend.is_some());
+
+    // 3 solid-color layers: 0=red, 1=green, 2=blue.
+    let layer_px = |c: [u8; 4]| [c; 4].as_flattened().to_vec();
+    let mut mip0 = Vec::with_capacity(3 * 4 * 4);
+    mip0.extend_from_slice(&layer_px([255, 24, 24, 255]));
+    mip0.extend_from_slice(&layer_px([24, 255, 24, 255]));
+    mip0.extend_from_slice(&layer_px([24, 48, 255, 255]));
+    let base = vela::texture::Texture::upload(
+        &device,
+        &queue,
+        vela::texture::TextureLayout {
+            size: w::Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 3,
+            },
+            format: w::TextureFormat::Rgba8UnormSrgb,
+            mip_count: 1,
+        },
+        &[&mip0],
+    )?;
+    let table = vela::texture::MaterialTable::new(
+        base,
+        vec![
+            vela::texture::PbrMaterial {
+                base_map: Some(0),
+                ..Default::default()
+            },
+            vela::texture::PbrMaterial {
+                base_map: Some(1),
+                ..Default::default()
+            },
+            vela::texture::PbrMaterial {
+                base_map: Some(2),
+                alpha: vela::texture::AlphaMode::Blend,
+                opacity: 0.9,
+                ..Default::default()
+            },
+        ],
+    );
+    let mut renderer = gpu::Renderer::with_materials_and_pipelines(
+        &device,
+        1,
+        table,
+        &prewarmed,
+        gpu::GpuScene::shared(&device),
+    )?;
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    scene
+        .add("hemi")
+        .with(HemisphereLight::new(Vec3::ONE, Vec3::ONE, 1.0));
+    let cam = scene
+        .add("cam")
+        .at(0.0, 0.0, 5.0)
+        .with(Camera::orthographic(6.0, 0.1, 20.0))
+        .id();
+    let quad = Geometry::plane_geometry(1.4, 1.4)?.with_uvs(vec![
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+    ])?;
+    let mut inst = InstancedMesh::new(quad, Vec3::ONE, 3);
+    inst.mesh = inst.mesh.with_material_id(0);
+    inst.transforms[0] = Affine3A::from_translation(Vec3::new(-2.0, 0.0, 0.0));
+    inst.transforms[1] = Affine3A::from_translation(Vec3::new(0.0, 0.0, 0.0));
+    inst.transforms[2] = Affine3A::from_translation(Vec3::new(2.0, 0.0, 0.0));
+    // Instance 0 inherits mat 0 (red); instance 1 overrides to mat 1 (green); instance 2 overrides to mat 2 (blue blended).
+    inst.set_material_id_at(1, 1);
+    inst.set_material_id_at(2, 2);
+    scene.add("trio").with(inst);
+
+    let target = support::target(&device, format, [96, 64]);
+    let view = target.create_view(&Default::default());
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    let px = support::read_pixels(&device, &queue, &target)?;
+    let at = |x: usize, y: usize| &px[(y * 96 + x) * 4..][..4];
+    let left = at(27, 32);
+    let mid = at(48, 32);
+    let right = at(69, 32);
+    assert!(
+        left[0] > 160 && left[1] < 80,
+        "instance 0 should be red: {left:?}"
+    );
+    assert!(
+        mid[1] > 160 && mid[0] < 80,
+        "instance 1 should be green: {mid:?}"
+    );
+    assert!(
+        right[2] > 150 && right[0] < 80,
+        "instance 2 (blended override) should be blue: {right:?}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "texture-mip-gen")]
+#[test]
+fn gpu_mip_gen_dirty_layer_srgb_normal_and_orm_r4_on_odd_dimensions() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+
+    // 5x5 odd dimensions, 3 mips (5x5 -> 2x2 -> 1x1), 2 array layers.
+    let layout = vela::texture::TextureLayout {
+        size: w::Extent3d {
+            width: 5,
+            height: 5,
+            depth_or_array_layers: 2,
+        },
+        format: w::TextureFormat::Rgba8Unorm,
+        mip_count: 3,
+    };
+    let opts = vela::texture::RenderableArrayOptions::default().with_copy_src(true);
+    let srgb_tex = vela::texture::Texture::allocate_renderable(&device, layout, opts)?;
+    let norm_tex = vela::texture::Texture::allocate_renderable(&device, layout, opts)?;
+    let orm_tex = vela::texture::Texture::allocate_renderable(&device, layout, opts)?;
+
+    // Upload layer 0 mip 0 for all three textures:
+    // - sRGB: alternating black (0) and white (255) -> linear avg ~0.5 -> sRGB ~188 (not 128!)
+    // - Normal: tilted normals (+X/+Z and -X/+Z) -> average points straight +Z (128, 128, 255)
+    // - ORM: alternating roughness 26 (~0.10) and 230 (~0.90) -> r^4 avg ~0.76 (~194, >> naive 128)
+    let mut srgb_l0 = Vec::with_capacity(25 * 4);
+    let mut norm_l0 = Vec::with_capacity(25 * 4);
+    let mut orm_l0 = Vec::with_capacity(25 * 4);
+    for i in 0..25 {
+        let hi = (i & 1) == 0;
+        let v = if hi { 255u8 } else { 0u8 };
+        srgb_l0.extend_from_slice(&[v, v, v, 255]);
+        let nx = if hi { 218u8 } else { 38u8 }; // symmetric around 128
+        norm_l0.extend_from_slice(&[nx, 128, 218, 255]);
+        let rough = if hi { 230u8 } else { 26u8 };
+        orm_l0.extend_from_slice(&[200, rough, 50, 128]);
+    }
+    let write_l0 = |tex: &vela::texture::Texture, data: &[u8]| {
+        queue.write_texture(
+            w::TexelCopyTextureInfo {
+                texture: &tex.texture,
+                mip_level: 0,
+                origin: w::Origin3d { x: 0, y: 0, z: 0 },
+                aspect: w::TextureAspect::All,
+            },
+            data,
+            w::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(5 * 4),
+                rows_per_image: Some(5),
+            },
+            w::Extent3d {
+                width: 5,
+                height: 5,
+                depth_or_array_layers: 1,
+            },
+        );
+    };
+    write_l0(&srgb_tex, &srgb_l0);
+    write_l0(&norm_tex, &norm_l0);
+    write_l0(&orm_tex, &orm_l0);
+
+    // Encode ALL three textures' dirty layer 0 into ONE CommandEncoder (no mid-submit, no uniform clobber).
+    let mut mip_gen = gpu::mip_gen::MipGenerator::new(&device);
+    let mut enc = device.create_command_encoder(&Default::default());
+    mip_gen.generate_layer(
+        &device,
+        &mut enc,
+        &srgb_tex,
+        0,
+        gpu::mip_gen::MipFilter::SrgbBase,
+    )?;
+    mip_gen.generate_layer(
+        &device,
+        &mut enc,
+        &norm_tex,
+        0,
+        gpu::mip_gen::MipFilter::Normal,
+    )?;
+    mip_gen.generate_layer(
+        &device,
+        &mut enc,
+        &orm_tex,
+        0,
+        gpu::mip_gen::MipFilter::LinearOrm {
+            preserve_roughness: true,
+        },
+    )?;
+
+    // Readback 1x1 mip 2 of layer 0 (and layer 1 to verify untouched) via staging buffer.
+    let read_mip2 =
+        |tex: &vela::texture::Texture, layer: u32, enc: &mut w::CommandEncoder| -> w::Buffer {
+            let buf = device.create_buffer(&w::BufferDescriptor {
+                label: Some("mip2 read"),
+                size: 256,
+                usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            enc.copy_texture_to_buffer(
+                w::TexelCopyTextureInfo {
+                    texture: &tex.texture,
+                    mip_level: 2,
+                    origin: w::Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: layer,
+                    },
+                    aspect: w::TextureAspect::All,
+                },
+                w::TexelCopyBufferInfo {
+                    buffer: &buf,
+                    layout: w::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(256),
+                        rows_per_image: Some(1),
+                    },
+                },
+                w::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+            buf
+        };
+    let b_srgb0 = read_mip2(&srgb_tex, 0, &mut enc);
+    let b_srgb1 = read_mip2(&srgb_tex, 1, &mut enc);
+    let b_norm0 = read_mip2(&norm_tex, 0, &mut enc);
+    let b_orm0 = read_mip2(&orm_tex, 0, &mut enc);
+    queue.submit([enc.finish()]);
+
+    let map4 = |buf: &w::Buffer| -> Result<[u8; 4]> {
+        let slice = buf.slice(0..4);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(w::MapMode::Read, move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = device.poll(w::PollType::wait_indefinitely());
+        rx.recv()??;
+        let view = slice.get_mapped_range()?;
+        let px = [view[0], view[1], view[2], view[3]];
+        drop(view);
+        buf.unmap();
+        Ok(px)
+    };
+    let srgb0 = map4(&b_srgb0)?;
+    let srgb1 = map4(&b_srgb1)?;
+    let norm0 = map4(&b_norm0)?;
+    let orm0 = map4(&b_orm0)?;
+
+    // sRGB linear-averaged 50% black/white -> ~188 (certainly > 170 and < 210, not naive 128).
+    assert!(
+        srgb0[0] > 170 && srgb0[0] < 210,
+        "sRGB mip2 should be gamma-correct ~188: {srgb0:?}"
+    );
+    // Layer 1 was never marked dirty and must remain zero.
+    assert_eq!(
+        srgb1,
+        [0, 0, 0, 0],
+        "untouched layer 1 should stay zero: {srgb1:?}"
+    );
+    // Normal map mip2 must be renormalized close to +Z (128, 128, 255).
+    assert!(
+        (i32::from(norm0[0]) - 128).abs() <= 15 && norm0[2] > 245,
+        "normal mip2 should renormalize to +Z: {norm0:?}"
+    );
+    // ORM mip2 roughness must reflect r^4 energy preservation (~194, well above linear 128).
+    assert!(
+        orm0[1] > 175 && orm0[1] < 215,
+        "ORM r^4 roughness should preserve specular spread (~194): {orm0:?}"
+    );
+    assert!((i32::from(orm0[0]) - 200).abs() <= 2 && (i32::from(orm0[2]) - 50).abs() <= 2);
+    Ok(())
+}
+
+#[cfg(all(feature = "pbr-glass", feature = "pbr-hooks"))]
+#[test]
+fn pbr_glass_backlit_diffuse_transmission_and_forward_pbr_hooks() -> Result<()> {
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+
+    // 1. Back-lit diffuse transmission on AlphaMode::Glass (lit from behind, occluded by blocker).
+    let white = [255u8; 16];
+    let base = vela::texture::Texture::upload(
+        &device,
+        &queue,
+        vela::texture::TextureLayout {
+            size: w::Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            format: w::TextureFormat::Rgba8UnormSrgb,
+            mip_count: 1,
+        },
+        &[&white],
+    )?;
+    let table = vela::texture::MaterialTable::new(
+        base.clone(),
+        vec![
+            vela::texture::PbrMaterial {
+                base_map: Some(0),
+                alpha: vela::texture::AlphaMode::Glass,
+                opacity: 0.15,
+                ..Default::default()
+            },
+            vela::texture::PbrMaterial {
+                base_map: Some(0),
+                alpha: vela::texture::AlphaMode::Glass,
+                opacity: 0.15,
+                ..Default::default()
+            }
+            .with_diffuse_transmission([1.0, 0.5, 0.1]),
+            vela::texture::PbrMaterial {
+                base_map: Some(0),
+                alpha: vela::texture::AlphaMode::Opaque,
+                ..Default::default()
+            },
+        ],
+    );
+    let mut renderer = gpu::Renderer::with_materials(&device, format, 128, table)?;
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    scene
+        .add("hemi")
+        .with(HemisphereLight::new(Vec3::ZERO, Vec3::ZERO, 0.0));
+    // Sun behind the glass pane (at -Z shining toward +Z), camera at +Z looking toward -Z.
+    scene
+        .add("sun")
+        .at(0.0, 0.0, -10.0)
+        .with(DirectionalLight::new(Vec3::ONE, 2.5).with_shadows(true));
+    let cam = scene
+        .add("cam")
+        .at(0.0, 0.0, 5.0)
+        .with(Camera::orthographic(4.0, 0.1, 20.0))
+        .id();
+    let pane = Geometry::plane_geometry(1.5, 1.5)?.with_uvs(vec![
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+    ])?;
+    // Left pane: plain Glass (diffuse_transmission=0). Right pane: frosted amber diffuse transmission.
+    scene
+        .add("plain_glass")
+        .at(-1.0, 0.0, 0.0)
+        .with(Mesh::new(pane.clone(), Vec3::ONE).with_material_id(0));
+    scene
+        .add("frosted_glass")
+        .at(1.0, 0.0, 0.0)
+        .with(Mesh::new(pane.clone(), Vec3::ONE).with_material_id(1));
+
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    let px = support::read_pixels(&device, &queue, &target)?;
+    let at = |x: usize, y: usize| &px[(y * 64 + x) * 4..][..4];
+    let left_plain = at(16, 32);
+    let right_frosted = at(48, 32);
+    assert!(
+        right_frosted[0] > left_plain[0] + 60 && right_frosted[0] > right_frosted[2] + 40,
+        "backlit frosted glass should glow warm amber compared to plain glass: plain={left_plain:?} frosted={right_frosted:?}"
+    );
+    // Place an opaque blocker behind the frosted glass on the sun entrance side -> backlit glow drops.
+    scene
+        .add("blocker")
+        .at(1.0, 0.0, -2.0)
+        .with(Mesh::new(Geometry::box_geometry(2.0, 2.0, 0.5)?, Vec3::ONE).with_material_id(2));
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    let px_occ = support::read_pixels(&device, &queue, &target)?;
+    let right_occluded = &px_occ[(32 * 64 + 48) * 4..][..4];
+    assert!(
+        right_occluded[0] + 40 < right_frosted[0],
+        "entrance-side blocker should shadow backlit frosted glass: lit={right_frosted:?} occluded={right_occluded:?}"
+    );
+
+    // 2. Forward PBR hooks: both `app_forward_surface` (material-ID emission/grime) and
+    //    `app_directional_transmittance` (RGB amber tint via @group(2) uniform).
+    let hook_glsl = r#"
+layout(std140, set = 2, binding = 0) uniform HookCfg {
+    vec4 sun_tint;
+    vec4 glow_add;
+} hook_cfg;
+
+void app_forward_surface(inout ForwardSurface s) {
+    if (s.material_id == 2u && s.world_pos.x < 0.0) {
+        s.emission += hook_cfg.glow_add.rgb;
+    }
+}
+
+vec3 app_directional_transmittance(vec3 world_pos, vec3 normal, vec3 light_dir, float scalar_vis) {
+    return hook_cfg.sun_tint.rgb;
+}
+"#;
+    let app_bindings = [vela::shader::BindingSpec {
+        group: gpu::pbr::HOOK_APP_GROUP,
+        binding: 0,
+        name: "hook_cfg".into(),
+        visibility: vela::shader::StageMask::FRAGMENT,
+        kind: vela::shader::BindingKind::Uniform {
+            size_bytes: Some(32),
+            dynamic_offset: false,
+            min_binding_size: None,
+        },
+    }];
+    let compiled = gpu::pbr::compile_forward_pbr_hooks(gpu::pbr::ForwardPbrHookSpec {
+        glsl: hook_glsl,
+        surface_hook: true,
+        transmittance_hook: true,
+        app_bindings: &app_bindings,
+    })?;
+    let (hook_pipes, app_layout) =
+        gpu::pbr::PbrPipelines::with_hooks(&device, format, false, &compiled);
+    let app_layout = app_layout.ok_or_else(|| anyhow::anyhow!("expected group 2 layout"))?;
+    let cfg_data: [[f32; 4]; 2] = [
+        [1.0, 0.25, 0.05, 1.0], // warm amber directional transmittance
+        [0.0, 0.0, 0.8, 0.0],   // blue surface-hook emission on x < 0
+    ];
+    let cfg_buf = device.create_buffer(&w::BufferDescriptor {
+        label: Some("hook cfg"),
+        size: 32,
+        usage: w::BufferUsages::UNIFORM | w::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
+    queue.write_buffer(&cfg_buf, 0, bytemuck::cast_slice(&cfg_data));
+    let app_group = device.create_bind_group(&w::BindGroupDescriptor {
+        label: Some("hook group"),
+        layout: &app_layout,
+        entries: &[w::BindGroupEntry {
+            binding: 0,
+            resource: cfg_buf.as_entire_binding(),
+        }],
+    });
+    let table2 = vela::texture::MaterialTable::new(
+        base,
+        vec![
+            vela::texture::PbrMaterial::default(),
+            vela::texture::PbrMaterial::default(),
+            vela::texture::PbrMaterial {
+                base_map: Some(0),
+                ..Default::default()
+            },
+        ],
+    );
+    let mut hook_renderer = gpu::Renderer::with_materials_and_pipelines(
+        &device,
+        1,
+        table2,
+        &hook_pipes,
+        gpu::GpuScene::shared(&device),
+    )?;
+    hook_renderer.set_pbr_app_bind_group(Some(app_group));
+
+    let mut scene2 = Scene::new();
+    scene2.background = Vec3::ZERO;
+    scene2
+        .add("hemi")
+        .with(HemisphereLight::new(Vec3::ZERO, Vec3::ZERO, 0.0));
+    scene2
+        .add("sun")
+        .at(0.0, 0.0, 10.0)
+        .with(DirectionalLight::new(Vec3::ONE, 2.5).with_shadows(false));
+    let cam2 = scene2
+        .add("cam")
+        .at(0.0, 0.0, 5.0)
+        .with(Camera::orthographic(4.0, 0.1, 20.0))
+        .id();
+    let wall = Geometry::plane_geometry(3.5, 2.0)?.with_uvs(vec![
+        [0.0, 0.0],
+        [1.0, 0.0],
+        [1.0, 1.0],
+        [0.0, 1.0],
+    ])?;
+    scene2
+        .add("wall")
+        .at(0.0, 0.0, 0.0)
+        .with(Mesh::new(wall, Vec3::ONE).with_material_id(2));
+    hook_renderer.render(&queue, &mut scene2, cam2, &view)?;
+    let px2 = support::read_pixels(&device, &queue, &target)?;
+    let at2 = |x: usize, y: usize| &px2[(y * 64 + x) * 4..][..4];
+    let right_side = at2(48, 32); // x > 0: only amber directional transmittance
+    let left_side = at2(16, 32); // x < 0: amber sun + blue surface-hook emission
+    assert!(
+        right_side[0] > 140 && right_side[0] > right_side[2] + 80,
+        "transmittance hook should tint direct sun warm amber: {right_side:?}"
+    );
+    assert!(
+        left_side[2] > right_side[2] + 80,
+        "surface hook should inject blue emission on x < 0: left={left_side:?} right={right_side:?}"
+    );
+    Ok(())
+}

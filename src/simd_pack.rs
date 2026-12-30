@@ -351,31 +351,63 @@ pub fn pack_uv_phases_unorm16x2(dst: &mut [u32], src: &[glam::Vec2]) {
     #[cfg(target_arch = "aarch64")]
     {
         use core::arch::aarch64::*;
-        // SAFETY: NEON is mandatory on aarch64; `i + 2 <= n` keeps both Vec2 loads (4 f32s)
-        // and both packed u32 stores (4 u16s) strictly in-bounds.
+        // SAFETY: NEON is mandatory on aarch64. `glam::Vec2` is `#[repr(C)]` two `f32`s
+        // (`[x, y]`), so loading 4 `f32`s per `vld1q_f32` reads 2 pairs directly without
+        // stack gathering; every loop guard bounds all loads and stores within `n`.
         unsafe {
-            let zero = vdupq_n_f32(0.0);
             let one = vdupq_n_f32(1.0);
             let half = vdupq_n_f32(0.5);
             let scale = vdupq_n_f32(65535.0);
-            let max_u32 = vdupq_n_u32(65535);
+            let sptr = src.as_ptr().cast::<f32>();
+            let dptr = dst.as_mut_ptr().cast::<u16>();
+            while i + 8 <= n {
+                let v0 = vld1q_f32(sptr.add(i * 2));
+                let v1 = vld1q_f32(sptr.add(i * 2 + 4));
+                let v2 = vld1q_f32(sptr.add(i * 2 + 8));
+                let v3 = vld1q_f32(sptr.add(i * 2 + 12));
+                let f0 = vsubq_f32(v0, vrndmq_f32(v0));
+                let f1 = vsubq_f32(v1, vrndmq_f32(v1));
+                let f2 = vsubq_f32(v2, vrndmq_f32(v2));
+                let f3 = vsubq_f32(v3, vrndmq_f32(v3));
+                // Ordered `< 1.0` rejects NaN, inf-inf, and tiny negatives that round up to 1.
+                let w0 =
+                    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f0), vcltq_f32(f0, one)));
+                let w1 =
+                    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f1), vcltq_f32(f1, one)));
+                let w2 =
+                    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f2), vcltq_f32(f2, one)));
+                let w3 =
+                    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f3), vcltq_f32(f3, one)));
+                // Separate mul + add keeps bit-exact rounding parity with scalar and AVX2/SSE2.
+                let u0 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w0, scale), half));
+                let u1 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w1, scale), half));
+                let u2 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w2, scale), half));
+                let u3 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w3, scale), half));
+                vst1q_u16(dptr.add(i * 2), vqmovn_high_u32(vqmovn_u32(u0), u1));
+                vst1q_u16(dptr.add(i * 2 + 8), vqmovn_high_u32(vqmovn_u32(u2), u3));
+                i += 8;
+            }
+            while i + 4 <= n {
+                let v0 = vld1q_f32(sptr.add(i * 2));
+                let v1 = vld1q_f32(sptr.add(i * 2 + 4));
+                let f0 = vsubq_f32(v0, vrndmq_f32(v0));
+                let f1 = vsubq_f32(v1, vrndmq_f32(v1));
+                let w0 =
+                    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f0), vcltq_f32(f0, one)));
+                let w1 =
+                    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f1), vcltq_f32(f1, one)));
+                let u0 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w0, scale), half));
+                let u1 = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w1, scale), half));
+                vst1q_u16(dptr.add(i * 2), vqmovn_high_u32(vqmovn_u32(u0), u1));
+                i += 4;
+            }
             while i + 2 <= n {
-                let raw = [
-                    src.get_unchecked(i).x,
-                    src.get_unchecked(i).y,
-                    src.get_unchecked(i + 1).x,
-                    src.get_unchecked(i + 1).y,
-                ];
-                let v = vld1q_f32(raw.as_ptr());
-                let fin = vceqq_f32(vsubq_f32(v, v), zero);
-                let clean = vbslq_f32(fin, v, zero);
-                let frac_raw = vsubq_f32(clean, vrndmq_f32(clean));
-                let in_unit = vandq_u32(vcgeq_f32(frac_raw, zero), vcltq_f32(frac_raw, one));
-                let frac = vbslq_f32(in_unit, frac_raw, zero);
-                let scaled = vfmaq_f32(half, frac, scale);
-                let u32s = vminq_u32(vcvtq_u32_f32(scaled), max_u32);
-                let u16s = vqmovn_u32(u32s);
-                vst1_u16(dst.as_mut_ptr().add(i).cast::<u16>(), u16s);
+                let v = vld1q_f32(sptr.add(i * 2));
+                let f = vsubq_f32(v, vrndmq_f32(v));
+                let w =
+                    vreinterpretq_f32_u32(vandq_u32(vreinterpretq_u32_f32(f), vcltq_f32(f, one)));
+                let u = vcvtq_u32_f32(vaddq_f32(vmulq_f32(w, scale), half));
+                vst1_u16(dptr.add(i * 2), vqmovn_u32(u));
                 i += 2;
             }
         }

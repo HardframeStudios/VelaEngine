@@ -48,6 +48,8 @@ pub const ROOT_SWITCHES: &[Switch] = &[
     ("VELA_UV_PHASE", cfg!(feature = "instance-uv-phase"), None),
     ("VELA_MORPHS", cfg!(feature = "morph-targets"), None),
     ("VELA_PANELS", cfg!(feature = "ui-kit"), None),
+    ("VELA_FORWARD_SURFACE_HOOK", false, None),
+    ("VELA_FORWARD_TRANSMITTANCE_HOOK", false, None),
 ];
 
 /// Switches of `crates/vela-lighting/build.rs`.
@@ -143,13 +145,15 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 20] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 22] = [
     ("sand", cfg!(feature = "gpu-sand")),
     ("cloud_compute", cfg!(feature = "clouds")),
     ("cloud_render", cfg!(feature = "clouds")),
     ("hud", cfg!(feature = "hud")),
     ("hud_image", cfg!(feature = "hud-images")),
     ("debug_lines", cfg!(feature = "debug-draw")),
+    ("forward_ao", cfg!(feature = "forward-ao")),
+    ("mip_gen", cfg!(feature = "texture-mip-gen")),
     ("mip_blur", cfg!(feature = "mip-blur")),
     ("liquid", cfg!(feature = "gpu-liquid")),
     ("water", cfg!(feature = "gpu-water")),

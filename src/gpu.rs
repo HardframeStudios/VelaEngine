@@ -16,9 +16,15 @@ pub use wgpu;
 ))]
 #[path = "gpu_effects.rs"]
 pub mod effects;
+#[cfg(feature = "forward-ao")]
+#[path = "gpu_forward_ao.rs"]
+pub mod forward_ao;
 #[cfg(feature = "gpu-liquid")]
 #[path = "gpu_liquid.rs"]
 pub mod liquid;
+#[cfg(feature = "texture-mip-gen")]
+#[path = "gpu_mip_gen.rs"]
+pub mod mip_gen;
 #[cfg(feature = "gpu-sand")]
 #[path = "gpu_sand.rs"]
 pub mod sand;

@@ -1108,3 +1108,197 @@ fn compressed_geometry_payload_shrinks_roundtrips_and_validates_decoded_length_b
     }
     Ok(())
 }
+
+#[cfg(feature = "volume")]
+#[test]
+fn volume_stream_concave_bowl_bake_roundtrip_and_clip() -> Result<()> {
+    use vela::{
+        asset::{Asset, AssetError, Header, MeshHeader, Node, Surface, VOLUME, VolumeHeader},
+        geometry::{
+            Geometry, Vertex,
+            clip::{ClipPlane, CutFaceStyle, SurfacePart, clip_surface_with_volume},
+            volume::tet_signed_det,
+        },
+        glam::Vec3,
+    };
+
+    // Build a closed thin-walled concave bowl with independent seam UVs (UV seams at col=0/col=segs).
+    let segs = 16usize;
+    let rings = 6usize;
+    let mut verts = Vec::new();
+    let mut uvs = Vec::new();
+    let mut indices = Vec::new();
+    // Bottom center outer (0) and inner (1).
+    verts.push(Vertex::new(Vec3::new(0.0, 0.0, 0.0), Vec3::NEG_Y));
+    uvs.push([0.5, 0.0]);
+    verts.push(Vertex::new(Vec3::new(0.0, 0.08, 0.0), Vec3::Y));
+    uvs.push([0.5, 0.0]);
+    let stride = segs + 1;
+    let outer_start = verts.len();
+    for r in 0..rings {
+        let t = (r + 1) as f32 / rings as f32;
+        let y = t * t * 0.6;
+        let rad = 0.2 + 0.55 * t.sqrt();
+        for c in 0..=segs {
+            let a = (c % segs) as f32 / segs as f32 * std::f32::consts::TAU;
+            verts.push(Vertex::new(
+                Vec3::new(rad * a.cos(), y, rad * a.sin()),
+                Vec3::new(a.cos(), 0.0, a.sin()),
+            ));
+            uvs.push([c as f32 / segs as f32, t]);
+        }
+    }
+    let inner_start = verts.len();
+    for r in 0..rings {
+        let t = (r + 1) as f32 / rings as f32;
+        let y = 0.08 + t * t * 0.52;
+        let rad = 0.14 + 0.55 * t.sqrt();
+        for c in 0..=segs {
+            let a = (c % segs) as f32 / segs as f32 * std::f32::consts::TAU;
+            verts.push(Vertex::new(
+                Vec3::new(rad * a.cos(), y, rad * a.sin()),
+                Vec3::new(-a.cos(), 0.0, -a.sin()),
+            ));
+            uvs.push([c as f32 / segs as f32, t]);
+        }
+    }
+    let o_at = |r: usize, c: usize| (outer_start + r * stride + c) as u32;
+    let i_at = |r: usize, c: usize| (inner_start + r * stride + c) as u32;
+    for c in 0..segs {
+        indices.extend_from_slice(&[0, o_at(0, c), o_at(0, c + 1)]);
+        indices.extend_from_slice(&[1, i_at(0, c + 1), i_at(0, c)]);
+    }
+    for r in 0..(rings - 1) {
+        for c in 0..segs {
+            let (oa, ob, oc, od) = (
+                o_at(r, c),
+                o_at(r, c + 1),
+                o_at(r + 1, c + 1),
+                o_at(r + 1, c),
+            );
+            indices.extend_from_slice(&[oa, od, oc, oa, oc, ob]);
+            let (ia, ib, ic, id) = (
+                i_at(r, c),
+                i_at(r, c + 1),
+                i_at(r + 1, c + 1),
+                i_at(r + 1, c),
+            );
+            indices.extend_from_slice(&[ia, ic, id, ia, ib, ic]);
+        }
+    }
+    let top = rings - 1;
+    for c in 0..segs {
+        let (oa, ob, ia, ib) = (
+            o_at(top, c),
+            o_at(top, c + 1),
+            i_at(top, c),
+            i_at(top, c + 1),
+        );
+        indices.extend_from_slice(&[oa, ia, ib, oa, ib, ob]);
+    }
+    let bowl = Geometry::new(verts, indices)?.with_uvs(uvs)?;
+
+    // Test both uncompressed and COMPRESSED + VOLUME round-trips!
+    for compress in [false, true] {
+        let mut bake = Bake {
+            build_volume: true,
+            compress_geometry: compress,
+            ..Default::default()
+        };
+        bake.materials.push(Surface::default());
+        bake.geometries.push(bowl.clone());
+        bake.nodes.push((
+            Node {
+                geometry: 1,
+                material: 1,
+                ..Node::default()
+            },
+            "bowl".into(),
+        ));
+        let mut bytes = Vec::new();
+        bake.write(&mut bytes)?;
+
+        let asset = Asset::read(&bytes)?;
+        let vol = asset
+            .volume(0)
+            .ok_or_else(|| anyhow::anyhow!("missing baked volume (compress={compress})"))?;
+        assert!(!vol.tetrahedra.is_empty());
+        let loaded_pos: Vec<[f32; 3]> = asset.geometries[0]
+            .vertices()
+            .iter()
+            .map(|v| v.position)
+            .collect();
+        vol.validate(&loaded_pos)?;
+        // Verify total tetrahedral volume matches bowl signed surface volume!
+        let tet_vol: f64 = vol
+            .tetrahedra
+            .iter()
+            .map(|&t| {
+                let p = |i: u32| vol.position(&loaded_pos, i).unwrap_or([0.0; 3]);
+                tet_signed_det(p(t[0]), p(t[1]), p(t[2]), p(t[3])) / 6.0
+            })
+            .sum();
+        let surf_vol: f64 = asset.geometries[0]
+            .indices()
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|tri| {
+                let a = Vec3::from(loaded_pos[tri[0] as usize]).as_dvec3();
+                let b = Vec3::from(loaded_pos[tri[1] as usize]).as_dvec3();
+                let c = Vec3::from(loaded_pos[tri[2] as usize]).as_dvec3();
+                a.cross(b).dot(c) / 6.0
+            })
+            .sum();
+        assert!(
+            (tet_vol - surf_vol).abs() / surf_vol < 1e-4,
+            "volume mismatch (compress={compress}): tet={tet_vol:.6} surf={surf_vol:.6}"
+        );
+
+        // Clip the loaded bowl with its baked conforming volume!
+        let plane =
+            ClipPlane::from_point_normal(Vec3::new(0.1, 0.3, 0.0), Vec3::new(0.7, 0.7, 0.0))?;
+        let cut = clip_surface_with_volume(
+            &[SurfacePart {
+                geometry: &asset.geometries[0],
+                material_id: 0,
+            }],
+            &loaded_pos,
+            Some(vol),
+            &[plane],
+            |_| CutFaceStyle {
+                material_id: 7,
+                ..Default::default()
+            },
+        )?;
+        assert!(cut.parts.iter().any(|p| p.material_id == 0));
+        assert!(cut.parts.iter().any(|p| p.material_id == 7));
+
+        // On uncompressed asset, invert one tetrahedron in the raw bytes -> Asset::read MUST reject!
+        if !compress {
+            let mut bad = bytes.clone();
+            let mh_off = size_of::<Header>() + size_of::<Surface>();
+            let mh: MeshHeader =
+                bytemuck::pod_read_unaligned(&bad[mh_off..mh_off + size_of::<MeshHeader>()]);
+            assert_ne!(mh.attributes & VOLUME, 0);
+            let vh_off = mh_off
+                + size_of::<MeshHeader>()
+                + vela::asset::expected_mesh_payload_bytes(mh)
+                    .ok_or_else(|| anyhow::anyhow!("expected_mesh_payload_bytes failed"))?;
+            let vh: VolumeHeader =
+                bytemuck::pod_read_unaligned(&bad[vh_off..vh_off + size_of::<VolumeHeader>()]);
+            let first_tet_off =
+                vh_off + size_of::<VolumeHeader>() + (vh.extra_positions as usize) * 12;
+            let mut tet: [u32; 4] =
+                bytemuck::pod_read_unaligned(&bad[first_tet_off..first_tet_off + 16]);
+            tet.swap(1, 2); // Invert orientation (negative determinant)
+            bad[first_tet_off..first_tet_off + 16].copy_from_slice(bytemuck::bytes_of(&tet));
+            assert_eq!(
+                Asset::read(&bad).err(),
+                Some(AssetError::Geometry),
+                "inverted tetrahedron must be rejected by Asset::read"
+            );
+        }
+    }
+    Ok(())
+}

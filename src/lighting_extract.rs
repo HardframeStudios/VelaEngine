@@ -234,6 +234,9 @@ pub struct SceneLightingExtractor {
     pub light_mask: Vec<u64>,
     #[cfg(feature = "local-shadows")]
     pub local_shadow_candidates: Vec<local_shadows::ShadowLightCandidate>,
+    /// See [`local_shadows::LocalShadowExtractInput::lamps_out_of_view`].
+    #[cfg(feature = "local-shadows")]
+    pub shadow_lamps_out_of_view: bool,
     #[cfg(feature = "local-shadows")]
     pub local_shadows: local_shadows::LocalShadowExtractState,
     /// Shadow layers of the frames that are still on their way.
@@ -266,6 +269,8 @@ impl SceneLightingExtractor {
         }
         #[cfg(feature = "shadow-cache")]
         self.shadow_cache.invalidate();
+        #[cfg(feature = "local-shadows")]
+        self.local_shadows.forget_maps();
     }
 
     lighting_shadow_settle_methods!();
@@ -554,6 +559,7 @@ impl SceneLightingExtractor {
                         static_rev,
                         settings,
                         candidates: &self.local_shadow_candidates,
+                        lamps_out_of_view: self.shadow_lamps_out_of_view,
                         local_lights: &mut self.local_lights,
                         telemetry: &mut self.telemetry,
                     });
@@ -571,6 +577,7 @@ impl SceneLightingExtractor {
                         static_rev,
                         settings,
                         candidates: &self.local_shadow_candidates,
+                        lamps_out_of_view: self.shadow_lamps_out_of_view,
                         local_lights: &mut self.local_lights,
                         telemetry: &mut self.telemetry,
                     });

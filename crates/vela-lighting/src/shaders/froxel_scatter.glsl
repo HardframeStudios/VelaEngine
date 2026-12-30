@@ -53,37 +53,19 @@ layout(set = 0, binding = 1) uniform texture2DArray shadow_array;
 layout(set = 0, binding = 3) uniform samplerShadow shadow_sampler;
 layout(set = 0, binding = 4) uniform texture2D hiz_pyramid;
 #ifdef VELA_LOCAL_SHADOWS
-struct LocalShadowSlot {
-    mat4 view_proj;
-    vec4 apex_inv_res;
-    vec4 params; // x = depth_bias, y = normal_bias, z = sample_layer, w = far
-};
+#include "local_shadow_slot.glsl"
 layout(set = 0, binding = 5) uniform texture2DArray local_shadow_array;
 layout(std140, set = 0, binding = 6) uniform LocalShadows {
     uvec4 counts;
     LocalShadowSlot slots[32];
 } local_shadows;
 
-uint vol_local_point_face(vec3 dir) {
-    vec3 a = abs(dir);
-    if (a.x >= a.y && a.x >= a.z) {
-        return (dir.x >= 0.0) ? 0u : 1u;
-    }
-    if (a.y >= a.z) {
-        return (dir.y >= 0.0) ? 2u : 3u;
-    }
-    return (dir.z >= 0.0) ? 4u : 5u;
-}
-
 float vol_local_shadow(GpuLocalLight light, vec3 world_pos) {
     uint slot_p1 = uint(light.attenuation.y + 0.5);
     if (slot_p1 == 0u) {
         return 1.0;
     }
-    uint slot_idx = slot_p1 - 1u;
-    if (light.spot_dir_cos.w >= -2.5 && light.spot_dir_cos.w <= -1.5) {
-        slot_idx = slot_idx + vol_local_point_face(world_pos - light.world_pos_radius.xyz);
-    }
+    uint slot_idx = local_shadow_slot_at(slot_p1, world_pos - light.world_pos_radius.xyz);
     if (slot_idx >= local_shadows.counts.x || slot_idx >= 32u) {
         return 1.0;
     }
@@ -97,7 +79,8 @@ float vol_local_shadow(GpuLocalLight light, vec3 world_pos) {
     if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || ndc.z <= 0.0 || ndc.z >= 1.0) {
         return 1.0;
     }
-    float ref_z = clamp(ndc.z + slot.params.x, 0.0, 1.0);
+    // Air has no slope.
+    float ref_z = local_shadow_reference(slot, ndc.z, clip.w, slot.params.x);
     float inv_res = slot.apex_inv_res.w;
     uv = clamp(uv, vec2(inv_res * 0.5), vec2(1.0 - inv_res * 0.5));
     return texture(sampler2DArrayShadow(local_shadow_array, shadow_sampler), vec4(uv, slot.params.z, ref_z));

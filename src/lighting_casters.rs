@@ -57,7 +57,64 @@ impl Default for CasterList {
     }
 }
 
+/// Capacity of every buffer of a [`CasterList`], in the order of its fields.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CasterRoom(pub [usize; 8]);
+
+impl CasterRoom {
+    /// Take the larger of each capacity. Returns whether one of them grew.
+    pub fn grow(&mut self, other: Self) -> bool {
+        let old = *self;
+        for (room, other) in self.0.iter_mut().zip(other.0) {
+            *room = other.max(*room);
+        }
+        *self != old
+    }
+}
+
 impl CasterList {
+    pub fn room(&self) -> CasterRoom {
+        CasterRoom([
+            self.rows.capacity(),
+            self.batches.capacity(),
+            self.groups.capacity(),
+            self.masked_groups.capacity(),
+            self.lod_rows.capacity(),
+            self.visible.capacity(),
+            self.partial.capacity(),
+            self.tails.capacity(),
+        ])
+    }
+
+    /// Allocate what is missing to hold as much as a list with this `room`.
+    pub fn make_room(&mut self, CasterRoom(room): CasterRoom) {
+        fn fit<T>(list: &mut Vec<T>, room: usize) {
+            list.reserve_exact(room.saturating_sub(list.len()));
+        }
+        let [
+            rows,
+            batches,
+            groups,
+            masked,
+            lod_rows,
+            visible,
+            partial,
+            tails,
+        ] = room;
+        fit(&mut self.rows, rows);
+        fit(&mut self.batches, batches);
+        fit(&mut self.lod_rows, lod_rows);
+        fit(&mut self.visible, visible);
+        fit(&mut self.partial, partial);
+        fit(&mut self.tails, tails);
+        for (map, room) in [
+            (&mut self.groups, groups),
+            (&mut self.masked_groups, masked),
+        ] {
+            map.reserve(room.saturating_sub(map.len()));
+        }
+    }
+
     pub fn clear(&mut self) {
         self.rows.clear();
         self.batches.clear();

@@ -22,6 +22,7 @@ pub struct LocalLight {
     /// Enable local shadow casting when `local-shadows` is enabled (default `false`).
     pub cast_shadow: bool,
     /// Optional 0-based layer in the spotlight cookie 2D texture array (`spot-cookies` feature).
+    /// The top of the picture is the local `+Y` of the node, also with a [`Self::spot_direction`].
     pub cookie_map: Option<u32>,
 }
 
@@ -117,7 +118,7 @@ impl LocalLight {
         } else {
             Vec3::NEG_Y
         };
-        GpuLocalLight {
+        let mut packed = GpuLocalLight {
             world_pos_radius: [world_pos.x, world_pos.y, world_pos.z, self.radius],
             color_falloff: [
                 self.color.x,
@@ -132,7 +133,9 @@ impl LocalLight {
                 self.cookie_map.map_or(0.0, |c| (c + 1) as f32),
                 self.spot_inv_cos_diff,
             ],
-        }
+        };
+        packed.set_cookie_up(Vec3::Y, Vec3::Z);
+        packed
     }
 }
 
@@ -148,7 +151,8 @@ pub struct GpuLocalLight {
     pub color_falloff: [f32; 4],
     /// `xyz` = unit world emission axis, `w` = `cos(outer)` (`-2` = point, `-3` = rect area).
     pub spot_dir_cos: [f32; 4],
-    /// Point/Spot: `x` = decay, `y` = shadow slot+1 bits, `z` = 0, `w` = `1 / (cos_inner - cos_outer)`.
+    /// Point/Spot: `x` = decay, `y` = shadow slot+1 bits, `z` = cookie layer+1 and, as its
+    /// fraction, the turn of the cookie ([`Self::set_cookie_up`]), `w` = `1 / (cos_inner - cos_outer)`.
     /// Rect area (`spot_dir_cos.w < -2.5`): `x` = half_w, `y` = shadow slot+1 bits, `z` = half_h,
     /// `w` = octahedral-packed unit right axis bits.
     pub attenuation: [f32; 4],
@@ -216,6 +220,34 @@ impl GpuLocalLight {
         self.spot_dir_cos[3] < -2.5
     }
 
+    /// Turn the cookie of a spot light about its axis until `up` points to the top of the picture,
+    /// or `spare` where the light shines along `up`. [`LocalLight::pack_gpu`] uses the world's
+    /// `+Y` and `+Z`. Does nothing without a cookie.
+    pub fn set_cookie_up(&mut self, up: Vec3, spare: Vec3) {
+        let [x, y, z, cos_outer] = self.spot_dir_cos;
+        let layer = self.attenuation[2].trunc();
+        if layer < 1.0 || cos_outer < -1.5 {
+            return;
+        }
+        let dir = Vec3::new(x, y, z);
+        let side = dir.cross(up.normalize_or(Vec3::Y));
+        let side = if side.length_squared() > 1e-6 {
+            side
+        } else {
+            dir.cross(spare)
+        };
+        // The basis of `spot_cookie_axes` in `local_lights.glsl`.
+        let sign = if z > -1e-30 { 1.0 } else { -1.0 };
+        let a = -1.0 / (sign + z);
+        let b = x * y * a;
+        let across = Vec3::new(1.0 + sign * x * x * a, sign * b, -sign * x);
+        let along = Vec3::new(b, sign + y * y * a, -y);
+        let turn = side.dot(along).atan2(side.dot(across)) / std::f32::consts::TAU;
+        let packed = layer + turn.rem_euclid(1.0);
+        // A turn just below one may round up to the next layer.
+        self.attenuation[2] = if packed < layer + 1.0 { packed } else { layer };
+    }
+
     /// Encode optional 0-based local shadow slot index as an exact `f32` integer
     /// (`0.0` = unshadowed, `1.0..=16.0` = `slot + 1`).
     #[inline]
@@ -223,9 +255,16 @@ impl GpuLocalLight {
         self.attenuation[1] = slot.map_or(0.0, |s| (s + 1) as f32);
     }
 
+    /// Take six slots from `first` on, one per face of a cube, instead of a single map.
+    #[inline]
+    pub fn set_shadow_cube(&mut self, first: u32) {
+        self.attenuation[1] = (first + 1) as f32 + SHADOW_CUBE;
+    }
+
+    /// The shadow slot, or the first of six.
     #[inline]
     pub fn shadow_slot(&self) -> Option<u32> {
-        let v = self.attenuation[1];
+        let v = self.attenuation[1] % SHADOW_CUBE;
         if v >= 0.5 {
             Some((v + 0.5) as u32 - 1)
         } else {
@@ -233,6 +272,10 @@ impl GpuLocalLight {
         }
     }
 }
+
+/// Added to the slot of a light whose shadow is six faces. More than [`MAX_LOCAL_SHADOWS`]; the
+/// same number is in `local_shadow_slot.glsl`.
+pub const SHADOW_CUBE: f32 = 64.0;
 
 /// Maximum simultaneous local shadow slots (`Depth32Float` 2D array with static/movable layers).
 pub const MAX_LOCAL_SHADOWS: usize = 32;
@@ -245,8 +288,10 @@ pub struct LocalShadowConfig {
     pub budget: u32,
     /// Square depth map resolution per slot (`64..=2048`).
     pub resolution: u32,
-    /// Constant Reverse-Z depth bias in NDC units.
-    pub depth_bias: f32,
+    /// Step towards the light, in shadow texels at the receiver, larger on a slope. Together with
+    /// `normal_bias` it has to reach the filter radius of 2 texels. More detaches shadows from
+    /// what casts them, less draws stripes on lit surfaces.
+    pub depth_bias_texels: f32,
     /// World-space normal offset multiplier scaled by receiver texel width.
     pub normal_bias: f32,
     /// Score multiplier (`>= 1.0`) favoring lights that already hold a cached shadow slot.
@@ -272,7 +317,7 @@ impl Default for LocalShadowConfig {
         Self {
             budget: 8,
             resolution: 512,
-            depth_bias: 0.0005,
+            depth_bias_texels: 0.5,
             normal_bias: 1.5,
             retention_hysteresis: 1.15,
             rect_fov_degrees: 130.0,

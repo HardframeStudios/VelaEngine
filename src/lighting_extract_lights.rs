@@ -21,6 +21,10 @@ impl SceneLightingExtractor {
         self.local_lights.clear();
         #[cfg(feature = "local-shadows")]
         self.local_shadow_candidates.clear();
+        #[cfg(feature = "local-shadows")]
+        {
+            self.shadow_lamps_out_of_view = false;
+        }
         self.telemetry.grid_cells = settings.light_grid.total_cells(width, height);
         if !settings.stage_enabled(STAGE_CLUSTERED_LIGHTS) || !settings.light_grid.enabled {
             self.telemetry.visible_local_lights = 0;
@@ -158,7 +162,9 @@ impl SceneLightingExtractor {
                         } else {
                             Vec3::NEG_Y
                         };
-                        let packed = light.pack_gpu(pos, dir, view_affine);
+                        let mut packed = light.pack_gpu(pos, dir, view_affine);
+                        let axes = world.matrix3;
+                        packed.set_cookie_up(axes.y_axis.into(), axes.z_axis.into());
                         #[cfg(feature = "local-shadows")]
                         let light_index = out.len();
                         out.push(packed);
@@ -241,7 +247,9 @@ impl SceneLightingExtractor {
                             Some(target) => target - pos,
                             None => -Vec3::from(world.matrix3.z_axis),
                         };
-                        let packed = ll.pack_gpu(pos, dir, view_affine);
+                        let mut packed = ll.pack_gpu(pos, dir, view_affine);
+                        let axes = world.matrix3;
+                        packed.set_cookie_up(axes.y_axis.into(), axes.z_axis.into());
                         #[cfg(feature = "local-shadows")]
                         let light_index = out.len();
                         out.push(packed);
@@ -338,6 +346,19 @@ impl SceneLightingExtractor {
                 }
             }
         });
+        #[cfg(feature = "local-shadows")]
+        {
+            self.shadow_lamps_out_of_view = self.local_shadow_candidates.is_empty()
+                && self.light_sources.iter().any(|&(kind, row)| {
+                    let row = row as usize;
+                    match kind {
+                        0 => local_col.is_some_and(|c| c.values[row].cast_shadow),
+                        1 => point_col.is_some_and(|c| c.values[row].cast_shadow),
+                        2 => spot_col.is_some_and(|c| c.values[row].cast_shadow),
+                        _ => rect_col.is_some_and(|c| c.values[row].cast_shadow),
+                    }
+                });
+        }
         self.telemetry.visible_local_lights = self.local_lights.len() as u32;
     }
 }

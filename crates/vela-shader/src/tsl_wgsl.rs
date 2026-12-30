@@ -4,8 +4,13 @@ use crate::{
     contract::{ShaderContract, Stage},
     error::ShaderError,
     tsl::{NodeId, NodeOp, Stmt, TslArena, TslEntry, TslType},
+    tsl_flow::Flow,
+    tsl_place::{Bindings, stmt_key},
 };
-use std::{collections::HashMap, fmt::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
 /// Emit a complete, tree-shaken, CSE-hoisted WGSL module from `arena` for `contract`.
 pub fn emit_program_wgsl(
@@ -60,6 +65,12 @@ pub struct EntryAnalysis {
     pub hoisted_names: HashMap<NodeId, String>,
     pub var_names: HashMap<u32, String>,
     pub after_load: HashMap<u32, Vec<NodeId>>,
+    /// Shared expressions that only a part of the entry needs, by [`stmt_key`].
+    pub before: HashMap<usize, Bindings>,
+    /// Expressions computed when a loop first needs them, each with the shared ones only it uses.
+    pub guards: HashMap<NodeId, Vec<NodeId>>,
+    /// Snapshots that share the name of the variable they read and need no declaration.
+    pub aliases: HashSet<u32>,
 }
 
 impl EntryAnalysis {
@@ -138,13 +149,38 @@ impl EntryAnalysis {
             }
             placement.push((pure, latest, depth, work));
         }
-        Ok(Self {
+        let mut analysis = Self {
             uses,
             hoisted,
             hoisted_names,
             var_names,
             after_load,
-        })
+            before: HashMap::new(),
+            guards: HashMap::new(),
+            aliases: HashSet::new(),
+        };
+        // Straight programs without `Var::get` skip the flow analysis.
+        let branches = entry.stmts.iter().any(|stmt| {
+            matches!(
+                stmt,
+                Stmt::If { .. } | Stmt::ForRange { .. } | Stmt::While { .. } | Stmt::Return(_)
+            )
+        });
+        let copies = arena
+            .nodes
+            .iter()
+            .any(|node| !node.pure && matches!(node.op, NodeOp::ReadVar(_)));
+        if branches || copies {
+            let mut flow = Flow::build(arena, entry);
+            if branches {
+                let derivatives = matches!(entry.stage, Stage::Fragment);
+                analysis.place_shared(arena, &mut flow, derivatives);
+            }
+            if copies {
+                analysis.drop_redundant_copies(arena, &flow);
+            }
+        }
+        Ok(analysis)
     }
 }
 
@@ -239,7 +275,8 @@ pub fn collect_stmt_roots(
                 mark(*end);
                 collect_stmt_roots(body, mark, var_names);
             }
-            Stmt::While { cond, body } => {
+            Stmt::While { header, cond, body } => {
+                collect_stmt_roots(header, mark, var_names);
                 mark(*cond);
                 collect_stmt_roots(body, mark, var_names);
             }
@@ -293,15 +330,7 @@ pub fn emit_entry(arena: &TslArena, entry: &TslEntry, out: &mut String) -> Resul
     out.push_str(" {\n");
 
     // Emit hoisted CSE `let` bindings in topological order.
-    for &nid in &analysis.hoisted {
-        if let Some(hname) = analysis.hoisted_names.get(&nid) {
-            out.push_str("    let ");
-            out.push_str(hname);
-            out.push_str(" = ");
-            emit_expr_inline(arena, &analysis, nid, out);
-            out.push_str(";\n");
-        }
-    }
+    emit_lets(arena, &analysis, &analysis.hoisted, 1, out);
 
     emit_stmts(arena, &analysis, &entry.stmts, 1, out);
 
@@ -336,6 +365,22 @@ pub fn emit_stmts(
     out: &mut String,
 ) {
     for stmt in stmts {
+        if let Some(bindings) = analysis.before.get(&stmt_key(stmt)) {
+            for id in &bindings.flags {
+                let (name, ty) = (&analysis.hoisted_names[id], arena.nodes[id.0 as usize].ty);
+                push_indent(out, indent);
+                let _ = writeln!(out, "var {name}: {};", ty.wgsl());
+                push_indent(out, indent);
+                let _ = writeln!(out, "var {name}_set = false;");
+            }
+            emit_lets(arena, analysis, &bindings.nodes, indent, out);
+        }
+        if let Stmt::DeclVar { var_id, .. } = stmt
+            && analysis.aliases.contains(var_id)
+        {
+            emit_bindings(arena, analysis, *var_id, indent, out);
+            continue;
+        }
         push_indent(out, indent);
         match stmt {
             Stmt::DeclVar {
@@ -345,14 +390,7 @@ pub fn emit_stmts(
                 let _ = write!(out, "var {vname}: {} = ", ty.wgsl());
                 emit_expr(arena, analysis, *init, out);
                 out.push_str(";\n");
-                if let Some(bindings) = analysis.after_load.get(var_id) {
-                    for &id in bindings {
-                        push_indent(out, indent);
-                        let _ = write!(out, "let {} = ", analysis.hoisted_names[&id]);
-                        emit_expr_inline(arena, analysis, id, out);
-                        out.push_str(";\n");
-                    }
-                }
+                emit_bindings(arena, analysis, *var_id, indent, out);
             }
             Stmt::AssignVar { var_id, value } => {
                 let vname = analysis.var_names.get(var_id).map_or("_v", String::as_str);
@@ -420,14 +458,27 @@ pub fn emit_stmts(
                 let _ = write!(out, "; {vname} < ");
                 emit_expr(arena, analysis, *end, out);
                 let _ = writeln!(out, "; {vname} = {vname} + {step}) {{");
+                emit_bindings(arena, analysis, *iter_var, indent + 1, out);
                 emit_stmts(arena, analysis, body, indent + 1, out);
                 push_indent(out, indent);
                 out.push_str("}\n");
             }
-            Stmt::While { cond, body } => {
-                out.push_str("while (");
-                emit_expr(arena, analysis, *cond, out);
-                out.push_str(") {\n");
+            Stmt::While { header, cond, body } => {
+                let start = out.len();
+                out.push_str("loop {\n");
+                let empty = out.len();
+                emit_stmts(arena, analysis, header, indent + 1, out);
+                if out.len() == empty {
+                    out.truncate(start);
+                    out.push_str("while (");
+                    emit_expr(arena, analysis, *cond, out);
+                    out.push_str(") {\n");
+                } else {
+                    push_indent(out, indent + 1);
+                    out.push_str("if (!");
+                    emit_expr(arena, analysis, *cond, out);
+                    out.push_str(") { break; }\n");
+                }
                 emit_stmts(arena, analysis, body, indent + 1, out);
                 push_indent(out, indent);
                 out.push_str("}\n");
@@ -444,6 +495,49 @@ pub fn emit_stmts(
                 out.push_str(";\n");
             }
         }
+    }
+}
+
+/// Emit the shared expressions that depend on `var_id` right after its declaration.
+pub fn emit_bindings(
+    arena: &TslArena,
+    analysis: &EntryAnalysis,
+    var_id: u32,
+    indent: usize,
+    out: &mut String,
+) {
+    if let Some(ids) = analysis.after_load.get(&var_id) {
+        emit_lets(arena, analysis, ids, indent, out);
+    }
+}
+
+/// Emit one `let` for each expression of `ids`, or the code that computes it once in a loop.
+pub fn emit_lets(
+    arena: &TslArena,
+    analysis: &EntryAnalysis,
+    ids: &[NodeId],
+    indent: usize,
+    out: &mut String,
+) {
+    for &id in ids {
+        let name = &analysis.hoisted_names[&id];
+        push_indent(out, indent);
+        if let Some(guard) = analysis.guards.get(&id) {
+            let _ = writeln!(out, "if (!{name}_set) {{");
+            emit_lets(arena, analysis, guard, indent + 1, out);
+            push_indent(out, indent + 1);
+            let _ = write!(out, "{name} = ");
+            emit_expr_inline(arena, analysis, id, out);
+            out.push_str(";\n");
+            push_indent(out, indent + 1);
+            let _ = writeln!(out, "{name}_set = true;");
+            push_indent(out, indent);
+            out.push_str("}\n");
+            continue;
+        }
+        let _ = write!(out, "let {name} = ");
+        emit_expr_inline(arena, analysis, id, out);
+        out.push_str(";\n");
     }
 }
 

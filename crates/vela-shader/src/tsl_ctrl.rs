@@ -62,7 +62,7 @@ pub fn loop_range(start: Uint, end: Uint, body_fn: impl FnOnce(Uint)) {
         id
     });
     let idx_expr = Uint(with_arena(|a| {
-        a.intern(TslType::U32, NodeOp::ReadVar(iter_var), false)
+        a.intern(TslType::U32, NodeOp::ReadVar(iter_var), true)
     }));
     body_fn(idx_expr);
     let body = with_arena(|a| a.stmt_stack.pop().unwrap_or_default());
@@ -78,14 +78,16 @@ pub fn loop_range(start: Uint, end: Uint, body_fn: impl FnOnce(Uint)) {
     });
 }
 
-/// GPU `while cond { ... }` loop.
-pub fn while_(cond: Bool, body_fn: impl FnOnce()) {
+/// GPU `while cond { ... }` loop. `cond_fn` builds the condition inside the loop, so its reads
+/// repeat before every pass; a value read before the loop keeps what it had there.
+pub fn while_(cond_fn: impl FnOnce() -> Bool, body_fn: impl FnOnce()) {
+    with_arena(|a| a.stmt_stack.push(Vec::with_capacity(4)));
+    let cond = cond_fn().0;
+    let header = with_arena(|a| a.stmt_stack.pop().unwrap_or_default());
     with_arena(|a| a.stmt_stack.push(Vec::with_capacity(8)));
     body_fn();
     let body = with_arena(|a| a.stmt_stack.pop().unwrap_or_default());
-    with_arena(|a| {
-        a.push_stmt(Stmt::While { cond: cond.0, body });
-    });
+    with_arena(|a| a.push_stmt(Stmt::While { header, cond, body }));
 }
 
 #[inline]
@@ -140,11 +142,16 @@ impl UniformRef {
 /// Bind a mutable resource read at the builder's current program point.
 /// No `Var` is exposed for this binding, so dependent expressions can share it.
 pub fn snapshot<T: TslValue>(init: NodeId) -> T {
+    snapshot_named("load", init)
+}
+
+/// [`snapshot`] with a name for the WGSL variable.
+pub fn snapshot_named<T: TslValue>(name: &'static str, init: NodeId) -> T {
     let id = with_arena(|a| {
         let var_id = a.alloc_var_id();
         a.push_stmt(Stmt::DeclVar {
             var_id,
-            name: Cow::Borrowed("load"),
+            name: Cow::Borrowed(name),
             ty: T::TY,
             init,
         });

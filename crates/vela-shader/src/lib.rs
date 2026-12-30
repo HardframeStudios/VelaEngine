@@ -69,7 +69,9 @@ pub mod retire;
 pub mod submission;
 pub mod tsl;
 pub mod tsl_ctrl;
+pub mod tsl_flow;
 pub mod tsl_ops;
+pub mod tsl_place;
 pub mod tsl_wgsl;
 #[cfg(feature = "wgpu")]
 pub mod wgpu_ext;

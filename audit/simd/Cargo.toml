@@ -1,0 +1,22 @@
+[package]
+name = "audit-simd"
+version = "0.0.0"
+edition = "2024"
+publish = false
+description = "Proof-of-concept probes for the Vela CPU SIMD audit (not part of the engine)."
+
+# Detached from the root workspace so a `-C target-cpu=native` rebuild touches only glam + vela core.
+[workspace]
+
+[dependencies]
+vela = { path = "../..", default-features = false, features = ["software"] }
+glam = { version = "0.34.3", default-features = false, features = ["std", "f64"] }
+
+[lints.clippy]
+allow_attributes = "deny"
+too_many_arguments = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+
+[profile.release]
+debug = 1

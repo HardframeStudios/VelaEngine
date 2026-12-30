@@ -676,12 +676,7 @@ pub fn stencil_masked(
     out: &mut [f32],
     params: StencilParams,
 ) {
-    let StencilParams {
-        stride,
-        k,
-        damping,
-        dt,
-    } = params;
+    let stride = params.stride;
     let n = out.len();
     assert_eq!(velocity.len(), n);
     assert_eq!(degree.len(), n);
@@ -698,9 +693,9 @@ pub fn stencil_masked(
             let dp = degree.as_ptr();
             let vp = velocity.as_mut_ptr();
             let op = out.as_mut_ptr();
-            let vk = vdupq_n_f32(k);
-            let vdamp = vdupq_n_f32(damping);
-            let vdt = vdupq_n_f32(dt);
+            let vk = vdupq_n_f32(params.k);
+            let vdamp = vdupq_n_f32(params.damping);
+            let vdt = vdupq_n_f32(params.dt);
             let zero = vdupq_n_f32(0.);
             let mut i = 0usize;
             while i + 8 <= n {
@@ -782,9 +777,9 @@ pub fn stencil_masked(
             let dp = degree.as_ptr();
             let vp = velocity.as_mut_ptr();
             let op = out.as_mut_ptr();
-            let vk = _mm256_set1_ps(k);
-            let vdamp = _mm256_set1_ps(damping);
-            let vdt = _mm256_set1_ps(dt);
+            let vk = _mm256_set1_ps(params.k);
+            let vdamp = _mm256_set1_ps(params.damping);
+            let vdt = _mm256_set1_ps(params.dt);
             let zero = _mm256_setzero_ps();
             let mut i = 0usize;
             while i + 8 <= n {
@@ -838,9 +833,9 @@ pub fn stencil_masked(
             let dp = degree.as_ptr();
             let vp = velocity.as_mut_ptr();
             let op = out.as_mut_ptr();
-            let vk = _mm_set1_ps(k);
-            let vdamp = _mm_set1_ps(damping);
-            let vdt = _mm_set1_ps(dt);
+            let vk = _mm_set1_ps(params.k);
+            let vdamp = _mm_set1_ps(params.damping);
+            let vdt = _mm_set1_ps(params.dt);
             let zero = _mm_setzero_ps();
             let mut i = 0usize;
             while i + 4 <= n {

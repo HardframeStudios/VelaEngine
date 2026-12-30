@@ -298,9 +298,14 @@ impl Pool {
         if !dt.is_finite() || dt <= 0. {
             return;
         }
-        let [decay, travel, lift] = flight(dt, drag);
-        let shift = acceleration * lift;
-        let impulse = acceleration * travel;
+        #[cfg(any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        ))]
+        let (decay, travel, shift, impulse) = {
+            let [decay, travel, lift] = flight(dt, drag);
+            (decay, travel, acceleration * lift, acceleration * travel)
+        };
 
         #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
         {

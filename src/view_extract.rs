@@ -1,7 +1,9 @@
-//! Secondary extraction helpers for [`RenderList`]: [`InstancedMesh`] rows and [`SphereCloud`]s.
+//! Instance, cloud and cluster extraction for [`RenderList`].
 use super::{Batch, Instance, InstanceTable, RenderList, ViewError, ViewStats, lod};
 #[cfg(feature = "clouds")]
 use super::{CloudBatch, in_frustum};
+#[cfg(feature = "virtual-geometry")]
+use super::{ClusterDraw, MeshExtractCtx};
 #[cfg(feature = "clouds")]
 use crate::cloud::{self, CloudInstance, SphereCloud};
 use crate::{
@@ -404,5 +406,119 @@ impl RenderList {
             }
         }
         Ok(())
+    }
+}
+
+impl RenderList {
+    /// Place the visible instances when some are drawn by clusters: whole
+    /// instances fill each batch from its start, clustered ones its tail, and
+    /// the cluster runs learn the final position of their instance.
+    pub fn place_with_clusters(&mut self, meshes: &Column<Mesh>) {
+        let (mut partial, mut cluster) = (0, 0);
+        for (v, &(batch, i)) in self.visible.iter().enumerate() {
+            let dst = if self.partial.get(partial) == Some(&(v as u32)) {
+                partial += 1;
+                let dst = self.tails[batch];
+                self.tails[batch] += 1;
+                while let Some(c) = self.clusters.get_mut(cluster)
+                    && c.instance == v as u32
+                {
+                    c.instance = dst;
+                    cluster += 1;
+                }
+                dst
+            } else {
+                let end = &mut self.batches[batch].instances.end;
+                *end += 1;
+                *end - 1
+            } as usize;
+            self.objects[dst] = meshes.ids[i];
+            self.rows[dst] = i as u32;
+            if !self.skip_cpu_instances {
+                self.instances[dst] = self.table.instances[i];
+            }
+        }
+        for (b, &tail) in self.batches.iter_mut().zip(&self.tails) {
+            b.instances.end = tail;
+        }
+    }
+    /// Cull the clusters of one visible instance unless its box lies entirely in
+    /// the frustum, and record the runs in view. Kept out of line: the per-mesh
+    /// loop of [`RenderList::classify`] stays small for scenes without clusters.
+    #[inline(never)]
+    #[cfg(feature = "virtual-geometry")]
+    pub fn classify_clusters(&mut self, ctx: &MeshExtractCtx, row: usize, batch: usize) {
+        let geometry = self.batches[batch].geometry.clone();
+        let Some(clusters) = geometry.clusters() else {
+            return;
+        };
+        let world = &self.table.instances[row].world();
+        let bounds = self.table.bounds(row);
+        let (center, half) = (bounds.center.to_array(), bounds.half_size.to_array());
+        if self.cluster_group == 0 && simd::box_inside_planes(&ctx.planes, center, half) {
+            return;
+        }
+        let instance = self.visible.len() as u32;
+        self.stats.clusters += clusters.len();
+        let mesh_bounds = geometry.bounds();
+        self.stats.clusters_visible +=
+            self.cluster_cull
+                .run_bounded(&ctx.planes, world, mesh_bounds, clusters);
+        let (draws, triangles) = (&mut self.clusters, &mut self.stats.triangles);
+        let (group, boxes, cull) = (
+            self.cluster_group as usize,
+            &mut self.cluster_boxes,
+            &self.cluster_cull,
+        );
+        let local_boxes = clusters.boxes();
+        // Corners of the range being grown, and the group of clusters it belongs to.
+        let (mut low, mut high, mut current) = (Vec3::ZERO, Vec3::ZERO, usize::MAX);
+        simd::for_each_bit(&cull.mask, |cluster| {
+            let [first_index, index_count] = clusters.ranges[cluster];
+            *triangles += u64::from(index_count / 3);
+            let same_group = group == 0 || cluster / group == current;
+            let grown = match draws.last_mut() {
+                Some(run)
+                    if same_group
+                        && run.instance == instance
+                        && run.first_index + run.index_count == first_index =>
+                {
+                    run.index_count += index_count;
+                    true
+                }
+                _ => {
+                    draws.push(ClusterDraw {
+                        batch: batch as u32,
+                        instance,
+                        first_index,
+                        index_count,
+                    });
+                    false
+                }
+            };
+            if group == 0 {
+                return;
+            }
+            current = cluster / group;
+            let (wc, wh) = simd::transform_box(
+                world,
+                local_boxes.center(cluster),
+                local_boxes.half(cluster),
+            );
+            let center = Vec3::from(wc);
+            let half = Vec3::from(wh);
+            if grown {
+                (low, high) = (low.min(center - half), high.max(center + half));
+            } else {
+                (low, high) = (center - half, center + half);
+                boxes.push([0.; 8]);
+            }
+            if let Some(slot) = boxes.last_mut() {
+                let (c, h) = (low * 0.5 + high * 0.5, high * 0.5 - low * 0.5);
+                *slot = [c.x, c.y, c.z, 0., h.x, h.y, h.z, 0.];
+            }
+        });
+        self.partial.push(instance);
+        self.batches[batch].clustered += 1;
     }
 }

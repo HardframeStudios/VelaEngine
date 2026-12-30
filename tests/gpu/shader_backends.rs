@@ -11,7 +11,12 @@ use naga::{
     proc::{BoundsCheckPolicies, BoundsCheckPolicy},
     valid::{Capabilities, ModuleInfo, ValidationFlags, Validator},
 };
-use std::{collections::HashSet, panic::AssertUnwindSafe, path::Path};
+use std::{
+    collections::HashSet,
+    panic::{AssertUnwindSafe, resume_unwind},
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 use vela::{
     gpu::wgpu as w,
     prelude::*,
@@ -722,6 +727,32 @@ pub fn built_at_runtime() -> TestResult<Vec<(&'static str, CompiledShader)>> {
     ])
 }
 
+/// `task` of every index below `count`, in order, on threads of its own. The pool of the engine
+/// serves one caller at a time: beside another test that holds it, all the work would stay on
+/// this thread and take minutes.
+pub fn on_own_threads<T: Send>(count: usize, task: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let claim = || Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&index| index < count);
+        std::iter::from_fn(claim)
+            .map(|index| (index, task(index)))
+            .collect::<Vec<_>>()
+    };
+    let mut done = Vec::with_capacity(count);
+    std::thread::scope(|scope| {
+        let helpers = workers::cpu_count().min(count);
+        let helpers: Vec<_> = (0..helpers).map(|_| scope.spawn(work)).collect();
+        for helper in helpers {
+            match helper.join() {
+                Ok(part) => done.extend(part),
+                Err(panic) => resume_unwind(panic),
+            }
+        }
+    });
+    done.sort_unstable_by_key(|&(index, _)| index);
+    done.into_iter().map(|(_, value)| value).collect()
+}
+
 /// Writes what `cargo run -p vela-web-tests -- shaders` gives to Chrome, whose rules for WGSL
 /// are stricter than those of naga: a file for each text into the directory `VELA_WGSL`.
 #[test]
@@ -730,7 +761,7 @@ fn write_every_shader() -> TestResult {
     let directory = std::env::var_os("VELA_WGSL").ok_or("VELA_WGSL names no directory")?;
     let directory = Path::new(&directory);
     let jobs = variants(IN_CHROME)?;
-    let compiled = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
+    let compiled = on_own_threads(jobs.len(), |index| {
         let (name, source, contract) = &jobs[index];
         shader::glsl::compile_preprocessed(source.clone(), contract.clone())
             .map(|compiled| (name.as_str(), compiled.wgsl))
@@ -753,7 +784,7 @@ fn write_every_shader() -> TestResult {
 #[test]
 fn every_entry_point_translates_to_every_backend() -> TestResult {
     let jobs = variants(EXHAUSTIVE)?;
-    let mut results = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
+    let mut results = on_own_threads(jobs.len(), |index| {
         let (name, source, contract) = &jobs[index];
         match shader::glsl::compile_preprocessed(source.clone(), contract.clone()) {
             Ok(compiled) => translate(name, &compiled.wgsl),

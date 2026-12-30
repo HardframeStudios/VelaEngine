@@ -81,6 +81,8 @@ same bytes as before, except with `--profile astc`.
   Custom tone mapping and display transforms of the post chain are `LazyRender`.
 - `--max-texture-size` averages colour in linear light. Capped textures are no
   longer darker than the original: a black and white checker becomes 188, not 128.
+- A call of a GLSL function that has a prototype and no body is an error. It did nothing, without
+  a word, if the function returns no value.
 - Base maps of `BLEND` materials weight colour by alpha, and so do those of `MASK`
   materials when capped. The dark fringe around soft edges in the distance is
   gone. The colour of `OPAQUE` materials ignores alpha, as glTF asks.

@@ -1,0 +1,25 @@
+
+thread 'main' (2332471) panicked at /home/barmazoid/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/backend/wgpu_core.rs:1965:22:
+wgpu error: Validation Error
+
+Caused by:
+  In Queue::write_buffer
+    Copy at offset 9504 for 5376 bytes would end up overrunning the bounds of the Destination buffer of size 12288
+
+
+stack backtrace:
+   0: __rustc::rust_begin_unwind
+   1: core::panicking::panic_fmt
+   2: wgpu::backend::wgpu_core::default_error_handler
+   3: <wgpu::backend::wgpu_core::ContextWgpuCore>::handle_error_inner
+   4: <wgpu::backend::wgpu_core::ContextWgpuCore>::handle_error_nolabel::<wgpu_core::device::queue::QueueWriteError>
+   5: <wgpu::api::queue::Queue>::write_buffer
+   6: <vela::gpu::pool::GeometryPool>::write
+   7: <vela::gpu::pool::GeometryPool>::ensure
+   8: <vela::gpu::Stream>::upload
+   9: <vela::lighting::LightingPipeline>::prepare
+  10: <garden::GardenDemo>::draw
+  11: garden::bench::measure_row
+  12: garden::bench::run
+  13: garden::main
+note: Some details are omitted, run with `RUST_BACKTRACE=full` for a verbose backtrace.

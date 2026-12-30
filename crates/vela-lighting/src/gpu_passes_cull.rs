@@ -152,6 +152,12 @@ impl LitRenderer {
                 self.culler
                     .encode_cluster_early_cull(&mut cpass, &self.culler.main_clusters);
             }
+            crate::audit_probe::gap_mark(
+                &mut self.timers,
+                encoder,
+                crate::gpu_timers::AUD_GAP_COPY1,
+                false,
+            );
             if has_dag {
                 self.culler
                     .dag

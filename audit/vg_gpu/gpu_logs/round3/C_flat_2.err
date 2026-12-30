@@ -1,0 +1,10 @@
+
+thread 'main' (2328700) panicked at /home/barmazoid/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/wgpu-30.0.2/src/backend/wgpu_core.rs:1965:22:
+wgpu error: Validation Error
+
+Caused by:
+  In Queue::write_buffer
+    Copy at offset 9504 for 5376 bytes would end up overrunning the bounds of the Destination buffer of size 12288
+
+
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace

@@ -127,6 +127,9 @@ pub use gpu_targets::{ScreenViews, reverse_z_shadow_sampler};
 pub mod gpu_timers;
 
 #[cfg(feature = "gpu")]
+pub mod audit_probe;
+
+#[cfg(feature = "gpu")]
 pub mod gpu_upload;
 
 #[cfg(all(feature = "gpu", feature = "hdr"))]

@@ -340,6 +340,22 @@ impl LitRenderer {
             return;
         }
         let count = inputs.cascade_count.min(4);
+        if crate::audit_probe::timers_on() {
+            let ts_probe = self
+                .timers
+                .as_mut()
+                .and_then(|t| t.compute_writes(crate::gpu_timers::AUD_PROBE_FRAME));
+            let _probe = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+                label: Some("vela audit frame probe"),
+                timestamp_writes: ts_probe,
+            });
+        }
+        if crate::audit_probe::counts_on() {
+            eprintln!(
+                "audit-shadow caching_active={} rebuild_static_mask={:#06b} cascades={count}",
+                inputs.caching_active, inputs.rebuild_static_mask
+            );
+        }
 
         // Pre-count scheduled render passes and check whether any shadow cascade uses GPU clusters.
         let mut total_passes = 0usize;
@@ -395,8 +411,11 @@ impl LitRenderer {
 
         // Cull and compact all active shadow cascade cluster/DAG slots in batched compute passes.
         if any_shadow_clusters {
-            let run_stage = |cpass: &mut w::ComputePass<'_>, stage: u8| {
+            let run_stage = |cpass: &mut w::ComputePass<'_>, stage: u8, only: Option<usize>| {
                 for i in 0..count {
+                    if only.is_some_and(|o| o != i) {
+                        continue;
+                    }
                     let mut run = |slot: &crate::gpu_cull::ClusterSlotBuffers| {
                         if !slot.has_any() {
                             return;
@@ -508,6 +527,49 @@ impl LitRenderer {
                     }
                 }
 
+                if has_movable && crate::audit_probe::skip_far(i) {
+                    continue;
+                }
+                if has_movable && crate::audit_probe::timers_on() {
+                    let slot_whole = crate::gpu_timers::AUD_SHADOW_PASS + 2 * i;
+                    for (k, slot) in [slot_whole, slot_whole + 1].into_iter().enumerate() {
+                        let ts = self.timers.as_mut().and_then(|t| t.render_writes(slot));
+                        let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                            label: Some("vela audit shadow movable split"),
+                            timestamp_writes: ts,
+                            depth_stencil_attachment: Some(w::RenderPassDepthStencilAttachment {
+                                view: &self.shadow_targets.active_layer_views[i],
+                                depth_ops: Some(w::Operations {
+                                    load: if k == 0 {
+                                        w::LoadOp::Clear(0.0)
+                                    } else {
+                                        w::LoadOp::Load
+                                    },
+                                    store: w::StoreOp::Store,
+                                }),
+                                stencil_ops: None,
+                            }),
+                            ..Default::default()
+                        });
+                        pass.set_pipeline(&self.shadow_pipeline);
+                        pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
+                        if k == 0 {
+                            draw_mesh_stream(&mut pass, &inputs.movable_streams[i]);
+                        } else if movable_clusters
+                            && let Some(buffers) = inputs.movable_streams[i].buffers
+                        {
+                            pass.set_pipeline(&self.culler.shadow_virtual);
+                            pass.set_bind_group(0, &self.shadow_bg, &[dyn_off]);
+                            pass.set_bind_group(1, buffers.instances, &[]);
+                            GpuClusterCuller::draw_virtual_slot(
+                                &mut pass,
+                                &self.culler.shadow_movable_clusters[i],
+                                false,
+                            );
+                        }
+                    }
+                    continue;
+                }
                 if has_movable {
                     let ts = shadow_pass_ts(&mut self.timers, &mut pass_idx, total_passes);
                     let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {

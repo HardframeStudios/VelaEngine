@@ -24,8 +24,9 @@ mod verdict;
 use std::{
     env,
     error::Error,
-    fs,
-    path::{Path, PathBuf},
+    fs::{self, File, TryLockError},
+    hash::{DefaultHasher, Hash, Hasher},
+    path::{self, Path, PathBuf},
     process::{Command, ExitCode, Stdio},
     thread,
     time::{Duration, Instant},
@@ -33,6 +34,8 @@ use std::{
 use times::{FRAMES, GPU, Times};
 use verdict::{MIN_PAIRS, Verdict};
 
+/// Set where cargo runs this program in place of `rustc`.
+const AS_RUSTC: &str = "VELA_COMPARE_AS_RUSTC";
 const LOOKS: u32 = 3;
 const LOOK_PAUSE: Duration = Duration::from_millis(700);
 
@@ -97,7 +100,11 @@ impl Options {
 }
 
 fn main() -> ExitCode {
-    match compare() {
+    let result = match env::var_os(AS_RUSTC) {
+        Some(_) => rustc(),
+        None => compare(),
+    };
+    match result {
         Ok(false) => ExitCode::SUCCESS,
         Ok(true) => ExitCode::FAILURE,
         Err(error) => {
@@ -105,6 +112,13 @@ fn main() -> ExitCode {
             ExitCode::from(2)
         }
     }
+}
+
+/// Stands before `rustc` and changes nothing: see [`Store::wrapper`].
+fn rustc() -> Outcome<bool> {
+    let mut args = env::args_os().skip(1);
+    let program = args.next().ok_or("no compiler to run")?;
+    Ok(!Command::new(program).args(args).status()?.success())
 }
 
 fn compare() -> Outcome<bool> {
@@ -375,7 +389,19 @@ fn gpu_load() -> Option<u32> {
 /// reuse a newer base library even when the working sources differ.
 struct Store<'a> {
     root: &'a Path,
+    /// Where the working copy is built: `CARGO_TARGET_DIR`, or its own `target`.
+    target: PathBuf,
     folder: PathBuf,
+    /// Tells this working copy from others in the same folder. Empty if the folder is its own.
+    id: String,
+    /// The program that keeps the crates of this working copy, and of the commits it is compared
+    /// with, apart from those of another one in the same target folder. Cargo would take the
+    /// library of the other copy for its own unless a source is newer. It names the crates of a
+    /// workspace by `RUSTC_WORKSPACE_WRAPPER` too, and still shares those of the registry. Both
+    /// sides take the same one, so that they are built alike.
+    wrapper: Option<PathBuf>,
+    /// Held while something is built: the folder may be shared.
+    lock: File,
     options: &'a Options,
 }
 
@@ -385,15 +411,35 @@ impl<'a> Store<'a> {
         fs::create_dir_all(folder.join("builds"))?;
         Ok(Self {
             root,
+            target,
             folder,
+            id: String::new(),
+            wrapper: None,
+            lock,
             options,
-        })
+        };
+        let own = fs::canonicalize(root)?;
+        // One spelling of the path, for cargo goes by it.
+        let folder = fs::canonicalize(&store.folder)?;
+        if !folder.starts_with(&own) {
+            let mut hasher = DefaultHasher::new();
+            own.hash(&mut hasher);
+            store.id = format!("-{:016x}", hasher.finish());
+            let name = format!("rustc{}{}", store.id, env::consts::EXE_SUFFIX);
+            let wrapper = folder.join(name);
+            if !wrapper.exists() {
+                copy_whole(&env::current_exe()?, &wrapper)?;
+            }
+            store.wrapper = Some(wrapper);
+        }
+        Ok(store)
     }
 
     fn build(&self, sha: &str, example: &str) -> Outcome<PathBuf> {
         let name = format!(
-            "{sha}-{example}-{}",
-            self.options.features.replace(',', "+")
+            "{sha}-{example}-{}{}",
+            self.options.features.replace(',', "+"),
+            self.id
         );
         let kept = self
             .folder
@@ -402,13 +448,17 @@ impl<'a> Store<'a> {
         if kept.exists() {
             return Ok(kept);
         }
-        let tree = self.folder.join("tree");
+        // A worktree belongs to one repository, so another clone needs one of its own.
+        let tree = self.folder.join(format!("tree{}", self.id));
         let path = tree.to_string_lossy();
         if tree.join(".git").exists() {
             if git(&tree, &["rev-parse", "HEAD"]).ok().as_deref() != Some(sha) {
                 git(&tree, &["checkout", "-q", "--force", "--detach", sha])?;
             }
         } else {
+            if tree.exists() {
+                fs::remove_dir_all(&tree)?;
+            }
             git(self.root, &["worktree", "prune"])?;
             git(
                 self.root,
@@ -418,6 +468,16 @@ impl<'a> Store<'a> {
         println!("building {example} at {}", &sha[..sha.len().min(7)]);
         self.cargo(&tree, &self.folder.join("commits"), example, &kept)?;
         Ok(kept)
+    }
+
+    /// Whether `tree` is a worktree of this repository. It is not once the repository has moved,
+    /// was deleted, or was copied together with its target folder.
+    fn owns(&self, tree: &Path) -> bool {
+        // Without a `.git` of its own git would answer for the folder around it.
+        tree.join(".git").exists()
+            && repository(tree)
+                .and_then(|of_tree| Ok(of_tree == repository(self.root)?))
+                .unwrap_or(false)
     }
 
     fn build_working_copy(&self, example: &str) -> Outcome<PathBuf> {
@@ -444,6 +504,11 @@ impl<'a> Store<'a> {
                 "--example",
                 example,
             ]);
+        if let Some(wrapper) = &self.wrapper {
+            command
+                .env("RUSTC_WORKSPACE_WRAPPER", wrapper)
+                .env(AS_RUSTC, "1");
+        }
         match self.options.features.as_str() {
             "all" => command.arg("--all-features"),
             list => command.args(["--no-default-features", "--features", list]),
@@ -452,8 +517,7 @@ impl<'a> Store<'a> {
             return Err(format!("{example} does not build").into());
         }
         let file = format!("release/examples/{example}{}", env::consts::EXE_SUFFIX);
-        fs::copy(target.join(file), to)?;
-        Ok(())
+        copy_whole(&target.join(file), to)
     }
 }
 
@@ -462,6 +526,20 @@ fn commit(root: &Path, revision: &str) -> Outcome<String> {
         root,
         &["rev-parse", "--verify", &format!("{revision}^{{commit}}")],
     )
+}
+
+/// The folder that all worktrees of the repository around `folder` share.
+fn repository(folder: &Path) -> Outcome<PathBuf> {
+    let path = git(folder, &["rev-parse", "--git-common-dir"])?;
+    Ok(fs::canonicalize(folder.join(path))?)
+}
+
+/// Copies a program so that `to` never holds a part of it: it is kept for as long as it exists.
+fn copy_whole(from: &Path, to: &Path) -> Outcome {
+    let mut part = to.as_os_str().to_owned();
+    part.push(".part");
+    fs::copy(from, &part)?;
+    Ok(fs::rename(&part, to)?)
 }
 
 fn git(folder: &Path, args: &[&str]) -> Outcome<String> {

@@ -91,11 +91,13 @@ impl Field {
     pub fn bin(&self, value: f32) -> usize {
         (((value + self.limit) * self.inv_cell) as usize).min(Self::SIDE - 1)
     }
+    /// Bits of the blocks near `p`.
+    ///
+    /// # Panics
+    /// If `cells` was changed to less than `SIDE * SIDE`.
     #[inline(always)]
     pub fn mask(&self, p: Vec3A) -> u32 {
-        let idx = self.bin(p.z) * Self::SIDE + self.bin(p.x);
-        // SAFETY: `bin` clamps both coordinates to `< Self::SIDE`, and `cells.len() == SIDE * SIDE`.
-        unsafe { *self.cells.get_unchecked(idx) }
+        self.cells[self.bin(p.z) * Self::SIDE + self.bin(p.x)]
     }
     /// Returns the contact normal and signed rise to the top of the obstacle.
     /// Prioritize a loaded wall over the floor at its foot, so the tread can

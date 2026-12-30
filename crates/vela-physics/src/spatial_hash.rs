@@ -42,6 +42,9 @@ pub fn hash_cell(x: i32, y: i32, z: i32, mask: usize) -> usize {
 }
 
 /// Vectorized coordinate flooring + Teschner cell hashing for `Vec3A` positions.
+///
+/// # Panics
+/// If an output slice is shorter than `positions`.
 #[inline]
 pub fn hash_positions_a(
     positions: &[Vec3A],
@@ -53,8 +56,9 @@ pub fn hash_positions_a(
     out_bucket: &mut [u32],
 ) {
     let n = positions.len();
-    debug_assert!(
-        out_cx.len() >= n && out_cy.len() >= n && out_cz.len() >= n && out_bucket.len() >= n
+    assert!(
+        out_cx.len() >= n && out_cy.len() >= n && out_cz.len() >= n && out_bucket.len() >= n,
+        "each output slice needs room for {n} positions"
     );
     let mut i = 0usize;
 
@@ -304,9 +308,12 @@ impl SpatialHash3D {
         }
     }
 
+    /// Empty the hash and make room for `n` particles. `false` leaves it empty: there is nothing
+    /// to build, or no cell of that size.
     #[inline]
     pub fn prepare_table(&mut self, n: usize, cell_size: f32) -> bool {
         if n == 0 || !cell_size.is_finite() || cell_size <= 0. {
+            self.clear();
             return false;
         }
         self.cell_size = cell_size;
@@ -351,6 +358,25 @@ impl SpatialHash3D {
         self.scz.resize(n, 0);
         self.sorig.resize(n, 0);
         true
+    }
+
+    /// Forget the particles and keep the memory.
+    pub fn clear(&mut self) {
+        // The next build resets the buckets that `non_empty` lists, so it has to be done here.
+        for b in self.non_empty.drain(..) {
+            let h = b as usize;
+            self.counts[h] = 0;
+            self.starts[h] = 0;
+            self.ends[h] = 0;
+            self.state[h] = BUCKET_EMPTY;
+        }
+        for v in [&mut self.sx, &mut self.sy, &mut self.sz] {
+            v.clear();
+        }
+        for v in [&mut self.scx, &mut self.scy, &mut self.scz] {
+            v.clear();
+        }
+        self.sorig.clear();
     }
 
     #[inline]
@@ -568,6 +594,19 @@ impl SpatialHash3D {
         let cy = (p[1] * inv).floor() as i32;
         let cz = (p[2] * inv).floor() as i32;
         let reach = (radius * inv).ceil() as i32;
+        // With more cells in reach than particles it is quicker to look at every particle. A
+        // radius of a thousand cells would otherwise visit billions of them.
+        if reach > 1 && (2. * f64::from(reach) + 1.).powi(3) > self.sx.len() as f64 {
+            for (((&x, &y), &z), &i) in self.sx.iter().zip(&self.sy).zip(&self.sz).zip(&self.sorig)
+            {
+                let delta = point - Vec3::new(x, y, z);
+                let d2 = delta.length_squared();
+                if d2 < r2 {
+                    visit(i as usize, delta, d2);
+                }
+            }
+            return;
+        }
         for dz in -reach..=reach {
             for dy in -reach..=reach {
                 for dx in -reach..=reach {

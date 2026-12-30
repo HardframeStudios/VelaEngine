@@ -179,6 +179,11 @@ same bytes as before, except with `--profile astc`.
   in the cascades it stood in. They could keep it since 0.1.15, until something else redrew them.
 - Boxes of meshes, clusters, tiles and sphere clouds hold all of their content far from the
   origin too, where the centre is rounded. Build or bake hierarchies again to get such boxes.
+- `Liquid` drops follow their parabola at any `dt`; at 30 Hz a drop thrown at 4 m/s rose 0.75 m
+  in place of 0.82. `step` and `step_with_parcel` now ask for the acceleration half a step ahead:
+  `Parcel::position` in the callback is there, not where the last step left it. The velocity of
+  water that lies still reads about `g * dt / 2` downwards, though it does not move: raise a
+  threshold that tells still water by it. The picture of the `pelagia` example changes slightly.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.

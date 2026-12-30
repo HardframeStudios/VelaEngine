@@ -269,3 +269,11 @@ pub fn same_mesh(a: &Data, b: &Data) -> bool {
         && bytemuck::cast_slice::<_, u8>(&c.gpu_clusters)
             == bytemuck::cast_slice::<_, u8>(&d.gpu_clusters)
 }
+
+/// Streams of [`same_mesh`] that only exist with baked light.
+pub fn same_light_uvs(_a: &Data, _b: &Data) -> bool {
+    #[cfg(feature = "asset-light")]
+    return _a.attributes.light_uvs == _b.attributes.light_uvs;
+    #[cfg(not(feature = "asset-light"))]
+    true
+}

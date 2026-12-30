@@ -12,6 +12,7 @@ use crate::{
 use std::{cmp::Reverse, collections::HashMap, sync::Arc};
 use wgpu as w;
 
+pub mod admission;
 pub mod handoff;
 
 #[derive(Debug, Clone, Copy)]
@@ -383,8 +384,9 @@ impl ResidencyManager {
     }
 
     /// Admit native flat meshlets before instantiating their nodes. Each flat
-    /// mesh is atomic. False means retry next frame; oversized meshes return
-    /// the minimum required cap instead of bypassing the upload limit.
+    /// mesh is atomic. False means retry next frame. Oversized meshes return
+    /// the minimum required cap instead of bypassing the upload limit, once all
+    /// the others are resident.
     pub fn prepare_geometry(
         &mut self,
         pool: &mut GeometryPool,
@@ -417,40 +419,18 @@ impl ResidencyManager {
             pool.enable_uvs(&self.device, &self.queue);
             self.stats.geometry_uploaded += backfill;
         }
+        let mut refused = None;
         for g in meshes {
             if pool.slot(g.key()).is_some_and(|s| s.index_count != 0) {
                 continue;
             }
-            let bytes = g.vertices().len() as u64 * (GeometryPool::VERTEX_BYTES + 8)
-                + g.indices().len() as u64 * 4
-                + g.clusters().filter(|c| c.dag.is_none()).map_or(0, |c| {
-                    c.gpu_clusters.len() as u64 * GeometryPool::CLUSTER_BYTES
-                        + (c.local_verts.len() + c.local_tris.len()) as u64 * 4
-                });
-            let limit = self.budget.upload_bytes_per_frame;
-            if bytes > limit {
-                return Err(BufferTooLarge {
-                    required: bytes,
-                    limit,
-                });
+            match self.admit_mesh(pool, g) {
+                Ok(true) => {}
+                Ok(false) => return Ok(false),
+                Err(error) => _ = refused.get_or_insert(error),
             }
-            if bytes > self.remaining_upload() {
-                return Ok(false);
-            }
-            self.trim_geometry(pool, self.flat_bytes + bytes);
-            let required = self.stats.geometry_bytes + bytes;
-            if required > self.budget.geometry_bytes {
-                return Err(BufferTooLarge {
-                    required,
-                    limit: self.budget.geometry_bytes,
-                });
-            }
-            pool.ensure_base(&self.device, &self.queue, g)?;
-            self.flat_bytes += bytes;
-            self.stats.geometry_uploaded += bytes;
-            self.stats.geometry_bytes = required;
         }
-        Ok(true)
+        refused.map_or(Ok(true), Err)
     }
 
     /// Request the projected longest side in pixels. Higher priority wins;

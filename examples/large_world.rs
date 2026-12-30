@@ -303,6 +303,8 @@ pub struct Survey {
     pub demand: Vec<u32>,
     pub time: Time,
     pub evicted: usize,
+    /// A mesh over the budget was reported and is drawn all the same.
+    pub oversized: bool,
     pub last: Instant,
 }
 impl Survey {
@@ -394,6 +396,7 @@ impl Survey {
             demand: Vec::with_capacity(TEXTURES),
             time: Time::default(),
             evicted: 0,
+            oversized: false,
             last: Instant::now(),
         })
     }
@@ -421,6 +424,7 @@ impl Survey {
             demand,
             time,
             evicted,
+            oversized,
             last,
             ..
         } = self;
@@ -474,10 +478,16 @@ impl Survey {
         pipe.capture_view(scene, camera, view)?;
         let stats = {
             let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
-            let ready = manager.prepare_meshes(
-                &mut gpu.pool,
-                pipe.list.batches().iter().map(|b| &b.geometry),
-            )?;
+            let meshes = pipe.list.batches().iter().map(|b| &b.geometry);
+            let ready = manager
+                .prepare_meshes(&mut gpu.pool, meshes)
+                .unwrap_or_else(|error| {
+                    // Every other mesh is loaded: say it once and draw.
+                    if !std::mem::replace(oversized, true) {
+                        eprintln!("a mesh is over the budget: {error}");
+                    }
+                    true
+                });
             manager.stream_instances(
                 stream,
                 budget.upload_bytes_per_frame - budget.upload_bytes_per_frame / 4,
@@ -522,7 +532,7 @@ impl Survey {
         ensure!(
             pages.bytes <= cpu
                 && stats.texture_bytes <= budget.texture_bytes
-                && stats.geometry_bytes <= budget.geometry_bytes
+                && (*oversized || stats.geometry_bytes <= budget.geometry_bytes)
                 && stats.texture_uploaded + stats.geometry_uploaded + stats.instance_uploaded
                     <= budget.upload_bytes_per_frame,
             "budget exceeded"

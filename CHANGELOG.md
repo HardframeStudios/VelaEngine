@@ -160,6 +160,11 @@ same bytes as before, except with `--profile astc`.
 - glTF cameras without `zfar` see 2000 km, not 1000 times their near
   distance. Set `BakeOptions::open_far` to choose another one.
 
+- One mesh above the streaming budget no longer keeps others from loading:
+  `ResidencyManager::prepare_geometry`, `prepare_meshes` and `prepare_view` return
+  `BufferTooLarge` once everything else is resident, and evict no pages for a mesh that
+  cannot fit. `examples/baked.rs` and `examples/large_world.rs` report it once and go on
+  drawing.
 - `vela_devtools::Hub::send`, `Stream::next_frame` and `Hub::comic` of future frames
   answer with an error in a browser, which cannot wait for its host, instead of
   panicking. `Hub::await_fresh` and the HTTP server (`vela_devtools::web`) are not

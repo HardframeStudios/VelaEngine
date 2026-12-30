@@ -5,7 +5,7 @@ use crate::{
     scene::{Object, Scene},
     view::{Instance, InstanceTable},
 };
-use glam::{Affine3A, Mat4, Vec3};
+use glam::{Affine3A, DAffine3, DMat4, DVec3, Mat4, Vec3};
 use std::collections::HashMap;
 
 pub type Rows = [[f32; 4]; 3];
@@ -60,6 +60,16 @@ pub fn classify(a: &Rows, b: &Rows) -> Change {
     } else {
         Change::Affine
     }
+}
+
+/// Takes a point of an object from where it is to where it was. The translation is in `f64`: far
+/// from zero its parts are as large as the distance and nearly cancel, and `f32` would leave an
+/// error of millimetres. An error of the turn grows only with the distance from the object.
+#[inline]
+pub fn way_back(old: &Affine3A, current: &Affine3A) -> DMat4 {
+    let turn = (old.matrix3 * current.matrix3.inverse()).as_dmat3();
+    let shift = old.translation.as_dvec3() - turn * current.translation.as_dvec3();
+    DMat4::from(DAffine3::from_mat3_translation(turn, shift))
 }
 
 #[derive(Clone, Copy)]
@@ -129,7 +139,7 @@ impl MotionHistory {
                             frame.view.as_dmat4().inverse() * frame.projection.as_dmat4().inverse(),
                         )
                     });
-                    (clip * Mat4::from(old * lens.inverse).as_dmat4() * inverse).as_mat4()
+                    (clip * way_back(&old, &lens.world) * inverse).as_mat4()
                 }
                 None => Mat4::ZERO,
             };
@@ -182,8 +192,7 @@ impl MotionHistory {
                             frame.view.as_dmat4().inverse() * frame.projection.as_dmat4().inverse(),
                         )
                     });
-                    let delta = world(old) * world(pose).inverse();
-                    (clip * Mat4::from(delta).as_dmat4() * inverse).as_mat4()
+                    (clip * way_back(&world(old), &world(pose)) * inverse).as_mat4()
                 }
                 _ => Mat4::ZERO,
             };
@@ -242,8 +251,8 @@ impl MotionHistory {
             let current = &table.instances[row].rows;
             let delta = prior.and_then(|old| match classify(&old, current) {
                 Change::Stationary => None,
-                Change::Translation => Some(Affine3A::from_translation(Vec3::from_array(
-                    std::array::from_fn(|i| old[i][3] - current[i][3]),
+                Change::Translation => Some(DMat4::from_translation(DVec3::from_array(
+                    std::array::from_fn(|i| f64::from(old[i][3]) - f64::from(current[i][3])),
                 ))),
                 Change::Affine => {
                     let world = table.instances[row].world();
@@ -251,11 +260,11 @@ impl MotionHistory {
                     if world.matrix3.determinant() == 0. || old_world.matrix3.determinant() == 0. {
                         return None;
                     }
-                    Some(old_world * world.inverse())
+                    Some(way_back(&old_world, &world))
                 }
             });
             let previous_from_current = match delta {
-                Some(delta) => (clip * Mat4::from(delta).as_dmat4() * inv_clip).as_mat4(),
+                Some(delta) => (clip * delta * inv_clip).as_mat4(),
                 None if prior.is_some() => return,
                 // No correspondence: w=0 rejects history even at identical depth.
                 None => Mat4::ZERO,

@@ -331,9 +331,10 @@ impl RenderList {
         let mask = std::mem::take(&mut self.mask);
         let mut last = (usize::MAX, 0usize);
         simd::for_each_bit(&mask, |row| {
-            // The blank kind of an unwritten row casts nothing.
+            // The blank kind of an unwritten row casts nothing, nor does a mesh on no layer.
             let kind = &table.kinds.kinds[table.kind[row] as usize];
-            let Some(level) = kind.levels.first().filter(|_| kind.cast_shadows) else {
+            let casts = kind.cast_shadows && kind.layers != 0;
+            let Some(level) = kind.levels.first().filter(|_| casts) else {
                 return;
             };
             let g = &level.geometry;

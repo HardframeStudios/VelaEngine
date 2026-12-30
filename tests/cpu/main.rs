@@ -17,6 +17,7 @@ pub mod dag_sheet_topology;
 pub mod devtools;
 pub mod effects;
 pub mod gameplay;
+pub mod glsl_words;
 pub mod lighting;
 pub mod lighting_brdf;
 #[cfg(all(feature = "pbr", feature = "texture-encode-bc"))]

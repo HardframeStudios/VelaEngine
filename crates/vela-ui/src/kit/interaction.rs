@@ -226,7 +226,6 @@ impl<M: Copy + Eq> Surface<M> {
         self.ui.buttons.clear();
         self.stops.clear();
         self.clip_stack.clear();
-        self.has_scroll = false;
         column(view).mount(&mut self.tree);
         let nodes = &mut self.tree.nodes;
         let [mw, mh] = nodes[0].size;
@@ -279,6 +278,11 @@ impl<M: Copy + Eq> Surface<M> {
             self.dialog = dismiss.map(|id| (id, restore));
         }
         let active = scope.map_or(0..self.tree.nodes.len(), |(_, range, _)| range);
+        // A modal limits interaction, not painting. Inactive siblings still need clipping.
+        self.has_scroll = self.tree.nodes[..active.start]
+            .iter()
+            .chain(&self.tree.nodes[active.end..])
+            .any(|node| is_scroll_role(node.role));
         let mut group_end = 0;
         let mut group_start = 0;
         for index in active {

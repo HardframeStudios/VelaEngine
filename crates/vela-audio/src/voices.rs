@@ -103,10 +103,11 @@ impl VoiceBudget {
                     TieBreaker::SlotIndex => u64::MAX - slot as u64,
                     TieBreaker::NewestOnset => voice.onset,
                 };
+                // Rank a stopping voice by the remaining envelope, not its pre-stop gain.
                 // Nonnegative finite f32 bits sort as unsigned integers.
                 self.candidates.push(Candidate {
                     slot,
-                    rank: (voice.priority, peak.to_bits(), tie),
+                    rank: (voice.priority, (peak * voice.fade_gain()).to_bits(), tie),
                     params,
                 });
                 if self.candidates.len() == self.candidates.capacity() {
@@ -170,7 +171,7 @@ impl VoiceBudget {
                 };
                 self.candidates.push(Candidate {
                     slot,
-                    rank: (voice.priority, peak.to_bits(), tie),
+                    rank: (voice.priority, (peak * voice.fade_gain()).to_bits(), tie),
                     params,
                 });
                 if self.candidates.len() == self.candidates.capacity() {

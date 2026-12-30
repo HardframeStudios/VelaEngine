@@ -6,7 +6,7 @@ use vela::{
     glam::Vec4,
 };
 use vela_texture::{
-    AlphaMode,
+    AlphaMode, Wrap,
     mips::{self, MapKind},
 };
 
@@ -103,6 +103,23 @@ pub fn layer_alpha(slot: Slot, materials: &[Surface], len: usize) -> Vec<AlphaMo
         }
     }
     modes
+}
+
+/// How every layer of `slot` goes on beyond its edges, along U and V. A layer that
+/// materials read in different ways repeats if it does for one of them: that way its
+/// mips stay seamless.
+pub fn layer_wraps(slot: Slot, materials: &[Surface], len: usize) -> Vec<[Wrap; 2]> {
+    let mut wraps = vec![None; len];
+    for m in materials {
+        let layer = m.maps.get(slot as usize).copied().unwrap_or(0) as usize;
+        if let Some(known) = layer.checked_sub(1).and_then(|i| wraps.get_mut(i)) {
+            let own = m.wrap.map(|code| Wrap::from_code(code).unwrap_or_default());
+            let [u, v] = known.unwrap_or(own);
+            let both = |a, b| if a == Wrap::Repeat { a } else { b };
+            *known = Some([both(u, own[0]), both(v, own[1])]);
+        }
+    }
+    wraps.into_iter().map(Option::unwrap_or_default).collect()
 }
 
 /// Cutoffs of the layers whose coverage can be kept, see [`layer_alpha`].

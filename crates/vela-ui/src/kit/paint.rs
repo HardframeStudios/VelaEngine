@@ -440,8 +440,8 @@ impl<M: Copy + Eq> Surface<M> {
         if content_h <= h + 1. || w < 8. || h < 12. {
             return;
         }
-        let track_h = (h - 4.).max(4.);
-        let thumb_h = (track_h * (h / content_h)).clamp(16., track_h);
+        let track_h = h - 4.;
+        let thumb_h = (track_h * (h / content_h)).max(16.).min(track_h);
         let max_scroll = (content_h - h).max(1.);
         let frac = (offset / max_scroll).clamp(0., 1.);
         let thumb_y = y + 2. + frac * (track_h - thumb_h);

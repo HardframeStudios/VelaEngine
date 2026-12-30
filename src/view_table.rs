@@ -116,7 +116,8 @@ pub struct InstanceTable {
     /// defines per-instance UV phases.
     #[cfg(feature = "instance-uv-phase")]
     pub uv_phases: Vec<u32>,
-    /// Per-row double-sided flag (`1` = two-sided default, `0` = single-sided backface cone culling).
+    /// Per-row sides: `1` = two-sided (default), `0` = single-sided with backface culling,
+    /// [`MIRRORED`] = single-sided under a transform that turns the winding over.
     pub double_sided: Vec<u8>,
     /// Index into `kinds` of every row: its geometry, levels, layers and flags.
     pub kind: Vec<u32>,
@@ -226,7 +227,7 @@ impl Rows<'_> {
             [cx[i], cy[i], cz[i]] = bounds.center.to_array();
             [hx[i], hy[i], hz[i]] = bounds.half_size.to_array();
             *instance = packed;
-            double_sided[i] = u8::from(mesh.double_sided);
+            double_sided[i] = sides(mesh, world);
             kind[i] = kinds.intern(mesh);
             lod_scale[i] = stretch(world.matrix3);
             any_clustered |= mesh.use_clusters && mesh.geometry.has_clusters();
@@ -249,7 +250,6 @@ impl Rows<'_> {
         let [cx, cy, cz, hx, hy, hz] = self.boxes;
         let start = self.first - base;
         let transforms = &im.transforms[start..start + self.instances.len()];
-        let double_sided = u8::from(im.mesh.double_sided);
         let material = pack_instance(&im.mesh, parent);
         for (i, (&local, instance)) in transforms.iter().zip(self.instances).enumerate() {
             let world = parent * local;
@@ -265,9 +265,23 @@ impl Rows<'_> {
             [hx[i], hy[i], hz[i]] = bounds.half_size.to_array();
             *instance = packed;
             self.kind[i] = kind;
-            self.double_sided[i] = double_sided;
+            self.double_sided[i] = sides(&im.mesh, world);
             self.lod_scale[i] = stretch(world.matrix3);
         }
+    }
+}
+/// A single-sided row whose world matrix mirrors it: its front faces wind the other way.
+pub const MIRRORED: u8 = 2;
+
+/// Value of [`InstanceTable::double_sided`] for a mesh under `world`.
+#[inline]
+pub fn sides(mesh: &Mesh, world: Affine3A) -> u8 {
+    if mesh.double_sided {
+        1
+    } else if world.matrix3.determinant() < 0. {
+        MIRRORED
+    } else {
+        0
     }
 }
 /// World box and instance of one mesh. The box is exactly
@@ -316,7 +330,7 @@ impl InstanceTable {
     /// True when `row` is two-sided (default `true` for unknown rows).
     #[inline]
     pub fn is_double_sided(&self, row: u32) -> bool {
-        self.double_sided.get(row as usize).copied().unwrap_or(1) != 0
+        !matches!(self.double_sided.get(row as usize), Some(&(0 | MIRRORED)))
     }
     pub fn boxes(&self) -> Boxes<'_> {
         Boxes {
@@ -673,7 +687,7 @@ impl InstanceTable {
         [self.cx[row], self.cy[row], self.cz[row]] = bounds.center.to_array();
         [self.hx[row], self.hy[row], self.hz[row]] = bounds.half_size.to_array();
         self.instances[row] = packed;
-        self.double_sided[row] = u8::from(mesh.double_sided);
+        self.double_sided[row] = sides(mesh, world);
         self.lod_scale[row] = stretch(world.matrix3);
         self.any_clustered |= mesh.use_clusters && mesh.geometry.has_clusters();
         self.any_lod |= mesh.has_lod();

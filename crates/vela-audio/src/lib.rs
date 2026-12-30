@@ -943,11 +943,12 @@ impl Mixer {
 
     /// Render voices into separate `dry` and `reverb_send` buses according to each voice's
     /// [`SendGain`] with zero heap allocations, allowing dry close-mic SFX/UI to bypass reverb.
+    /// Overwrites both. Past the end of the shorter one the other is silent.
     pub fn render_with_sends(&mut self, dry: &mut [Frame], reverb_send: &mut [Frame]) {
+        dry.fill([0.; 2]);
+        reverb_send.fill([0.; 2]);
         let len = dry.len().min(reverb_send.len());
         let (dry, rev) = (&mut dry[..len], &mut reverb_send[..len]);
-        dry.fill([0.; 2]);
-        rev.fill([0.; 2]);
         if self.bus.rate == 0 || len == 0 {
             return;
         }

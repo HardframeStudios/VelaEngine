@@ -184,6 +184,10 @@ pub struct VolumetricGpuState {
     pub god_rays_size: [u32; 2],
     pub scatter_current: Option<w::TextureView>,
     pub history_key: Option<FroxelHistoryKey>,
+    /// Projection of the next frame without its temporal jitter, taken by
+    /// [`LitRenderer::upload_volumetrics`]. `None`: the camera's own. Without it a jittered
+    /// projection looks like another camera and no froxel history survives a frame.
+    pub history_projection: Option<Mat4>,
     pub scatter_history: Option<[w::Texture; 2]>,
     pub scatter_views: Option<[w::TextureView; 2]>,
     pub integrated_tex: Option<w::Texture>,
@@ -339,6 +343,7 @@ impl VolumetricGpuState {
             god_rays_size: [0, 0],
             scatter_current: None,
             history_key: None,
+            history_projection: None,
             scatter_history: None,
             scatter_views: None,
             integrated_tex: None,
@@ -671,6 +676,7 @@ impl LitRenderer {
         let vol_mask = self.active_stages & STAGE_VOLUMETRICS;
         let s = &inputs.settings;
         let cam = &inputs.camera;
+        let history_projection = self.volumetric.history_projection.take();
         let froxel_dims = s.froxel_fog.grid_dims(inputs.width, inputs.height);
         self.volumetric.froxel_active_dims = froxel_dims;
 
@@ -799,7 +805,10 @@ impl LitRenderer {
             let hiz_mip = (froxel_dims[3].saturating_sub(1))
                 .min(pyramid.levels.len().saturating_sub(1) as u32);
             let key = FroxelHistoryKey {
-                camera: *cam,
+                camera: crate::CameraSliceInput {
+                    projection: history_projection.unwrap_or(cam.projection),
+                    ..*cam
+                },
                 fog: s.fog,
                 grid: s.froxel_fog,
                 stages: self.active_stages,

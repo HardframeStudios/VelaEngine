@@ -66,6 +66,20 @@ pub mod extract_lights;
 #[path = "lighting_local_shadows.rs"]
 pub mod local_shadows;
 
+/// Audit PoC knob: `VELA_AUDIT_MOVABLE_MASK` (bit per cascade, default all) limits
+/// which cascades receive movable casters on the movable fast path, to attribute
+/// shadow-pass GPU time per cascade. Not a fix.
+#[cfg(feature = "audit-alloc")]
+pub fn audit_movable_mask() -> u8 {
+    static MASK: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MASK.get_or_init(|| {
+        std::env::var("VELA_AUDIT_MOVABLE_MASK")
+            .ok()
+            .and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(u8::MAX)
+    })
+}
+
 /// The light-space cascade boxes in the layout of the batched slab kernel.
 #[cfg(feature = "csm")]
 pub fn cascade_slabs(bounds: &csm::CascadeBoundsSimd) -> simd::Slabs4 {
@@ -498,6 +512,10 @@ impl SceneLightingExtractor {
             self.table = table;
         }
 
+        #[cfg(feature = "audit-alloc")]
+        drop(_p6);
+        #[cfg(feature = "audit-alloc")]
+        let _p7 = crate::audit_probe::span(7);
         #[cfg(feature = "clustered-lights")]
         self.extract_local_lights(scene, view, settings, width, height);
         #[cfg(feature = "local-shadows")]

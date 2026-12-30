@@ -509,6 +509,12 @@ impl GardenDemo {
     }
 
     pub fn draw(&mut self, target: &w::TextureView, width: u32, height: u32) -> Result<f64> {
+        #[cfg(feature = "audit-alloc")]
+        let _alloc_frame = alloc_counter::Frame::begin();
+        #[cfg(feature = "audit-alloc")]
+        let _p21 = vela::audit_probe::span(21);
+        #[cfg(feature = "audit-alloc")]
+        let _p20 = vela::audit_probe::span(20);
         let now = Instant::now();
         let wall = self.last.map_or(Duration::ZERO, |t| now.duration_since(t));
         self.last = Some(now);
@@ -609,6 +615,10 @@ impl GardenDemo {
         let cpu_start = Instant::now();
         vela::audit::mark("cpu:sim");
         self.world.scene.update_world();
+        #[cfg(feature = "audit-alloc")]
+        drop(_p0);
+        #[cfg(feature = "audit-alloc")]
+        let _p1 = vela::audit_probe::span(1);
         let scene_light = Light::from_scene(&self.world.scene);
         let sun_radius = DirectionalLight::primary_from_scene(&self.world.scene)
             .map_or(self.world.sun.source_radius, |(_, d)| d.source_radius);
@@ -645,6 +655,8 @@ impl GardenDemo {
             } else {
                 0
             };
+        #[cfg(feature = "audit-alloc")]
+        let _p2 = vela::audit_probe::span(2);
         self.view
             .extract(&self.world.scene, self.world.camera, width, height)?;
         vela::audit::mark("cpu:view");
@@ -672,9 +684,13 @@ impl GardenDemo {
             self.settings,
             [width, height],
         )?;
+        #[cfg(feature = "audit-alloc")]
+        drop(_p8);
         let extract_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
         vela::audit::mark("cpu:prepare");
 
+        #[cfg(feature = "audit-alloc")]
+        let _p15 = vela::audit_probe::span(15);
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.pipeline.encode(
             &mut encoder,

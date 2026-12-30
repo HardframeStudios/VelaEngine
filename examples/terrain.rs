@@ -455,6 +455,8 @@ impl TerrainDemo {
         self.cam_pos.y = ground(self.cam_pos.x, self.cam_pos.z) + 12.0;
     }
     pub fn draw(&mut self, target: &w::TextureView, width: u32, height: u32) -> Result<f64> {
+        #[cfg(feature = "audit-alloc")]
+        let _alloc_frame = alloc_counter::Frame::begin();
         let now = Instant::now();
         let wall = self.last.map_or(Duration::ZERO, |t| now.duration_since(t));
         self.last = Some(now);

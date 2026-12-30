@@ -388,6 +388,8 @@ impl Stream {
             );
             self.buffer_generation = self.buffer_generation.wrapping_add(1);
         }
+        #[cfg(feature = "audit-alloc")]
+        let _p31 = crate::audit_probe::span(31);
         if let Some(buffer) = &self.buffer {
             queue.write_buffer(buffer, 0, bytes);
         }

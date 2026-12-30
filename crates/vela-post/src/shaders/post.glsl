@@ -40,6 +40,7 @@ void main() {
     float gain = metered().x * f.meter.w;
     // Half a texel: every source texel then weighs the same, also where an odd size is halved.
     vec3 c = max(tent(v_uv,0.5)*gain,vec3(0.0));
+    if (!finite(c.r+c.g+c.b)) { c = storable(c); }
     float peak = max(max(c.r,c.g),c.b);
     float delta = peak-f.bloom.x;
     float knee = clamp(delta+f.bloom.y,0.0,2.0*f.bloom.y);

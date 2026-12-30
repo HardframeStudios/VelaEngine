@@ -124,6 +124,7 @@ impl RenderList {
         let Some(clouds) = scene.components.get::<SphereCloud>() else {
             self.cloud_instances.clear();
             self.cloud_objects.clear();
+            self.cloud_layers.clear();
             return Ok(());
         };
         if clouds.ids.len() > u32::MAX as usize {
@@ -178,12 +179,14 @@ impl RenderList {
         self.cloud_instances
             .resize(self.cloud_visible.len(), CloudInstance::default());
         self.cloud_objects.resize(self.cloud_visible.len(), camera);
+        self.cloud_layers.resize(self.cloud_visible.len(), 0);
         for &(batch, i) in &self.cloud_visible {
             let end = &mut self.cloud_batches[batch].instances.end;
             let id = clouds.ids[i];
             let dst = *end as usize;
             *end += 1;
             self.cloud_objects[dst] = id;
+            self.cloud_layers[dst] = clouds.values[i].layers;
             if let Some(&world) = scene.slot_world(id) {
                 self.cloud_instances[dst] = CloudInstance::from_affine(world);
             }
@@ -251,6 +254,7 @@ impl RenderList {
         }
         self.objects.clear();
         self.objects.extend_from_slice(&src.objects);
+        src.copy_layers(&mut self.instance_layers);
         self.batches.clear();
         self.batches.extend(src.batches.iter().cloned());
         #[cfg(feature = "clouds")]
@@ -261,6 +265,7 @@ impl RenderList {
             self.cloud_instances.extend_from_slice(&src.cloud_instances);
             self.cloud_objects.clear();
             self.cloud_objects.extend_from_slice(&src.cloud_objects);
+            self.cloud_layers.clone_from(&src.cloud_layers);
         }
         self.stats = src.stats;
     }
@@ -306,6 +311,7 @@ impl RenderList {
         self.clusters.clear();
         self.cluster_boxes.clear();
         self.partial.clear();
+        self.instance_layers.clear();
         #[cfg(feature = "clouds")]
         {
             self.cloud_groups.clear();
@@ -313,6 +319,7 @@ impl RenderList {
             self.cloud_visible.clear();
             self.cloud_instances.clear();
             self.cloud_objects.clear();
+            self.cloud_layers.clear();
         }
         self.stats = ViewStats::default();
         if table.is_empty() {

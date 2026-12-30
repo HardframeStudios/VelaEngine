@@ -516,6 +516,7 @@ pub fn compile_preprocessed(
             )));
         }
 
+        module = crate::ir_globals::store_initial_values(module).map_err(refused)?;
         module.entry_points[0].name = ep_spec.name.to_string();
         module = reject_repeated_names(module).map_err(refused)?;
         if let Stage::Compute(wg) = ep_spec.stage {

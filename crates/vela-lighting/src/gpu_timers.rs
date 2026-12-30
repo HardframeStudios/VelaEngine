@@ -1,4 +1,4 @@
-//! Non-blocking multi-stage GPU timestamp profiler with a 3-slot ring buffer.
+//! Non-blocking multi-stage GPU timestamp profiler with a ring of [`TIMER_RING`] slots.
 //! Never polls the device or stalls submission, isolates inter-pass scheduler gaps,
 //! and keeps 100% per-frame telemetry cadence even when Metal defers composite
 //! query resolution to the next command submission.
@@ -328,6 +328,15 @@ impl StageTimers {
                                 }
                             }
                         }
+                    }
+                    #[cfg(feature = "frame-timing")]
+                    if let Some(ms) = frame_ms_opt
+                        && let Some(earlier) = self.frame_ms.replace(ms as f32)
+                    {
+                        if self.earlier_ms.len() == TIMER_RING {
+                            self.earlier_ms.remove(0);
+                        }
+                        self.earlier_ms.push(earlier);
                     }
                     let slot_ms =
                         |slot: usize| -> Option<f64> { valid[slot].then_some(sums[slot]) };

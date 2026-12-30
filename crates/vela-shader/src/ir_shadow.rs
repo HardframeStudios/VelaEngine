@@ -19,11 +19,25 @@ pub fn reject_shadow_levels(
         return Ok(());
     }
     let tokens: Vec<Token> = glsl_tokens(source, defines).collect();
+    let invalid = || {
+        ShaderError::Validation(
+            "textureLod or textureGrad of a shadow sampler: WGSL compares depth at level 0 only; \
+             write the level as the constant 0.0, or both gradients as constant zeros"
+                .into(),
+        )
+    };
+
     for (at, token) in tokens.iter().enumerate() {
-        if samples.contains(&token.location.start) && drops_level(&tokens, at) {
-            return Err(ShaderError::Validation(
-                "textureLod or textureGrad of a shadow sampler: WGSL compares depth at level 0 only; write the level as the constant 0.0, or both gradients as constant zeros".into(),
-            ));
+        if !samples.contains(&token.location.start) {
+            continue;
+        }
+        for start in level_arguments(&tokens, at) {
+            let end = expression_end(&tokens, start, |_| false).ok_or_else(invalid)?;
+            let value = folded_argument(module, &tokens, start, end)
+                .or_else(|| constant_at(&tokens, start));
+            if value != Some(0.) {
+                return Err(invalid());
+            }
         }
     }
     Ok(())
@@ -65,24 +79,32 @@ pub fn level_zero_comparisons(module: &Module) -> HashSet<u32> {
 /// Whether `textureLod(sampler…Shadow(…), coordinates, level…)` or `textureGrad(…, x, y…)` at `at`
 /// asks for anything but a constant zero.
 pub fn drops_level(tokens: &[Token], at: usize) -> bool {
+    level_arguments(tokens, at)
+        .into_iter()
+        .any(|argument| constant_at(tokens, argument) != Some(0.))
+}
+
+pub fn level_arguments(tokens: &[Token], at: usize) -> Vec<usize> {
     let choosing = match word(tokens, at) {
         Some("textureLod" | "textureLodOffset" | "textureProjLod" | "textureProjLodOffset") => 1,
         Some("textureGrad" | "textureGradOffset" | "textureProjGrad" | "textureProjGradOffset") => {
             2
         }
-        _ => return false,
+        _ => return Vec::default(),
     };
     // `textureLod((sampler2DShadow(…)), …)` is the same call.
     let shadow = (at + 2..)
         .find(|&i| punct(tokens, i) != Some(Punct::LeftParen))
         .and_then(|sampler| word(tokens, sampler))
         .is_some_and(|sampler| sampler.ends_with("Shadow"));
-    shadow
-        && argument_starts(tokens, at + 1)
-            .into_iter()
-            .skip(2)
-            .take(choosing)
-            .any(|argument| constant_at(tokens, argument) != Some(0.))
+    if !shadow {
+        return Vec::default();
+    }
+    argument_starts(tokens, at + 1)
+        .into_iter()
+        .skip(2)
+        .take(choosing)
+        .collect()
 }
 
 /// Where the arguments of the call with its `(` at `open` start.
@@ -118,7 +140,7 @@ pub fn constant_at(tokens: &[Token], at: usize) -> Option<f64> {
     .then_some(value)
 }
 
-/// Reads a constant number: signs, `+ - *`, parentheses, scalar conversions and `const` names.
+/// Locate a numeric expression in the preprocessed tokens. Naga owns its types and arithmetic.
 /// A vector whose components are all the same number counts as that number.
 pub struct Constant<'a> {
     pub tokens: &'a [Token],
@@ -131,47 +153,28 @@ impl Constant<'_> {
     }
 
     pub fn sum(&mut self) -> Option<f64> {
-        let mut value = self.product()?;
-        loop {
-            if self.take(Punct::Plus).is_some() {
-                value += self.product()?;
-            } else if self.take(Punct::Minus).is_some() {
-                value -= self.product()?;
-            } else {
-                return Some(value);
-            }
-        }
+        self.read_until(|_| false)
     }
 
     pub fn product(&mut self) -> Option<f64> {
-        let mut value = self.operand()?;
-        while self.take(Punct::Star).is_some() {
-            value *= self.operand()?;
-        }
-        Some(value)
+        self.read_until(|p| matches!(p, Punct::Plus | Punct::Minus))
     }
 
     pub fn operand(&mut self) -> Option<f64> {
-        let at = self.at;
-        self.at += 1;
-        match &self.tokens.get(at)?.value {
-            TokenValue::Integer(integer) => Some(integer.value as f64),
-            TokenValue::Float(float) => Some(f64::from(float.value)),
-            TokenValue::Punct(Punct::Minus) => Some(-self.operand()?),
-            TokenValue::Punct(Punct::Plus) => self.operand(),
-            TokenValue::Punct(Punct::LeftParen) => {
-                let value = self.sum()?;
-                self.take(Punct::RightParen)?;
-                Some(value)
-            }
-            TokenValue::Ident(name) => match name.as_str() {
-                "float" => self.operand(),
-                "int" | "uint" => self.operand().map(f64::trunc),
-                "vec2" | "vec3" => self.components(),
-                name => named_constant(&self.tokens[..at], name),
-            },
-            _ => None,
-        }
+        self.read_until(|p| {
+            matches!(
+                p,
+                Punct::Plus | Punct::Minus | Punct::Star | Punct::Slash | Punct::Percent
+            )
+        })
+    }
+
+    pub fn read_until(&mut self, stop: impl Fn(Punct) -> bool) -> Option<f64> {
+        let start = self.at;
+        let end = expression_end(self.tokens, start, stop)?;
+        let value = evaluate(self.tokens, start, end)?;
+        self.at = end;
+        Some(value)
     }
 
     /// The number that every component in `(…)` is.
@@ -189,6 +192,11 @@ impl Constant<'_> {
 /// Value of `name` as seen from the end of `before`, when it is declared as a plain `const` there.
 pub fn named_constant(before: &[Token], name: &str) -> Option<f64> {
     let declared = declaration_in_sight(before, name)?;
+    plain_const(before, declared)?;
+    constant_at(before, declared + 2)
+}
+
+pub fn plain_const(before: &[Token], declared: usize) -> Option<usize> {
     let constant =
         (declared.saturating_sub(3)..declared).find(|&i| word(before, i) == Some("const"))?;
     // The value after `layout(constant_id = 1)` can be replaced, and a name declared right after
@@ -201,9 +209,7 @@ pub fn named_constant(before: &[Token], name: &str) -> Option<f64> {
         Some(TokenValue::Ident(_)) => false,
         _ => true,
     };
-    (plain && punct(before, declared + 1)? == Punct::Equal)
-        .then(|| constant_at(before, declared + 2))
-        .flatten()
+    (plain && punct(before, declared + 1)? == Punct::Equal).then_some(constant)
 }
 
 /// The last declaration of `name` that still holds at the end of `tokens`: not inside a block closed
@@ -269,4 +275,212 @@ pub fn punct(tokens: &[Token], at: usize) -> Option<Punct> {
         TokenValue::Punct(punct) => Some(punct),
         _ => None,
     }
+}
+
+/// Identify the complete argument, not a literal inside an expression.
+pub fn expression_end(
+    tokens: &[Token],
+    start: usize,
+    stop: impl Fn(Punct) -> bool,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for (i, t) in tokens.iter().enumerate().skip(start) {
+        match t.value {
+            TokenValue::Punct(p)
+                if depth == 0
+                    && stop(p)
+                    && i > start
+                    && matches!(
+                        tokens[i - 1].value,
+                        TokenValue::Integer(_)
+                            | TokenValue::Float(_)
+                            | TokenValue::Ident(_)
+                            | TokenValue::Punct(Punct::RightParen | Punct::RightBracket)
+                    ) =>
+            {
+                return Some(i);
+            }
+            TokenValue::Punct(Punct::Semicolon | Punct::Comma | Punct::RightParen)
+                if depth == 0 =>
+            {
+                return Some(i);
+            }
+            TokenValue::Punct(Punct::LeftParen | Punct::LeftBracket) => depth += 1,
+            TokenValue::Punct(Punct::RightParen | Punct::RightBracket) => {
+                depth = depth.checked_sub(1)?
+            }
+            _ => {}
+        }
+    }
+    Some(tokens.len())
+}
+
+/// Read the same value from every lane. Unknown expressions, loads and
+/// specialization overrides are not constant zero.
+pub fn uniform_value(
+    module: &Module,
+    arena: &naga::Arena<Expression>,
+    value: naga::Handle<Expression>,
+) -> Option<f64> {
+    use naga::Literal as L;
+    match &arena[value] {
+        Expression::Literal(L::F32(v)) => Some(f64::from(*v)),
+        Expression::Literal(L::F64(v)) => Some(*v),
+        Expression::Literal(L::I32(v)) => Some(f64::from(*v)),
+        Expression::Literal(L::U32(v)) => Some(f64::from(*v)),
+        Expression::ZeroValue(_) => Some(0.),
+        Expression::Constant(c) => uniform_value(
+            module,
+            &module.global_expressions,
+            module.constants[*c].init,
+        ),
+        Expression::Splat { value, .. } => uniform_value(module, arena, *value),
+        Expression::Compose { components, .. } => {
+            let (first, rest) = components.split_first()?;
+            let v = uniform_value(module, arena, *first)?;
+            rest.iter()
+                .all(|&h| uniform_value(module, arena, h) == Some(v))
+                .then_some(v)
+        }
+        _ => None,
+    }
+}
+
+/// Spanless built-ins and local const loads have no directly usable value at
+/// the call. Ask the same front end to fold just the argument and its visible
+/// plain constants. Do not copy uniforms or executable statements.
+pub fn evaluate(tokens: &[Token], start: usize, end: usize) -> Option<f64> {
+    use naga::front::glsl::{Frontend, Options};
+    let mut pending = Vec::with_capacity(4);
+    pending.push(start..end);
+    let mut declarations = std::collections::BTreeMap::new();
+    while let Some(range) = pending.pop() {
+        for i in range {
+            let Some(name) = word(tokens, i) else {
+                continue;
+            };
+            if punct(tokens, i + 1) == Some(Punct::LeftParen)
+                || i > 0 && punct(tokens, i - 1) == Some(Punct::Dot)
+            {
+                continue;
+            }
+            let Some(declared) = declaration_in_sight(&tokens[..i], name) else {
+                continue;
+            };
+            if declarations.contains_key(&declared) {
+                continue;
+            }
+            let first = plain_const(tokens, declared)?;
+            let init = declared + 2;
+            let last = expression_end(tokens, init, |_| false)?;
+            if last > i {
+                return None;
+            }
+            declarations.insert(declared, first..last);
+            pending.push(init..last);
+        }
+    }
+    let mut text = String::with_capacity(128);
+    text.push_str("#version 450\n");
+    let append = |s: &mut String, seq: &[Token]| {
+        for t in seq {
+            s.push_str(&crate::glsl_arrays::word(t));
+            s.push(' ');
+        }
+    };
+    for range in declarations.values() {
+        append(&mut text, tokens.get(range.clone())?);
+        text.push_str(";\n");
+    }
+    // The result type of a depth LOD is float. Derivatives can be vectors.
+    let mut result_name = String::from("velaLodResult");
+    while declarations
+        .keys()
+        .any(|&i| word(tokens, i) == Some(result_name.as_str()))
+    {
+        result_name.push('_');
+    }
+    let prefix = text.len();
+    for ty in ["float", "vec2", "vec3"] {
+        text.truncate(prefix);
+        text.push_str("const ");
+        text.push_str(ty);
+        text.push(' ');
+        text.push_str(&result_name);
+        text.push_str(" = ");
+        append(&mut text, tokens.get(start..end)?);
+        text.push_str(";\nvoid main(){}");
+        if let Ok(m) = Frontend::default().parse(&Options::from(naga::ShaderStage::Fragment), &text)
+        {
+            let (_, result) = m.constants.iter().last()?;
+            return uniform_value(&m, &m.global_expressions, result.init);
+        }
+    }
+    None
+}
+
+/// Some operators keep their exact span even though the image operation lost
+/// its operand. Avoid guessing from arena order, nested expressions or macros.
+pub fn folded_argument(module: &Module, tokens: &[Token], start: usize, end: usize) -> Option<f64> {
+    let arg = tokens.get(start..end)?;
+    let first = arg.first()?;
+    if let [token] = arg {
+        match &token.value {
+            TokenValue::Integer(n) => return Some(n.value as f64),
+            TokenValue::Float(n) => return Some(f64::from(n.value)),
+            TokenValue::Ident(name) => {
+                let at = declaration_in_sight(&tokens[..start], name)?;
+                plain_const(tokens, at)?;
+                let offset = tokens[at].location.start as usize;
+                for (handle, c) in module.constants.iter() {
+                    if c.name.as_ref() == Some(name)
+                        && module
+                            .constants
+                            .get_span(handle)
+                            .to_range()
+                            .is_some_and(|r| r.start == offset)
+                    {
+                        return uniform_value(module, &module.global_expressions, c.init);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if arg
+        .windows(2)
+        .any(|p| p[0].location.end > p[1].location.start)
+    {
+        return None;
+    }
+    let span = first.location.start as usize..arg.last()?.location.end as usize;
+    let mut found = None;
+    for (_, function) in module.functions.iter() {
+        let arena = &function.expressions;
+        for (h, expr) in arena.iter() {
+            if arena.get_span(h).to_range().as_ref() == Some(&span) {
+                let value = match *expr {
+                    Expression::Load { pointer } if arg.len() == 1 => {
+                        let Expression::LocalVariable(local) = arena[pointer] else {
+                            return None;
+                        };
+                        let at = declaration_in_sight(&tokens[..start], word(tokens, start)?)?;
+                        plain_const(tokens, at)?;
+                        if arena.get_span(pointer).to_range()?.start
+                            != tokens[at].location.start as usize
+                        {
+                            return None;
+                        }
+                        uniform_value(module, arena, function.local_variables[local].init?)?
+                    }
+                    _ => uniform_value(module, arena, h)?,
+                };
+                if found.is_some_and(|prior| prior != value) {
+                    return None;
+                }
+                found = Some(value);
+            }
+        }
+    }
+    found
 }

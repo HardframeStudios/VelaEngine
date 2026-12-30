@@ -30,6 +30,7 @@ pub fn post_contract() -> ShaderContract {
         .compute_entry("meter_cs", [16, 16, 1])
         .vertex_entry("fullscreen_vs")
         .fragment_entry("shutter_fs")
+        .fragment_entry("shutter_edges_fs")
         .fragment_entry("prefilter_fs")
         .fragment_entry("reduce_fs")
         .fragment_entry("expand_fs")

@@ -82,6 +82,19 @@ impl Distance {
         let Ok([a, b]) = bodies.get_disjoint_mut([self.a, self.b]) else {
             return;
         };
+        let Some(corr) = self.unswept_correction(a, b) else {
+            return;
+        };
+        if a.inverse_mass > 0. {
+            a.sphere.center += corr * a.inverse_mass;
+        }
+        if b.inverse_mass > 0. {
+            b.sphere.center -= corr * b.inverse_mass;
+        }
+    }
+    /// How far to move the bodies per unit of inverse mass, `a` along it and `b` against it.
+    #[inline(always)]
+    pub fn unswept_correction(self, a: &Body, b: &Body) -> Option<Vec3> {
         let mass = a.inverse_mass + b.inverse_mass;
         if mass <= 0.
             || !mass.is_finite()
@@ -90,7 +103,7 @@ impl Distance {
             || !self.length.is_finite()
             || self.length < 0.
         {
-            return;
+            return None;
         }
         let d = b.sphere.center - a.sphere.center;
         let len_sq = d.length_squared();
@@ -99,17 +112,62 @@ impl Distance {
         } else {
             0.
         };
-        let dir = if inv_len > 0. {
-            d * inv_len
-        } else {
-            glam::Vec3::X
+        let dir = if inv_len > 0. { d * inv_len } else { Vec3::X };
+        Some((d - dir * self.length) / mass)
+    }
+    /// [`Self::solve_unswept`] that adds up in `pulls`, as long as `bodies`, the velocity the link
+    /// gives each body. If `PASSIVE`, by the rule of [`Self::solve_passive`].
+    #[inline]
+    pub fn project_unswept<const PASSIVE: bool>(
+        self,
+        bodies: &mut [Body],
+        pulls: &mut [Vec3],
+        inv_dt: f32,
+    ) {
+        let pair = [self.a, self.b];
+        let (Ok([a, b]), Ok([pull_a, pull_b])) =
+            (bodies.get_disjoint_mut(pair), pulls.get_disjoint_mut(pair))
+        else {
+            return;
         };
-        let corr = (d - dir * self.length) / mass;
+        let Some(corr) = self.unswept_correction(a, b) else {
+            return;
+        };
+        let kick = corr * inv_dt;
+        // Mass and inverse mass cancel out, a fixed body takes no part.
+        let (mut along, mut size) = (0., 0.);
         if a.inverse_mass > 0. {
             a.sphere.center += corr * a.inverse_mass;
+            along += (a.velocity + *pull_a).dot(kick);
+            size += a.inverse_mass;
         }
         if b.inverse_mass > 0. {
             b.sphere.center -= corr * b.inverse_mass;
+            along -= (b.velocity + *pull_b).dot(kick);
+            size += b.inverse_mass;
         }
+        size *= kick.length_squared();
+        let given = if PASSIVE {
+            kick * passive_share(along, size)
+        } else {
+            kick
+        };
+        *pull_a += given * a.inverse_mass.max(0.);
+        *pull_b -= given * b.inverse_mass.max(0.);
+    }
+}
+/// The largest share of a velocity change, up to the whole, that adds no kinetic energy.
+/// `along` is the sum of `mass * velocity.dot(change)` over the bodies and `size` the sum of
+/// `mass * change.length_squared()`: the energy grows by `share * along + share^2 * size / 2`.
+#[inline]
+pub fn passive_share(along: f32, size: f32) -> f32 {
+    let bound = -2. * along;
+    // Most links end up at one or zero. The branches spare them the wait for the division.
+    if bound >= size {
+        1.
+    } else if bound > 0. {
+        bound / size
+    } else {
+        0.
     }
 }

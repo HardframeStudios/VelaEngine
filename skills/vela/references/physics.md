@@ -98,6 +98,7 @@ sim.step(&space, Vec3::NEG_Y * 19.6, dt, 4);
 ```
 
 - **`Body::velocity`:** velocity at the end of the tick. A body hanging still on a link reads `gravity * dt / 2`, not zero: put a sleep threshold above it.
+- **Uneven ticks (`Dynamics::link_guard`, on by default):** after a tick that differs by more than `tolerance` (0.3), and for `bounce_steps` (8) near a body that bounced, `Distance` links take energy out but add none, so a rope does not fly off. Off: `tolerance = f32::INFINITY, bounce_steps = 0`. For bodies stepped by hand: `Distance::solve_passive`. Still prefer a fixed step: it is faster and keeps ropes tighter; never pass a pause of a second as one `dt`.
 - **Jump height (`Character`):** `jump_speed² / (2 * gravity)` at any `dt`.
 - **Bodies stepped by hand (`Body::sweep_mean_delta`, `sweep_mean_delta_with`):** add the acceleration to `velocity` first, then pass `delta = (velocity - acceleration_step * 0.5) * dt`, not `velocity * dt`.
 

@@ -411,6 +411,34 @@ pub const LOST_GLSL: [(&str, &str); 3] = [
     ),
 ];
 
+/// Classify layout keys after preprocessing. An argument or a block name may
+/// itself be spelled like a qualifier, for example `layout(std140) buffer std430`.
+#[derive(Default)]
+pub struct LayoutKeys {
+    pub opening: bool,
+    pub depth: usize,
+    pub key: bool,
+}
+
+impl LayoutKeys {
+    pub fn advance(&mut self, value: &pp_rs::token::TokenValue) -> bool {
+        use pp_rs::token::{Punct, TokenValue};
+        let key = self.key;
+        self.key = false;
+        match value {
+            TokenValue::Punct(Punct::LeftParen) if self.opening || self.depth > 0 => {
+                self.depth += 1;
+                self.key = self.depth == 1;
+            }
+            TokenValue::Punct(Punct::RightParen) => self.depth = self.depth.saturating_sub(1),
+            TokenValue::Punct(Punct::Comma) => self.key = self.depth == 1,
+            _ => {}
+        }
+        self.opening = matches!(value, TokenValue::Ident(name) if name == "layout");
+        key
+    }
+}
+
 /// Refuse [`LOST_GLSL`] in an entry point of a source that the front end has accepted.
 pub fn reject_lost_glsl(
     source: &str,
@@ -421,9 +449,15 @@ pub fn reject_lost_glsl(
     if !LOST_GLSL.iter().any(|(name, _)| source.contains(name)) {
         return Ok(());
     }
-    let lost = glsl_tokens(source, defines).find_map(|token| match token.value {
-        pp_rs::token::TokenValue::Ident(word) => LOST_GLSL.iter().find(|(name, _)| *name == word),
-        _ => None,
+    let mut layout = LayoutKeys::default();
+    let lost = glsl_tokens(source, defines).find_map(|token| {
+        let qualifier = layout.advance(&token.value);
+        let pp_rs::token::TokenValue::Ident(word) = token.value else {
+            return None;
+        };
+        LOST_GLSL
+            .iter()
+            .find(|(name, _)| *name == word && (*name != "early_fragment_tests" || qualifier))
     });
     lost.map_or(Ok(()), |(name, instead)| {
         Err(ShaderError::Validation(format!(

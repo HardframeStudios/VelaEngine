@@ -109,11 +109,13 @@ pub fn std140_layout(types: &UniqueArena<Type>, ty: Handle<Type>) -> Option<Std1
 pub fn std140_blocks(source: &str, defines: &FastHashMap<String, String>) -> Vec<String> {
     let mut blocks = Vec::with_capacity(4);
     let (mut std140, mut buffer, mut last) = (false, false, None);
+    let mut layout = crate::glsl::LayoutKeys::default();
     for token in glsl_tokens(source, defines) {
+        let qualifier = layout.advance(&token.value);
         match token.value {
             TokenValue::Ident(word) => match word.as_str() {
-                "std140" => std140 = true,
-                "std430" => std140 = false,
+                "std140" if qualifier => std140 = true,
+                "std430" if qualifier => std140 = false,
                 "buffer" => buffer = true,
                 _ => last = Some(word),
             },

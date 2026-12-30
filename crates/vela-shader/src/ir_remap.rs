@@ -31,6 +31,18 @@ impl ModuleRemap {
         }
     }
 
+    /// Every handle of `src` stays what it is.
+    pub fn identity(src: &Module) -> Self {
+        Self {
+            types: src.types.iter().map(|(h, _)| h).collect(),
+            constants: src.constants.iter().map(|(h, _)| h).collect(),
+            overrides: src.overrides.iter().map(|(h, _)| h).collect(),
+            global_expressions: src.global_expressions.iter().map(|(h, _)| h).collect(),
+            globals: src.global_variables.iter().map(|(h, _)| h).collect(),
+            functions: src.functions.iter().map(|(h, _)| h).collect(),
+        }
+    }
+
     #[inline]
     pub fn ty(&self, h: Handle<Type>) -> Result<Handle<Type>, ShaderError> {
         self.types

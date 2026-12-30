@@ -26,41 +26,48 @@ pub struct BucketReport {
     pub upscale_waste_bytes: usize,
 }
 
-/// Encode whole block rows independently, using the existing Vela worker
-/// pool instead of linking a second scheduler into the offline baker.
-pub fn encode_bc(rgba: &[u8], w: u32, h: u32, settings: &Settings, out: &mut [u8]) -> Result<()> {
+/// Encode strips of whole block rows independently, using the existing Vela worker
+/// pool instead of linking a second scheduler into the offline baker. `encode` is
+/// given the texels of a strip, how many rows they are, and where its blocks go.
+pub fn encode_strips(
+    rgba: &[u8],
+    [w, h]: [u32; 2],
+    out: &mut [u8],
+    encode: impl Fn(&[u8], u32, &mut [u8]) -> Result<()> + Sync,
+) -> Result<()> {
     use std::sync::Mutex;
     use vela::workers::{cpu_count, parallel_map};
     let row = w as usize * 4;
     let workers = cpu_count();
     if workers < 2 || rgba.len() < 256 * 256 * 4 || h <= 4 {
-        encode_into(ImageView::rgba8(rgba, w, h, row)?, settings, out)?;
-        return Ok(());
+        return encode(rgba, h, out);
     }
-    ensure!(w > 0 && rgba.len() == row * h as usize, "invalid BC source");
+    ensure!(w > 0 && rgba.len() == row * h as usize, "invalid source");
     let blocks = (h as usize).div_ceil(4);
-    ensure!(
-        out.len() == blocks * (w as usize).div_ceil(4) * 16,
-        "invalid BC output"
-    );
+    ensure!(out.len().is_multiple_of(blocks), "invalid output");
     let grain = blocks.div_ceil(workers * 2);
     let parts: Vec<_> = out
         .chunks_mut(grain * (out.len() / blocks))
         .map(Mutex::new)
         .collect();
-    for result in parallel_map(parts.len(), workers, |i| -> Result<()> {
+    parallel_map(parts.len(), workers, |i| {
         let y = i * grain * 4;
         let rows = (h as usize - y).min(grain * 4);
-        let image = ImageView::rgba8(&rgba[y * row..(y + rows) * row], w, rows as u32, row)?;
         let mut dest = parts[i]
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        encode_into(image, settings, &mut dest)?;
-        Ok(())
-    }) {
-        result?;
-    }
-    Ok(())
+        encode(&rgba[y * row..(y + rows) * row], rows as u32, &mut dest)
+    })
+    .into_iter()
+    .collect()
+}
+
+/// Encode an RGBA8 image in the BC format of `settings`, in strips.
+pub fn encode_bc(rgba: &[u8], w: u32, h: u32, settings: &Settings, out: &mut [u8]) -> Result<()> {
+    encode_strips(rgba, [w, h], out, |rgba, rows, out| {
+        let image = ImageView::rgba8(rgba, w, rows, w as usize * 4)?;
+        Ok(encode_into(image, settings, out)?)
+    })
 }
 
 /// 2-pass separable SIMD periodic triangle filter (`[1,3,3,1]/8`) for halving mips.
@@ -701,17 +708,21 @@ pub fn encode_level(
         }
         Profile::Astc | Profile::Etc2 => {
             #[cfg(any(feature = "profile-astc", feature = "profile-etc2"))]
-            return crate::mobile::encode(profile, rgba, w as usize, h as usize, out);
+            return encode_strips(rgba, [w, h], out, |rgba, rows, out| {
+                crate::mobile::encode(profile, rgba, w as usize, rows as usize, out)
+            });
             #[cfg(not(any(feature = "profile-astc", feature = "profile-etc2")))]
             anyhow::bail!("mobile baking profile not enabled");
         }
         Profile::Bc if bc1 => {
             #[cfg(feature = "profile-bc")]
             {
-                let blocks = vela_texture::encode::encode_bc1(w, h, rgba)?;
-                ensure!(blocks.len() == out.len(), "BC1 encoded length mismatch");
-                out.copy_from_slice(&blocks);
-                Ok(())
+                encode_strips(rgba, [w, h], out, |rgba, rows, out| {
+                    let blocks = vela_texture::encode::encode_bc1(w, rows, rgba)?;
+                    ensure!(blocks.len() == out.len(), "BC1 encoded length mismatch");
+                    out.copy_from_slice(&blocks);
+                    Ok(())
+                })
             }
             #[cfg(not(feature = "profile-bc"))]
             anyhow::bail!("BC1 profile not enabled");

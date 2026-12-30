@@ -32,6 +32,8 @@ let target = output.create_view(&Default::default());
 // With `pipeline-cache`: gpu::PipelineLibrary::new(&device).scope(|| { /* create pipelines */ });
 ```
 
+Debug builds on Vulkan start faster with `WGPU_DEBUG=0` (`gpu::instance_flags` reads it). The price: no object names in RenderDoc, no messages from the Vulkan validation layer.
+
 ## First Frame in a Browser (Deferred Pipeline Compilation)
 
 A browser compiles pipelines on the draw thread. On wasm32, `LightingPipeline::new` builds none upfront; each compiles on first use (stalling the frame) unless precompiled:

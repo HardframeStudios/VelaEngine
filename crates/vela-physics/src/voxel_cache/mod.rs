@@ -99,6 +99,8 @@ impl PlanePatchCache {
             || self.filter_layers != filter.layers
             || self.filter_ignore != filter.ignore
         {
+            // A different query can both remove and admit colliders. Only capacity
+            // eviction, below, can retain the packets for the current batch.
             self.clear();
             self.world_epoch = world.epoch;
             self.filter_layers = filter.layers;
@@ -459,7 +461,14 @@ impl PlanePatchCache {
         p: Vec3,
         radius: f32,
     ) -> PatchResolve {
-        self.resolve_sphere_core(world, filter, [old_p, p], radius, true)
+        self.sync_world(world, filter);
+        self.resolve_sphere_core(
+            world,
+            filter,
+            [old_p, p],
+            radius,
+            !self.dynamic_blocks.is_empty(),
+        )
     }
 
     #[inline]
@@ -686,6 +695,7 @@ impl PlanePatchCache {
         skin: f32,
         wall_normal_y: f32,
     ) -> Option<(Vec3A, f32)> {
+        self.sync_world(world, filter);
         self.support_for_probe(
             world,
             filter,
@@ -695,7 +705,7 @@ impl PlanePatchCache {
                 wall_normal_y,
                 min_wall_rise: self.config.min_wall_rise,
             },
-            true,
+            !self.dynamic_blocks.is_empty(),
         )
     }
 

@@ -317,8 +317,7 @@ impl SceneLightingExtractor {
                                 radius,
                                 0.0,
                                 std::f32::consts::FRAC_PI_2 - 0.01,
-                            )
-                            .with_decay(rect.decay);
+                            );
                             out.push(ll.pack_gpu(pos, emit_dir, view_affine));
                         }
                         #[cfg(feature = "local-shadows")]

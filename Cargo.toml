@@ -366,6 +366,11 @@ required-features = ["lighting", "desktop", "hud", "diagnostics", "devtools"]
 name = "audit_fog_gpu"
 required-features = ["taa", "lighting", "desktop", "hud", "diagnostics", "devtools"]
 
+[[example]]
+name = "audit_post"
+path = "audit/post/main.rs"
+required-features = ["devtools", "lighting", "taa", "dynamic-resolution", "motion-vectors", "ssr", "textured-geometry"]
+
 [lints]
 workspace = true
 

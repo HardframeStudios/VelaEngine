@@ -56,6 +56,9 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
     // Set for whole contracts, see `variant`.
     ("VELA_BAKED", false, None),
     ("VELA_APP_SURFACE", false, None),
+    ("VELA_COMPUTE_SHADE", false, None),
+    ("VELA_TILED_LOCAL_LIGHTS", false, None),
+    ("VELA_FAST_OPAQUE", false, None),
     ("VELA_MIP_BLUR", cfg!(feature = "mip-blur"), None),
     (
         "VELA_AERIAL",
@@ -143,7 +146,7 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 20] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 27] = [
     ("sand", cfg!(feature = "gpu-sand")),
     ("cloud_compute", cfg!(feature = "clouds")),
     ("cloud_render", cfg!(feature = "clouds")),
@@ -167,6 +170,13 @@ pub const OPTIONAL_SHADERS: [(&str, bool); 20] = [
     ("water_hdr", cfg!(feature = "hdr-water")),
     ("decals_hdr", cfg!(feature = "decals")),
     ("liquid_hdr", cfg!(feature = "hdr-liquid")),
+    ("z_prepass", cfg!(feature = "render-forward-plus")),
+    ("deferred_tiled", cfg!(feature = "render-deferred-tiled")),
+    ("vis_classify", cfg!(feature = "render-vis-compute")),
+    ("vis_compute_shade", cfg!(feature = "render-vis-compute")),
+    ("vrs_coarse", cfg!(feature = "render-vrs-coarse")),
+    ("sw_raster", cfg!(feature = "render-sw-raster")),
+    ("true_vis", cfg!(feature = "render-visibility-true")),
 ];
 
 /// Every form an `out` / `inout` argument can take. `values` receives what the calls left behind.

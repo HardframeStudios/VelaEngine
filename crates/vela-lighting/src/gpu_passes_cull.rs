@@ -156,15 +156,24 @@ impl LitRenderer {
                     .dag
                     .encode_group_pass(&mut cpass, &self.culler.main_clusters);
             }
-            if has_gpu_clusters {
+            let skip_early_compact =
+                hdr_on && self.method_replaces_cluster_compact(main_stream, flags, false);
+            if has_gpu_clusters && !skip_early_compact {
                 self.culler
                     .encode_cluster_early_compact(&mut cpass, &self.culler.main_clusters);
             }
         }
 
+        #[cfg(feature = "render-forward-plus")]
+        if hdr_on && self.render_method == crate::RenderMethod::ForwardPlus {
+            self.encode_forward_plus_into(encoder, target, main_stream, clear);
+            self.culler.finish_stats(encoder);
+            return;
+        }
+
         #[cfg(feature = "hdr")]
         if hdr_on {
-            self.encode_prepass_gpu_cull(encoder, main_stream, flags, false);
+            self.encode_prepass_method_gpu_cull(encoder, main_stream, flags, false);
             if run_two_phase {
                 let depth_view = self.screen.depth_view.clone();
                 let depth_size = [self.screen.width, self.screen.height];
@@ -211,17 +220,26 @@ impl LitRenderer {
                             .dag
                             .encode_late_group_pass(&mut cpass, &self.culler.main_clusters);
                     }
-                    if has_cluster_occ {
+                    let skip_late_compact =
+                        self.method_replaces_cluster_compact(main_stream, flags, true);
+                    if has_cluster_occ && !skip_late_compact {
                         self.culler
                             .encode_cluster_late_compact(&mut cpass, &self.culler.main_clusters);
                     }
                 }
-                self.encode_prepass_gpu_cull(encoder, main_stream, flags, true);
+                self.encode_prepass_method_gpu_cull(encoder, main_stream, flags, true);
             }
         }
 
+        #[cfg(feature = "render-visibility-true")]
+        if hdr_on && self.render_method == crate::RenderMethod::TrueVisibility {
+            self.encode_true_vis_decode(encoder, main_stream);
+        }
+
         #[cfg(feature = "clustered-lights")]
-        self.encode_light_grid(encoder);
+        if !self.skips_clustered_light_grid() {
+            self.encode_light_grid(encoder);
+        }
 
         #[cfg(feature = "gtao")]
         if hdr_on {
@@ -240,7 +258,7 @@ impl LitRenderer {
 
         #[cfg(feature = "hdr")]
         if hdr_on {
-            self.encode_vis_resolve_into(encoder, target, main_stream, clear);
+            self.encode_hdr_resolve_dispatch(encoder, target, main_stream, clear);
         } else if let Some(target) = target {
             self.encode_forward_lit_gpu_cull(encoder, target, main_stream, flags, clear, false);
         }
@@ -418,6 +436,103 @@ impl LitRenderer {
             if flags.has_cluster_occ {
                 GpuClusterCuller::draw_virtual_slot(&mut pass, &self.culler.main_clusters, true);
             }
+        }
+    }
+
+    /// Whether the active rendering method replaces the 3D clustered light grid (e.g. 2.5D tiled LDS).
+    pub fn skips_clustered_light_grid(&self) -> bool {
+        match self.render_method {
+            #[cfg(feature = "render-deferred-tiled")]
+            crate::RenderMethod::DeferredTiled => true,
+            #[cfg(feature = "render-hybrid")]
+            crate::RenderMethod::Hybrid => self.hybrid_uses_25d_tiled_lights(),
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "hdr")]
+    pub fn encode_prepass_method_gpu_cull(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        stream: &MeshStreamRef<'_>,
+        flags: FrameCullFlags,
+        late: bool,
+    ) {
+        match self.render_method {
+            #[cfg(feature = "render-sw-raster")]
+            crate::RenderMethod::HybridRaster => {
+                self.encode_sw_raster_prepass(encoder, stream, flags, late);
+            }
+            #[cfg(feature = "render-visibility-true")]
+            crate::RenderMethod::TrueVisibility => {
+                self.encode_true_vis_prepass(encoder, stream, flags, late);
+            }
+            #[cfg(feature = "render-hybrid")]
+            crate::RenderMethod::Hybrid => {
+                self.encode_hybrid_prepass(encoder, stream, flags, late);
+            }
+            _ => self.encode_prepass_gpu_cull(encoder, stream, flags, late),
+        }
+    }
+
+    #[cfg(feature = "hdr")]
+    pub fn encode_hdr_resolve_dispatch(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: Option<&w::TextureView>,
+        stream: &MeshStreamRef<'_>,
+        clear: Vec3,
+    ) {
+        match self.render_method {
+            #[cfg(feature = "render-deferred-tiled")]
+            crate::RenderMethod::DeferredTiled => {
+                self.encode_deferred_tiled_into(encoder, target, stream, clear);
+            }
+            #[cfg(feature = "render-vis-compute")]
+            crate::RenderMethod::VisTileCompute => {
+                self.encode_vis_compute_into(encoder, target, stream, clear);
+            }
+            #[cfg(feature = "render-vrs-coarse")]
+            crate::RenderMethod::CoarseVrs => {
+                self.encode_vrs_coarse_into(encoder, target, stream, clear);
+            }
+            #[cfg(feature = "render-hybrid")]
+            crate::RenderMethod::Hybrid => {
+                self.encode_hybrid_resolve_into(encoder, target, stream, clear);
+            }
+            _ => self.encode_vis_resolve_into(encoder, target, stream, clear),
+        }
+    }
+
+    /// Whether the active rendering method performs its own cluster compaction during prepass
+    /// (allowing `encode_main_gpu_cull_into` to skip redundant `encode_cluster_*_compact`).
+    pub fn method_replaces_cluster_compact(
+        &self,
+        stream: &MeshStreamRef<'_>,
+        flags: FrameCullFlags,
+        late: bool,
+    ) -> bool {
+        #[cfg(not(feature = "render-sw-raster"))]
+        let _ = (stream, flags, late);
+        match self.render_method {
+            #[cfg(feature = "render-sw-raster")]
+            crate::RenderMethod::HybridRaster => self.sw_raster_will_run(
+                stream,
+                flags,
+                late,
+                self.render_config.sw_raster.max_cluster_pixels,
+            ),
+            #[cfg(feature = "render-hybrid")]
+            crate::RenderMethod::Hybrid => {
+                self.hybrid_should_use_sw_raster(flags)
+                    && self.sw_raster_will_run(
+                        stream,
+                        flags,
+                        late,
+                        self.render_config.hybrid.sw_cluster_px,
+                    )
+            }
+            _ => false,
         }
     }
 }

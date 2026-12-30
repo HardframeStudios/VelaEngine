@@ -189,6 +189,7 @@ impl ScreenTargets {
             HDR_FORMAT,
             w::TextureUsages::RENDER_ATTACHMENT
                 | w::TextureUsages::TEXTURE_BINDING
+                | w::TextureUsages::STORAGE_BINDING
                 | w::TextureUsages::COPY_SRC,
         )
     }

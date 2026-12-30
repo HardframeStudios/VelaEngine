@@ -161,7 +161,27 @@ impl LitRenderer {
         #[cfg(not(feature = "csm"))]
         let _ = shadow_inputs;
 
-        let hdr_on = cfg!(feature = "hdr") && (self.active_stages & STAGE_HDR) != 0;
+        let hdr_on = cfg!(feature = "hdr")
+            && (self.active_stages & STAGE_HDR) != 0
+            && self.render_method.uses_hdr_pipeline();
+        self.render_stats = crate::RenderMethodStats {
+            method: self.render_method,
+            used_hdr_scratch: hdr_on && self.render_method.needs_hdr_scratch(),
+            used_25d_tiled_lights: false,
+            used_tile_compute: false,
+            used_coarse_vrs: false,
+            used_sw_raster: false,
+            used_true_vis: false,
+            used_solid_hsr: false,
+            msaa_samples: 1,
+            gbuffer_bytes_per_px: if !hdr_on {
+                8
+            } else if cfg!(feature = "materials") {
+                28
+            } else {
+                12
+            },
+        };
         let use_gpu_cull = self.supports_gpu_cull && main_stream.candidates.is_none();
         self.used_legacy_occlusion = !use_gpu_cull;
 
@@ -211,6 +231,11 @@ impl LitRenderer {
         hdr_on: bool,
     ) {
         // Legacy occlusion path for devices without INDIRECT_FIRST_INSTANCE or manual candidates.
+        #[cfg(feature = "render-forward-plus")]
+        if hdr_on && self.render_method == crate::RenderMethod::ForwardPlus {
+            self.encode_forward_plus_into(encoder, target, main_stream, clear);
+            return;
+        }
         let occlusion = self.occlusion.take();
         #[cfg(feature = "hdr")]
         let mut occlusion = occlusion;
@@ -276,7 +301,9 @@ impl LitRenderer {
         // Volume bind groups reference the shared pyramid, not the private fallback.
         self.occlusion = occlusion;
         #[cfg(feature = "clustered-lights")]
-        self.encode_light_grid(encoder);
+        if !self.skips_clustered_light_grid() {
+            self.encode_light_grid(encoder);
+        }
 
         #[cfg(feature = "gtao")]
         if hdr_on {
@@ -295,7 +322,7 @@ impl LitRenderer {
 
         #[cfg(feature = "hdr")]
         if hdr_on {
-            self.encode_vis_resolve_into(encoder, target, main_stream, clear);
+            self.encode_hdr_resolve_dispatch(encoder, target, main_stream, clear);
         } else if let Some(target) = target {
             self.encode_forward_lit(
                 encoder,

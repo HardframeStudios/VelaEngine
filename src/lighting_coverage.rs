@@ -125,7 +125,13 @@ impl LightingPipeline {
     pub fn settle_split(&mut self, settings: &mut super::LightingSettings) {
         #[cfg(feature = "hdr")]
         {
-            settings.split_cutouts = settings.split_cutouts && self.renderer.solid_ready();
+            #[cfg(feature = "render-hybrid")]
+            let hybrid_hsr = settings.render_method == super::RenderMethod::Hybrid
+                && settings.render_config.hybrid.enable_solid_hsr;
+            #[cfg(not(feature = "render-hybrid"))]
+            let hybrid_hsr = false;
+            settings.split_cutouts =
+                (settings.split_cutouts || hybrid_hsr) && self.renderer.solid_ready();
         }
         #[cfg(feature = "csm")]
         {

@@ -308,6 +308,35 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             ("god_rays", lg::GOD_RAYS_SHADER),
             ("froxel_scatter", lg::FROXEL_SCATTER_SHADER),
             ("froxel_integrate", lg::FROXEL_INTEGRATE_SHADER),
+            #[cfg(feature = "render-forward-plus")]
+            (
+                "z_prepass",
+                vela::lighting::gpu_forward_plus::Z_PREPASS_SHADER,
+            ),
+            #[cfg(feature = "render-deferred-tiled")]
+            (
+                "deferred_tiled",
+                vela::lighting::gpu_deferred_tiled::DEFERRED_TILED_SHADER,
+            ),
+            #[cfg(feature = "render-vis-compute")]
+            (
+                "vis_classify",
+                vela::lighting::gpu_vis_compute::VIS_CLASSIFY_SHADER,
+            ),
+            #[cfg(feature = "render-vis-compute")]
+            (
+                "vis_compute_shade",
+                vela::lighting::gpu_vis_compute::VIS_COMPUTE_SHADE_SHADER,
+            ),
+            #[cfg(feature = "render-vrs-coarse")]
+            (
+                "vrs_coarse",
+                vela::lighting::gpu_vrs_coarse::VRS_COARSE_SHADER,
+            ),
+            #[cfg(feature = "render-sw-raster")]
+            ("sw_raster", vela::lighting::gpu_sw_raster::SW_RASTER_SHADER),
+            #[cfg(feature = "render-visibility-true")]
+            ("true_vis", vela::lighting::gpu_true_vis::TRUE_VIS_SHADER),
         ];
         let lighting = all_lighting_contracts();
         assert_eq!(lighting.len(), table.len());

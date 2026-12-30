@@ -9,6 +9,24 @@ mod baked_contracts;
 #[cfg(feature = "gpu")]
 #[path = "src/contracts.rs"]
 mod contracts;
+#[cfg(feature = "render-deferred-tiled")]
+#[path = "src/deferred_tiled_contracts.rs"]
+mod deferred_tiled_contracts;
+#[cfg(feature = "render-forward-plus")]
+#[path = "src/forward_plus_contracts.rs"]
+mod forward_plus_contracts;
+#[cfg(feature = "render-sw-raster")]
+#[path = "src/sw_raster_contracts.rs"]
+mod sw_raster_contracts;
+#[cfg(feature = "render-visibility-true")]
+#[path = "src/true_vis_contracts.rs"]
+mod true_vis_contracts;
+#[cfg(feature = "render-vis-compute")]
+#[path = "src/vis_compute_contracts.rs"]
+mod vis_compute_contracts;
+#[cfg(feature = "render-vrs-coarse")]
+#[path = "src/vrs_coarse_contracts.rs"]
+mod vrs_coarse_contracts;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=build.rs");
@@ -76,6 +94,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             compile("god_rays", &all)?;
             compile("froxel_scatter", &all)?;
             compile("froxel_integrate", &all)?;
+        }
+        #[cfg(feature = "render-forward-plus")]
+        {
+            println!("cargo::rerun-if-changed=src/forward_plus_contracts.rs");
+            compile("z_prepass", &all)?;
+        }
+        #[cfg(feature = "render-deferred-tiled")]
+        {
+            println!("cargo::rerun-if-changed=src/deferred_tiled_contracts.rs");
+            compile("deferred_tiled", &all)?;
+        }
+        #[cfg(feature = "render-vis-compute")]
+        {
+            println!("cargo::rerun-if-changed=src/vis_compute_contracts.rs");
+            compile("vis_classify", &all)?;
+            compile("vis_compute_shade", &all)?;
+        }
+        #[cfg(feature = "render-vrs-coarse")]
+        {
+            println!("cargo::rerun-if-changed=src/vrs_coarse_contracts.rs");
+            compile("vrs_coarse", &all)?;
+        }
+        #[cfg(feature = "render-sw-raster")]
+        {
+            println!("cargo::rerun-if-changed=src/sw_raster_contracts.rs");
+            compile("sw_raster", &all)?;
+        }
+        #[cfg(feature = "render-visibility-true")]
+        {
+            println!("cargo::rerun-if-changed=src/true_vis_contracts.rs");
+            compile("true_vis", &all)?;
         }
     }
     Ok(())

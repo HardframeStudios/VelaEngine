@@ -31,6 +31,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 | Build-time shader contracts (zero `wgpu`) / post serde | `shader-contracts` (`vela-post/contracts`, `vela-lighting/contracts`) · `post-serde` |
 | Audio EFX / strict physics serde | `audio-efx` (`vela-audio/efx`) · `physics-serde-strict` (`deny_unknown_fields`) |
 | Articulated ragdoll / 3D debug gizmos | `articulated` (`spatial`, opt-in) · `debug-draw` (`gpu`; included in `devtools`) |
+| Pluggable opaque render methods | `render-forward-plus`, `render-deferred-tiled`, `render-vis-compute`, `render-vrs-coarse`, `render-sw-raster`, `render-visibility-true`, `render-hybrid`, `render-all` (`gpu,hdr`, opt-in) |
 
 ## Implication Gotchas
 

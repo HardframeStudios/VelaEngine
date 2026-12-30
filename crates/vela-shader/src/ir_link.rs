@@ -900,6 +900,7 @@ pub const fn naga_format(fmt: StorageFormat) -> NagaStorageFormat {
         StorageFormat::R32Float => NagaStorageFormat::R32Float,
         StorageFormat::R32Uint => NagaStorageFormat::R32Uint,
         StorageFormat::Rg32Uint => NagaStorageFormat::Rg32Uint,
+        StorageFormat::Rgba32Uint => NagaStorageFormat::Rgba32Uint,
         StorageFormat::Rgba8Unorm => NagaStorageFormat::Rgba8Unorm,
         StorageFormat::Rgba16Float => NagaStorageFormat::Rgba16Float,
         StorageFormat::Rgba32Float => NagaStorageFormat::Rgba32Float,

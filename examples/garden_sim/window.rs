@@ -157,6 +157,10 @@ impl GardenHost {
                 "o" => command = Some(Command::Occlusion),
                 "g" => command = Some(Command::Clusters),
                 "m" => command = Some(Command::Shader),
+                "r" => {
+                    let next = self.demo.pipeline.settings.render_method.next();
+                    self.demo.pipeline.settings.render_method = next;
+                }
                 "h" => self.demo.opts.hud = !self.demo.opts.hud,
                 "b" => println!("{}", self.demo.status),
                 "v" => command = Some(Command::Vsync),

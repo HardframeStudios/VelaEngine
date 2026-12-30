@@ -76,6 +76,10 @@ pub struct Options {
     pub json: Option<String>,
     pub compare: Option<String>,
     pub port: Option<u16>,
+    pub render_method: vela::lighting::RenderMethod,
+    pub hybrid_quality: vela::lighting::HybridQuality,
+    pub sw_cluster_px: f32,
+    pub msaa_samples: u32,
 }
 impl Default for Options {
     fn default() -> Self {
@@ -103,6 +107,10 @@ impl Default for Options {
             json: None,
             compare: None,
             port: None,
+            render_method: vela::lighting::RenderMethod::default(),
+            hybrid_quality: vela::lighting::HybridQuality::default(),
+            sw_cluster_px: 64.0,
+            msaa_samples: 1,
         }
     }
 }
@@ -128,6 +136,22 @@ pub fn parse_args() -> Result<Options> {
             "--json" => o.json = Some(value("--json")?),
             "--compare" => o.compare = Some(value("--compare")?),
             "--port" => o.port = Some(value("--port")?.parse()?),
+            "--method" => {
+                let raw = value("--method")?;
+                o.render_method = vela::lighting::RenderMethod::from_key(&raw)
+                    .ok_or_else(|| anyhow::anyhow!("unknown render method `{raw}`"))?;
+            }
+            "--hybrid-quality" => {
+                let raw = value("--hybrid-quality")?;
+                o.hybrid_quality = match raw.to_ascii_lowercase().as_str() {
+                    "exact" => vela::lighting::HybridQuality::Exact,
+                    "balanced" => vela::lighting::HybridQuality::Balanced,
+                    "performance" | "perf" => vela::lighting::HybridQuality::Performance,
+                    _ => anyhow::bail!("unknown --hybrid-quality `{raw}`"),
+                };
+            }
+            "--sw-cluster-px" => o.sw_cluster_px = value("--sw-cluster-px")?.parse()?,
+            "--msaa" => o.msaa_samples = value("--msaa")?.parse()?,
             "--whole" | "--no-clusters" => o.clustered = false,
             "--clusters" => o.clustered = true,
             "--clustered-shadows" => o.clustered_shadows = true,
@@ -333,6 +357,11 @@ impl TerrainDemo {
         let sun = Vec3::new(0.58, 0.76, 0.4);
         let sky = Vec3::new(0.35, 0.41, 0.57);
         let earth = Vec3::new(0.13, 0.095, 0.07);
+        pipeline.settings.render_method = opts.render_method;
+        pipeline.settings.render_config.hybrid.quality = opts.hybrid_quality;
+        pipeline.settings.render_config.hybrid.sw_cluster_px = opts.sw_cluster_px;
+        pipeline.settings.render_config.sw_raster.max_cluster_pixels = opts.sw_cluster_px;
+        pipeline.settings.render_config.forward_plus.msaa_samples = opts.msaa_samples;
         pipeline
             .settings
             .set_stage(vela::lighting::STAGE_HEIGHT_FOG, true);
@@ -738,6 +767,10 @@ impl vela::preview::WindowHost for TerrainHost {
                     "o" => command = Some(hud::Command::Occlusion),
                     "v" => command = Some(hud::Command::Vsync),
                     "h" => self.demo.opts.hud = !self.demo.opts.hud,
+                    "r" => {
+                        let next = self.demo.pipeline.settings.render_method.next();
+                        self.demo.pipeline.settings.render_method = next;
+                    }
                     _ => {}
                 },
                 _ => {}

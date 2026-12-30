@@ -65,6 +65,58 @@ pub use gpu_liquid::{HdrLiquidConfig, HdrLiquidInputs, HdrLiquidResolve};
 pub use gpu_water::{HdrWaterConfig, HdrWaterPass, HdrWaterWave};
 #[cfg(feature = "mip-blur")]
 pub use split::{HdrBlurMips, MipBlur};
+#[cfg(all(
+    any(feature = "contracts", feature = "gpu"),
+    feature = "render-deferred-tiled"
+))]
+pub mod deferred_tiled_contracts;
+#[cfg(all(
+    any(feature = "contracts", feature = "gpu"),
+    feature = "render-forward-plus"
+))]
+pub mod forward_plus_contracts;
+#[cfg(feature = "render-deferred-tiled")]
+pub mod gpu_deferred_tiled;
+#[cfg(feature = "render-forward-plus")]
+pub mod gpu_forward_plus;
+#[cfg(feature = "render-hybrid")]
+pub mod gpu_hybrid;
+#[cfg(feature = "render-sw-raster")]
+pub mod gpu_sw_raster;
+#[cfg(feature = "render-visibility-true")]
+pub mod gpu_true_vis;
+#[cfg(feature = "render-visibility-true")]
+pub mod gpu_true_vis_types;
+#[cfg(feature = "render-vis-compute")]
+pub mod gpu_vis_compute;
+#[cfg(feature = "render-vrs-coarse")]
+pub mod gpu_vrs_coarse;
+pub mod render_method;
+#[cfg(all(
+    any(feature = "contracts", feature = "gpu"),
+    feature = "render-sw-raster"
+))]
+pub mod sw_raster_contracts;
+#[cfg(all(
+    any(feature = "contracts", feature = "gpu"),
+    feature = "render-visibility-true"
+))]
+pub mod true_vis_contracts;
+#[cfg(all(
+    any(feature = "contracts", feature = "gpu"),
+    feature = "render-vis-compute"
+))]
+pub mod vis_compute_contracts;
+#[cfg(all(
+    any(feature = "contracts", feature = "gpu"),
+    feature = "render-vrs-coarse"
+))]
+pub mod vrs_coarse_contracts;
+pub use render_method::{
+    CoarseVrsConfig, DeferredTiledConfig, ForwardPlusConfig, HybridConfig, HybridQuality,
+    HybridRasterConfig, RenderMethod, RenderMethodConfig, RenderMethodStats, TrueVisibilityConfig,
+    VisTileComputeConfig,
+};
 pub mod volumetric;
 #[cfg(feature = "sunset-clouds")]
 pub use volumetric::SunsetClouds;
@@ -515,6 +567,10 @@ pub struct LightingSettings {
     /// Strength of fine object-space mottling on rough surfaces (0..1).
     pub surface_grain: f32,
     pub stages: u32,
+    /// Active opaque rendering architecture (switchable at runtime or gated via `render-*` features).
+    pub render_method: RenderMethod,
+    /// Typed parameters for pluggable rendering methods.
+    pub render_config: RenderMethodConfig,
     pub debug_view: DebugView,
     pub exposure: f32,
     /// Toggle for per-cascade cluster culling in shadow caster passes (used by Stage 2).
@@ -555,6 +611,8 @@ impl Default for LightingSettings {
             fog_density: 0.0,
             surface_grain: 0.,
             stages: Self::compiled_stage_mask() & STAGE_ALL,
+            render_method: RenderMethod::default(),
+            render_config: RenderMethodConfig::default(),
             debug_view: DebugView::Lit,
             exposure: 1.0,
             clustered_shadows: true,

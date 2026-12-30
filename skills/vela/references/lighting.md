@@ -9,6 +9,7 @@ Features: `vela::lights` (base); `lighting` (`csm, shadow-cache, hdr, gtao, cont
 - [Baked Light (`baked-light`)](#baked-light-baked-light)
 - [Offscreen Linear-HDR Camera (PiP Scopes / Monitors)](#offscreen-linear-hdr-camera-pip-scopes--monitors)
 - [Surface Shader (`surface-shader`)](#surface-shader-surface-shader)
+- [Render Methods (`render-*`)](#render-methods-render-)
 
 ## Invariants & Formulas
 
@@ -124,3 +125,24 @@ Surface app_surface(Surface s, uint id) { // s.p world, s.object_p, s.n, s.base 
 - **Dielectrics only:** `App(id)` shares the metalness slot, so `Material::metalness` must be `0.0` (the function may write `s.base.w`). Without an installed shader, `App` draws as `Standard`.
 - **One function per renderer:** branch on `id`; pass `None` to restore untouched pipelines. Precompile with `pipe.frame_pipelines(&scene).compile().await`.
 - **Texture limit & zero-compiler builds:** 16 sampled textures hold all features together except `texture-buckets*` (up to 28 with `texture-buckets-4`; check `gpu::required_resources()`). For zero runtime compiler, run `SurfaceShader::compile` in `build.rs` with matching `vela-lighting` features and embed its public WGSL fields.
+
+
+## Render Methods (`render-*`)
+
+Switch opaque rendering architectures at compile time via additive Cargo features or at runtime per frame via `pipe.settings.render_method: RenderMethod` and `pipe.settings.render_config: RenderMethodConfig`. Read per-frame execution state from `pipe.renderer.render_stats: RenderMethodStats`.
+
+| Variant | Feature | Mechanism & Defaults |
+| --- | --- | --- |
+| `RenderMethod::ForwardLdr` | base | Single-pass forward LDR (bypasses `STAGE_HDR`). |
+| `RenderMethod::VisibilityPrepass` | base (default) | Reverse-Z visibility/surface prepass + fullscreen fragment resolve. |
+| `RenderMethod::ForwardPlus` | `render-forward-plus` | Depth-only Z-prepass (`fragment: None` for solids) + Equal-Z clustered forward; `ForwardPlusConfig { depth_prepass: true, msaa_samples: 1 }` (`1` or `4`; masks GTAO/contact shadows). |
+| `RenderMethod::DeferredTiled` | `render-deferred-tiled` | Single-pass `16x16` compute deferred shading with Harada 2.5D 32-bit depth-mask LDS light culling (skips 3D light grid); `DeferredTiledConfig { use_25d_mask: true, max_tile_lights: 256 }`. |
+| `RenderMethod::VisTileCompute` | `render-vis-compute` | `8x8` tile classifier + indirect compute queues (`sky`, lean `fast` opaque, `full` PBR); `VisTileComputeConfig { coarse_sky_clouds: false, split_fast_opaque: true, ssr_roughness_cutoff: 0.65 }`. |
+| `RenderMethod::CoarseVrs` | `render-vrs-coarse` | `8x8` adaptive software VRS with workgroup pixel compaction + bilateral reconstruction; `CoarseVrsConfig { normal_dot_threshold: 0.985, depth_rel_threshold: 0.015, roughness_min: 0.45, sky_coarse: true, checkerboard_temporal: false }`. |
+| `RenderMethod::HybridRaster` | `render-sw-raster` | Watertight 24.8 fixed-point compute SW rasterizer for small opaque clusters + HW raster for large/cutout/whole meshes; `HybridRasterConfig { max_cluster_pixels: 64.0, max_tri_area_px: 16.0, enable_sw_path: true }`. |
+| `RenderMethod::TrueVisibility` | `render-visibility-true` | 12 B/px triangle-ID visibility prepass + decoupled analytic barycentric decode (`eval_barycentrics_1rcp`); `TrueVisibilityConfig { analytic_derivatives: true }`. |
+| `RenderMethod::Hybrid` | `render-hybrid` | Adaptive combination of HSR solid prepass, SW+HW micro-cluster raster (`min_sw_dag_tiles: 64`, `min_sw_flat_clusters: 256`, `sw_cluster_px: 96.0`), adaptive 2.5D/3D light culling (`tiled_light_cutoff: 64`), and bandwidth-aware direct/tile-compute/VRS resolve (`HybridQuality::{Exact, Balanced, Performance}`, default `Balanced`). |
+
+- Helpers: `RenderMethod::all_available()`, `key()`, `label()`, `from_key(&str)`, `next()`, `prev()`.
+- Umbrella feature `render-all` enables all seven optional `render-*` features together.
+- Compute resolve methods fall back to `VisibilityPrepass` automatically while `baked-light` or `surface-shader` is active.

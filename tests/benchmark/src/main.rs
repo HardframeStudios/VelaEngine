@@ -35,7 +35,13 @@ const NATIVE: &[(&str, &[&str])] = &[
     ("volumetrics", &[]),
     ("volumetrics", &["--post", "bodycam"]),
 ];
-const HEADLESS: &[&str] = &["large_world", "atom", "afterlight", "embedded"];
+const HEADLESS: &[&str] = &[
+    "large_world",
+    "atom",
+    "afterlight",
+    "embedded",
+    "render_methods",
+];
 const FRAMES: u32 = 60;
 const INPUT: &str = "crates/vela-bake/tests/fixtures/plain.glb";
 

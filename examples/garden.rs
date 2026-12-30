@@ -93,6 +93,9 @@ pub struct Options {
     pub compare: Option<String>,
     pub port: Option<u16>,
     pub shader_mode: shader_bench::ShaderMode,
+    pub render_method: vela::lighting::RenderMethod,
+    pub hybrid_quality: vela::lighting::HybridQuality,
+    pub msaa_samples: u32,
 }
 
 impl Default for Options {
@@ -133,6 +136,9 @@ impl Default for Options {
             compare: None,
             port: None,
             shader_mode: shader_bench::ShaderMode::Lighting,
+            render_method: vela::lighting::RenderMethod::default(),
+            hybrid_quality: vela::lighting::HybridQuality::default(),
+            msaa_samples: 1,
         }
     }
 }
@@ -203,6 +209,23 @@ pub fn parse_args() -> Result<Options> {
             "--json" => o.json = Some(it.next().context("--json requires path")?),
             "--compare" => o.compare = Some(it.next().context("--compare requires path")?),
             "--port" => o.port = Some(it.next().context("--port requires port")?.parse()?),
+            "--method" => {
+                let raw = it.next().context("--method requires a render method key")?;
+                o.render_method = vela::lighting::RenderMethod::from_key(&raw)
+                    .ok_or_else(|| anyhow::anyhow!("unknown render method `{raw}`"))?;
+            }
+            "--hybrid-quality" => {
+                let raw = it
+                    .next()
+                    .context("--hybrid-quality requires exact|balanced|performance")?;
+                o.hybrid_quality = match raw.to_ascii_lowercase().as_str() {
+                    "exact" => vela::lighting::HybridQuality::Exact,
+                    "balanced" => vela::lighting::HybridQuality::Balanced,
+                    "performance" | "perf" => vela::lighting::HybridQuality::Performance,
+                    _ => anyhow::bail!("unknown --hybrid-quality `{raw}`"),
+                };
+            }
+            "--msaa" => o.msaa_samples = it.next().context("--msaa requires 1 or 4")?.parse()?,
             "--show-clusters" => o.show_clusters = true,
             "--clusters" | "--virtual-dag" => o.clustered = true,
             "--no-clusters" | "--whole" => o.clustered = false,
@@ -327,6 +350,9 @@ impl GardenDemo {
         settings.csm.lod_fade_scale = 0.0;
         settings.clustered_shadows = opts.clustered_shadows;
         settings.set_stage(STAGE_CSM, opts.shadows);
+        settings.render_method = opts.render_method;
+        settings.render_config.hybrid.quality = opts.hybrid_quality;
+        settings.render_config.forward_plus.msaa_samples = opts.msaa_samples;
         let mut pipeline =
             LightingPipeline::new(&device, &queue, format, width, height, opts.shadow_size);
         pipeline.reserve_dag_leaves = true;

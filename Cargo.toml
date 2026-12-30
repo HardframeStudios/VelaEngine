@@ -217,6 +217,14 @@ mip-blur = ["hdr", "vela-lighting/mip-blur"]
 sunset-clouds = ["hdr", "vela-lighting/sunset-clouds"]
 mesh-fade = []
 lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights", "volumetric-fog"]
+render-forward-plus = ["gpu", "hdr", "vela-lighting/render-forward-plus"]
+render-deferred-tiled = ["gpu", "hdr", "vela-lighting/render-deferred-tiled"]
+render-vis-compute = ["gpu", "hdr", "vela-lighting/render-vis-compute"]
+render-vrs-coarse = ["gpu", "hdr", "vela-lighting/render-vrs-coarse"]
+render-sw-raster = ["gpu", "hdr", "vela-lighting/render-sw-raster"]
+render-visibility-true = ["gpu", "hdr", "vela-lighting/render-visibility-true"]
+render-hybrid = ["gpu", "hdr", "render-vis-compute", "render-deferred-tiled", "render-vrs-coarse", "render-sw-raster", "vela-lighting/render-hybrid"]
+render-all = ["render-forward-plus", "render-deferred-tiled", "render-vis-compute", "render-vrs-coarse", "render-sw-raster", "render-visibility-true", "render-hybrid"]
 
 [build-dependencies]
 vela-shader = { path = "crates/vela-shader", version = "0.1.7", optional = true, features = ["glsl"] }
@@ -342,6 +350,10 @@ required-features = ["taa", "glsl", "devtools", "ui", "input", "preview"]
 [[example]]
 name = "embedded"
 required-features = ["devtools", "glsl", "taa", "preview"]
+
+[[example]]
+name = "render_methods"
+required-features = ["devtools", "lighting", "sunset-clouds", "mip-blur", "aerial-perspective", "preview"]
 
 [[example]]
 name = "volumetrics"

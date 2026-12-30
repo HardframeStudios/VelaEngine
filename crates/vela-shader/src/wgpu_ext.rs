@@ -62,6 +62,7 @@ pub const fn wgpu_storage_format(fmt: StorageFormat) -> w::TextureFormat {
         StorageFormat::R32Float => w::TextureFormat::R32Float,
         StorageFormat::R32Uint => w::TextureFormat::R32Uint,
         StorageFormat::Rg32Uint => w::TextureFormat::Rg32Uint,
+        StorageFormat::Rgba32Uint => w::TextureFormat::Rgba32Uint,
         StorageFormat::Rgba8Unorm => w::TextureFormat::Rgba8Unorm,
         StorageFormat::Rgba16Float => w::TextureFormat::Rgba16Float,
         StorageFormat::Rgba32Float => w::TextureFormat::Rgba32Float,

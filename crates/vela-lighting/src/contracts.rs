@@ -171,6 +171,23 @@ pub fn lit_group0_contract(name: &'static str) -> ShaderContract {
     lit_group0_contract_with(name, crate::LitGroup0Flags::compiled())
 }
 
+/// Group 0 (`lit_compute_bg`) contract bindings with `StageMask::COMPUTE` visibility for
+/// compute-based deferred, tile-classified, and adaptive VRS shading passes.
+#[cfg(any(
+    feature = "render-deferred-tiled",
+    feature = "render-vis-compute",
+    feature = "render-vrs-coarse"
+))]
+pub fn lit_group0_compute_contract(name: &'static str) -> ShaderContract {
+    let mut contract = lit_group0_contract(name);
+    for b in &mut contract.bindings {
+        if b.group == 0 {
+            b.visibility = StageMask::COMPUTE;
+        }
+    }
+    contract
+}
+
 /// Contract for `src/shaders/forward_lit.glsl` (Stages 1–6 Forward+ lit & Visibility Buffer resolve).
 pub fn forward_lit_contract() -> ShaderContract {
     let contract = lit_group0_contract("forward_lit")
@@ -553,7 +570,7 @@ pub fn mip_blur_contract() -> ShaderContract {
 
 /// Return the lighting shader contracts for this feature set.
 pub fn all_lighting_contracts() -> Vec<ShaderContract> {
-    vec![
+    let base = vec![
         forward_lit_contract(),
         depth_pyramid_contract(),
         occlusion_contract(),
@@ -580,5 +597,24 @@ pub fn all_lighting_contracts() -> Vec<ShaderContract> {
         god_rays_contract(),
         froxel_scatter_contract(),
         froxel_integrate_contract(),
-    ]
+    ];
+    let extra: &[fn() -> Vec<ShaderContract>] = &[
+        #[cfg(feature = "render-forward-plus")]
+        crate::forward_plus_contracts::all_contracts,
+        #[cfg(feature = "render-deferred-tiled")]
+        crate::deferred_tiled_contracts::all_contracts,
+        #[cfg(feature = "render-vis-compute")]
+        crate::vis_compute_contracts::all_contracts,
+        #[cfg(feature = "render-vrs-coarse")]
+        crate::vrs_coarse_contracts::all_contracts,
+        #[cfg(feature = "render-sw-raster")]
+        crate::sw_raster_contracts::all_contracts,
+        #[cfg(feature = "render-visibility-true")]
+        crate::true_vis_contracts::all_contracts,
+    ];
+    let mut all = base;
+    for f in extra {
+        all.extend(f());
+    }
+    all
 }

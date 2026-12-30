@@ -429,7 +429,17 @@ pub fn create_instances_bgl(device: &w::Device) -> w::BindGroupLayout {
         label: Some("vela-lighting instances bgl"),
         entries: &[w::BindGroupLayoutEntry {
             binding: 0,
-            visibility: w::ShaderStages::VERTEX_FRAGMENT,
+            visibility: if cfg!(any(
+                feature = "render-deferred-tiled",
+                feature = "render-vis-compute",
+                feature = "render-vrs-coarse",
+                feature = "render-sw-raster",
+                feature = "render-visibility-true"
+            )) {
+                w::ShaderStages::VERTEX_FRAGMENT | w::ShaderStages::COMPUTE
+            } else {
+                w::ShaderStages::VERTEX_FRAGMENT
+            },
             ty: w::BindingType::Buffer {
                 ty: w::BufferBindingType::Storage { read_only: true },
                 has_dynamic_offset: false,
@@ -445,6 +455,19 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
         device,
         0,
         Some("vela-lighting lit bgl"),
+    )
+}
+
+#[cfg(any(
+    feature = "render-deferred-tiled",
+    feature = "render-vis-compute",
+    feature = "render-vrs-coarse"
+))]
+pub fn create_lit_compute_bgl(device: &w::Device) -> w::BindGroupLayout {
+    crate::contracts::lit_group0_compute_contract("lit_compute").create_bind_group_layout(
+        device,
+        0,
+        Some("vela-lighting lit compute bgl"),
     )
 }
 /// Group 0 of the transparent passes: [`create_lit_bgl`] without the occlusion of what is behind.

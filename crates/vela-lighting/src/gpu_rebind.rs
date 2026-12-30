@@ -121,6 +121,16 @@ impl LitRenderer {
         }
 
         self.lit_bg = build_lit_bg(self.lit_bind_inputs());
+        #[cfg(any(
+            feature = "render-deferred-tiled",
+            feature = "render-vis-compute",
+            feature = "render-vrs-coarse"
+        ))]
+        {
+            let mut inputs = self.lit_bind_inputs();
+            inputs.layout = &self.lit_compute_bgl;
+            self.lit_compute_bg = build_lit_bg(inputs);
+        }
         #[cfg(feature = "hdr-transparency")]
         {
             self.blend_lit_bg = None;
@@ -257,9 +267,27 @@ impl LitRenderer {
         #[cfg(feature = "hdr")]
         {
             let settings = &inputs.settings;
-            let hdr_on = settings.hdr.enabled && settings.stage_enabled(crate::STAGE_HDR);
+            let hdr_on = settings.hdr.enabled
+                && settings.stage_enabled(crate::STAGE_HDR)
+                && settings.render_method.uses_hdr_pipeline();
+            #[cfg(feature = "clustered-lights")]
+            let local_lights = inputs.local_lights.len() as u32;
+            #[cfg(not(feature = "clustered-lights"))]
+            let local_lights = 0u32;
+            #[cfg(feature = "render-hybrid")]
+            let method_hdr = if settings.render_method == crate::RenderMethod::Hybrid {
+                crate::gpu_hybrid::hybrid_uses_compute_resolve(settings, w, h, local_lights)
+            } else {
+                settings.render_method.needs_hdr_scratch()
+            };
+            #[cfg(not(feature = "render-hybrid"))]
+            let method_hdr = {
+                let _ = local_lights;
+                settings.render_method.needs_hdr_scratch()
+            };
             let hdr_scratch = hdr_on
                 && (settings.hdr.linear_output
+                    || method_hdr
                     || (settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit));
             #[cfg(feature = "mip-blur")]
             let mip_levels = crate::gpu_mip_blur::required_mip_levels(hdr_on, settings, w, h);

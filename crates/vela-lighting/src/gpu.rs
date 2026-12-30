@@ -180,6 +180,35 @@ pub struct LitRenderer {
     #[cfg(feature = "clustered-lights")]
     pub uploaded_lights: Vec<GpuLocalLight>,
     pub active_stages: u32,
+    pub render_method: crate::RenderMethod,
+    pub render_config: crate::RenderMethodConfig,
+    pub render_stats: crate::RenderMethodStats,
+    #[cfg(feature = "render-hybrid")]
+    pub hybrid_compute_resolve: bool,
+    #[cfg(any(
+        feature = "render-deferred-tiled",
+        feature = "render-vis-compute",
+        feature = "render-vrs-coarse"
+    ))]
+    pub lit_compute_bgl: w::BindGroupLayout,
+    #[cfg(any(
+        feature = "render-deferred-tiled",
+        feature = "render-vis-compute",
+        feature = "render-vrs-coarse"
+    ))]
+    pub lit_compute_bg: w::BindGroup,
+    #[cfg(feature = "render-forward-plus")]
+    pub forward_plus: Option<crate::gpu_forward_plus::ForwardPlusState>,
+    #[cfg(feature = "render-deferred-tiled")]
+    pub deferred_tiled: Option<crate::gpu_deferred_tiled::DeferredTiledState>,
+    #[cfg(feature = "render-vis-compute")]
+    pub vis_compute: Option<crate::gpu_vis_compute::VisComputeState>,
+    #[cfg(feature = "render-vrs-coarse")]
+    pub vrs_coarse: Option<crate::gpu_vrs_coarse::VrsCoarseState>,
+    #[cfg(feature = "render-sw-raster")]
+    pub sw_raster: Option<crate::gpu_sw_raster::SwRasterState>,
+    #[cfg(feature = "render-visibility-true")]
+    pub true_vis: Option<crate::gpu_true_vis::TrueVisState>,
     pub frame_index: u32,
     /// Rotate GTAO, contact and shaft samples only when the caller accumulates frames.
     /// Without temporal filtering this makes stationary foliage shimmer.
@@ -248,6 +277,12 @@ impl LitRenderer {
             size_of::<LitFrameUniform>() as u64,
         );
         let lit_bgl = create_lit_bgl(device);
+        #[cfg(any(
+            feature = "render-deferred-tiled",
+            feature = "render-vis-compute",
+            feature = "render-vrs-coarse"
+        ))]
+        let lit_compute_bgl = create_lit_compute_bgl(device);
         let row_bgl = create_instances_bgl(device);
         #[cfg(feature = "materials")]
         let instances_bgl = crate::contracts::prepass_contract().create_bind_group_layout(
@@ -638,7 +673,7 @@ impl LitRenderer {
 
         let volumetric = VolumetricGpuState::new(device);
 
-        let lit_bg = {
+        let mk_lit_bg = |layout: &w::BindGroupLayout| {
             #[cfg(feature = "gtao")]
             let gtao_v = &screen.gtao_filtered_view;
             #[cfg(not(feature = "gtao"))]
@@ -660,7 +695,7 @@ impl LitRenderer {
 
             build_lit_bg(LitBindInputs {
                 device,
-                layout: &lit_bgl,
+                layout,
                 uniform: &lit_uniform,
                 shadow_array: &shadow_targets.array_view,
                 shadow_sampler: &shadow_sampler,
@@ -684,6 +719,13 @@ impl LitRenderer {
                 half_depth_view: volumetric.half_depth_view(),
             })
         };
+        let lit_bg = mk_lit_bg(&lit_bgl);
+        #[cfg(any(
+            feature = "render-deferred-tiled",
+            feature = "render-vis-compute",
+            feature = "render-vrs-coarse"
+        ))]
+        let lit_compute_bg = mk_lit_bg(&lit_compute_bgl);
 
         #[cfg(feature = "hdr")]
         let resolve_bg = {
@@ -846,6 +888,35 @@ impl LitRenderer {
             #[cfg(feature = "clustered-lights")]
             uploaded_lights: Vec::with_capacity(lights_capacity as usize),
             active_stages: LightingSettings::compiled_stage_mask(),
+            render_method: crate::RenderMethod::default(),
+            render_config: crate::RenderMethodConfig::default(),
+            render_stats: crate::RenderMethodStats::default(),
+            #[cfg(feature = "render-hybrid")]
+            hybrid_compute_resolve: false,
+            #[cfg(any(
+                feature = "render-deferred-tiled",
+                feature = "render-vis-compute",
+                feature = "render-vrs-coarse"
+            ))]
+            lit_compute_bgl,
+            #[cfg(any(
+                feature = "render-deferred-tiled",
+                feature = "render-vis-compute",
+                feature = "render-vrs-coarse"
+            ))]
+            lit_compute_bg,
+            #[cfg(feature = "render-forward-plus")]
+            forward_plus: None,
+            #[cfg(feature = "render-deferred-tiled")]
+            deferred_tiled: None,
+            #[cfg(feature = "render-vis-compute")]
+            vis_compute: None,
+            #[cfg(feature = "render-vrs-coarse")]
+            vrs_coarse: None,
+            #[cfg(feature = "render-sw-raster")]
+            sw_raster: None,
+            #[cfg(feature = "render-visibility-true")]
+            true_vis: None,
             frame_index: 0,
             temporal_jitter: false,
             volumetric,

@@ -10,6 +10,9 @@
 //! Enable `glsl` for `#version 450` GLSL preprocessing, atomic upgrading, multi-entry IR linking,
 //! and Naga validation; enable `wgpu` for direct `BindGroupLayout` and fast pipeline helpers.
 
+/// Shared GLSL header bundled with `vela-shader` (`shaders/fog.glsl`): binding-free height-fog and Gaussian haze helpers.
+#[cfg(feature = "glsl")]
+pub const FOG_GLSL: &str = include_str!("../shaders/fog.glsl");
 /// Shared GLSL header bundled with `vela-shader` (`shaders/lighting.glsl`): tone mapping and BRDF fits.
 #[cfg(feature = "glsl")]
 pub const LIGHTING_GLSL: &str = include_str!("../shaders/lighting.glsl");
@@ -28,10 +31,15 @@ pub mod ir_shadow;
 
 pub mod background;
 pub mod contract;
+#[cfg(feature = "wgpu")]
+pub mod dispatch;
 pub mod error;
+pub mod features;
 pub mod ggx;
 #[cfg(feature = "glsl")]
 pub mod glsl;
+#[cfg(feature = "glsl")]
+pub mod glsl_arrays;
 #[cfg(feature = "glsl")]
 pub mod ir_atomic;
 #[cfg(feature = "glsl")]
@@ -43,10 +51,13 @@ pub mod ir_interface;
 #[cfg(feature = "glsl")]
 pub mod ir_link;
 #[cfg(feature = "glsl")]
+pub mod ir_misread;
+#[cfg(feature = "glsl")]
 pub mod ir_remap;
 #[cfg(feature = "glsl")]
 pub mod ir_std140;
 pub mod material;
+pub mod needs;
 #[cfg(feature = "wgpu")]
 pub mod pipeline;
 #[cfg(all(feature = "wgpu", target_arch = "wasm32"))]
@@ -63,19 +74,25 @@ pub mod wgpu_ext;
 pub mod ir_globals;
 
 pub use background::Background;
+#[cfg(not(target_arch = "wasm32"))]
+pub use background::Warming;
 pub use contract::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, EntryPointSpec, OverrideSpec, SampleKind,
     SamplerKind, ScalarKind, ShaderContract, Stage, StageMask, StageResources, StorageFormat,
     StorageTextureAccess, TextureDim, VertexAttrSpec, VertexStep, VertexStreamSpec,
 };
 pub use error::ShaderError;
+pub use features::ShaderFeatures;
 #[cfg(feature = "glsl")]
 pub use glsl::{
-    compile_glsl_file, compile_glsl_str, compile_preprocessed, preprocess_file,
+    compile_glsl_file, compile_glsl_str, compile_preprocessed, compile_with_needs, preprocess_file,
     preprocess_file_with_includes, preprocess_str, preprocess_str_with_includes,
     shared_include_dir,
 };
 pub use material::{MaterialContext, NodeMaterial, VertexContext, scene_contract};
+pub use needs::ShaderNeed;
+#[cfg(feature = "glsl")]
+pub use needs::ShaderNeeds;
 #[cfg(feature = "wgpu")]
 pub use pipeline::{AnyPipeline, LazyCompute, LazyPipeline, LazyRender, PipelineKind, PipelineSet};
 pub use reflect::{ReflectedBlock, ReflectedMember};

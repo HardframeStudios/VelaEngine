@@ -10,7 +10,7 @@
 //! cut that allows `e` metres shows light at most `e / metres_per_unit` off, on a map that
 //! slid at most `e * texels_per_metre` texels.
 use super::{
-    super::{FaceRun, NearFaces, SimplifyWorkspace, collect_wedge_ring},
+    super::{FaceRun, NearFaces, SimplifyWorkspace, wedge_ring_iter},
     wedge_pairs,
 };
 use crate::{
@@ -368,12 +368,11 @@ impl GroupLight {
 
     /// An error in the unit of the quadrics: squared distance times weight.
     pub fn cost(ws: &SimplifyWorkspace, ends: [usize; 2], error: f32) -> f32 {
-        let mut ring = [0; 32];
         let mut weight = 0.;
         for end in ends {
-            let n = collect_wedge_ring(&ws.wedge_next, end, &mut ring);
-            let of = |&w: &u32| ws.local_quadrics[w as usize].weight;
-            weight += ring[..n].iter().map(of).sum::<f64>();
+            weight += wedge_ring_iter(&ws.wedge_next, end)
+                .map(|w| ws.local_quadrics[w].weight)
+                .sum::<f64>();
         }
         (f64::from(error).powi(2) * weight) as f32
     }

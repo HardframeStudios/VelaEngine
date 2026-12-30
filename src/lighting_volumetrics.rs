@@ -108,6 +108,10 @@ impl VolumetricExtractState {
             self.effective_fog = fog;
             self.effective_god_ray_intensity = god;
         }
+        // The heights of the fog are altitudes of the world, not of the moving origin.
+        for layer in &mut self.effective_fog.layers {
+            layer.height = (f64::from(layer.height) - scene.origin[1]) as f32;
+        }
 
         // 2. Extract LocalFogVolumes, sort back-to-front via 64-bit key, and run SIMD tile culler.
         if (active_vol & STAGE_LOCAL_FOG) != 0
@@ -153,11 +157,14 @@ impl VolumetricExtractState {
         }
     }
 
-    /// Return `settings` overlaid with blended spatial `WeatherZone` overrides.
+    /// Return `settings` overlaid with blended spatial `WeatherZone` overrides, the numbers of
+    /// the fog within [`vela_lighting::fog_bounds`].
     #[inline]
     pub fn effective_settings(&self, mut base: LightingSettings) -> LightingSettings {
-        base.fog = self.effective_fog;
+        base.fog = self.effective_fog.bounded();
         base.god_rays.intensity = self.effective_god_ray_intensity;
+        base.god_rays = base.god_rays.bounded();
+        base.froxel_fog = base.froxel_fog.bounded();
         base
     }
 }

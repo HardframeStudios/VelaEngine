@@ -42,9 +42,19 @@ pub struct OpticalShadows {
     pub casters: [[[f32; 4]; 4]; 16],
 }
 
+/// World-space tile span in metres for `frame.origin` wrapping on each axis.
+/// Divides 256 m power-of-two tiles and all `SurfaceDetail::{Soil, WeatheredStone}` noise
+/// frequencies (`2.4`, `17`, `108` -> exact integer cell periods `3072`, `21760`, `138240`),
+/// so soil and stone tile seamlessly without any jump at any distance while keeping full `f32`
+/// precision on the finest grain.
+pub const PATTERN_SPAN: f64 = 1280.;
+
 /// Multi-stage GPU renderer implementing Stages 1-6 via additive Cargo features.
 pub struct LitRenderer {
     pub device: w::Device,
+    /// Origin of the scene in the world. Patterns that lie in the world, such as soil and
+    /// stone, stay in place when it shifts; `frame.origin` wraps modulo [`PATTERN_SPAN`].
+    pub origin: [f64; 3],
     pub surface_format: w::TextureFormat,
     pub shadow_targets: ShadowTargets,
     pub screen: ScreenTargets,
@@ -94,6 +104,8 @@ pub struct LitRenderer {
     pub lit_bg: w::BindGroup,
     /// Set by [`Self::set_map_wraps`].
     pub map_wraps: MapWraps,
+    #[cfg(feature = "vertex-colors")]
+    pub vertex_colors: Option<Box<crate::gpu_vertex_colors::VertexColors>>,
     pub lit_ldr_pipeline: LazyRender,
     #[cfg(feature = "hdr")]
     pub lit_hdr_pipeline: LazyRender,
@@ -141,6 +153,8 @@ pub struct LitRenderer {
     pub gtao_spatial_filter: bool,
     #[cfg(feature = "gtao")]
     pub gtao_downsample: u32,
+    #[cfg(feature = "gtao")]
+    pub gtao_idle_frames: u32,
     #[cfg(feature = "contact-shadows")]
     pub contact_uniform: w::Buffer,
     #[cfg(feature = "contact-shadows")]
@@ -149,6 +163,8 @@ pub struct LitRenderer {
     pub contact_bg: w::BindGroup,
     #[cfg(feature = "contact-shadows")]
     pub contact_pipeline: LazyCompute,
+    #[cfg(feature = "contact-shadows")]
+    pub contact_idle_frames: u32,
     #[cfg(feature = "clustered-lights")]
     pub grid_uniform: w::Buffer,
     #[cfg(feature = "clustered-lights")]
@@ -177,8 +193,14 @@ pub struct LitRenderer {
     pub active_grid_dims: [u32; 3],
     #[cfg(feature = "clustered-lights")]
     pub active_local_lights: u32,
+    #[cfg(feature = "area-lights")]
+    pub has_area_lights: bool,
     #[cfg(feature = "clustered-lights")]
     pub uploaded_lights: Vec<GpuLocalLight>,
+    #[cfg(feature = "clustered-lights")]
+    pub lights_idle_frames: u32,
+    /// Idle frames to retain GTAO, contact-shadow, light-grid-index, and volumetric targets before freeing.
+    pub idle_keep_frames: u32,
     pub active_stages: u32,
     pub frame_index: u32,
     /// Rotate GTAO, contact and shaft samples only when the caller accumulates frames.
@@ -557,7 +579,7 @@ impl LitRenderer {
             );
             let lcap = 1024u32;
             let ccap = 65_536u32;
-            let icap = 1_048_576u32;
+            let icap = 1u32;
             let lb = storage_buffer(
                 device,
                 "vela-lighting local lights",
@@ -712,6 +734,7 @@ impl LitRenderer {
 
         Self {
             device: device.clone(),
+            origin: [0.; 3],
             surface_format,
             shadow_targets,
             screen,
@@ -760,6 +783,8 @@ impl LitRenderer {
             blend_ssr_key: (0, 0),
             lit_bg,
             map_wraps,
+            #[cfg(feature = "vertex-colors")]
+            vertex_colors: None,
             lit_ldr_pipeline,
             #[cfg(feature = "hdr")]
             lit_hdr_pipeline,
@@ -807,6 +832,8 @@ impl LitRenderer {
             gtao_spatial_filter: true,
             #[cfg(feature = "gtao")]
             gtao_downsample: 2,
+            #[cfg(feature = "gtao")]
+            gtao_idle_frames: 0,
             #[cfg(feature = "contact-shadows")]
             contact_uniform,
             #[cfg(feature = "contact-shadows")]
@@ -815,6 +842,8 @@ impl LitRenderer {
             contact_bg,
             #[cfg(feature = "contact-shadows")]
             contact_pipeline,
+            #[cfg(feature = "contact-shadows")]
+            contact_idle_frames: 0,
             #[cfg(feature = "clustered-lights")]
             grid_uniform,
             #[cfg(feature = "clustered-lights")]
@@ -843,8 +872,13 @@ impl LitRenderer {
             active_grid_dims: [0; 3],
             #[cfg(feature = "clustered-lights")]
             active_local_lights: 0,
+            #[cfg(feature = "area-lights")]
+            has_area_lights: false,
             #[cfg(feature = "clustered-lights")]
             uploaded_lights: Vec::with_capacity(lights_capacity as usize),
+            #[cfg(feature = "clustered-lights")]
+            lights_idle_frames: 0,
+            idle_keep_frames: crate::gpu_targets::IDLE_KEEP_FRAMES,
             active_stages: LightingSettings::compiled_stage_mask(),
             frame_index: 0,
             temporal_jitter: false,

@@ -7,6 +7,7 @@
 //! it through a layout of their own, which keeps every other pipeline within
 //! `max_storage_buffers_per_shader_stage` and lets all stages share one pass.
 
+pub use vela_shader::dispatch::{ROW_WORKGROUPS, dispatch_threads};
 use wgpu as w;
 
 use super::buffers::{buf_entry, compute_uniform, rw_storage};

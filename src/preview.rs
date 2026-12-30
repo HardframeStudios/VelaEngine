@@ -213,7 +213,7 @@ pub fn headless<P: Preview>(
     opts: Options,
 ) -> anyhow::Result<Option<Report>> {
     let instance = w::Instance::new(gpu::instance_descriptor());
-    let adapter = gpu::block_on(instance.request_adapter(&Default::default()))?;
+    let adapter = gpu::block_on(gpu::request_adapter(&instance, &Default::default()))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let frames = opts.frames.unwrap_or(if opts.benchmark { 180 } else { 60 });
     ensure!((1..=1000000).contains(&frames), "invalid frame count");
@@ -343,10 +343,13 @@ impl<P: Preview> Session<P> {
         descriptor.flags = gpu::instance_flags();
         let instance = w::Instance::new(descriptor);
         let surface = instance.create_surface(window.clone())?;
-        let adapter = gpu::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-            compatible_surface: Some(&surface),
-            ..Default::default()
-        }))?;
+        let adapter = gpu::block_on(gpu::request_adapter(
+            &instance,
+            &w::RequestAdapterOptions {
+                compatible_surface: Some(&surface),
+                ..Default::default()
+            },
+        ))?;
         let physical = window.inner_size();
         let caps = surface.get_capabilities(&adapter);
         let mut config = surface

@@ -195,6 +195,19 @@ impl SpatialTransform {
             d: symmetrize(d_rot),
         }
     }
+
+    /// [`Self::child_to_parent_inertia`] of a matrix with nothing but `d`: what a free ball joint
+    /// passes on.
+    #[inline]
+    pub fn joint_to_parent_mass(&self, d: Mat3A) -> SpatialMat {
+        let rx = skew(self.pos);
+        let d_rot = self.rot * d * self.rot.transpose();
+        SpatialMat {
+            a: symmetrize(rx * -(d_rot * rx)),
+            b: rx * d_rot,
+            d: symmetrize(d_rot),
+        }
+    }
 }
 
 /// 6×6 symmetric spatial inertia / articulated body inertia matrix:

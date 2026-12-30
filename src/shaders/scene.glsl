@@ -78,6 +78,10 @@ layout(location = 1) out vec3 v_n;
 layout(location = 2) flat out vec4 v_base;
 layout(location = 3) flat out vec4 v_glow;
 layout(location = 4) flat out uint v_draw;
+#ifdef VELA_VERTEX_COLORS
+layout(location = 4) in vec4 i_color;
+layout(location = 7) out vec4 v_color;
+#endif
 
 void main() {
     Instance inst = instances[i_row & 0x03ffffffu];
@@ -93,6 +97,12 @@ void main() {
     v_base = inst.base;
     v_glow = inst.glow;
     v_draw = i_row;
+#ifdef VELA_VERTEX_COLORS
+    // Decode before interpolation. Alpha is already linear.
+    vec3 c = i_color.rgb;
+    vec3 linear_rgb = mix(c / 12.92, pow((c + 0.055) / 1.055, vec3(2.4)), greaterThan(c, vec3(0.04045)));
+    v_color = vec4(linear_rgb, i_color.a);
+#endif
 #ifdef VELA_TEXTURES
     uint row_idx = i_row & 0x03ffffffu;
 #if defined(VELA_TEXTURES) && defined(VELA_UV_PHASE)
@@ -169,6 +179,9 @@ layout(location = 1) in vec3 v_n;
 layout(location = 2) flat in vec4 v_base;
 layout(location = 3) flat in vec4 v_glow;
 layout(location = 4) flat in uint v_draw;
+#ifdef VELA_VERTEX_COLORS
+layout(location = 7) in vec4 v_color;
+#endif
 
 layout(location = 0) out vec4 o_color;
 
@@ -192,12 +205,15 @@ float visibility(vec3 p, vec3 n, float nl) {
     vec2 uv = ndc.xy * vec2(0.5, -0.5) + 0.5;
     return texture(
         sampler2DShadow(shadow_map, shadow_sampler),
-        vec3(uv, min(ndc.z + frame.sun.w * 0.5, 1.0))
+        vec3(uv, min(ndc.z + frame.sun.w * 0.5 / q.w, 1.0))
     );
 }
 
 void main() {
     vec3 base_color = v_base.rgb;
+#ifdef VELA_VERTEX_COLORS
+    base_color *= v_color.rgb;
+#endif
 #if defined(VELA_TEXTURES) && !defined(VELA_PBR)
     // Sample before the LOD discard so derivatives are defined across the quad.
     vec3 uvw = vec3(v_uv, float(max(v_map, 1u) - 1u));

@@ -122,7 +122,7 @@ pub fn instance_scatter_contract() -> ShaderContract {
 #[cfg(feature = "clouds")]
 pub fn cloud_compute_contract() -> ShaderContract {
     ShaderContract::new("cloud_compute")
-        .uniform_dynamic(0, 0, "frame", StageMask::COMPUTE, 304)
+        .uniform_dynamic(0, 0, "frame", StageMask::COMPUTE, 400)
         .storage_ro(0, 1, "template_spheres", StageMask::COMPUTE, Some(32))
         .storage_ro(0, 2, "instances", StageMask::COMPUTE, Some(32))
         .storage_atomic(0, 3, "state", StageMask::COMPUTE)
@@ -135,13 +135,14 @@ pub fn cloud_compute_contract() -> ShaderContract {
         .compute_entry("classify_instances", [64, 1, 1])
         .compute_entry("prepare_work_dispatch", [64, 1, 1])
         .compute_entry("expand_cull_and_splat", [128, 1, 1])
+        .compute_entry("expand_cull_and_splat_fog", [128, 1, 1])
 }
 
 /// Contract for `src/shaders/cloud_render.glsl` (QAVR v3 macro, micro, and orbital passes).
 #[cfg(feature = "clouds")]
 pub fn cloud_render_contract() -> ShaderContract {
     let contract = ShaderContract::new("cloud_render")
-        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(304))
+        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(400))
         .storage_ro(0, 1, "macro_spheres", StageMask::VERTEX_FRAGMENT, Some(32))
         .storage_ro(0, 2, "micro_vis", StageMask::FRAGMENT, Some(4))
         .storage_ro(
@@ -153,14 +154,19 @@ pub fn cloud_render_contract() -> ShaderContract {
         )
         .vertex_entry("macro_vs")
         .fragment_entry("macro_fs")
+        .fragment_entry("macro_fs_fog")
         .vertex_entry("micro_vs")
         .fragment_entry("micro_fs")
+        .fragment_entry("micro_fs_fog")
         .vertex_entry("orbital_vs")
-        .fragment_entry("orbital_fs");
+        .fragment_entry("orbital_fs")
+        .fragment_entry("orbital_fs_fog");
     #[cfg(feature = "post")]
     let contract = contract
         .fragment_entry("macro_motion_fs")
-        .fragment_entry("micro_motion_fs");
+        .fragment_entry("macro_motion_fs_fog")
+        .fragment_entry("micro_motion_fs")
+        .fragment_entry("micro_motion_fs_fog");
     contract
 }
 
@@ -236,6 +242,16 @@ pub fn skinning_contract() -> ShaderContract {
         .compute_entry("skin", [64, 1, 1])
 }
 
+#[cfg(feature = "gpu-skinning")]
+pub fn skinning_batch_contract() -> ShaderContract {
+    ShaderContract::new("skinning_batch")
+        .storage_ro(0, 0, "source", StageMask::COMPUTE, Some(16))
+        .storage_ro(0, 1, "pose", StageMask::COMPUTE, Some(16))
+        .storage_rw(0, 2, "vertices", StageMask::COMPUTE, Some(4))
+        .storage_rw(0, 3, "previous", StageMask::COMPUTE, Some(16))
+        .compute_entry("skin_batch", [64, 1, 1])
+}
+
 #[cfg(all(feature = "gpu-skinning", feature = "post"))]
 pub fn deformation_contract() -> ShaderContract {
     let mut contract = ShaderContract::new("deformation")
@@ -266,7 +282,7 @@ pub fn deformation_contract() -> ShaderContract {
 #[cfg(feature = "gpu-water")]
 pub fn water_contract() -> ShaderContract {
     ShaderContract::new("water")
-        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(416))
+        .uniform(0, 0, "frame", StageMask::VERTEX_FRAGMENT, Some(432))
         .storage_ro(0, 1, "cells", StageMask::VERTEX, Some(16))
         .vertex_entry("vertex")
         .fragment_entry("fragment")
@@ -434,7 +450,63 @@ pub fn forward_pbr_hook_contract() -> ShaderContract {
         .sampler(2, 2, "app_sampler", StageMask::FRAGMENT)
 }
 
-/// All root crate shader contracts in build compilation order.
+#[cfg(feature = "vertex-colors")]
+pub fn vertex_color_contract(textured: bool) -> ShaderContract {
+    let mut contract = if textured {
+        scene_textured_builtin_contract()
+    } else {
+        scene_contract()
+    };
+    contract.name = if textured {
+        "scene_textured_vc"
+    } else {
+        "scene_vc"
+    }
+    .into();
+    with_vertex_color_stream(contract, if textured { 3 } else { 2 })
+}
+
+#[cfg(feature = "vertex-colors")]
+pub fn with_vertex_color_stream(contract: ShaderContract, slot: u32) -> ShaderContract {
+    contract.vertex_stream(
+        slot,
+        4,
+        VertexStep::Vertex,
+        &[VertexAttrSpec {
+            location: 4,
+            offset: 0,
+            format: AttrFormat::Unorm8x4,
+        }],
+    )
+}
+
+#[cfg(all(feature = "vertex-colors", feature = "pbr"))]
+pub fn colored_pbr(mut contract: ShaderContract) -> ShaderContract {
+    contract.name = format!("{}_vc", contract.name).into();
+    with_vertex_color_stream(contract, 3)
+}
+
+/// Extra vertex interfaces for the built-in PBR passes. Custom hooks keep their own inputs.
+#[cfg(all(feature = "vertex-colors", feature = "pbr"))]
+pub fn pbr_color_contracts() -> impl Iterator<Item = ShaderContract> {
+    [
+        scene_pbr_contract(),
+        #[cfg(feature = "forward-transmittance")]
+        scene_pbr_transmittance_contract(),
+    ]
+    .into_iter()
+    .map(colored_pbr)
+}
+
+/// Include every built-in variant when building shaders or translating them for other backends.
+pub fn root_contracts_with_variants() -> impl Iterator<Item = ShaderContract> {
+    let contracts = all_root_contracts().into_iter();
+    #[cfg(all(feature = "vertex-colors", feature = "pbr"))]
+    let contracts = contracts.chain(pbr_color_contracts());
+    contracts
+}
+
+/// Root crate shader contracts before the optional PBR vertex variants.
 pub fn all_root_contracts() -> Vec<ShaderContract> {
     vec![
         scene_contract(),
@@ -446,6 +518,10 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         sprites_contract(),
         #[cfg(feature = "textures")]
         scene_textured_builtin_contract(),
+        #[cfg(feature = "vertex-colors")]
+        vertex_color_contract(false),
+        #[cfg(feature = "vertex-colors")]
+        vertex_color_contract(true),
         #[cfg(feature = "texture-render-target")]
         mip_gen_contract(),
         #[cfg(feature = "pbr")]
@@ -456,6 +532,8 @@ pub fn all_root_contracts() -> Vec<ShaderContract> {
         forward_ao_contract(),
         #[cfg(feature = "gpu-skinning")]
         skinning_contract(),
+        #[cfg(feature = "gpu-skinning")]
+        skinning_batch_contract(),
         #[cfg(all(feature = "gpu-skinning", feature = "post"))]
         deformation_contract(),
         instance_scatter_contract(),

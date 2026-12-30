@@ -421,6 +421,6 @@ fn _scene_visibility(p: vec3f, n: vec3f, nl: f32) -> f32 {
     let ndc = q.xyz / q.w;
     if any(abs(ndc.xy) > vec2f(1.0)) || ndc.z < 0.0 || ndc.z > 1.0 { return 1.0; }
     let uv = ndc.xy * vec2f(0.5, -0.5) + 0.5;
-    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, min(ndc.z + frame.sun.w * 0.5, 1.0));
+    return textureSampleCompareLevel(shadow_map, shadow_sampler, uv, min(ndc.z + frame.sun.w * 0.5 / q.w, 1.0));
 }
 "#;

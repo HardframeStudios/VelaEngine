@@ -61,7 +61,8 @@ pub fn generate_mips_rgba8(
 }
 
 /// Encode 16 single-channel texels into one 8-byte BC4 block using SIMD min/max + remap.
-#[inline]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
 pub fn encode_bc4_block(vals: [u8; 16]) -> [u8; 8] {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     let (lo, hi) = {
@@ -122,8 +123,9 @@ pub fn encode_bc4_block(vals: [u8; 16]) -> [u8; 8] {
     [hi, lo, b[0], b[1], b[2], b[3], b[4], b[5]]
 }
 
-#[inline]
-fn gather_rgba_block(src: &[u8], w: usize, h: usize, bx: usize, by: usize) -> [[u8; 4]; 16] {
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
+pub fn gather_rgba_block(src: &[u8], w: usize, h: usize, bx: usize, by: usize) -> [[u8; 4]; 16] {
     let mut block = [[0u8; 4]; 16];
     for py in 0..4 {
         let y = (by + py).min(h - 1);
@@ -235,7 +237,8 @@ fn unpack_rgb565(c: u16) -> [f32; 3] {
 }
 
 /// Encode one opaque 4x4 RGBA block into 8-byte BC1 using principal-axis endpoints.
-#[inline]
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
 pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
     let mut mean = [0.0f32; 3];
     for p in px {
@@ -348,67 +351,179 @@ pub fn encode_bc1(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, Textu
     Ok(out)
 }
 
+/// Added to a small number, it leaves the nearest whole one in the lowest bits.
+pub const WHOLE: f32 = 8_388_608.0;
+
+/// Four sums at a time, which the compiler cannot do to a sum in order.
 #[inline]
-fn quantize_bc7_endpoint(c: [f32; 4]) -> ([u8; 4], u8) {
-    let mut best_p = 0u8;
-    let mut best_e = [0u8; 4];
-    let mut best_err = f32::INFINITY;
-    for p in 0u8..=1 {
-        let pf = f32::from(p);
-        let mut e = [0u8; 4];
-        let mut err = 0.0f32;
-        for ch in 0..4 {
-            let v = ((c[ch].clamp(0.0, 255.0) - pf) * 0.5 + 0.5).clamp(0.0, 127.0) as u8;
-            e[ch] = v;
-            let recon = f32::from((v << 1) | p);
-            let d = recon - c[ch];
-            err += d * d;
-        }
-        if err < best_err {
-            best_err = err;
-            best_p = p;
-            best_e = e;
+pub fn dot_16(a: &[f32; 16], b: &[f32; 16]) -> f32 {
+    let mut sums = [0.0f32; 4];
+    for (a, b) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+        for ((sum, a), b) in sums.iter_mut().zip(a).zip(b) {
+            *sum += a * b;
         }
     }
-    (best_e, best_p)
+    sums.iter().sum()
 }
 
-/// Encode one 4x4 RGBA block into 16-byte hardware-spec BC7 Mode 6 (7.7.7.7.1 + 4-bit indices).
+/// The error of the mean of a BC7 block counts as that of so many texels.
+/// The steps of BC7 are finer, so more would only cost the texels.
+pub const BC7_MEAN_WEIGHT: f32 = 4.0;
+
+/// For every value of a channel the two ends of mode 5, whose second colour is exactly that value.
+pub const BC7_ONE_COLOR: [[u8; 2]; 256] = {
+    const fn level(v: usize) -> usize {
+        v << 1 | v >> 6
+    }
+    let mut ends = [[0; 2]; 256];
+    let mut v = 0usize;
+    while v < 256 {
+        // The ends lie within two steps of the value; the last hit is as good as the first.
+        let low = (v >> 1).saturating_sub(2);
+        let mut k = 0;
+        while k < 25 {
+            let (a, b) = (low + k / 5, low + k % 5);
+            if a < 128 && b < 128 && (43 * level(a) + 21 * level(b) + 32) >> 6 == v {
+                ends[v] = [a as u8, b as u8];
+            }
+            k += 1;
+        }
+        v += 1;
+    }
+    ends
+};
+
+/// A BC7 block of one colour, exact in every channel: mode 5 with all texels on the second colour.
 #[inline]
-pub fn encode_bc7_mode6_block(px: [[u8; 4]; 16]) -> [u8; 16] {
-    let mut mean = [0.0f32; 4];
-    let mut fpx = [[0.0f32; 4]; 16];
-    for (i, p) in px.iter().enumerate() {
-        for c in 0..4 {
-            let v = f32::from(p[c]);
-            fpx[i][c] = v;
-            mean[c] += v;
+pub fn encode_bc7_one_color([r, g, b, a]: [u8; 4]) -> [u8; 16] {
+    // Mode, then the index 1 for the first texel in one bit and for the others in two.
+    let mut bits = 0x20u128 | 1 << 66 | 0x1555_5555 << 67;
+    for (c, v) in [r, g, b].into_iter().enumerate() {
+        let [from, to] = BC7_ONE_COLOR[usize::from(v)];
+        bits |= (u128::from(from) | u128::from(to) << 7) << (8 + 14 * c);
+    }
+    (bits | (u128::from(a) * 0x101) << 50).to_le_bytes()
+}
+
+/// Squared error of a BC7 channel, texels and mean, by its two ends.
+#[derive(Clone, Copy)]
+pub struct Bc7Fit {
+    pub aa: f32,
+    pub ab: f32,
+    pub bb: f32,
+    pub x: [f32; 4],
+}
+
+impl Bc7Fit {
+    /// For texels `t` of the way from the first end to the second; `texels` are their channels less
+    /// the mean.
+    #[inline]
+    pub fn new(texels: &[[f32; 16]; 4], t: &[f32; 16]) -> Self {
+        let sum = t.iter().sum::<f32>();
+        let square = dot_16(t, t);
+        Self {
+            aa: 16.0 - 2.0 * sum + square,
+            ab: sum - square,
+            bb: square,
+            x: core::array::from_fn(|c| dot_16(&texels[c], t)),
         }
     }
-    for m in &mut mean {
-        *m *= 1.0 / 16.0;
+
+    /// The best ends of any value, less the mean; nothing where all texels are at one place.
+    #[inline]
+    pub fn free(&self) -> Option<[[f32; 4]; 2]> {
+        let det = self.aa * self.bb - self.ab * self.ab;
+        (det > 1e-4).then(|| {
+            let (a, b) = ((self.bb + self.ab) / -det, (self.aa + self.ab) / det);
+            [self.x.map(|x| x * a), self.x.map(|x| x * b)]
+        })
     }
 
-    // 4x4 symmetric covariance matrix (10 unique entries) + 3-iteration power method.
-    let mut cov = [0.0f32; 10];
-    for p in &fpx {
-        let d = [
-            p[0] - mean[0],
-            p[1] - mean[1],
-            p[2] - mean[2],
-            p[3] - mean[3],
-        ];
-        cov[0] += d[0] * d[0];
-        cov[1] += d[0] * d[1];
-        cov[2] += d[0] * d[2];
-        cov[3] += d[0] * d[3];
-        cov[4] += d[1] * d[1];
-        cov[5] += d[1] * d[2];
-        cov[6] += d[1] * d[3];
-        cov[7] += d[2] * d[2];
-        cov[8] += d[2] * d[3];
-        cov[9] += d[3] * d[3];
+    /// The best ends that mode 6 can store, near `from`: seven bits a channel and a last one that
+    /// all channels of an end share. Each first end has its best second one.
+    #[inline]
+    pub fn stored(&self, from: [f32; 4], mean: [f32; 4]) -> [[f32; 4]; 2] {
+        let t = (self.bb + self.ab) / 16.0;
+        let aa = self.aa + BC7_MEAN_WEIGHT * (1.0 - t) * (1.0 - t);
+        let ab = self.ab + BC7_MEAN_WEIGHT * (1.0 - t) * t;
+        let bb = self.bb + BC7_MEAN_WEIGHT * t * t;
+        let turn = 1.0 / bb.max(f32::MIN_POSITIVE);
+        // The nearest value with the last bit `odd`.
+        let near = |v: f32, odd: f32| {
+            let v = (v - odd) * 0.5;
+            let v = if v > 0.0 { v } else { 0.0 };
+            let v = if v < 127.0 { v } else { 127.0 };
+            (v + WHOLE - WHOLE) * 2.0 + odd
+        };
+        // Three first ends for each channel, all at once for the compiler.
+        let from: [f32; 12] =
+            core::array::from_fn(|i| from[i % 4] + mean[i % 4] + (i / 4) as f32 * 2.0 - 2.0);
+        let (mean, x): ([f32; 12], [f32; 12]) = (
+            core::array::from_fn(|i| mean[i % 4]),
+            core::array::from_fn(|i| self.x[i % 4]),
+        );
+        let mut best = (f32::INFINITY, [[0.0; 4]; 2]);
+        for odd in [0.0, 1.0] {
+            let a: [f32; 12] = core::array::from_fn(|i| near(from[i], odd));
+            let first: [f32; 12] = core::array::from_fn(|i| a[i] - mean[i]);
+            let slope: [f32; 12] = core::array::from_fn(|i| ab * first[i] - x[i]);
+            let own: [f32; 12] = core::array::from_fn(|i| (aa * first[i] + 2.0 * x[i]) * first[i]);
+            for odd in [0.0, 1.0] {
+                let b: [f32; 12] = core::array::from_fn(|i| near(mean[i] - slope[i] * turn, odd));
+                let errors: [f32; 12] = core::array::from_fn(|i| {
+                    let second = b[i] - mean[i];
+                    own[i] + (bb * second + 2.0 * slope[i]) * second
+                });
+                let mut least: [f32; 4] = core::array::from_fn(|c| errors[c]);
+                let mut ends = [&a, &b].map(|end| -> [f32; 4] { core::array::from_fn(|c| end[c]) });
+                for k in [4, 8] {
+                    let better: [bool; 4] = core::array::from_fn(|c| errors[k + c] < least[c]);
+                    let pick = |new: &[f32; 12], old: [f32; 4]| -> [f32; 4] {
+                        core::array::from_fn(|c| if better[c] { new[k + c] } else { old[c] })
+                    };
+                    least = pick(&errors, least);
+                    ends = [pick(&a, ends[0]), pick(&b, ends[1])];
+                }
+                let error = least.iter().sum();
+                if error < best.0 {
+                    best = (error, ends);
+                }
+            }
+        }
+        best.1
     }
+}
+
+/// Encode one 4x4 RGBA block into 16-byte hardware-spec BC7 Mode 6 (7.7.7.7.1 + 4-bit indices),
+/// or one colour with [`encode_bc7_one_color`].
+#[cfg_attr(target_arch = "x86_64", inline(always))]
+#[cfg_attr(not(target_arch = "x86_64"), inline)]
+pub fn encode_bc7_mode6_block(px: [[u8; 4]; 16]) -> [u8; 16] {
+    if px.iter().all(|p| *p == px[0]) {
+        return encode_bc7_one_color(px[0]);
+    }
+    let mut texels: [[f32; 16]; 4] =
+        core::array::from_fn(|c| core::array::from_fn(|i| f32::from(px[i][c])));
+    let mean = texels.map(|channel| channel.iter().sum::<f32>() / 16.0);
+    for (channel, mean) in texels.iter_mut().zip(mean) {
+        channel.iter_mut().for_each(|v| *v -= mean);
+    }
+    let [r, g, b, a] = &texels;
+
+    // 4x4 symmetric covariance matrix (10 unique entries) + 3-iteration power method.
+    let cov = [
+        [r, r],
+        [r, g],
+        [r, b],
+        [r, a],
+        [g, g],
+        [g, b],
+        [g, a],
+        [b, b],
+        [b, a],
+        [a, a],
+    ]
+    .map(|[a, b]| dot_16(a, b));
     // Start power iteration from the highest-variance component. An
     // unsigned range vector can be orthogonal to the entire color line.
     let mut axis = if cov[0] >= cov[4] && cov[0] >= cov[7] && cov[0] >= cov[9] {
@@ -433,122 +548,56 @@ pub fn encode_bc7_mode6_block(px: [[u8; 4]; 16]) -> [u8; 16] {
         axis = [n0 * inv, n1 * inv, n2 * inv, n3 * inv];
     }
 
-    let mut min_t = f32::INFINITY;
-    let mut max_t = f32::NEG_INFINITY;
-    let mut c0 = mean;
-    let mut c1 = mean;
-    for p in &fpx {
-        let t = p[0] * axis[0] + p[1] * axis[1] + p[2] * axis[2] + p[3] * axis[3];
-        if t < min_t {
-            min_t = t;
-            c0 = *p;
+    let along = |d: [f32; 4]| -> [f32; 16] {
+        core::array::from_fn(|i| r[i] * d[0] + g[i] * d[1] + b[i] * d[2] + a[i] * d[3])
+    };
+    let places = along(axis);
+    let (mut min, mut max) = ((places[0], 0), (places[0], 0));
+    for (i, &t) in places.iter().enumerate() {
+        if t < min.0 {
+            min = (t, i);
         }
-        if t > max_t {
-            max_t = t;
-            c1 = *p;
+        if t > max.0 {
+            max = (t, i);
         }
+    }
+    // The nearest index of every texel between two ends.
+    let near = |[from, to]: [[f32; 4]; 2]| -> [f32; 16] {
+        let d: [f32; 4] = core::array::from_fn(|c| to[c] - from[c]);
+        let scale = 15.0 / d.iter().map(|d| d * d).sum::<f32>().max(1e-6);
+        let start = from.iter().zip(d).map(|(from, d)| from * d).sum::<f32>();
+        along(d).map(|t| {
+            let t = (t - start) * scale;
+            let t = if t > 0.0 { t } else { 0.0 };
+            (if t < 15.0 { t } else { 15.0 }) + WHOLE - WHOLE
+        })
+    };
+    // `BC7_W4` for all texels at once.
+    let weights = |indices: &[f32; 16]| indices.map(|i| (i * (64.0 / 15.0) + WHOLE - WHOLE) / 64.0);
+    let ends = [min.1, max.1].map(|i| core::array::from_fn(|c| texels[c][i]));
+    let fit = Bc7Fit::new(&texels, &weights(&near(ends)));
+    let mut stored = fit.stored(fit.free().map_or(ends[0], |ends| ends[0]), mean);
+    let indices_of =
+        |ends: [[f32; 4]; 2]| near(ends.map(|end| core::array::from_fn(|c| end[c] - mean[c])));
+    let mut indices = indices_of(stored);
+    // The first index has three bits, so it must lie in the lower half.
+    if indices[0] >= 8.0 {
+        stored.swap(0, 1);
+        indices = indices.map(|i| 15.0 - i);
     }
 
-    // 1-pass least-squares endpoint refinement using initial index weights.
-    let d_init = [c1[0] - c0[0], c1[1] - c0[1], c1[2] - c0[2], c1[3] - c0[3]];
-    let len2 = d_init[0] * d_init[0]
-        + d_init[1] * d_init[1]
-        + d_init[2] * d_init[2]
-        + d_init[3] * d_init[3];
-    if len2 > 1e-4 {
-        let inv = len2.recip();
-        let (mut aa, mut ab, mut bb) = (0.0f32, 0.0f32, 0.0f32);
-        let (mut at, mut bt) = ([0.0f32; 4], [0.0f32; 4]);
-        for p in &fpx {
-            let t = ((p[0] - c0[0]) * d_init[0]
-                + (p[1] - c0[1]) * d_init[1]
-                + (p[2] - c0[2]) * d_init[2]
-                + (p[3] - c0[3]) * d_init[3])
-                * inv;
-            let idx = (t.clamp(0.0, 1.0) * 15.0 + 0.5) as usize;
-            let w1 = BC7_W4[idx.min(15)];
-            let w0 = 1.0 - w1;
-            aa += w0 * w0;
-            ab += w0 * w1;
-            bb += w1 * w1;
-            for ch in 0..4 {
-                at[ch] += w0 * p[ch];
-                bt[ch] += w1 * p[ch];
-            }
-        }
-        let det = aa * bb - ab * ab;
-        if det > 1e-4 {
-            let inv_det = det.recip();
-            for ch in 0..4 {
-                c0[ch] = ((bb * at[ch] - ab * bt[ch]) * inv_det).clamp(0.0, 255.0);
-                c1[ch] = ((aa * bt[ch] - ab * at[ch]) * inv_det).clamp(0.0, 255.0);
-            }
-        }
+    // Mode, the ends channel by channel without their last bits, those, and the indices.
+    let [from, to] = stored.map(|end| end.map(|v| v as u64));
+    let mut lo = 0x40 | (from[0] & 1) << 63;
+    for c in 0..4 {
+        lo |= (from[c] >> 1 | (to[c] >> 1) << 7) << (7 + 14 * c);
     }
-
-    let (mut e0, mut p0) = quantize_bc7_endpoint(c0);
-    let (mut e1, mut p1) = quantize_bc7_endpoint(c1);
-    let ep0 = [
-        f32::from((e0[0] << 1) | p0),
-        f32::from((e0[1] << 1) | p0),
-        f32::from((e0[2] << 1) | p0),
-        f32::from((e0[3] << 1) | p0),
-    ];
-    let ep1 = [
-        f32::from((e1[0] << 1) | p1),
-        f32::from((e1[1] << 1) | p1),
-        f32::from((e1[2] << 1) | p1),
-        f32::from((e1[3] << 1) | p1),
-    ];
-    let d = [
-        ep1[0] - ep0[0],
-        ep1[1] - ep0[1],
-        ep1[2] - ep0[2],
-        ep1[3] - ep0[3],
-    ];
-    let d_len2 = d[0] * d[0] + d[1] * d[1] + d[2] * d[2] + d[3] * d[3];
-    let mut indices = [0u8; 16];
-    if d_len2 > 1e-6 {
-        let inv = d_len2.recip();
-        for (i, p) in fpx.iter().enumerate() {
-            let t = ((p[0] - ep0[0]) * d[0]
-                + (p[1] - ep0[1]) * d[1]
-                + (p[2] - ep0[2]) * d[2]
-                + (p[3] - ep0[3]) * d[3])
-                * inv;
-            indices[i] = (t.clamp(0.0, 1.0) * 15.0 + 0.5).min(15.0) as u8;
-        }
-    }
-    if indices[0] >= 8 {
-        core::mem::swap(&mut e0, &mut e1);
-        core::mem::swap(&mut p0, &mut p1);
-        for idx in &mut indices {
-            *idx = 15 - *idx;
-        }
-    }
-
-    // Pack Mode 6 bit layout:
-    // lo bits: [0..6]=0x40, [7..13]=R0, [14..20]=R1, [21..27]=G0, [28..34]=G1,
-    //          [35..41]=B0, [42..48]=B1, [49..55]=A0, [56..62]=A1, [63]=P0
-    let lo: u64 = 0x40u64
-        | (u64::from(e0[0]) << 7)
-        | (u64::from(e1[0]) << 14)
-        | (u64::from(e0[1]) << 21)
-        | (u64::from(e1[1]) << 28)
-        | (u64::from(e0[2]) << 35)
-        | (u64::from(e1[2]) << 42)
-        | (u64::from(e0[3]) << 49)
-        | (u64::from(e1[3]) << 56)
-        | (u64::from(p0) << 63);
-    // hi bits: [0]=P1, [1..3]=idx0 (3 bits), [4..63]=idx1..15 (15 * 4 bits)
-    let mut hi: u64 = u64::from(p1) | (u64::from(indices[0] & 7) << 1);
-    for (i, &idx) in indices[1..].iter().enumerate() {
-        hi |= u64::from(idx & 15) << (4 + i * 4);
-    }
-    let mut out = [0u8; 16];
-    out[..8].copy_from_slice(&lo.to_le_bytes());
-    out[8..].copy_from_slice(&hi.to_le_bytes());
-    out
+    let hi = (0..)
+        .zip(indices)
+        .fold(0, |hi, (i, index)| hi | (index as u64) << (4 * i));
+    // The first index gives its highest bit, which is 0, to the last bit of the second end.
+    let hi = hi & !0xf | (hi & 7) << 1 | (to[0] & 1);
+    (u128::from(lo) | u128::from(hi) << 64).to_le_bytes()
 }
 
 /// Fast runtime BC7 Mode 6 encoder (16 bytes per 4x4 block, full RGBA).

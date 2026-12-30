@@ -36,6 +36,7 @@ pub mod shadow_settle;
 pub mod ssr;
 pub mod surface_shader;
 pub mod texture_wrap;
+pub mod vertex_colors;
 pub mod volumetrics;
 
 /// Device setup and read-back.

@@ -13,6 +13,12 @@ use std::ops::Range;
 pub use vela_shader::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module};
 use wgpu as w;
 pub const FORWARD_LIT_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/forward_lit.wgsl"));
+/// What the shaders of this crate need beyond plain WebGPU.
+pub const SHADER_NEEDS: &[vela_shader::ShaderNeed] =
+    include!(concat!(env!("OUT_DIR"), "/shader_needs.rs"));
+#[cfg(all(feature = "hdr", feature = "area-lights"))]
+pub const VIS_RESOLVE_NO_AREA_SHADER: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/vis_resolve_no_area.wgsl"));
 #[cfg(feature = "csm")]
 pub const SHADOW_DEPTH_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/shadow_depth.wgsl"));
 #[cfg(feature = "hdr")]
@@ -182,6 +188,7 @@ pub struct LitFrameUniform {
     pub ssr_range: [f32; 4],
     #[cfg(feature = "transmission-shadows")]
     pub shadows: crate::gpu::OpticalShadows,
+    pub origin: [f32; 4],
 }
 #[repr(C)]
 #[derive(Clone, Copy, Default, bytemuck::Pod, bytemuck::Zeroable)]

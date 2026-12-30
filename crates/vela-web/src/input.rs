@@ -6,6 +6,7 @@ use crate::{
     Result, WebError,
     dom::{self, Listener},
     error::js_text,
+    rest::Waker,
     touch::{TouchOptions, Touches},
 };
 use js_sys::{Function, Promise, Reflect};
@@ -175,6 +176,8 @@ pub struct Queue {
     pub locked: Cell<bool>,
     /// The page was hidden or without focus since the last frame.
     pub away: Cell<bool>,
+    /// Has the host draw, for every event.
+    pub waker: Waker,
 }
 
 impl Queue {
@@ -189,6 +192,8 @@ impl Queue {
             events.clear();
             events.push(Event::Cancel);
         }
+        drop(events);
+        self.waker.wake();
     }
 
     /// Let go of everything.
@@ -402,6 +407,7 @@ impl Input {
             mouse: Cell::new(None),
             locked: Cell::new(false),
             away: Cell::new(false),
+            waker: Waker::default(),
         });
         let window: Window = dom::window()?;
         let document: Document = dom::document()?;

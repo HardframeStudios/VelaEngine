@@ -227,6 +227,15 @@ impl AnyPipeline {
         }
     }
 
+    /// Whether both are handles to one pipeline.
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Render(one), Self::Render(two)) => Shared::ptr_eq(&one.0, &two.0),
+            (Self::Compute(one), Self::Compute(two)) => Shared::ptr_eq(&one.0, &two.0),
+            _ => false,
+        }
+    }
+
     pub fn is_slow(&self) -> bool {
         match self {
             Self::Render(lazy) => lazy.0.slow,

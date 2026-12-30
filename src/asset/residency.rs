@@ -6,10 +6,11 @@
 use super::cache::{CachedAsset, SharedImage};
 use crate::{
     gpu::{BufferTooLarge, GeometryPool},
+    store::KeyMap,
     streaming::StreamingPolicy,
     texture::{Texture, TextureError, TextureLayout},
 };
-use std::{cmp::Reverse, collections::HashMap, sync::Arc};
+use std::{cmp::Reverse, sync::Arc};
 use wgpu as w;
 
 pub mod admission;
@@ -268,7 +269,7 @@ pub struct Entry {
     /// Old and new tails cannot coexist. Only swap on a complete transfer.
     pub atomic_swap: bool,
     pub active: Option<Resident>,
-    pub pending: Option<Upload>,
+    pub pending: Option<Box<Upload>>,
     pub sequence: u64,
 }
 
@@ -298,7 +299,7 @@ pub struct ResidencyManager {
     /// Worst-ranked unfunded residents are popped first, only on actual admission.
     pub victims: Vec<usize>,
     pub stats: ResourceStats,
-    pub entries: HashMap<usize, Entry>,
+    pub entries: KeyMap<Entry>,
     pub order: Vec<usize>,
     #[cfg(feature = "range-streaming")]
     pub refinements: Vec<usize>,
@@ -326,7 +327,7 @@ impl ResidencyManager {
             creation_limit: 64,
             victims: Vec::with_capacity(64),
             stats: ResourceStats::default(),
-            entries: HashMap::with_capacity(32),
+            entries: KeyMap::with_capacity_and_hasher(32, Default::default()),
             order: Vec::with_capacity(32),
             #[cfg(feature = "range-streaming")]
             refinements: Vec::with_capacity(32),
@@ -806,6 +807,9 @@ impl ResidencyManager {
     pub fn update(&mut self, pool: &mut GeometryPool) -> Result<ResourceStats, TextureError> {
         if self.display_bytes > self.budget.texture_bytes {
             return Err(TextureError::InvalidSize);
+        }
+        if let Some(stats) = self.try_idle_update(pool) {
+            return Ok(stats);
         }
         self.plan()?;
         let budget = self.remaining_upload();

@@ -18,9 +18,13 @@ pub struct CloudPipelines {
     pub classify_pipe: LazyCompute,
     pub prepare_pipe: LazyCompute,
     pub expand_pipe: LazyCompute,
+    pub expand_fog_pipe: LazyCompute,
     pub macro_pipe: LazyRender,
+    pub macro_fog_pipe: LazyRender,
     pub micro_pipe: LazyRender,
+    pub micro_fog_pipe: LazyRender,
     pub orbital_pipe: LazyRender,
+    pub orbital_fog_pipe: LazyRender,
 }
 
 impl CloudPipelines {
@@ -36,18 +40,41 @@ impl CloudPipelines {
             .add(&self.orbital_pipe);
         set
     }
+
+    pub fn all_with_fog(&self) -> PipelineSet {
+        let mut set = PipelineSet::with_capacity(12);
+        set.append(self.all());
+        set.add(&self.expand_fog_pipe)
+            .add(&self.macro_fog_pipe)
+            .add(&self.micro_fog_pipe)
+            .add(&self.orbital_fog_pipe);
+        set
+    }
 }
 
-pub fn create_cloud_pipelines(
+/// Create cloud pipelines without a motion target.
+///
+/// # Safety
+/// Both sources must satisfy the shader requirements of [`cloud_pipelines`]
+/// with `motion = false` (validated WGSL, bounded accesses and terminating loops).
+pub unsafe fn create_cloud_pipelines(
     device: &w::Device,
     format: w::TextureFormat,
     comp_src: &str,
     rend_src: &str,
 ) -> CloudPipelines {
-    cloud_pipelines(device, format, comp_src, rend_src, false)
+    // SAFETY: The caller guarantees the same invariants for the single color target.
+    unsafe { cloud_pipelines(device, format, comp_src, rend_src, false) }
 }
 
-pub fn cloud_pipelines(
+/// Create cloud pipelines with unchecked shader execution.
+///
+/// # Safety
+/// Both WGSL sources must be Naga-validated and match the cloud bindings,
+/// entry points and selected targets. For every dispatch and draw, all buffer
+/// and texture accesses must stay in bounds and all loops must terminate.
+/// Runtime bounds and loop checks are disabled.
+pub unsafe fn cloud_pipelines(
     device: &w::Device,
     format: w::TextureFormat,
     comp_src: &str,
@@ -58,9 +85,10 @@ pub fn cloud_pipelines(
     let visibility = motion.then(|| w::ColorTargetState::from(w::TextureFormat::Rg32Uint));
     let count = 1 + usize::from(motion);
     let opaque = [Some(format.into()), visibility];
-    // SAFETY: Build-time Naga-validated `cloud_compute.glsl` and `cloud_render.glsl` matching their contracts.
+    // SAFETY: The caller guarantees validated compute WGSL, bounded accesses and finite loops.
     let comp_mod =
         unsafe { create_trusted_shader_module(device, Some("vela cloud compute"), comp_src) };
+    // SAFETY: The caller guarantees the same for the render stages.
     let rend_mod =
         unsafe { create_trusted_shader_module(device, Some("vela cloud render"), rend_src) };
 
@@ -133,6 +161,7 @@ pub fn cloud_pipelines(
     let classify_pipe = mk_comp("vela cloud classify", "classify_instances");
     let prepare_pipe = mk_comp("vela cloud prepare", "prepare_work_dispatch");
     let expand_pipe = mk_comp("vela cloud expand", "expand_cull_and_splat");
+    let expand_fog_pipe = mk_comp("vela cloud expand fog", "expand_cull_and_splat_fog");
 
     let rend_bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: Some("vela cloud rend bgl"),
@@ -165,11 +194,11 @@ pub fn cloud_pipelines(
         immediate_size: 0,
     });
 
-    let macro_pipe = {
+    let mk_macro = |label: &'static str, entry: &'static str| {
         let (layout, module, opaque) = (rend_pl.clone(), rend_mod.clone(), opaque.clone());
         LazyPipeline::new(device, move |device| {
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
-                label: Some("vela cloud macro"),
+                label: Some(label),
                 layout: Some(&layout),
                 vertex: w::VertexState {
                     module: &module,
@@ -179,11 +208,7 @@ pub fn cloud_pipelines(
                 },
                 fragment: Some(w::FragmentState {
                     module: &module,
-                    entry_point: Some(if motion {
-                        "macro_motion_fs"
-                    } else {
-                        "macro_fs"
-                    }),
+                    entry_point: Some(entry),
                     compilation_options: FAST_PIPELINE_OPTIONS,
                     targets: &opaque[..count],
                 }),
@@ -204,12 +229,28 @@ pub fn cloud_pipelines(
             })
         })
     };
+    let macro_pipe = mk_macro(
+        "vela cloud macro",
+        if motion {
+            "macro_motion_fs"
+        } else {
+            "macro_fs"
+        },
+    );
+    let macro_fog_pipe = mk_macro(
+        "vela cloud macro fog",
+        if motion {
+            "macro_motion_fs_fog"
+        } else {
+            "macro_fs_fog"
+        },
+    );
 
-    let micro_pipe = {
+    let mk_micro = |label: &'static str, entry: &'static str| {
         let (layout, module, opaque) = (rend_pl.clone(), rend_mod.clone(), opaque.clone());
         LazyPipeline::new(device, move |device| {
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
-                label: Some("vela cloud micro"),
+                label: Some(label),
                 layout: Some(&layout),
                 vertex: w::VertexState {
                     module: &module,
@@ -219,11 +260,7 @@ pub fn cloud_pipelines(
                 },
                 fragment: Some(w::FragmentState {
                     module: &module,
-                    entry_point: Some(if motion {
-                        "micro_motion_fs"
-                    } else {
-                        "micro_fs"
-                    }),
+                    entry_point: Some(entry),
                     compilation_options: FAST_PIPELINE_OPTIONS,
                     targets: &opaque[..count],
                 }),
@@ -241,12 +278,28 @@ pub fn cloud_pipelines(
             })
         })
     };
+    let micro_pipe = mk_micro(
+        "vela cloud micro",
+        if motion {
+            "micro_motion_fs"
+        } else {
+            "micro_fs"
+        },
+    );
+    let micro_fog_pipe = mk_micro(
+        "vela cloud micro fog",
+        if motion {
+            "micro_motion_fs_fog"
+        } else {
+            "micro_fs_fog"
+        },
+    );
 
-    let orbital_pipe = {
+    let mk_orbital = |label: &'static str, entry: &'static str| {
         let (layout, module) = (rend_pl.clone(), rend_mod.clone());
         LazyPipeline::new(device, move |device| {
             device.create_render_pipeline(&w::RenderPipelineDescriptor {
-                label: Some("vela cloud orbital"),
+                label: Some(label),
                 layout: Some(&layout),
                 vertex: w::VertexState {
                     module: &module,
@@ -256,7 +309,7 @@ pub fn cloud_pipelines(
                 },
                 fragment: Some(w::FragmentState {
                     module: &module,
-                    entry_point: Some("orbital_fs"),
+                    entry_point: Some(entry),
                     compilation_options: FAST_PIPELINE_OPTIONS,
                     targets: &[
                         Some(w::ColorTargetState {
@@ -295,6 +348,8 @@ pub fn cloud_pipelines(
             })
         })
     };
+    let orbital_pipe = mk_orbital("vela cloud orbital", "orbital_fs");
+    let orbital_fog_pipe = mk_orbital("vela cloud orbital fog", "orbital_fs_fog");
 
     CloudPipelines {
         comp_bgl,
@@ -304,9 +359,13 @@ pub fn cloud_pipelines(
         classify_pipe,
         prepare_pipe,
         expand_pipe,
+        expand_fog_pipe,
         macro_pipe,
+        macro_fog_pipe,
         micro_pipe,
+        micro_fog_pipe,
         orbital_pipe,
+        orbital_fog_pipe,
     }
 }
 

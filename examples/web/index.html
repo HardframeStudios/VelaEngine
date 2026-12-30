@@ -54,7 +54,8 @@ try {
     let trouble;
     try { trouble = page.trouble(); } catch { return; } // The host is busy: a new card is on its way.
     if (trouble === 'lost') at('said').textContent = 'The graphics card started over';
-    else if (trouble && trouble !== 'gpu') [at('cover').hidden, at('cover').textContent] = [false, 'The picture stopped. Reload the page.'];
+    else if (trouble === 'gpu') at('said').textContent = 'The graphics card refused something. The console says what';
+    else if (trouble) [at('cover').hidden, at('cover').textContent] = [false, 'The picture stopped. Reload the page.'];
   }, 500);
   if (matchMedia('(pointer: coarse)').matches) at('hint').textContent = 'Left thumb walks, right thumb looks';
 } catch (error) {

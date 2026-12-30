@@ -8,6 +8,7 @@ layout(std140,set=0,binding=0) uniform Frame {
     vec4 absorption;
     vec4 sun;
     vec4 waves[16];
+    vec4 pattern; // what the coordinates of the fine pattern are ahead of world
 } frame;
 #ifdef ENTRY_vertex
 layout(std430,set=0,binding=1) readonly buffer Field {vec4 cells[];};
@@ -71,7 +72,8 @@ float caustic(vec2 p, float t) {
 void main() {
     float t = frame.eye_time.w;
     vec3 v = normalize(frame.eye_time.xyz-world*(1.0-frame.sun.w));
-    vec2 p = world.xz;
+    vec3 place = world+frame.pattern.xyz;
+    vec2 p = place.xz;
     vec2 fine = cos(p*vec2(25,39)+sin(p.yx*16.0+t)*1.7+t*3.1);
     fine += 0.55*sin(p.yx*74.0+fine*1.3-t*4.2);
     vec3 n = normalize(normal+vec3(fine.x,0,fine.y)*frame.scatter.w*0.24);
@@ -102,7 +104,7 @@ void main() {
     float foam = surface.z+smoothstep(0.46,0.77,1.0-surface.w)+smoothstep(0.65,2.1,abs(surface.x));
     rgb = mix(rgb,vec3(0.79,0.97,1.0),smoothstep(0.04,0.78,foam+fine.x*0.08));
     // Optional cutaway: depth extinction, meniscus and survey graduations.
-    vec2 wall = vec2(world.x+world.z,world.y);
+    vec2 wall = vec2(place.x+place.z,place.y);
     float marks = lattice(wall)*frame.absorption.w;
     float below = max(0.0,section.z-world.y);
     vec3 side = (deep+glow*0.34+vec3(0.008,0.19,0.27)) * exp(-below*1.35);

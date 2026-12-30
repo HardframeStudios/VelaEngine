@@ -132,6 +132,20 @@ impl ShadowCache {
     }
 }
 
+/// Scale the depth bias for a perspective light, including a fixed light VP.
+/// In clip space z = a + b*w. A rigid view preserves the ratio of the two
+/// spatial rows, so subtract b*w at the origin to recover a after translation.
+pub fn shadow_bias_scale(projection: Mat4, texel_per_w: f32) -> f32 {
+    let w = projection.row(3).truncate();
+    let norm = w.length_squared();
+    if norm == 0.0 {
+        return 1.0;
+    }
+    let b = projection.row(2).truncate().dot(w) / norm;
+    let a = projection.w_axis.z - b * projection.w_axis.w;
+    a * texel_per_w / crate::view::SHADOW_BIAS
+}
+
 impl AutoShadowFrustum {
     pub fn fixed(vp: Mat4, shadow_size: u32) -> Self {
         // The view is already included. Rotation preserves the projection row lengths.
@@ -513,7 +527,20 @@ pub fn scene_pipeline_with(
     shader: &w::ShaderModule,
     spec: ScenePipelineSpec<'_>,
 ) -> w::RenderPipeline {
+    scene_pipeline_streams::<false>(device, shader, spec)
+}
+
+pub fn scene_pipeline_streams<const COLORS: bool>(
+    device: &w::Device,
+    shader: &w::ShaderModule,
+    spec: ScenePipelineSpec<'_>,
+) -> w::RenderPipeline {
     let is_blend = spec.blend.is_some();
+    let color = w::VertexBufferLayout {
+        array_stride: 4,
+        step_mode: w::VertexStepMode::Vertex,
+        attributes: &w::vertex_attr_array![4 => Unorm8x4],
+    };
     let depth_write_enabled = spec.depth_write.unwrap_or(!is_blend);
     let targets = [spec.format.map(|format| w::ColorTargetState {
         format,
@@ -546,12 +573,17 @@ pub fn scene_pipeline_with(
                     step_mode: w::VertexStepMode::Instance,
                     attributes: &ROW_ATTRIBUTES,
                 }),
-                Some(w::VertexBufferLayout {
-                    array_stride: 8,
-                    step_mode: w::VertexStepMode::Vertex,
-                    attributes: &w::vertex_attr_array![3 => Float32x2],
+                Some(if spec.textured {
+                    w::VertexBufferLayout {
+                        array_stride: 8,
+                        step_mode: w::VertexStepMode::Vertex,
+                        attributes: &w::vertex_attr_array![3 => Float32x2],
+                    }
+                } else {
+                    color.clone()
                 }),
-            ][..if spec.textured { 3 } else { 2 }],
+                Some(color),
+            ][..2 + usize::from(spec.textured) + usize::from(COLORS)],
         },
         primitive: Default::default(),
         depth_stencil: Some(w::DepthStencilState {

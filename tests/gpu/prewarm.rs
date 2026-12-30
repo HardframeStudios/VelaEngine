@@ -2,7 +2,9 @@
 //! meets stops the picture.
 #![cfg(all(feature = "lighting", feature = "pbr", not(target_arch = "wasm32")))]
 use crate::support;
-use anyhow::{Context, Result, ensure};
+#[cfg(all(feature = "hdr-transparency", feature = "texture-rgba8"))]
+use anyhow::Context;
+use anyhow::{Result, ensure};
 use vela::{
     gpu::{self, wgpu as w},
     lighting::{self, LightingPipeline, STAGE_HDR, gpu::LitRenderer},
@@ -150,6 +152,9 @@ fn check_with(
             ensure!(tree_drawn, "{name}: no cluster tree drawn");
             let hdr = pipe.renderer.active_stages & STAGE_HDR != 0;
             // The prepass draws nothing of what blends.
+            #[cfg(not(feature = "advanced-lighting"))]
+            let blends = false;
+            #[cfg(feature = "advanced-lighting")]
             let blends = (pipe.materials.table.as_ref())
                 .is_some_and(|table| table.entries.iter().all(|m| m.alpha.blends()));
             ensure!(

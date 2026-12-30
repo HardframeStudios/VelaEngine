@@ -23,9 +23,9 @@ layout(std140, set = 0, binding = 0) uniform Frame {
     vec2 percentiles;          // low and high CDF fractions retained for exposure
     vec4 prior;                // previous jitter UV and projection zz, wz
     vec4 agx;                  // enabled (0 off, 1 on), contrast, saturation, power
-    vec4 water_absorption;     // Beer-Lambert extinction rgb, unused
+    vec4 water_absorption;     // Beer-Lambert extinction rgb, offset of the caustics along x
     vec4 glass_tint;           // condensation fog-film rgb, ambient glint intensity
-    vec4 grain_params;         // shadow_grain, chroma_grain, grain_model (0 filmic, 1 CMOS), unused
+    vec4 grain_params;         // shadow_grain, chroma_grain, grain_model (0 filmic, 1 CMOS), offset of the caustics along z
     vec4 user_params[4];       // caller scratch parameters for custom pre-tonemap / display-transform hooks
 } f;
 layout(set = 0, binding = 1) uniform sampler bilinear;

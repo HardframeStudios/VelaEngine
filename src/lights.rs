@@ -24,7 +24,8 @@ use glam::{Affine3A, Vec3};
 pub struct DirectionalLight {
     pub color: Vec3,
     pub intensity: f32,
-    /// World-space point the light shines toward (default `Vec3::ZERO`).
+    /// World-space point the light shines toward (default `Vec3::ZERO`). It moves along when
+    /// [`Scene::rebase_origin`] moves the light.
     pub target: Vec3,
     /// Enable directional shadows in [`crate::gpu::Renderer::render`] (default `false`).
     pub cast_shadow: bool,
@@ -158,7 +159,8 @@ pub struct SpotLight {
     pub penumbra: f32,
     /// Radial decay exponent (`2.0` = physically based inverse-square, default).
     pub decay: f32,
-    /// Optional world-space target point; when `None`, shines along the node's local `-Z`.
+    /// Optional world-space target point; when `None`, shines along the node's local `-Z`. It moves
+    /// along when [`Scene::rebase_origin`] moves the light.
     pub target: Option<Vec3>,
     /// Enable local shadow casting when `local-shadows` is enabled (default `false`).
     pub cast_shadow: bool,

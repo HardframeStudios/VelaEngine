@@ -21,7 +21,7 @@ Camera { pub projection: Projection, pub near: f32, pub far: f32, pub layers: u3
 
 // RenderList fields: clip: Mat4 (jittered in effects hook), view: Affine3A, projection: Mat4,
 //   near, far, eye: Vec3, parallel: Option<Vec3>, lod_pixels, mesh_fade, lod_rows,
-//   objects, rows, instances, batches, clusters, lod_fade, stats, extract_ms
+//   count_visible_spheres (opt-in CPU per-sphere stats), objects, rows, instances, batches, clusters, lod_fade, stats, extract_ms
 ```
 
 ```rust
@@ -45,5 +45,5 @@ let hit = list.pick(Vec2::ZERO); // NDC [-1,1]^2 (+Y up); picks Mesh + Instanced
 - **`Prefab` (`prefab`):** `Prefab::capture(&scene, root: Option<Object>) -> Result<Self, Error>`, `prefab.instantiate(&mut scene, parent: Option<Object>) -> Result<Vec<Object>, Error>`, `prefab.level() -> Result<Scene, Error>`, `prefab.validate()`, `prefab.encode() -> Result<Vec<u8>, Error>`, `Prefab::decode(&bytes)`, `Prefab::decode_with(&bytes, resolve)` (requires `MeshKey` for encoded meshes). Custom runtime components are **not** reflected — store app state in `Props`.
 - **`WorldPos` (`large_world`):** `WorldPos(pub [f64; 3])` world coordinates eliminate `f32` jitter.
   - `scene.spawn_at_world(name, world_pos)`, `scene.set_world_pos(id, world_pos)`, `scene.world_pos(id) -> Option<[f64; 3]>`.
-  - `scene.rebase_origin(anchor: [f64; 3], quantum: f64) -> bool` (dead band `<= quantum * 0.6` avoids oscillation).
+  - `scene.rebase_origin(anchor: [f64; 3], quantum: f64) -> bool` (dead band `<= quantum * 0.6` avoids oscillation). It moves what `scene.is_anchored(id)` says: roots with a `WorldPos` and all below them, and the `target` of `DirectionalLight`/`SpotLight` there. `AudioScene` hears no motion in it.
   - `WorldPos` anchors must be scene roots (parenting returns `SceneError::ParentedAnchor`). Use `list.world_hit_position(&hit, &scene)` for double-precision pick results.

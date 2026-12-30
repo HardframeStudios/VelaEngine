@@ -32,8 +32,15 @@ pub fn lease() -> Option<Lease> {
     // One instance per process: the Vulkan loader can crash when two threads
     // create instances at once.
     static ADAPTER: LazyLock<Option<w::Adapter>> = LazyLock::new(|| {
-        let result =
-            pollster::block_on(w::Instance::default().request_adapter(&Default::default()));
+        let mut descriptor = w::InstanceDescriptor::new_without_display_handle();
+        // For the line numbers in debug SPIR-V naga counts from the start of the source
+        // at every statement: seconds for one lighting pipeline. Release builds have
+        // none either. The validation of wgpu stays on; messages of the Vulkan validation
+        // layer, and the line numbers, need WGPU_DEBUG=1.
+        descriptor.flags.remove(w::InstanceFlags::DEBUG);
+        descriptor.flags = descriptor.flags.with_env();
+        let instance = w::Instance::new(descriptor);
+        let result = pollster::block_on(instance.request_adapter(&Default::default()));
         if let Err(error) = &result {
             assert!(
                 std::env::var_os("VELA_REQUIRE_GPU").is_none(),

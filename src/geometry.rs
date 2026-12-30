@@ -1,10 +1,11 @@
-//! Immutable, shared triangle data. Positions and normals are interleaved for
-//! direct use as a vertex buffer. Colors, lighting and emission are linear RGB.
+//! Shared interleaved positions and normals. Colors, lighting and emission are linear RGB.
 use glam::{Affine3A, Vec3};
 use std::{fmt, sync::Arc};
 
 pub use crate::surface::SurfaceDetail;
 
+#[cfg(feature = "animation-asset")]
+pub mod animation;
 pub mod beveled;
 #[cfg(feature = "shell-clip")]
 pub mod clip;
@@ -30,41 +31,6 @@ pub use volume::{TetraVolume, orient3d_f64};
 pub struct Vertex {
     pub position: [f32; 3],
     pub normal: [f32; 3],
-}
-/// Create indexed bind geometry once at load time. Morph deltas and skin
-/// influences stay in the primitive and use this same vertex order.
-#[cfg(feature = "animation-asset")]
-impl From<&crate::animation::archive::PrimitiveMaterial> for Material {
-    fn from(m: &crate::animation::archive::PrimitiveMaterial) -> Self {
-        Self {
-            color: Vec3::new(m.base_color[0], m.base_color[1], m.base_color[2]),
-            roughness: m.roughness,
-            metalness: m.metalness,
-            emissive: Vec3::from_array(m.emissive),
-        }
-    }
-}
-
-#[cfg(feature = "animation-asset")]
-impl TryFrom<&crate::animation::archive::Primitive> for Geometry {
-    type Error = GeometryError;
-    fn try_from(mesh: &crate::animation::archive::Primitive) -> Result<Self, Self::Error> {
-        let mut geometry = Self::new(
-            mesh.vertices
-                .iter()
-                .map(|p| Vertex::new(p.position, p.normal))
-                .collect(),
-            mesh.indices.clone(),
-        )?;
-        if !mesh.uvs.is_empty() && mesh.uvs.len() == mesh.vertices.len() {
-            geometry = geometry.with_uvs(mesh.uvs.clone())?;
-        }
-        if let Some([min, max]) = mesh.envelope {
-            let data = Arc::get_mut(&mut geometry.0).ok_or(GeometryError::InvalidVertex)?;
-            data.bounds = data.bounds.union(Bounds::from_min_max(min, max));
-        }
-        Ok(geometry)
-    }
 }
 impl Vertex {
     pub fn new(position: Vec3, normal: Vec3) -> Self {
@@ -726,7 +692,8 @@ pub struct Mesh {
     pub static_caster: bool,
     /// Whether clustered culling is active when the geometry carries cluster metadata.
     pub use_clusters: bool,
-    /// Whether this mesh uses two-sided shading (disables backface normal-cone culling).
+    /// Whether back faces are drawn. `false` drops them, from shadows too, only where the mesh is
+    /// drawn by clusters or by a hierarchy. A mesh drawn whole always shows both sides.
     pub double_sided: bool,
     /// Maximum view distance from bounding-sphere surface before culling (`0.0` = infinite).
     pub max_distance: f32,
@@ -839,7 +806,8 @@ impl Mesh {
         self.use_clusters = enabled;
         self
     }
-    /// Control whether this mesh is rendered two-sided (`true`) or single-sided (`false`).
+    /// Keep (`true`) or drop (`false`) the back faces of clusters and hierarchies. A mesh drawn
+    /// whole shows both sides either way, see [`Mesh::double_sided`].
     pub fn with_double_sided(mut self, double_sided: bool) -> Self {
         self.double_sided = double_sided;
         self
@@ -904,6 +872,58 @@ impl Mesh {
                 sphere,
             },
         );
+        Ok(self)
+    }
+    /// Add multiple detail levels in `O(k log k + m)` time, matching repeated [`Self::add_level`]
+    /// calls in exact equal-error order (newer levels first) and bounding volumes.
+    pub fn add_levels(
+        &mut self,
+        levels: impl IntoIterator<Item = (Geometry, f32)>,
+    ) -> Result<&mut Self, GeometryError> {
+        let iter = levels.into_iter();
+        let mut incoming = Vec::with_capacity(iter.size_hint().0);
+        let (mut bounds, mut sphere) = (self.bounds, self.sphere);
+        for (geometry, error) in iter {
+            if !(error.is_finite() && error > 0.) {
+                return Err(GeometryError::InvalidLodError);
+            }
+            let level_sphere = geometry.bounding_sphere();
+            bounds = bounds.union(geometry.bounds());
+            sphere = crate::simd::merge_spheres(sphere, level_sphere);
+            incoming.push(Level {
+                geometry,
+                error,
+                sphere: level_sphere,
+            });
+        }
+        if incoming.is_empty() {
+            return Ok(self);
+        }
+        self.bounds = bounds;
+        self.radius = bounds.half_size.length();
+        self.sphere = sphere;
+        incoming.reverse();
+        incoming.sort_by(|a, b| a.error.total_cmp(&b.error));
+        match &mut self.levels {
+            None => self.levels = Some(Arc::new(incoming)),
+            Some(arc) => {
+                let existing = Arc::make_mut(arc);
+                let mut merged = Vec::with_capacity(existing.len() + incoming.len());
+                {
+                    let mut inc = incoming.into_iter().peekable();
+                    let mut ext = existing.drain(..).peekable();
+                    while let (Some(a), Some(b)) = (inc.peek(), ext.peek()) {
+                        let take_inc = a.error <= b.error;
+                        if let Some(item) = if take_inc { inc.next() } else { ext.next() } {
+                            merged.push(item);
+                        }
+                    }
+                    merged.extend(inc);
+                    merged.extend(ext);
+                }
+                *existing = merged;
+            }
+        }
         Ok(self)
     }
     /// Add an alternative with a positive object-space geometric error. Order is irrelevant.

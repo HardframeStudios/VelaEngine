@@ -1,5 +1,9 @@
 //! How many pixels a canvas really covers.
-use crate::{Result, WebError, dom};
+use crate::{
+    Result, WebError,
+    dom::{self, Listener},
+    rest::Waker,
+};
 use js_sys::{Array, Function, Reflect};
 use std::{cell::Cell, rc::Rc};
 use wasm_bindgen::{JsCast, JsValue, closure::Closure};
@@ -19,6 +23,9 @@ pub struct Layout {
 
 /// A canvas that starts and ends inside a pixel can cover one more or one less.
 pub const ROUNDING: f64 = 1.;
+
+/// Around the pixel ratio, for a browser that rounds it in a media query.
+pub const RATIO_MARGIN: f64 = 0.001;
 
 impl Layout {
     /// The size to draw at, and the pixels drawn per CSS pixel. At most `max_ratio` of
@@ -55,6 +62,10 @@ pub struct CanvasSize {
     pub layout: Rc<Cell<Layout>>,
     pub observer: ResizeObserver,
     pub changed: Closure<dyn FnMut(Array)>,
+    /// Has the host draw at the new size.
+    pub waker: Waker,
+    /// The pixel ratio that is watched, see [`Self::watch_ratio`].
+    pub ratio: Option<(f64, Listener)>,
 }
 
 impl CanvasSize {
@@ -64,11 +75,13 @@ impl CanvasSize {
             css: [canvas.client_width(), canvas.client_height()].map(f64::from),
             device: None,
         }));
-        let seen = Rc::clone(&layout);
+        let waker = Waker::default();
+        let (seen, wakes) = (Rc::clone(&layout), waker.clone());
         let changed = Closure::<dyn FnMut(Array)>::new(move |entries: Array| {
             // Only the last entry still holds.
             let entry: ResizeObserverEntry = entries.get(entries.length() - 1).unchecked_into();
             seen.set(measure(&entry));
+            wakes.wake();
         });
         let observer =
             ResizeObserver::new(changed.as_ref().unchecked_ref()).map_err(WebError::js)?;
@@ -87,6 +100,8 @@ impl CanvasSize {
             layout,
             observer,
             changed,
+            waker,
+            ratio: None,
         })
     }
 
@@ -94,6 +109,29 @@ impl CanvasSize {
     pub fn pixels(&self, max_ratio: f32, max_side: u32) -> Result<([u32; 2], f32)> {
         let ratio = dom::window()?.device_pixel_ratio();
         Ok(self.layout.get().pixels(ratio, max_ratio, max_side))
+    }
+
+    /// Wake the host when the window gets another pixel ratio: zoom, or another screen. Where
+    /// a browser does not measure in pixels of the screen, the observer misses that. A media
+    /// query names one ratio, so this is due again after each change.
+    pub fn watch_ratio(&mut self) -> Result<()> {
+        let window = dom::window()?;
+        let ratio = window.device_pixel_ratio();
+        if self
+            .ratio
+            .as_ref()
+            .is_some_and(|(watched, _)| *watched == ratio)
+        {
+            return Ok(());
+        }
+        let [least, most] = [1. - RATIO_MARGIN, 1. + RATIO_MARGIN].map(|share| ratio * share);
+        let query = format!("(min-resolution: {least}dppx) and (max-resolution: {most}dppx)");
+        if let Some(query) = window.match_media(&query).map_err(WebError::js)? {
+            let waker = self.waker.clone();
+            let listener = Listener::new(&query, "change", move |_: web_sys::Event| waker.wake())?;
+            self.ratio = Some((ratio, listener));
+        }
+        Ok(())
     }
 }
 

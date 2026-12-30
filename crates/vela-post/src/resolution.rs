@@ -142,14 +142,19 @@ impl ResolutionController {
         }
     }
 
+    /// Whether the last [`Self::update`] was for this display and budget.
+    #[inline]
+    pub fn is_view(&self, display: [u32; 2], config: DynamicResolution) -> bool {
+        self.view
+            .is_some_and(|(d, c)| d == display && c.same_config(config))
+    }
+
     /// Supply each fresh GPU duration once. Missing samples hold the current scale.
-    /// A changed budget or display starts a fresh window at the upper bound.
+    /// A changed budget or display starts a fresh window at the upper bound: from then on
+    /// leave out the durations of frames drawn before the change.
     pub fn update(&mut self, display: [u32; 2], config: DynamicResolution, ms: Option<f32>) -> f32 {
         let min_bound = config.clamp(0.5);
-        let same = self
-            .view
-            .is_some_and(|(d, c)| d == display && c.same_config(config));
-        if !same {
+        if !self.is_view(display, config) {
             self.reset();
             self.view = Some((display, config));
             self.scale = config.clamp(1.);

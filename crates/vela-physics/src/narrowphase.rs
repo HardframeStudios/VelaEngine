@@ -365,7 +365,7 @@ impl Capsule {
                     origin: lo,
                     direction: Vec3::Y,
                 };
-                if let Some((t, _)) = ray.triangle(tri)
+                if let Some((t, _)) = ray.triangle_distance(tri)
                     && (0. ..=2. * self.half_segment).contains(&t)
                 {
                     // The axis-expanded triangle is a prism. From inside it,
@@ -587,6 +587,67 @@ pub fn oriented_capsule_oriented_box(
     ))
 }
 
+/// Fall back to the face normal `n` when the capsule axis practically touches
+/// the triangle or one of its edges, where `best_v = cs - ce` is rounding noise
+/// (including near-parallel edges where `a * e - b * b` cancels).
+#[cold]
+#[inline(never)]
+pub fn oriented_capsule_near_normal(
+    c: OrientedCapsule,
+    [v0, v1, v2]: [Vec3; 3],
+    best_v: Vec3,
+    dist: f32,
+    n: Vec3,
+) -> Vec3 {
+    let scale =
+        c.a.abs()
+            .max(c.b.abs())
+            .max(v0.abs())
+            .max(v1.abs())
+            .max(v2.abs())
+            .max_element();
+    let tol = (16. * f32::EPSILON * scale).max(1e-7);
+    if dist <= tol {
+        return n;
+    }
+    let d1 = c.b - c.a;
+    let a = d1.length_squared();
+    let tol2 = tol * tol;
+    for (p, q) in [(v0, v1), (v1, v2), (v2, v0)] {
+        let d2 = q - p;
+        let e = d2.length_squared();
+        let ae = a * e;
+        if ae <= 1e-12 {
+            continue;
+        }
+        let b = d1.dot(d2);
+        if ae - b * b > ae * 1e-4 {
+            continue;
+        }
+        let r = c.a - p;
+        let w = d1.cross(d2);
+        let w2 = w.length_squared();
+        let mut s = if w2 > ae * 1e-8 && w2 > 1e-12 {
+            (w.dot(d2.cross(r)) / w2).clamp(0., 1.)
+        } else {
+            0.
+        };
+        let f = d2.dot(r);
+        let mut t = (b * s + f) / e;
+        if t < 0. {
+            t = 0.;
+            s = (-d1.dot(r) / a).clamp(0., 1.);
+        } else if t > 1. {
+            t = 1.;
+            s = ((b - d1.dot(r)) / a).clamp(0., 1.);
+        }
+        if (r + d1 * s - d2 * t).length_squared() <= tol2 {
+            return n;
+        }
+    }
+    best_v / dist
+}
+
 /// Exact signed separation and world contact point between an [`OrientedCapsule`] and a triangle.
 pub fn oriented_capsule_triangle(
     c: OrientedCapsule,
@@ -631,7 +692,7 @@ pub fn oriented_capsule_triangle(
         origin: c.a,
         direction: dir,
     };
-    if let Some((t, _)) = ray.triangle(tri)
+    if let Some((t, _)) = ray.triangle_distance(tri)
         && (0. ..=ab_len).contains(&t)
     {
         let hit_pt = c.a + dir * t;
@@ -681,7 +742,12 @@ pub fn oriented_capsule_triangle(
         }
     }
     let dist = best_d2.sqrt();
-    let normal = if dist > 1e-7 { best_v / dist } else { n };
+    let near = c.a.abs().max_element().max(1.) * (256. * f32::EPSILON);
+    let normal = if dist > near {
+        best_v / dist
+    } else {
+        oriented_capsule_near_normal(c, tri, best_v, dist, n)
+    };
     Some((
         Contact {
             normal,
@@ -743,6 +809,73 @@ impl OrientedCapsule {
             }
             Shape::Triangle(tri) => oriented_capsule_triangle(self, tri),
         }
+    }
+
+    /// The ends of a capsule that lies on a flat face, cut to that face. `contact` is the one with
+    /// `shape`: its deepest point alone would let the other end fall. That end may be over the
+    /// face still, its depth is negative then. Both are `None` if the capsule does not lie flat
+    /// over the face.
+    pub fn resting_ends(self, shape: Shape, contact: Contact) -> [Option<(Contact, Vec3)>; 2] {
+        /// Smallest cosine between the normals of the contact and of the face.
+        const FLAT: f32 = 0.999;
+        let way = self.b - self.a;
+        // The part of the capsule over the face: `inside` and its change along the capsule, for
+        // each side of the face, are not negative there.
+        let (mut first, mut last) = (0.0f32, 1.0f32);
+        let mut cut = |inside: f32, change: f32| {
+            if change > 0.0 {
+                first = first.max(-inside / change);
+            } else if change < 0.0 {
+                last = last.min(-inside / change);
+            } else if inside < 0.0 {
+                last = -1.0;
+            }
+        };
+        let (normal, level) = match shape {
+            Shape::Triangle([a, b, c]) => {
+                let Some(front) = (b - a).cross(c - a).try_normalize() else {
+                    return [None; 2];
+                };
+                for (from, to) in [(a, b), (b, c), (c, a)] {
+                    let inward = front.cross(to - from);
+                    cut(inward.dot(self.a - from), inward.dot(way));
+                }
+                // The closest point of a large triangle is rounded, and the contact with it.
+                let normal = front * front.dot(contact.normal).signum();
+                (normal, normal.dot(a))
+            }
+            Shape::Box(b) => {
+                return self.resting_ends(
+                    Shape::OrientedBox(OrientedBox::from_aabb(b, glam::Quat::IDENTITY)),
+                    contact,
+                );
+            }
+            Shape::OrientedBox(b) => {
+                let axes = glam::Mat3::from_quat(b.rotation.normalize());
+                let up = axes.transpose() * contact.normal;
+                let top = up.abs().max_position();
+                for side in (0..3).filter(|&side| side != top) {
+                    let (start, step) = (
+                        axes.col(side).dot(self.a - b.center),
+                        axes.col(side).dot(way),
+                    );
+                    cut(b.half[side] - start, -step);
+                    cut(b.half[side] + start, step);
+                }
+                let normal = axes.col(top) * up[top].signum();
+                (normal, normal.dot(b.center) + b.half[top])
+            }
+            _ => return [None; 2],
+        };
+        if normal.dot(contact.normal) < FLAT || first > last {
+            return [None; 2];
+        }
+        [first, last].map(|t| {
+            let end = self.a.lerp(self.b, t);
+            let height = end.dot(normal) - level;
+            let depth = self.radius - height;
+            Some((Contact { normal, depth }, end - normal * height))
+        })
     }
 
     /// Exact signed separation (`depth >= 0` when overlapping, `< 0` when separated).

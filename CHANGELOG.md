@@ -190,6 +190,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- `PlanePatchCache` answers a query with its own filter also right after `sync_dynamic` with
+  another one.
 - A static caster that moves after another object was removed or added leaves no shadow behind
   in the cascades it stood in. They could keep it since 0.1.15, until something else redrew them.
 - Boxes of meshes, clusters, tiles and sphere clouds hold all of their content far from the

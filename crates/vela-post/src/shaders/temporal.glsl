@@ -90,7 +90,14 @@ vec4 reproject(vec2 uv, float z, Raster r) {
         vec4 prev = project_surface(uv,z,r);
         return vec4(uv-velocity.xy, z > 0.0 && velocity.z >= 3.8146973e-6 ? velocity.z : prev.z,prev.w);
     }
-    return project_surface(uv,z,r);
+#endif
+    vec4 prev = project_surface(uv,z,r);
+    if (f.shutter.w == 1.0) {
+        // External RG motion can omit expected previous depth.
+        vec4 velocity = texelFetch(velocity_tex,r.pixel,0);
+        prev = vec4(uv-velocity.xy, z > 0.0 && velocity.z > 0.0 ? velocity.z : prev.z,prev.w);
+    }
+    return prev;
 }
 
 #if defined(ENTRY_taa_fs) || defined(ENTRY_taa_velocity_fs)
@@ -102,9 +109,43 @@ vec3 from_ycocg(vec3 c) {
     return vec3(c.x+c.y-c.z, c.x+c.z, c.x-c.y-c.z);
 }
 
+#ifdef COVER
+// What is transparent has neither depth nor motion, so its texels follow what is behind. The
+// alpha of the scene color says how much light it lets through. The history remembers in its
+// alpha, beside the depth, on which side of a transparent edge each texel was.
+const uint BEHIND = 1u; // nothing transparent in front
+const uint FRONT = 2u;  // something transparent in front
+const uint BOTH = 3u;   // next to an edge: a blend of the two
+const float CLEAR = 0.98;
+const float BOTH_SCALE = 16384.0;
+const float FARTHEST = 1e-4; // a depth of zero has no sign and does not scale
+// Of the texels around: the least and the most light that gets through.
+float g_low = 1.0;
+float g_high = 0.0;
+vec3 near_texel(ivec2 p) {
+    vec4 c = texelFetch(source_tex,p,0);
+    g_low = min(g_low,c.a);
+    g_high = max(g_high,c.a);
+    return c.rgb;
+}
+float marked(float depth, uint side) {
+    return side == BEHIND ? depth : max(depth,FARTHEST)*(side == FRONT ? -1.0 : BOTH_SCALE);
+}
+uint side_of(float a) { return a < 0.0 ? FRONT : (a > 1.001 ? BOTH : BEHIND); }
+float unmarked(float a) {
+    if (a >= 0.0 && a <= 1.001) { return a; }
+    float depth = a < 0.0 ? -a : a/BOTH_SCALE;
+    return depth < 1.1*FARTHEST ? 0.0 : depth;
+}
+#else
+#define near_texel(p) texelFetch(source_tex,p,0).rgb
+#define marked(depth,side) depth
+#endif
+
 // All Halton offsets lie inside one pixel. Orient the 3x3 neighborhood
 // toward the jitter, so its first four taps reconstruct the bilinear sample
 // as well as contributing to the variance bounds. Replicate border texels.
+// At the full resolution the bounds take those four and the rest of the cross.
 vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma) {
     ivec2 pixel = r.pixel;
     vec2 jitter = (uv-r.uv+f.temporal.xy)*r.size;
@@ -112,9 +153,9 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma)
     ivec2 end_px = ivec2(r.size)-1;
     ivec2 a = clamp(pixel+step_px,ivec2(0),end_px);
     ivec2 b = clamp(pixel-step_px,ivec2(0),end_px);
-    vec3 right = texelFetch(source_tex,ivec2(a.x,pixel.y),0).rgb;
-    vec3 down = texelFetch(source_tex,ivec2(pixel.x,a.y),0).rgb;
-    vec3 diagonal = texelFetch(source_tex,a,0).rgb;
+    vec3 right = near_texel(ivec2(a.x,pixel.y));
+    vec3 down = near_texel(ivec2(pixel.x,a.y));
+    vec3 diagonal = near_texel(a);
     vec2 t = abs(jitter);
     vec3 aligned = mix(mix(center,right,t.x),mix(down,diagonal,t.x),t.y);
     // Standalone renderers may supply wider projection offsets.
@@ -124,16 +165,16 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma)
     vec3 c1 = to_ycocg(right);
     vec3 c2 = to_ycocg(down);
     vec3 c3 = to_ycocg(diagonal);
-    vec3 c4 = to_ycocg(texelFetch(source_tex,ivec2(b.x,pixel.y),0).rgb);
-    vec3 c5 = to_ycocg(texelFetch(source_tex,ivec2(pixel.x,b.y),0).rgb);
-    vec3 c6 = to_ycocg(texelFetch(source_tex,ivec2(a.x,b.y),0).rgb);
-    vec3 c7 = to_ycocg(texelFetch(source_tex,ivec2(b.x,a.y),0).rgb);
-    vec3 c8 = to_ycocg(texelFetch(source_tex,b,0).rgb);
-    mean = ((c0+c1+c2)+(c3+c4+c5)+(c6+c7+c8)) / 9.0;
-    vec3 square = (c0*c0+c1*c1+c2*c2)+(c3*c3+c4*c4+c5*c5)+(c6*c6+c7*c7+c8*c8);
-    sigma = sqrt(max(square / 9.0 - mean*mean,vec3(0.0)));
+    vec3 c4 = to_ycocg(near_texel(ivec2(b.x,pixel.y)));
+    vec3 c5 = to_ycocg(near_texel(ivec2(pixel.x,b.y)));
 #ifdef VELA_UPSCALE
     if (r.scaled) {
+        vec3 c6 = to_ycocg(texelFetch(source_tex,ivec2(a.x,b.y),0).rgb);
+        vec3 c7 = to_ycocg(texelFetch(source_tex,ivec2(b.x,a.y),0).rgb);
+        vec3 c8 = to_ycocg(texelFetch(source_tex,b,0).rgb);
+        mean = ((c0+c1+c2)+(c3+c4+c5)+(c6+c7+c8)) / 9.0;
+        vec3 square = (c0*c0+c1*c1+c2*c2)+(c3*c3+c4*c4+c5*c5)+(c6*c6+c7*c7+c8*c8);
+        sigma = sqrt(max(square / 9.0 - mean*mean,vec3(0.0)));
         // Separable quadratic reconstruction reuses the variance taps. Bound
         // negative lobes by the enclosing four texels (especially HDR glints).
         t = min(t,vec2(1.0));
@@ -147,11 +188,22 @@ vec3 neighborhood(vec2 uv, Raster r, vec3 center, out vec3 mean, out vec3 sigma)
                                        max(max(center,right),max(down,diagonal)));
     }
 #endif
+    mean = ((c0+c1+c2)+(c3+c4+c5)) / 6.0;
+    vec3 square = (c0*c0+c1*c1+c2*c2)+(c3*c3+c4*c4+c5*c5);
+    sigma = sqrt(max(square / 6.0 - mean*mean,vec3(0.0)));
     return mix(center,aligned,0.45);
+}
+
+// How many times further from the mean than the bounds a color is, at least one.
+float beyond(vec3 delta, vec3 sigma) {
+    vec3 deviation = abs(delta) / (sigma*f.temporal.w + 0.0001);
+    return max(1.0,max(deviation.x,max(deviation.y,deviation.z)));
 }
 
 // Separable Catmull-Rom with four tiny corner weights dropped. Keep the
 // original bilinear alpha for depth validation, never sharpen depth.
+// Beside a surface much brighter than its surroundings the negative lobes
+// reach down to black.
 vec3 moving_history(vec2 uv) {
     vec2 pixel = uv*f.size.xy-0.5;
     vec2 t = fract(pixel);
@@ -161,12 +213,18 @@ vec3 moving_history(vec2 uv) {
     vec2 mid = 1.0-lo-hi;
     vec2 center = base+(0.5*t+2.0*t*t-1.5*t*t*t)/mid;
     vec2 inv = 1.0/f.size.xy;
-    vec3 c = textureLod(sampler2D(aux_tex,bilinear),center*inv,0.0).rgb*(mid.x*mid.y);
-    c += textureLod(sampler2D(aux_tex,bilinear),vec2(base.x-1.0,center.y)*inv,0.0).rgb*(lo.x*mid.y);
-    c += textureLod(sampler2D(aux_tex,bilinear),vec2(base.x+2.0,center.y)*inv,0.0).rgb*(hi.x*mid.y);
-    c += textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y-1.0)*inv,0.0).rgb*(mid.x*lo.y);
-    c += textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y+2.0)*inv,0.0).rgb*(mid.x*hi.y);
-    return max(vec3(0.0), c/(mid.x+mid.y-mid.x*mid.y));
+    vec3 c = textureLod(sampler2D(aux_tex,bilinear),center*inv,0.0).rgb;
+    c *= mid.x*mid.y;
+    // One tap at a time, so that few of them are held at once.
+    vec3 tap = textureLod(sampler2D(aux_tex,bilinear),vec2(base.x-1.0,center.y)*inv,0.0).rgb;
+    c += tap*(lo.x*mid.y);
+    tap = textureLod(sampler2D(aux_tex,bilinear),vec2(base.x+2.0,center.y)*inv,0.0).rgb;
+    c += tap*(hi.x*mid.y);
+    tap = textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y-1.0)*inv,0.0).rgb;
+    c += tap*(mid.x*lo.y);
+    tap = textureLod(sampler2D(aux_tex,bilinear),vec2(center.x,base.y+2.0)*inv,0.0).rgb;
+    c += tap*(mid.x*hi.y);
+    return c/(mid.x+mid.y-mid.x*mid.y);
 }
 
 vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
@@ -177,26 +235,89 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
         vec3 center = texelFetch(source_tex,pixel,0).rgb;
         return vec4(storable(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45)),encoded_z);
     }
+    return true;
+}
+// Without a history: the frame alone.
+vec4 first_frame(vec2 uv, vec3 center, float encoded_z, Raster r) {
+#ifdef COVER
+    encoded_z = marked(encoded_z,texelFetch(source_tex,r.pixel,0).a < CLEAR ? FRONT : BEHIND);
+#endif
+    return vec4(storable(mix(center,source(uv+f.temporal.xy),r.scaled ? 1.0 : 0.45)),encoded_z);
+}
+bool on_screen(vec4 prev) {
+    return prev.w > 0.0 && all(greaterThanEqual(prev.xyz,vec3(0.0))) &&
+           all(lessThan(prev.xy,vec2(1.0))) && prev.z <= 1.001;
+}
+// Where the raster sample that lies at `uv` of the history was taken.
+ivec2 history_texel(vec2 uv, Raster r) {
+    vec2 jittered = uv + f.prior.xy - (r.scaled ? vec2(0.0) : f.temporal.xy);
+    return clamp(ivec2(jittered*f.size.xy),ivec2(0),ivec2(f.size.xy)-1);
+}
+bool same_column(vec4 a, vec4 b) {
+    return all(lessThan(abs(a-b),vec4(1e-5)));
+}
+// Neither the view nor anything in it moves.
+bool all_still() {
+    mat4 m = f.previous_from_current;
+    return f.motion_ids.x == 0u && (f.motion_ids.y & 0x80000000u) == 0u && f.shutter.w != 1.0 &&
+           same_column(m[0],vec4(1.0,0.0,0.0,0.0)) && same_column(m[1],vec4(0.0,1.0,0.0,0.0)) &&
+           same_column(m[2],vec4(0.0,0.0,1.0,0.0)) && same_column(m[3],vec4(0.0,0.0,0.0,1.0));
+}
+
+// `own` is where the texel itself was. Only the pass that exports the motion has it already.
+vec4 temporal_resolve(vec2 uv, float z, vec4 own, Raster r) {
+    if (f.clock.w == 0.0) { return first_frame(uv,texelFetch(source_tex,r.pixel,0).rgb,sqrt(z),r); }
+    // The nearest surface around moves the texel. Which side of an edge a texel holds changes
+    // with the jitter, so the history of an edge is the blend of both sides, whatever its depth.
+    bool still = all_still();
+    float surface_z = z;
+    Raster surface = r;
+    bool edge = false;
+    if (!still) { edge = nearest_around(surface_z,surface); }
+#ifdef ENTRY_taa_velocity_fs
+    vec4 prev = own;
+    if (surface.pixel.x != r.pixel.x || surface.pixel.y != r.pixel.y) {
+        prev = project_surface(uv,surface_z,surface);
+    }
+#else
+    vec4 prev = reproject(uv,surface_z,surface);
+#endif
+    if (!on_screen(prev)) { return first_frame(uv,texelFetch(source_tex,r.pixel,0).rgb,sqrt(z),r); }
     vec4 hist = textureLod(sampler2D(aux_tex,bilinear),prev.xy,0.0);
     float motion = length((prev.xy-uv)*f.size.xy);
+    vec3 darkest = vec3(0.0);
+#ifdef COVER
+    uint was = side_of(hist.a);
+    hist.a = unmarked(hist.a);
+    bool wide = motion > 0.01;
+#endif
     // Alpha stores sqrt(reverse Z), extending half-float range at distance.
-    // Never accept a bilinear depth synthesized between unrelated surfaces.
-    vec2 sample_uv = prev.xy + f.prior.xy - (r.scaled ? vec2(0.0) : f.temporal.xy);
-    ivec2 old_pixel = clamp(ivec2(sample_uv*f.size.xy),ivec2(0),ivec2(f.size.xy)-1);
-    vec4 nearest = texelFetch(aux_tex,old_pixel,0);
-    bool consistent = depth_match(nearest.a*nearest.a,prev.z,f.prior.zw);
-    if (!consistent) {
-        // A jittered silhouette may exchange foreground/background samples.
-        // Only search on a real edge, and never override external velocity.
-        float closest = z;
-        float farthest = z;
-        Raster edge = r;
-        if (f.shutter.w != 1.0 && any(notEqual(f.temporal.xy,f.prior.xy))) {
-            for (int i=0; i<9; ++i) {
-                ivec2 q = clamp(pixel + ivec2(i%3-1,i/3-1),ivec2(0),ivec2(r.size)-1);
-                float d = texelFetch(depth_tex,q,0).r;
-                farthest = min(farthest,d);
-                if (d > closest) { closest = d; edge.pixel = q; }
+    if (edge || depth_match(hist.a*hist.a,prev.z,f.prior.zw)) {
+#ifndef COVER
+        if (motion > 0.01) {
+            darkest = hist.rgb;
+            hist.rgb = moving_history(prev.xy);
+        }
+#endif
+    } else {
+        // A depth between those of two surfaces. The nearest texel tells whether this one was
+        // there. Where nothing moves, any texel around may be the one that saw it.
+        ivec2 origin = history_texel(prev.xy,r);
+        vec4 nearest = texelFetch(aux_tex,origin,0);
+#ifdef COVER
+        bool behind = was == BEHIND;
+        was = side_of(nearest.a);
+        nearest.a = unmarked(nearest.a);
+#endif
+        bool found = depth_match(nearest.a*nearest.a,prev.z,f.prior.zw);
+        if (still) {
+            for (int i=0; i<9 && !found; ++i) {
+                ivec2 q = clamp(origin+ivec2(i%3-1,i/3-1),ivec2(0),ivec2(f.size.xy)-1);
+                float d = texelFetch(aux_tex,q,0).a;
+#ifdef COVER
+                d = unmarked(d);
+#endif
+                found = depth_match(d*d,prev.z,f.prior.zw);
             }
         }
         bool coverage = false;
@@ -250,6 +371,9 @@ vec4 temporal_resolve(vec2 uv, float z, vec4 prev, Raster r) {
         clipped = hist.rgb;
     }
     float feedback = f.temporal.z / (1.0 + min(0.35,motion*0.025) + min(3.0,(scale-1.0)*0.3));
+#ifdef COVER
+    if (left) { feedback *= 0.5; }
+#endif
 #ifdef VELA_UPSCALE
     if (r.size.x < 0.7*f.size.x) {
         vec2 offset = (uv-r.uv+f.temporal.xy)*r.size;

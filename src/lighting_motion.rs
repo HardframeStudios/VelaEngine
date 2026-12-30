@@ -448,6 +448,8 @@ impl super::LightingPipeline {
             )
         });
         post.settings = settings;
+        #[cfg(feature = "hdr-transparency")]
+        self.prepare_transparency();
         self
     }
 

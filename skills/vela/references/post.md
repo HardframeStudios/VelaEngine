@@ -14,7 +14,7 @@ Features: `post` (`gpu,hdr`), `taa`, `temporal-upscaling`, `dynamic-resolution`,
 
 ```rust
 // default():
-//   temporal:   { feedback: 0.9(taa)|0., clip_sigma: 1.35, shutter_degrees: 0., max_radius_px: 24., max_taps: 13, motion_vectors: false }
+//   temporal:   { feedback: 0.9(taa)|0., clip_sigma: 1.35, shutter_degrees: 0., max_radius_px: 24., max_taps: 13, transparency: true, motion_vectors: false }
 //   exposure:   { middle_grey: 0.18, percentiles: [0.05, 0.95], min_gain: 0.125, max_gain: 8., compensation_ev: 0., brighten: 1.6, darken: 4. }
 //   bloom:      { threshold: 0.95, knee: 0.5, strength: 0.12, scatter: 0.8, anamorphic: 0., levels: 6 }
 //   lens:       { distortion: 0., aberration_px: 0., sharpening: 0.15, vignette: 0., grain: 0.,

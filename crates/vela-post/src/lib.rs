@@ -45,6 +45,11 @@ pub struct Temporal {
     /// Requires `taa`. Zero disables jitter, history allocation and the resolve pass.
     pub feedback: f32,
     pub clip_sigma: f32,
+    /// Lets TAA know what is transparent. That has no depth and no motion of its own, so in
+    /// motion it would drag a trail. In frames without anything transparent this costs nothing.
+    /// With it, an Apple M1 takes 0.3 to 0.4 ms more at 2560x1440. See
+    /// [`crate::PostProcessor::transparent`].
+    pub transparency: bool,
     /// 180 degrees integrates half a frame. Zero omits the blur pass.
     pub shutter_degrees: f32,
     pub max_radius_px: f32,
@@ -220,6 +225,7 @@ impl Default for Temporal {
             motion_vectors: false,
             feedback: if cfg!(feature = "taa") { 0.9 } else { 0. },
             clip_sigma: 1.35,
+            transparency: true,
             shutter_degrees: 0.,
             max_radius_px: 24.,
             max_taps: 13,

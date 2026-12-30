@@ -1,7 +1,7 @@
 //! One processor per camera. All passes are recorded into the caller's encoder.
 use crate::{
     AgxLook, GrainModel, JITTER, PostFrame, PostSettings,
-    graph::{Pipelines, Targets, Topology},
+    graph::{BINDING_COUNT, Pipelines, Targets, Topology},
 };
 use glam::{Mat4, Vec2, Vec3};
 use vela_shader::{Journal, PipelineSet, Retired, Submission};
@@ -40,6 +40,15 @@ pub struct PostProcessor {
     pub pipelines: Pipelines,
     pub targets: Option<Targets>,
     pub previous: Option<PostFrame>,
+    /// The next frame has something transparent in it, and the alpha of its scene color is the
+    /// part of the light that this lets through: one where there is nothing. The frame after it
+    /// is read the same way. [`Self::encode`] resets it, so set it for each such frame.
+    /// A `LightingPipeline` does so for transparent materials. Do it yourself for passes of
+    /// your own that multiply the alpha by one minus theirs, like `ParticleBlendMode::AlphaLitMask`
+    /// and `SpriteMode::AlphaLitMask`. Without it nothing reads the alpha.
+    pub transparent: bool,
+    /// The history knows where something transparent was.
+    pub marked: bool,
     pub meter_valid: bool,
     pub frame_index: u32,
     pub time: f32,
@@ -72,6 +81,8 @@ impl PostProcessor {
             pipelines,
             targets: None,
             previous: None,
+            transparent: false,
+            marked: false,
             meter_valid: false,
             frame_index: 0,
             time: 0.,
@@ -92,8 +103,34 @@ impl PostProcessor {
     /// browser, compile them before that frame.
     pub fn frame_pipelines(&self, extent: [u32; 2]) -> PipelineSet {
         let custom = self.pipelines.custom.is_some();
-        self.pipelines
-            .of(Topology::new(&self.settings, extent, custom))
+        let topology = Topology::new(&self.settings, extent, custom);
+        let mut set = self.pipelines.of(topology);
+        if self.transparent {
+            set.append(self.transparency_pipelines());
+        }
+        set
+    }
+
+    /// Whether TAA reads from the alpha of the scene color what is transparent, in frames that
+    /// have it: see [`Self::transparent`]. The alpha that a pre-tonemap hook writes is its own.
+    pub fn reads_transparency(&self) -> bool {
+        let temporal = self.settings.temporal;
+        temporal.transparency && temporal.taa_enabled() && self.pipelines.custom.is_none()
+    }
+
+    /// What the first frame with something transparent draws with besides
+    /// [`Self::frame_pipelines`]. A `LightingPipeline` builds it when a transparent material is
+    /// installed. For passes of your own, `post.transparency_pipelines().ahead()` while loading
+    /// keeps that frame from waiting for the driver.
+    pub fn transparency_pipelines(&self) -> PipelineSet {
+        #[cfg(feature = "taa")]
+        if self.reads_transparency() {
+            let mut set = PipelineSet::with_capacity(1);
+            let exported = self.settings.temporal.export_motion();
+            set.add(self.pipelines.resolve(exported, true));
+            return set;
+        }
+        PipelineSet::default()
     }
 
     /// Invalidate both temporal filters at a cut. Preserves GPU allocations and glass motion.
@@ -426,11 +463,14 @@ impl PostProcessor {
                     || old.view != frame.view
                     || old.projection != frame.projection
             });
+        // One more frame after the last one with something transparent clears its marks.
+        let covered = transparent || (self.marked && topology.taa && self.previous.is_some());
+        self.marked = transparent;
         let slot = if deformation.is_some() {
             2
         } else {
             usize::from(moving)
-        };
+        } + if covered { BINDING_COUNT } else { 0 };
         // Reuse binding 6 during reprojection only. Exported velocity still
         // replaces it for downstream passes, including shutter blur.
         let external = inputs.velocity.is_some();

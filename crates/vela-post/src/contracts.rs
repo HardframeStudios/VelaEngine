@@ -40,6 +40,10 @@ pub fn post_contract() -> ShaderContract {
     let contract = contract.fragment_entry("velocity_fs");
     #[cfg(all(feature = "taa", feature = "motion-vectors"))]
     let contract = contract.fragment_entry("taa_velocity_fs");
+    #[cfg(feature = "taa")]
+    let contract = contract.fragment_entry("taa_cover_fs");
+    #[cfg(all(feature = "taa", feature = "motion-vectors"))]
+    let contract = contract.fragment_entry("taa_cover_velocity_fs");
     contract
 }
 

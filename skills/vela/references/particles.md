@@ -52,6 +52,7 @@ let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
 });
 // Optional spotlight on Sprites::new_alpha_lit: sprites.light.spot = SpriteSpot::from(extra_spot);
 sprites.draw(&mut pass);
+// Alpha-blended under TAA: Sprites::new_with_mode(.., SpriteMode::AlphaLitMask) and post.transparent = true each frame (post.md).
 ```
 
 ## `Aetherloom` (`aetherloom`) & GPU `Particles` (`gpu-particles`)

@@ -491,8 +491,19 @@ pub fn create_blend_ssr_bgl(device: &w::Device) -> w::BindGroupLayout {
 
 /// Of every pass that draws transparent surfaces with `forward_lit.glsl`. The shader puts what
 /// the surface reflects into its alpha, so opacity does not dim it.
+///
+/// The blend constant of the pass chooses what becomes of the alpha of the target. Zero covers
+/// it, as [`w::BlendState::ALPHA_BLENDING`] does. One multiplies it by the light that the
+/// surface lets through, which TAA reads.
 #[cfg(feature = "hdr-transparency")]
-pub const TRANSPARENT_BLEND: w::BlendState = w::BlendState::ALPHA_BLENDING;
+pub const TRANSPARENT_BLEND: w::BlendState = w::BlendState {
+    color: w::BlendState::ALPHA_BLENDING.color,
+    alpha: w::BlendComponent {
+        src_factor: w::BlendFactor::OneMinusConstant,
+        dst_factor: w::BlendFactor::OneMinusSrcAlpha,
+        operation: w::BlendOperation::Add,
+    },
+};
 
 pub struct LitPipelineSpec<'a> {
     pub layout: &'a w::PipelineLayout,

@@ -354,10 +354,21 @@ impl LightingPipeline {
         self.materials.table = Some(table);
         self.materials.stamp = None;
         self.materials.bound = None;
+        #[cfg(all(feature = "hdr-transparency", feature = "post"))]
+        self.prepare_transparency();
         self.extractor.invalidate_static_shadows();
         #[cfg(feature = "csm")]
         self.movable_layer_valid.fill(false);
         Ok(self)
+    }
+
+    /// Builds what the post chain draws the first transparent surface with, so that its frame
+    /// does not wait for the driver. In a browser [`Self::frame_pipelines`] has it.
+    #[cfg(all(feature = "hdr-transparency", feature = "post"))]
+    pub fn prepare_transparency(&self) {
+        if let Some(post) = self.post.as_ref().filter(|_| self.materials.has_blend) {
+            post.transparency_pipelines().ahead();
+        }
     }
 
     #[cfg(feature = "hdr-transparency")]
@@ -385,6 +396,17 @@ impl LightingPipeline {
             let _ = self.renderer.prepare_blend_ssr(encoder, copy_hdr);
         }
         let lit = self.renderer.prepare_blend().clone();
+        #[cfg(feature = "post")]
+        let masks = match &mut self.post {
+            // Only in a frame that the chain gets.
+            Some(post) if self.post_camera.is_some() && post.reads_transparency() => {
+                post.transparent = true;
+                true
+            }
+            _ => false,
+        };
+        #[cfg(not(feature = "post"))]
+        let masks = false;
         let (Some(group), Some(rows)) = (&self.materials.group, &self.color.buffer) else {
             return;
         };
@@ -420,6 +442,10 @@ impl LightingPipeline {
             let baked = self.renderer.baked.get().and_then(|b| b.blend());
             #[cfg(not(feature = "baked-light"))]
             let baked: Option<(&crate::shader::gpu_bridge::LazyRender, &w::BindGroup)> = None;
+            pass.set_blend_constant(w::Color {
+                a: f64::from(u8::from(masks)),
+                ..w::Color::TRANSPARENT
+            });
             pass.set_bind_group(0, &lit, &[]);
             // Setting a pipeline builds it: never the one that this frame does not draw with.
             if let Some((pipeline, light)) = baked {

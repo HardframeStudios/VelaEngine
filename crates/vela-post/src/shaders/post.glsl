@@ -1,4 +1,13 @@
 #version 450
+// The same passes for a frame with something transparent in it.
+#ifdef ENTRY_taa_cover_fs
+#define COVER
+#define ENTRY_taa_fs
+#endif
+#ifdef ENTRY_taa_cover_velocity_fs
+#define COVER
+#define ENTRY_taa_velocity_fs
+#endif
 #include "fullscreen.glsl"
 #include "frame.glsl"
 #ifdef ENTRY_meter_cs
@@ -16,7 +25,7 @@ void main() {
     Raster r = raster_at(v_uv);
     float z = texelFetch(depth_tex,r.pixel,0).r;
 #ifdef ENTRY_taa_fs
-    o_color = temporal_resolve(v_uv,z,reproject(v_uv,z,r),r);
+    o_color = temporal_resolve(v_uv,z,vec4(0.0),r);
 #else
     vec4 prev = project_surface(v_uv,z,r);
     vec4 velocity = vec4(0.0);

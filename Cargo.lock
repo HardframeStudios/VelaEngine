@@ -162,6 +162,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "bcdec_rs"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8d521509f38a9ab0fce76656a0416161ee5d42c1eab6672b958391e2ac7a0e31"
+
+[[package]]
 name = "bit-set"
 version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2637,27 +2643,13 @@ dependencies = [
 ]
 
 [[package]]
-name = "vela-audit-shader"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "naga",
- "pollster",
- "vela",
- "vela-lighting",
- "vela-post",
- "vela-shader",
- "wgpu",
-]
-
-[[package]]
 name = "vela-bake"
 version = "0.1.15"
 dependencies = [
  "anyhow",
  "base64",
  "basisu",
+ "bcdec_rs",
  "blake3",
  "bytemuck",
  "gltf",

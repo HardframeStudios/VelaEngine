@@ -18,6 +18,8 @@ path = "src/main.rs"
 test = false
 
 [features]
+packed = ["vela/baked-light-packed"]
+resolve = ["vela/baked-light-resolve"]
 # `vela-web-tests -- costs`: everything that creates pipelines apart from the lighting.
 costs = ["vela/caustics", "vela/clouds", "vela/decals", "vela/gpu-crawlers", "vela/gpu-particles", "vela/gpu-skinning", "vela/gpu-water", "vela/hdr-liquid", "vela/hdr-water", "vela/hud-images", "vela/lighting", "vela/mip-blur", "vela/motion-vectors", "vela/taa"]
 
@@ -36,10 +38,6 @@ web-sys = { version = "0.3", features = ["Window", "console"] }
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 vela-web = { path = "../../crates/vela-web", default-features = false }
 wasm-bindgen-test = "0.3"
-
-[features]
-packed = ["vela/baked-light-packed"]
-resolve = ["vela/baked-light-resolve"]
 
 [lints]
 workspace = true

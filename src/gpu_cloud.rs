@@ -29,6 +29,8 @@ pub const STATE_BYTES: u64 = 112;
 pub const DEFAULT_MAX_TILES: u32 = 65_536;
 pub const DEFAULT_MAX_MACRO: u32 = 262_144;
 pub const DEFAULT_MAX_ORBITAL: u32 = 32_768;
+/// Instances that a micro pixel can name in the 15 bits below its depth.
+pub const MAX_MICRO_OWNERS: usize = 0x7FFF;
 
 /// Analytic height-fog and Gaussian distance-fog parameters for [`CloudRenderer`].
 #[derive(Clone, Copy, Debug)]
@@ -185,7 +187,8 @@ impl CloudRenderer {
     /// The lighting HDR target also carries visibility when post is enabled.
     pub fn with_output(device: &w::Device, format: w::TextureFormat, linear_output: bool) -> Self {
         let pipelines = Self::pipelines(device, format, linear_output);
-        pipelines.all().ahead();
+        // `micro_owners` is off here; its pass is built when first used.
+        pipelines.frame(false).ahead();
         Self::with_pipelines(device, linear_output, pipelines)
     }
 
@@ -324,6 +327,13 @@ impl CloudRenderer {
             self.height = h;
             self.micro_vis = create_micro_vis(&self.device, w, h);
             self.rebind();
+        }
+        // Without room for the owners micro pixels move with the camera alone.
+        let owned = 2 * self.micro_bytes();
+        if self.micro_owners && instances > 1 && self.micro_vis.size() < owned && owned <= limit {
+            self.micro_vis = create_micro_vis(&self.device, w, 2 * h);
+            self.generation = self.generation.wrapping_add(1);
+            self.rend_bg = None;
         }
         let target_tiles = self.max_tiles.max(1);
         if target_tiles != self.allocated_tiles {
@@ -703,6 +713,7 @@ impl CloudRenderer {
         let proj = pass.list.projection_matrix();
         let sun_dir = pass.light.direction.normalize_or_zero();
         let sun_view = view_mat.transform_vector3(sun_dir).normalize_or_zero();
+        let owner = self.micro_owner_mode(instances.len());
         let ortho = if pass.list.parallel().is_some() {
             1.0
         } else {
@@ -860,6 +871,26 @@ impl CloudRenderer {
             pass.draw_indirect(&self.state, 16);
             pass.set_pipeline(&self.pipelines.orbital_pipe);
             pass.draw_indirect(&self.state, 80);
+        }
+    }
+
+    /// Bytes of `micro_vis` for one word a pixel.
+    pub fn micro_bytes(&self) -> u64 {
+        u64::from(self.width) * u64::from(self.height) * 4
+    }
+
+    /// How the shaders learn the instance of a micro pixel: `CloudFrame::sun_view.w`.
+    pub fn micro_owner_mode(&self, instances: usize) -> f32 {
+        match instances {
+            1 => 1.,
+            2..=MAX_MICRO_OWNERS
+                if self.micro_owners
+                    && self.pipelines.owners_pipe.is_some()
+                    && self.micro_vis.size() >= 2 * self.micro_bytes() =>
+            {
+                2.
+            }
+            _ => 0.,
         }
     }
 

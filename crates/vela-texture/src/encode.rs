@@ -310,25 +310,9 @@ pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
         mean[1] += f32::from(p[1]);
         mean[2] += f32::from(p[2]);
     }
-    mean[0] *= 1.0 / 16.0;
-    mean[1] *= 1.0 / 16.0;
-    mean[2] *= 1.0 / 16.0;
+    let [r, g, b] = &texels;
 
-    let mut cov = [0.0f32; 6];
-    for p in px {
-        let r = f32::from(p[0]);
-        let g = f32::from(p[1]);
-        let b = f32::from(p[2]);
-        let dr = r - mean[0];
-        let dg = g - mean[1];
-        let db = b - mean[2];
-        cov[0] += dr * dr;
-        cov[1] += dr * dg;
-        cov[2] += dr * db;
-        cov[3] += dg * dg;
-        cov[4] += dg * db;
-        cov[5] += db * db;
-    }
+    let cov = [[r, r], [r, g], [r, b], [g, g], [g, b], [b, b]].map(|[a, b]| dot_16(a, b));
     // Start power iteration from the highest-variance component. An
     // unsigned range vector can be orthogonal to the entire color line.
     let mut axis = if cov[0] >= cov[3] && cov[0] >= cov[5] {
@@ -350,49 +334,44 @@ pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
         axis = [nx * inv, ny * inv, nz * inv];
     }
 
-    let mut min_t = f32::INFINITY;
-    let mut max_t = f32::NEG_INFINITY;
-    let mut ep0 = [0.0f32; 3];
-    let mut ep1 = [0.0f32; 3];
-    for p in px {
-        let c = [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])];
-        let t = c[0] * axis[0] + c[1] * axis[1] + c[2] * axis[2];
-        if t < min_t {
-            min_t = t;
-            ep0 = c;
+    let along: [f32; 16] =
+        core::array::from_fn(|i| r[i] * axis[0] + g[i] * axis[1] + b[i] * axis[2]);
+    let (mut min, mut max) = ((along[0], 0), (along[0], 0));
+    for (i, &t) in along.iter().enumerate() {
+        if t < min.0 {
+            min = (t, i);
         }
-        if t > max_t {
-            max_t = t;
-            ep1 = c;
+        if t > max.0 {
+            max = (t, i);
         }
     }
-
-    let mut c0 = pack_rgb565(ep1[0], ep1[1], ep1[2]);
-    let mut c1 = pack_rgb565(ep0[0], ep0[1], ep0[2]);
+    let end = |i: usize| {
+        let [r, g, b, _] = px[i].map(f32::from);
+        pack_rgb565(r, g, b)
+    };
+    let (mut c0, mut c1) = (end(max.1), end(min.1));
     if c0 < c1 {
         core::mem::swap(&mut c0, &mut c1);
     }
     if c0 == c1 {
-        let a = c0.to_le_bytes();
-        return [a[0], a[1], a[0], a[1], 0, 0, 0, 0];
+        // One colour, which a third of the way between the ends is too.
+        return hold_bc1_mean(None, mean, [c0, c1], 0);
     }
-    let a = unpack_rgb565(c0);
-    let b = unpack_rgb565(c1);
-    let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
-    let inv_len2 = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1e-6).recip();
-    let mut mask = 0u32;
-    for (i, p) in px.iter().enumerate() {
-        let t = ((f32::from(p[0]) - a[0]) * d[0]
-            + (f32::from(p[1]) - a[1]) * d[1]
-            + (f32::from(p[2]) - a[2]) * d[2])
-            * inv_len2;
-        let q = (t.clamp(0.0, 1.0) * 3.0 + 0.5) as usize;
-        mask |= u32::from(BC1_REMAP[q.min(3)]) << (i * 2);
-    }
-    let e0 = c0.to_le_bytes();
-    let e1 = c1.to_le_bytes();
-    let m = mask.to_le_bytes();
-    [e0[0], e0[1], e1[0], e1[1], m[0], m[1], m[2], m[3]]
+    let (from, to) = (unpack_rgb565(c0), unpack_rgb565(c1));
+    let d: [f32; 3] = core::array::from_fn(|c| to[c] - from[c]);
+    let scale = 3.0 / (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).max(1e-6);
+    let start: [f32; 3] = core::array::from_fn(|c| from[c] - mean[c]);
+    let near: [f32; 16] = core::array::from_fn(|i| {
+        let t = (r[i] - start[0]) * d[0] + (g[i] - start[1]) * d[1] + (b[i] - start[2]) * d[2];
+        let t = t * scale;
+        let t = if t > 0.0 { t } else { 0.0 };
+        (if t < 3.0 { t } else { 3.0 }) + WHOLE
+    });
+    let mask = near.iter().enumerate().fold(0, |mask, (i, v)| {
+        mask | u32::from(BC1_REMAP[v.to_bits() as usize & 3]) << (i * 2)
+    });
+    let own = Bc1Fit::new(&texels, &near.map(|v| v - WHOLE));
+    hold_bc1_mean(Some(own), mean, [c0, c1], mask)
 }
 
 /// Encode opaque RGBA8 image into 4bpp BC1 blocks (8 bytes per 4x4 block).

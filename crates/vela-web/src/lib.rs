@@ -1,8 +1,8 @@
 //! Runs a Vela application on a `<canvas>` with WebGPU.
 //!
 //! [`Host::start`] opens the device, loads the application, compiles what its first frame
-//! needs without blocking the page, and draws once per animation frame from then on. It
-//! passes on what keys, mouse and fingers do, and starts over when the device is lost. The
+//! needs without blocking the page, and draws once per animation frame from then on, or only
+//! when something changes if the application says so ([`WebApp::rests`]). It passes on what keys, mouse and fingers do, and starts over when the device is lost. The
 //! application implements [`WebApp`] and has no canvas, device or event code of its own.
 //!
 //! ```ignore

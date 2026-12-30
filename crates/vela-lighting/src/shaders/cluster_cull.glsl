@@ -362,6 +362,8 @@ void main() {
             cmeta.tri_offset | (job.y & 0x90000000u) | ((job.y & 0x40000000u) >> 1u),
             counts
         );
+    } else {
+        atomicAdd(ctrl[39], ((cmeta.half_z_tris_flags >> 16u) & 127u) + 1u);
     }
     if (record_stats) {
         atomicAdd(stats_counts[0], 1u);
@@ -401,6 +403,8 @@ void main() {
             cmeta.tri_offset | (job.y & 0x90000000u) | ((job.y & 0x40000000u) >> 1u),
             counts
         );
+    } else {
+        atomicAdd(ctrl[39], ((cmeta.half_z_tris_flags >> 16u) & 127u) + 1u);
     }
     if ((params.state.z & 4u) != 0u) {
         atomicAdd(stats_counts[1], 1u);

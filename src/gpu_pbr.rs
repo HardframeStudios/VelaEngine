@@ -14,6 +14,7 @@ use crate::{
 };
 use glam::Vec3;
 use std::ops::Range;
+use vela_shader::when_done;
 use w::util::DeviceExt;
 
 pub const SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/scene_pbr.wgsl"));
@@ -46,7 +47,7 @@ pub struct PbrBindings {
     pub materials: w::Buffer,
     pub ids: w::Buffer,
     pub group: w::BindGroup,
-    pub stamp: Option<(u32, u64, u64, usize)>,
+    pub stamp: Option<crate::view::rows::RowStamp>,
     pub blend_count: usize,
     pub coverage_dirty: bool,
     /// Whether the pipelines can mirror maps and hold their edge: see [`Self::set_material`].
@@ -439,6 +440,9 @@ impl Renderer {
             return;
         };
         let gpu = lock_scene(&self.scene_gpu);
+        if let Some(done) = when_done([gpu.pool.retired.hold()]) {
+            pass.on_submitted_work_done(done);
+        }
         pass.set_pipeline(pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pbr.bind_pass(pass, &gpu.pool);
@@ -450,7 +454,8 @@ impl Renderer {
         pass.set_vertex_buffer(1, rows.slice(..));
         pass.set_index_buffer(gpu.pool.indices.slice(..), w::IndexFormat::Uint32);
         for draw in &pbr.blended {
-            let Some(slot) = gpu.pool.slot(draw.key) else {
+            let slot = gpu.pool.slot(draw.key);
+            let Some(slot) = slot.filter(|slot| slot.index_count != 0) else {
                 continue;
             };
             let indices = draw.indices.clone().unwrap_or(0..slot.index_count);
@@ -780,12 +785,7 @@ impl PbrBindings {
         main: &w::RenderPipeline,
         rows: &InstanceTable,
     ) {
-        let stamp = (
-            rows.scene_id,
-            rows.mesh_epoch,
-            rows.instanced_epoch,
-            rows.len(),
-        );
+        let stamp = rows.row_stamp();
         if self.stamp == Some(stamp) {
             return;
         }
@@ -811,12 +811,7 @@ impl PbrBindings {
         surface_format: w::TextureFormat,
         rows: &InstanceTable,
     ) {
-        let stamp = (
-            rows.scene_id,
-            rows.mesh_epoch,
-            rows.instanced_epoch,
-            rows.len(),
-        );
+        let stamp = rows.row_stamp();
         if self.stamp == Some(stamp) {
             return;
         }

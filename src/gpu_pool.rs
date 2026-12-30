@@ -8,22 +8,30 @@
 pub mod dag_pool;
 #[cfg(feature = "virtual-geometry")]
 pub use dag_pool::*;
+#[path = "gpu_pool_grow.rs"]
+pub mod grow;
 
 #[path = "gpu_instances.rs"]
 pub mod instances;
 pub use instances::*;
 
-use super::{BufferTooLarge, w};
+use super::{
+    BufferTooLarge,
+    refused::{Refusals, Room},
+    w,
+};
 use crate::{
     geometry::{Data, Geometry, Vertex},
     store::KeyMap,
 };
 #[cfg(feature = "virtual-geometry")]
 use crate::{
+    gpu::refused::Crowded,
     simd,
     streaming::{StreamingPolicy, VirtualStreamer},
 };
 use std::sync::{Arc, Weak};
+use vela_shader::Retired;
 
 /// GPU-side metadata for one virtual cluster (`48 bytes`, aligned to 16 B).
 #[repr(C)]
@@ -72,6 +80,8 @@ pub struct Slot {
     /// Registered by the first compute dispatch, not by static uploads.
     #[cfg(all(feature = "gpu-skinning", feature = "post"))]
     pub deformation: std::sync::OnceLock<super::GpuRef<super::skinning::PreviousPositions>>,
+    #[cfg(feature = "gpu-skinning")]
+    pub pose: super::skinning::PoseRevision,
     /// Added to every index: pass as `base_vertex` of `draw_indexed`.
     pub base_vertex: u32,
     pub first_index: u32,
@@ -140,6 +150,9 @@ pub struct GeometryPool {
     pub dag_vec4_len: u64,
     #[cfg(feature = "virtual-geometry")]
     pub residency_len: u64,
+    /// Takes the buffers that larger ones replace. Whoever turns it on takes a
+    /// [`Retired::hold`] for every encoder and pass that reads the pool.
+    pub retired: Retired,
     /// Coalescing free-lists allowing hole reuse without full pool repacks.
     pub free_vertices: RangeFreeList,
     pub free_indices: RangeFreeList,
@@ -165,6 +178,13 @@ pub struct GeometryPool {
     pub streamer: VirtualStreamer,
     /// By [`Geometry::key`].
     pub slots: KeyMap<Slot>,
+    /// Whole meshes and cluster hierarchies that found no room, see [`Self::admit`].
+    pub refused_meshes: Refusals<Data, Room>,
+    pub refused_clusters: Refusals<Data, Room>,
+    #[cfg(feature = "virtual-geometry")]
+    pub crowded: Option<Crowded>,
+    /// Incremented whenever geometry whose last owner is gone gives its room back.
+    pub frees: u64,
     /// Incremented whenever the vertices of a geometry get a place, their first or another.
     pub vertex_moves: u64,
     /// Incremented whenever [`Self::release_dead`] frees at least one geometry or page.
@@ -277,6 +297,7 @@ impl GeometryPool {
             dag_vec4_len: 0,
             #[cfg(feature = "virtual-geometry")]
             residency_len: 0,
+            retired: Retired::default(),
             free_vertices: RangeFreeList::default(),
             free_indices: RangeFreeList::default(),
             #[cfg(feature = "virtual-geometry")]
@@ -298,6 +319,11 @@ impl GeometryPool {
             #[cfg(feature = "virtual-geometry")]
             streamer: VirtualStreamer::new(),
             slots: KeyMap::default(),
+            refused_meshes: Refusals::default(),
+            refused_clusters: Refusals::default(),
+            #[cfg(feature = "virtual-geometry")]
+            crowded: None,
+            frees: 0,
             vertex_moves: 0,
             releases: 0,
             repacks: 0,
@@ -451,6 +477,8 @@ impl GeometryPool {
                 }
             }
         }
+        self.refused_meshes.drop_dead();
+        self.refused_clusters.drop_dead();
         if freed_any {
             self.releases = self.releases.wrapping_add(1);
             self.free_vertices.trim_tail(&mut self.vertex_len);

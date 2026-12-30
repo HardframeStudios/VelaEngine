@@ -10,7 +10,7 @@ pub use crate::gpu::cloud_layouts::{
 };
 use crate::{
     cloud::{CloudData, CloudInstance, Sphere},
-    gpu::{BufferTooLarge, wgpu as w},
+    gpu::{BufferTooLarge, NoRoom, Refused, refused::Refusals, wgpu as w},
     view::{CloudBatch, Light, RenderList},
 };
 use glam::Mat4;
@@ -171,6 +171,8 @@ pub struct CloudRenderer {
     /// Whether the most recently encoded cloud frame enabled the fog shader variants.
     pub active_fog: bool,
     pub active_batches: u32,
+    /// Clouds with more spheres than one pass or buffer takes. They are not drawn.
+    pub refused: Refusals<CloudData, ()>,
     pub stat_staging: w::Buffer,
     pub stat_tx: SyncSender<bool>,
     pub stat_rx: Receiver<bool>,
@@ -283,12 +285,22 @@ impl CloudRenderer {
             fog: CloudFog::default(),
             active_fog: false,
             active_batches: 0,
+            refused: Refusals::default(),
             stat_staging,
             stat_tx,
             stat_rx,
             stat_pending: false,
             stats: CloudStats::default(),
         }
+    }
+
+    /// How many clouds the instance buffer of `device` can hold.
+    pub fn max_instances(device: &w::Device) -> usize {
+        let limits = device.limits();
+        let bytes = limits
+            .max_buffer_size
+            .min(limits.max_storage_buffer_binding_size);
+        (bytes / size_of::<CloudInstance>() as u64).min(u64::from(u32::MAX)) as usize
     }
 
     /// Resize screen/instance/uniform/capacity buffers as needed, bumping `generation` on reallocation.
@@ -360,7 +372,12 @@ impl CloudRenderer {
         }
         let need_inst = instances.max(1);
         if need_inst > self.instance_capacity {
-            let cap = need_inst.next_power_of_two();
+            let most = Self::max_instances(&self.device) as u32;
+            let cap = need_inst
+                .checked_next_power_of_two()
+                .unwrap_or(most)
+                .min(most)
+                .max(need_inst);
             let bytes = u64::from(cap) * size_of::<CloudInstance>() as u64;
             if bytes > limit {
                 return Err(BufferTooLarge {
@@ -375,7 +392,12 @@ impl CloudRenderer {
         let need_batches = batches.max(1);
         if need_batches > self.uniform_capacity {
             let ulimit = limits.max_buffer_size.min(u64::from(u32::MAX) + 1);
-            let cap = need_batches.next_power_of_two();
+            let most = (ulimit / u64::from(self.uniform_stride)) as u32;
+            let cap = need_batches
+                .checked_next_power_of_two()
+                .unwrap_or(most)
+                .min(most)
+                .max(need_batches);
             let bytes = u64::from(cap) * u64::from(self.uniform_stride);
             if bytes > ulimit {
                 return Err(BufferTooLarge {
@@ -429,6 +451,7 @@ impl CloudRenderer {
     }
 
     pub fn reclaim_dead_templates(&mut self) {
+        self.refused.drop_dead();
         for (_, entry) in self
             .templates
             .extract_if(|_, v| v.owner.strong_count() == 0)
@@ -539,9 +562,11 @@ impl CloudRenderer {
 
     /// The packed prefix and shell share one 128-lane stream per instance.
     /// Bound each indirect launch *before* culling, without reading GPU counts back.
+    /// A cloud that does not fit gets no dispatch and an entry in [`Self::refused`].
     pub fn plan_dispatches(&mut self, batches: &[CloudBatch]) -> Result<u32, BufferTooLarge> {
         self.dispatches.clear();
         self.dispatches.reserve(batches.len());
+        let limits = self.device.limits();
         let limit = self
             .max_tiles
             .max(1)
@@ -653,6 +678,9 @@ impl CloudRenderer {
         }
 
         let tile_limit = self.plan_dispatches(batches)?;
+        if self.dispatches.is_empty() {
+            return Ok(());
+        }
         self.ensure_resources(
             pass.width,
             pass.height,
@@ -679,6 +707,9 @@ impl CloudRenderer {
         };
 
         for b in batches {
+            if self.refused.map.contains_key(&b.cloud.key()) {
+                continue;
+            }
             self.ensure_template(queue, b.cloud.key(), &b.cloud.data)?;
         }
         for (bi, dispatch) in self.dispatches.iter().enumerate() {

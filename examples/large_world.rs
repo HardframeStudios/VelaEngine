@@ -362,6 +362,17 @@ impl Survey {
         manager.pages.budget = cpu;
         let display = DisplayArrays::new(&mut manager, &mut pipe)?;
         let assets = Pack::create(&device, opts.slots)?;
+        // Meshes upload whole: name a budget that would stop the survey on a later frame.
+        let largest = (assets.catalog.templates.iter())
+            .flat_map(|mesh| std::iter::once(&mesh.geometry).chain(mesh.lods().map(|(_, g)| g)))
+            .map(ResidencyManager::mesh_bytes)
+            .max()
+            .unwrap_or(0);
+        ensure!(
+            largest <= budget.upload_bytes_per_frame,
+            "--upload {} is less than the {largest} bytes of the largest mesh, which uploads in one frame",
+            budget.upload_bytes_per_frame
+        );
         let observatory = library.scope(|| {
             Observatory::new(
                 &device,
@@ -554,6 +565,9 @@ impl Survey {
                 observatory.draw(encoder, output, manager);
             }
         })?;
+        for refused in pipe.take_refused() {
+            eprintln!("{refused}");
+        }
         let occ = pipe.renderer.poll_occlusion_stats();
         if publish {
             let live = pipe.renderer.culler.live_draws;
@@ -586,6 +600,7 @@ impl Survey {
                 .metric("LOD simplified", pipe.list.stats.simplified)
                 .metric("Resident", stats.resident)
                 .metric("Pending", stats.pending)
+                .metric("Failed", stats.failed)
                 .metric("Camera", active + 1)
                 .metric("Simulated seconds", flight.seconds)
                 .metric(

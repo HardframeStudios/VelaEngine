@@ -2,7 +2,7 @@
 use super::{BakedLighting, NO_LIGHT, Plane};
 use crate::{
     asset::light::MAX_ACTIVE_LAYERS,
-    gpu::{BufferTooLarge, GeometryPool, wgpu as w},
+    gpu::{GeometryPool, wgpu as w},
     lighting::baked::{BakedScene, LevelLight, LitLevel},
     store::KeyMap,
     streaming::{StreamedAsset, StreamingPolicy},
@@ -53,12 +53,41 @@ pub struct PagesFull {
 
 impl LitLevel {
     /// Whether the light of the whole mesh is needed: always without a hierarchy, else once
-    /// something, such as a transparent instance, has put the mesh into the pool.
+    /// something, such as a transparent instance, has put the mesh into the pool. Never while
+    /// the pool has no room for the mesh.
     pub fn whole(&self, pool: &GeometryPool) -> bool {
-        !self.paged
+        (!self.paged && !pool.refused_meshes.map.contains_key(&self.geometry))
             || pool
                 .slot(self.geometry)
                 .is_some_and(|slot| slot.index_count != 0)
+    }
+
+    /// All light that the level needs on the GPU as `pool` is now: `asset` is its hierarchy
+    /// there.
+    pub fn for_planes(
+        &self,
+        pool: &GeometryPool,
+        asset: Option<&StreamedAsset>,
+        mut need: impl FnMut(Plane),
+    ) {
+        if self.whole(pool) {
+            match &self.light {
+                LevelLight::Mapped { light_uvs, .. } => {
+                    need(Plane::LightUvs(Arc::clone(light_uvs)));
+                }
+                LevelLight::Vertices(planes) => planes.iter().flatten().for_each(|plane| {
+                    need(Plane::Light(Arc::clone(plane), 0..self.vertices));
+                }),
+            }
+        }
+        if let Some(asset) = asset.filter(|_| self.paged) {
+            let pages = asset.groups.iter().enumerate();
+            pages
+                .filter(|(_, page)| page.resident)
+                .flat_map(|(gid, _)| self.page_planes(asset, gid))
+                .flatten()
+                .for_each(need);
+        }
     }
 
     /// The light by vertex of group `gid` in each place.
@@ -90,7 +119,7 @@ impl BakedLighting {
         queue: &w::Queue,
         pool: &mut GeometryPool,
         scene: &BakedScene,
-    ) -> Result<(), BufferTooLarge> {
+    ) {
         let lit = scene.paged_levels != 0 || self.pages_scene.is_some();
         if !lit || self.pages_scene == Some(scene.version) {
             self.pages_full = None;

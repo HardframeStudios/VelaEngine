@@ -464,13 +464,15 @@ pub fn link_entry_modules_with_needs(
         )));
     }
 
-    let mut validator = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    );
-    let info = validator.validate(&merged).map_err(|err| {
-        ShaderError::Validation(format!("{}: {}", diag_ctx(), err.emit_to_string("")))
-    })?;
+    let info = contract.features.check(
+        || {
+            let entries = entries_beyond(&merged, contract.features.capabilities());
+            format!("entry point `{}`", entries.join("` and `"))
+        },
+        |capabilities| {
+            validate(&merged, capabilities).map_err(|err| format!("{}: {err}", diag_ctx()))
+        },
+    )?;
 
     validate_contract_with_info(&merged, &info, contract)?;
 
@@ -563,12 +565,10 @@ pub fn validate_module_contract(
     module: &Module,
     contract: &ShaderContract,
 ) -> Result<(), ShaderError> {
-    let info = naga::valid::Validator::new(
-        naga::valid::ValidationFlags::all(),
-        naga::valid::Capabilities::all(),
-    )
-    .validate(module)
-    .map_err(|e| ShaderError::Validation(e.to_string()))?;
+    let info = contract.features.check(
+        || format!("contract `{}`", contract.name),
+        |capabilities| validate(module, capabilities),
+    )?;
     validate_contract_with_info(module, &info, contract)
 }
 

@@ -1,6 +1,11 @@
 //! GPU render targets, shadow map texture arrays, and 1x1 neutral fallback resources.
 
+use crate::{
+    gpu_fog_targets::FogTargets,
+    gpu_pyramid::{DepthPyramid, PyramidPipeline},
+};
 use std::sync::atomic::{AtomicU64, Ordering};
+use vela_shader::Retired;
 use wgpu as w;
 
 pub static NEXT_SHADOW_GEN: AtomicU64 = AtomicU64::new(1);
@@ -163,6 +168,15 @@ pub struct ScreenTargets {
     pub contact_texture: w::Texture,
     #[cfg(feature = "contact-shadows")]
     pub contact_view: w::TextureView,
+    /// Third colour of the prepass, made by the first frame with baked light.
+    #[cfg(feature = "baked-light")]
+    pub baked_view: Option<w::TextureView>,
+    /// Farthest depths for occlusion culling and fog, see [`Self::depth_pyramid`].
+    pub pyramid: Option<DepthPyramid>,
+    /// Shafts and froxels with their history. Empty until a frame with fog.
+    pub fog: FogTargets,
+    /// Takes what others replace, see [`LitRenderer::free_replaced`].
+    pub retired: Retired,
 }
 
 /// See [`ScreenTargets::prepass_colors`].
@@ -182,6 +196,57 @@ impl<'a> std::ops::Deref for PrepassColors<'a> {
 }
 
 impl ScreenTargets {
+    /// Hand all textures over to [`Self::retired`].
+    pub fn retire(&self) {
+        let textures = [
+            &self.depth_texture,
+            #[cfg(feature = "hdr")]
+            &self.vis_texture,
+            #[cfg(feature = "materials")]
+            self.surface_view.texture(),
+            #[cfg(feature = "hdr")]
+            &self.hdr_texture,
+            #[cfg(feature = "gtao")]
+            &self.gtao_raw_texture,
+            #[cfg(feature = "gtao")]
+            &self.gtao_filtered_texture,
+            #[cfg(feature = "contact-shadows")]
+            &self.contact_texture,
+        ];
+        for texture in textures {
+            self.retired.retire_after_next(texture);
+        }
+        #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+        if let Some((texture, _)) = &self.hdr_snapshot {
+            self.retired.retire_after_next(texture);
+        }
+        #[cfg(feature = "baked-light")]
+        if let Some(view) = &self.baked_view {
+            self.retired.retire_after_next(view);
+        }
+        if let Some(pyramid) = &self.pyramid {
+            pyramid.retire();
+        }
+        self.fog.retire(&self.retired);
+    }
+
+    /// The pyramid of this screen, with its levels. The first call makes it.
+    pub fn depth_pyramid(
+        &mut self,
+        device: &w::Device,
+        pipeline: &PyramidPipeline,
+    ) -> &mut DepthPyramid {
+        let size = [self.width, self.height];
+        let pyramid = self
+            .pyramid
+            .get_or_insert_with(|| DepthPyramid::with_pipeline(pipeline.clone()));
+        if pyramid.source != size || pyramid.texture.is_none() {
+            pyramid.retired = self.retired.clone();
+            pyramid.resize(device, size);
+        }
+        pyramid
+    }
+
     #[cfg(feature = "hdr")]
     pub fn hdr_color(device: &w::Device, width: u32, height: u32) -> w::Texture {
         create_2d(
@@ -239,6 +304,7 @@ impl ScreenTargets {
         {
             return false;
         }
+        self.retired.retire_after_next(&self.hdr_texture);
         self.hdr_texture = Self::hdr_color(device, w, h);
         self.hdr_view = self.hdr_texture.create_view(&w::TextureViewDescriptor {
             mip_level_count: Some(1),
@@ -289,7 +355,9 @@ impl ScreenTargets {
                 w::TextureUsages::COPY_DST | w::TextureUsages::TEXTURE_BINDING,
             );
             let view = tex.create_view(&Default::default());
-            self.hdr_snapshot = Some((tex, view));
+            if let Some((old, _)) = self.hdr_snapshot.replace((tex, view)) {
+                self.retired.retire_after_next(&old);
+            }
             self.hdr_snapshot_generation = NEXT_HDR_GEN.fetch_add(1, Ordering::Relaxed);
         }
         if let Some((tex, _)) = &self.hdr_snapshot {
@@ -469,6 +537,11 @@ impl ScreenTargets {
             contact_texture,
             #[cfg(feature = "contact-shadows")]
             contact_view,
+            #[cfg(feature = "baked-light")]
+            baked_view: None,
+            pyramid: None,
+            fog: FogTargets::default(),
+            retired: Retired::default(),
         }
     }
 }

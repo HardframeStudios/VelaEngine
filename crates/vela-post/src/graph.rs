@@ -228,12 +228,18 @@ impl Pipelines {
         pass.ahead()
     }
 
+    /// `contract` for a shader that may use what this device has.
+    pub fn fit(&self, contract: ShaderContract) -> ShaderContract {
+        contract.features(self.device.features().into())
+    }
+
     /// Build the pre-tonemap pass from precompiled WGSL (e.g. compiled in `build.rs` with `vela-shader`,
     /// requiring zero runtime `glsl` feature).
     pub fn custom_tonemap_wgsl(&self, wgsl: &str) -> Result<LazyRender, ShaderError> {
         let compiled =
-            CompiledShader::from_wgsl(crate::contracts::pre_tonemap_contract(), wgsl.to_owned())?;
-        let module = compiled.create_shader_module(&self.device, Some("post custom tone map"));
+            CompiledShader::from_wgsl(self.fit(pre_tonemap_contract()), wgsl.to_owned())?;
+        let module =
+            compiled.try_create_shader_module(&self.device, Some("post custom tone map"))?;
         Ok(self.custom_tonemap_module(&module))
     }
 
@@ -272,27 +278,28 @@ impl Pipelines {
     /// Build the final display pass from precompiled WGSL (e.g. compiled in `build.rs` with `vela-shader`,
     /// requiring zero runtime `glsl` feature).
     pub fn display_transform_wgsl(&self, wgsl: &str) -> Result<LazyRender, ShaderError> {
-        let compiled = CompiledShader::from_wgsl(
-            crate::contracts::display_transform_contract(),
-            wgsl.to_owned(),
-        )?;
-        let module = compiled.create_shader_module(&self.device, Some("post display transform"));
+        let compiled =
+            CompiledShader::from_wgsl(self.fit(display_transform_contract()), wgsl.to_owned())?;
+        let module =
+            compiled.try_create_shader_module(&self.device, Some("post display transform"))?;
         Ok(self.display_transform_module(&module))
     }
 
     /// Build the pass for [`custom_tonemap_shader`].
     #[cfg(feature = "glsl")]
     pub fn custom_tonemap(&self, body: &str) -> Result<LazyRender, ShaderError> {
-        let compiled = custom_tonemap_shader(body)?;
-        let module = compiled.create_shader_module(&self.device, Some("post custom tone map"));
+        let compiled = custom_tonemap_shader_with(body, self.device.features().into())?;
+        let module =
+            compiled.try_create_shader_module(&self.device, Some("post custom tone map"))?;
         Ok(self.custom_tonemap_module(&module))
     }
 
     /// Build the final display pass for [`display_transform_shader`].
     #[cfg(feature = "glsl")]
     pub fn display_transform_pipeline(&self, body: &str) -> Result<LazyRender, ShaderError> {
-        let compiled = display_transform_shader(body)?;
-        let module = compiled.create_shader_module(&self.device, Some("post display transform"));
+        let compiled = display_transform_shader_with(body, self.device.features().into())?;
+        let module =
+            compiled.try_create_shader_module(&self.device, Some("post display transform"))?;
         Ok(self.display_transform_module(&module))
     }
 
@@ -559,6 +566,14 @@ impl Targets {
         }
     }
 
+    /// Every texture of the targets.
+    pub fn views(&self) -> impl Iterator<Item = &w::TextureView> {
+        let views = self.meter.iter().chain(self.history.iter().flatten());
+        #[cfg(feature = "motion-vectors")]
+        let views = views.chain(&self.velocity);
+        (views.chain(&self.custom).chain(&self.blurred)).chain(&self.bloom)
+    }
+
     /// Update downstream passes without disturbing exposure, history parity
     /// or the overlapping part of the bloom pyramid. Returns whether history survived.
     pub fn reconfigure(&mut self, device: &w::Device, topology: Topology) -> bool {
@@ -742,9 +757,11 @@ pub struct Plan {
 }
 impl Plan {
     pub fn matches(&self, inputs: PostInputs<'_>) -> bool {
-        self.color == *inputs.color
-            && self.depth == *inputs.depth
-            && self.velocity.as_ref() == inputs.velocity
+        self.reads(inputs) && self.velocity.as_ref() == inputs.velocity
+    }
+    /// Whether the scene color and depth are the ones it was made for.
+    pub fn reads(&self, inputs: PostInputs<'_>) -> bool {
+        self.color == *inputs.color && self.depth == *inputs.depth
     }
     pub fn encode(
         &self,

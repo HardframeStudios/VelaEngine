@@ -10,9 +10,12 @@ pub mod again;
 pub use again::*;
 #[path = "gpu_cull_dag.rs"]
 pub mod dag;
+#[path = "gpu_cull_lost.rs"]
+pub mod lost;
 #[path = "gpu_cull_prepare.rs"]
 pub mod prepare;
 pub use dag::*;
+pub use lost::*;
 
 use crate::{
     OcclusionStats, gpu_coverage::Coverage, gpu_prewarm::lazy_compute, gpu_pyramid::DepthPyramid,
@@ -83,6 +86,7 @@ pub struct GpuClusterCuller {
     pub last_encoded_any: bool,
     pub sample_seq: u64,
     pub latest_stats: OcclusionStats,
+    pub lost: LostReadback,
     /// Compacted early and late commands from the last asynchronous stats sample.
     #[cfg(feature = "gpu-driven")]
     pub live_draws: [u32; 2],
@@ -427,6 +431,7 @@ impl GpuClusterCuller {
             last_encoded_any: false,
             sample_seq: 0,
             latest_stats: OcclusionStats::default(),
+            lost: LostReadback::default(),
             #[cfg(feature = "gpu-driven")]
             live_draws: [0; 2],
             main_occlusion_active: false,
@@ -472,6 +477,7 @@ impl GpuClusterCuller {
         });
         Self::prepare_cluster_slot(slot, device, queue, flat);
         prepare_dag_slot(slot, device, queue, dag);
+        slot.note_bound(clusters, tris, jobs.over_budget);
     }
 
     pub fn prepare_cluster_slot(

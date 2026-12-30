@@ -431,6 +431,9 @@ pub fn main() -> Result<()> {
                 |pipe, encoder| dispatch(&pipe.scene_gpu, encoder).map_err(Into::into),
                 |_| {},
             )?;
+            for refused in pipe.take_refused() {
+                eprintln!("{refused}");
+            }
         }
 
         if i == 0 {

@@ -14,8 +14,18 @@ use vela::{
 /// Texels along a side of the floor, and its metres.
 pub const MAP: u32 = 256;
 pub const FLOOR: f32 = 14.;
-const RAYS: u32 = 96;
-const CELL: f32 = 0.25;
+/// Side of a cell in metres and rays from each vertex, for the courtyard.
+pub const COURTYARD: Detail = Detail {
+    cell: 0.25,
+    rays: 96,
+};
+
+/// How finely a scene is baked.
+#[derive(Clone, Copy)]
+pub struct Detail {
+    pub cell: f32,
+    pub rays: u32,
+}
 
 pub struct Block {
     pub center: Vec3,
@@ -85,10 +95,10 @@ pub fn courtyard() -> Vec<Block> {
     blocks
 }
 
-/// A box of cells about [`CELL`] wide, around its center.
-pub fn cells(half: Vec3) -> Result<Geometry> {
+/// A box of cells about `cell` wide, around its center.
+pub fn cells(half: Vec3, cell: f32) -> Result<Geometry> {
     let faces = [Vec3::X, Vec3::Y, Vec3::Z].map(|n| [n, -n]);
-    let count = |length: f32| ((2. * length / CELL).ceil() as u32).max(1);
+    let count = |length: f32| ((2. * length / cell).ceil() as u32).max(1);
     let mut vertices = Vec::with_capacity(4096);
     let mut indices = Vec::with_capacity(16384);
     for n in faces.into_iter().flatten() {
@@ -171,13 +181,13 @@ pub fn direct(blocks: &[Block], p: Vec3, n: Vec3, sky: &Sky) -> Vec3 {
 }
 
 /// The light at `p`, with that of the sky and one bounce.
-pub fn gather(blocks: &[Block], p: Vec3, n: Vec3, sky: &Sky) -> Vec3 {
+pub fn gather(blocks: &[Block], p: Vec3, n: Vec3, sky: &Sky, rays: u32) -> Vec3 {
     let p = p + n * 2e-3;
     let (a, b) = n.any_orthonormal_pair();
     let mut around = Vec3::ZERO;
-    for i in 0..RAYS {
+    for i in 0..rays {
         // Cosine-weighted, on a spiral.
-        let share = (i as f32 + 0.5) / RAYS as f32;
+        let share = (i as f32 + 0.5) / rays as f32;
         let (sin, cos) = (i as f32 * 2.399_963).sin_cos();
         let ray = (a * cos + b * sin) * share.sqrt() + n * (1. - share).sqrt();
         around += match hit(blocks, p, ray, f32::MAX) {
@@ -194,7 +204,7 @@ pub fn gather(blocks: &[Block], p: Vec3, n: Vec3, sky: &Sky) -> Vec3 {
             }
         };
     }
-    direct(blocks, p, n, sky) + around / RAYS as f32
+    direct(blocks, p, n, sky) + around / rays as f32
 }
 
 pub const GROUND: Vec3 = Vec3::new(0.46, 0.44, 0.4);
@@ -205,7 +215,7 @@ pub struct Bake {
     pub maps: Vec<Vec<u8>>,
 }
 
-pub fn bake(blocks: &[Block], geometries: &[Geometry]) -> Result<Bake> {
+pub fn bake(blocks: &[Block], geometries: &[Geometry], rays: u32) -> Result<Bake> {
     let layers = [
         (
             "day",
@@ -234,7 +244,7 @@ pub fn bake(blocks: &[Block], geometries: &[Geometry]) -> Result<Bake> {
     let trace = |count: usize, sky: Sky, at: &(dyn Fn(usize) -> (Vec3, Vec3) + Sync)| {
         workers::parallel_map(count, workers::cpu_count(), |i| {
             let (p, n) = at(i);
-            gather(blocks, p, n, &sky)
+            gather(blocks, p, n, &sky, rays)
         })
     };
     for (block, geometry) in blocks.iter().zip(geometries) {

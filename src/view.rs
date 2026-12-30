@@ -24,6 +24,11 @@ pub const SHADOW_BIAS: f32 = 0.0008;
 pub mod kinds;
 #[path = "view_lod.rs"]
 pub mod lod;
+#[cfg(feature = "advanced-lighting")]
+#[path = "view_mapped.rs"]
+pub mod mapped;
+#[path = "view_rows.rs"]
+pub mod rows;
 #[path = "view_table.rs"]
 pub mod table;
 pub use table::InstanceTable;
@@ -337,6 +342,9 @@ pub struct RenderList {
     pub kind_chunks: Vec<std::sync::Mutex<kinds::KindChunk>>,
     pub objects: Vec<Object>,
     pub batches: Vec<Batch>,
+    /// What the last frame left out because the GPU has no room for it.
+    #[cfg(feature = "gpu")]
+    pub refused: Vec<crate::gpu::Refused>,
     #[cfg(feature = "clouds")]
     pub cloud_batches: Vec<CloudBatch>,
     #[cfg(feature = "clouds")]
@@ -383,6 +391,9 @@ pub struct RenderList {
     /// (cloud_batch, cloud column row) of every accepted cloud instance.
     #[cfg(feature = "clouds")]
     pub cloud_visible: Vec<(usize, usize)>,
+    /// Which clouds the list may hold.
+    #[cfg(feature = "clouds")]
+    pub cloud_rows: rows::CloudRows,
     pub stats: ViewStats,
     /// CPU extraction time in milliseconds for the most recent `extract_filtered` call.
     pub extract_ms: f64,
@@ -682,8 +693,10 @@ impl RenderList {
             if considered > u32::MAX as usize {
                 return Err(ViewError::TooManyInstances);
             }
-            self.stats.considered = considered;
             self.stats.refreshed = self.table.sync(scene);
+            #[cfg(feature = "advanced-lighting")]
+            self.table.note_whole(meshes_col, instanced_col);
+            self.stats.considered = self.table.len();
             let found = simd::cull_boxes(&planes, self.table.boxes(), &mut self.mask);
             let fading = self.table.any_lod && self.fade_width() > 0. && !casters_only;
             #[cfg(feature = "mesh-fade")]

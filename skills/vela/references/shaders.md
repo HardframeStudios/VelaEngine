@@ -37,7 +37,8 @@ Features: `shader` (`ShaderContract`, `StageMask`, `ShaderError`, `tsl`), `glsl`
 //   .storage_texture_2d/3d(g,b,n,vis,fmt,access) .sampler/comparison_sampler(g,b,n,vis)
 //   .vertex_stream(slot,stride,VertexStep::Vertex|Instance,&[VertexAttrSpec{location,offset,format}])
 //   .override_const(n,id,ty) .vertex_entry[_invariant](n) .fragment_entry(n) .compute_entry(n,[wx,wy,wz])
-// CompiledShader { contract, wgsl, included_files, layouts }: create_shader_module, emit_rerun_if_changed, write_to_out_dir
+//   .features(ShaderFeatures)
+// CompiledShader { contract, wgsl, included_files, layouts }: [try_]create_shader_module, emit_rerun_if_changed, write_to_out_dir
 use vela::shader::{ShaderContract, StageMask, compile_glsl_str};
 
 let hdr = "layout(std140,set=0,binding=0) uniform Params { vec4 color; } f;";
@@ -54,7 +55,7 @@ let c = ShaderContract::new("tint").uniform(0, 0, "f", StageMask::VERTEX_FRAGMEN
     .vertex_entry("tri_vs").fragment_entry("tri_fs");
 let compiled = compile_glsl_str(src, &[("frame.glsl", hdr)], c)?; // auto-defines ENTRY_<name>, STAGE_*
 let layout = compiled.contract.create_bind_group_layout(&device, 0, Some("tint"));
-let module = compiled.create_shader_module(&device, Some("tint")); // entry_point: Some("tri_vs")
+let module = compiled.try_create_shader_module(&device, Some("tint"))?; // entry_point: Some("tri_vs")
 ```
 
 ## Build-Time (`build.rs`) & Dynamic Uniform Ring

@@ -91,13 +91,45 @@ pub struct SurfaceShader {
 pub const RESOLVE_GLSL: &str = include_str!(concat!(env!("OUT_DIR"), "/surface_resolve.glsl"));
 #[cfg(feature = "glsl")]
 pub const SOURCE_MARK: &str = "VELA_APP_SURFACE_SOURCE";
+/// File name of the code of an application in the errors of [`SurfaceShader::compile`].
+#[cfg(feature = "glsl")]
+pub const APP_SOURCE_NAME: &str = "app_surface";
+
+/// Put the code of an application in the place of [`SOURCE_MARK`]. Errors in it name the file
+/// [`APP_SOURCE_NAME`], and errors below it still name the lines of the engine.
+#[cfg(feature = "glsl")]
+pub fn with_surface_source(engine: &str, glsl: &str) -> String {
+    use vela_shader::glsl::{push_line_mark, source_line};
+    let Some((above, below)) = engine.split_once(SOURCE_MARK) else {
+        return engine.to_string();
+    };
+    let mut source = String::with_capacity(engine.len() + glsl.len() + 128);
+    source.push_str(above);
+    push_line_mark(&mut source, APP_SOURCE_NAME, 1);
+    source.push_str(glsl);
+    source.push('\n');
+    if let Some((name, line)) = source_line(engine, above.matches('\n').count() + 1) {
+        push_line_mark(&mut source, name, line + 1);
+    }
+    source.push_str(below.strip_prefix('\n').unwrap_or(below));
+    source
+}
 
 #[cfg(feature = "glsl")]
 impl SurfaceShader {
     /// Compile `glsl`, which defines `app_surface` as described in the [module](self).
     pub fn compile(glsl: &str) -> Result<Self, vela_shader::ShaderError> {
-        let source = RESOLVE_GLSL.replace(SOURCE_MARK, glsl);
-        let compile = |contract, more: &[(bool, &str)]| {
+        Self::compile_with(glsl, vela_shader::ShaderFeatures::DEFAULT)
+    }
+
+    /// [`Self::compile`] for a device with `features`: `device.features().into()`.
+    pub fn compile_with(
+        glsl: &str,
+        features: vela_shader::ShaderFeatures,
+    ) -> Result<Self, vela_shader::ShaderError> {
+        let source = with_surface_source(RESOLVE_GLSL, glsl);
+        let compile = |contract: ShaderContract, more: &[(bool, &str)]| {
+            let contract = contract.features(features);
             let mut source = vela_shader::glsl::PreprocessedGlsl {
                 source: source.clone(),
                 included_files: Vec::new(),

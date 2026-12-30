@@ -208,6 +208,9 @@ impl LightingPipeline {
         } else {
             0
         };
+        self.list.fit_device(&self.renderer.device);
+        #[cfg(feature = "advanced-lighting")]
+        self.materials.fit_clusters(&mut self.list);
         self.list.capture(scene, camera, extent[0], extent[1])?;
         Ok(())
     }
@@ -229,6 +232,9 @@ impl LightingPipeline {
         } else {
             0
         };
+        self.list.fit_device(&self.renderer.device);
+        #[cfg(feature = "advanced-lighting")]
+        self.materials.fit_clusters(&mut self.list);
         self.list.extract_at(
             scene,
             camera,
@@ -424,7 +430,7 @@ impl LightingPipeline {
     ) -> Result<(), RenderError> {
         #[cfg(not(feature = "post"))]
         let _ = camera;
-        let (list, mut extractor) = (
+        let (mut list, mut extractor) = (
             std::mem::take(&mut self.list),
             std::mem::take(&mut self.extractor),
         );
@@ -598,6 +604,7 @@ impl LightingPipeline {
             list.projection = frame.projection;
             list.clip = frame.projection * frame.view;
         }
+        self.note_refused(&mut list, &mut extractor);
         (self.list, self.extractor) = (list, extractor);
         prepared.map(|_| ()).and(cloud_res)
     }

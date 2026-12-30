@@ -85,7 +85,7 @@ impl std::fmt::Display for BufferTooLarge {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{} bytes exceed GPU buffer limit {}",
+            "{} bytes exceed the limit of {}",
             self.required, self.limit
         )
     }
@@ -101,6 +101,14 @@ pub enum RenderError {
     Buffer(BufferTooLarge),
     #[cfg(feature = "baked-light")]
     BakedLight(crate::lighting::baked::BakedLightError),
+    #[cfg(feature = "advanced-lighting")]
+    UntexturedClusters(crate::lighting::materials::UntexturedClusters),
+}
+#[cfg(feature = "advanced-lighting")]
+impl From<crate::lighting::materials::UntexturedClusters> for RenderError {
+    fn from(error: crate::lighting::materials::UntexturedClusters) -> Self {
+        Self::UntexturedClusters(error)
+    }
 }
 #[cfg(feature = "baked-light")]
 impl From<crate::lighting::baked::BakedLightError> for RenderError {
@@ -133,6 +141,8 @@ impl std::fmt::Display for RenderError {
             Self::Buffer(error) => error.fmt(f),
             #[cfg(feature = "baked-light")]
             Self::BakedLight(error) => error.fmt(f),
+            #[cfg(feature = "advanced-lighting")]
+            Self::UntexturedClusters(error) => error.fmt(f),
         }
     }
 }
@@ -246,6 +256,8 @@ pub struct Stream {
     /// Minimum object-space refinement threshold per orthographic DAG run.
     /// Retained with the rendered cut, not the next frame's caster transforms.
     pub dag_min_errors: Vec<(usize, f32)>,
+    /// [`crate::streaming::VirtualStreamer::frame_counter`] when the cut was resolved.
+    pub resolved_frame: u64,
     pub total_dag_tiles: u32,
     pub total_dag_groups: u32,
     pub max_dag_cut_clusters: u32,
@@ -270,8 +282,9 @@ pub struct Stream {
     pub has_vertex_colors: bool,
 }
 impl Stream {
-    /// Upload `rows` (grouped by `batches`) and pool every batch geometry. Call
-    /// [`Stream::resolve_clusters`] once every stream of the frame is uploaded.
+    /// Upload `rows` (grouped by `batches`) and pool every batch geometry. One that has no room
+    /// is left out, see [`GeometryPool::admit`]. Call [`Stream::resolve_clusters`] once every
+    /// stream of the frame is uploaded.
     pub fn upload(
         &mut self,
         device: &w::Device,
@@ -359,6 +372,7 @@ impl Stream {
             });
         }
         if self.buffer.as_ref().is_none_or(|b| b.size() < size) {
+            self.buffer.iter().for_each(|old| pool.retired.retire(old));
             self.buffer = Some(
                 device.create_buffer(&w::BufferDescriptor {
                     label: Some("vela instance rows"),
@@ -482,6 +496,10 @@ impl Stream {
         self.multi_draw = device
             .features()
             .contains(w::Features::INDIRECT_FIRST_INSTANCE);
+        #[cfg(feature = "virtual-geometry")]
+        {
+            self.resolved_frame = pool.streamer.frame_counter;
+        }
         #[cfg(feature = "virtual-geometry")]
         if self.multi_draw && !self.clustered_instances.is_empty() {
             self.cluster_jobs.reserve(self.clustered_instances.len());
@@ -620,6 +638,9 @@ impl Stream {
         let bytes: &[u8] = bytemuck::cast_slice(&self.args);
         let size = bytes.len() as u64;
         if self.indirect.as_ref().is_none_or(|b| b.size() < size) {
+            self.indirect
+                .iter()
+                .for_each(|old| pool.retired.retire(old));
             self.indirect = Some(device.create_buffer(&w::BufferDescriptor {
                 label: Some("vela cluster draws"),
                 size: size.next_power_of_two(),
@@ -638,6 +659,8 @@ impl Stream {
         let bytes: &[u8] = bytemuck::cast_slice(&self.boxes);
         let size = bytes.len() as u64;
         if self.box_buffer.as_ref().is_none_or(|b| b.size() < size) {
+            let old = self.box_buffer.iter();
+            old.for_each(|old| pool.retired.retire(old));
             self.box_buffer = Some(device.create_buffer(&w::BufferDescriptor {
                 label: Some("vela cluster boxes"),
                 size: size.next_power_of_two(),

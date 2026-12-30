@@ -68,7 +68,7 @@ pub fn bake_texture(
     let texture =
         vela_bake::ktx2::open(input, opts).with_context(|| input.display().to_string())?;
     let bytes = texture.write(compression)?;
-    std::fs::write(output, &bytes)?;
+    vela_bake::output::replace(output, &bytes)?;
     let layout = texture.layout;
     print!(
         "{}: {:?} {}x{}x{}, {} levels, {} bytes, {} on the GPU, {:.2} ms",
@@ -135,7 +135,7 @@ pub fn bake_audio_file(
     {
         std::fs::create_dir_all(parent)?;
     }
-    let mut writer = std::io::BufWriter::new(std::fs::File::create(output)?);
+    let mut writer = vela_bake::output::Output::create(output)?;
     match codec {
         AudioCodecArg::V1 => clip.write(&mut writer)?,
         AudioCodecArg::F32 => clip.write_v2(
@@ -160,7 +160,7 @@ pub fn bake_audio_file(
             },
         )?,
     }
-    std::io::Write::flush(&mut writer)?;
+    writer.commit()?;
     let out_bytes = std::fs::metadata(output)?.len();
     Ok((in_bytes, out_bytes, clip.frames.len(), clip.rate))
 }
@@ -420,9 +420,9 @@ pub fn main() -> Result<()> {
             vela_bake::warning::deny(&warnings)?;
         }
         print_warnings(&warnings);
-        let mut writer = std::io::BufWriter::new(std::fs::File::create(&output)?);
+        let mut writer = vela_bake::output::Output::create(&output)?;
         asset.write(&mut writer)?;
-        std::io::Write::flush(&mut writer)?;
+        writer.commit()?;
         println!(
             "{}: {} joints, {} clips, {} primitives",
             output.display(),
@@ -546,7 +546,7 @@ pub fn main() -> Result<()> {
     drop(asset);
     drop(bake);
     let geometry_bytes = bytes.len().saturating_sub(texture_bytes);
-    std::fs::write(&output, &bytes)?;
+    vela_bake::output::replace(&output, &bytes)?;
     if geom_stats.packed_bytes != geom_stats.decoded_bytes {
         println!(
             "{}: {} bytes (geom {} packed / {} decoded, tex {}), {objects} nodes, {triangles} triangles, {meshlets} meshlets, {materials} materials, {arrays} texture arrays, {elapsed:.2} ms",
@@ -639,7 +639,7 @@ pub fn main() -> Result<()> {
                 path.extension().is_some_and(|e| e == "json"),
                 "expected .json report"
             );
-            std::fs::write(path, serde_json::to_vec_pretty(&frame)?)?;
+            vela_bake::output::replace(&path, &serde_json::to_vec_pretty(&frame)?)?;
         }
     }
     Ok(())

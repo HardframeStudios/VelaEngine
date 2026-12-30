@@ -55,6 +55,10 @@ pub struct Renderer {
     pub list: RenderList,
     /// Reusable caster list for automatic directional shadows in [`Renderer::render`].
     pub shadow_list: RenderList,
+    /// Destroy buffers of the shared scene that larger ones replace, after the last pass that
+    /// uses them. Set it before the first frame. On by default in a browser, see
+    /// [`GpuScene::free_replaced`].
+    pub frees_replaced: bool,
     /// Lazily constructed sphere-cloud renderer used when [`Renderer::render`] sees [`crate::cloud::SphereCloud`]s.
     #[cfg(feature = "clouds")]
     pub cloud: Option<CloudRenderer>,
@@ -310,6 +314,7 @@ impl Renderer {
             uploaded_bytes: 0,
             color: Stream::default(),
             casters: Stream::default(),
+            frees_replaced: Retired::NEEDED,
             list: RenderList::new(),
             shadow_list: RenderList::new(),
             #[cfg(feature = "clouds")]
@@ -728,6 +733,10 @@ impl Renderer {
         });
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
+        if self.frees_replaced {
+            gpu.free_replaced();
+        }
+        gpu.pool.retired.collect();
         gpu.pool.release_dead();
         if allow_scatter {
             gpu.instances
@@ -870,6 +879,9 @@ impl Renderer {
         pass.set_pipeline(shadow_pipe);
         pass.set_bind_group(0, &self.shadow_group, &[]);
         let gpu = lock_scene(&self.scene_gpu);
+        if let Some(done) = when_done([gpu.pool.retired.hold()]) {
+            pass.on_submitted_work_done(done);
+        }
         #[cfg(feature = "pbr")]
         if let Some(pbr) = &self.pbr {
             pbr.bind_pass(&mut pass, &gpu.pool);
@@ -924,6 +936,9 @@ impl Renderer {
         }
         pass.set_bind_group(0, &self.group, &[]);
         let gpu = lock_scene(&self.scene_gpu);
+        if let Some(done) = when_done([gpu.pool.retired.hold()]) {
+            pass.on_submitted_work_done(done);
+        }
         #[cfg(feature = "textures")]
         if let (Some(textures), Some(uvs)) = (&self.textures, &gpu.pool.uvs) {
             pass.set_bind_group(1, &textures.group, &[]);

@@ -491,6 +491,7 @@ impl super::LightingPipeline {
         let Some(post) = &mut self.post else {
             return;
         };
+        post.retired = self.renderer.retired.clone();
         if let Some(timers) = self.renderer.timers.as_mut().filter(|t| t.defer_finish) {
             let slot = super::gpu_timers::SLOT_POST;
             if let Some(base) = timers.alloc_span(slot)

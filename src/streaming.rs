@@ -15,6 +15,9 @@ use std::sync::{
 #[path = "streaming_light.rs"]
 pub mod light;
 pub use light::{PAGE_LIGHT_WORDS, PageLight, group_light_starts, light_page};
+#[path = "streaming_room.rs"]
+pub mod room;
+pub use room::{PageRequest, SlabRoom};
 
 /// Controls how [`crate::dag::ClusterDag`] groups are uploaded and evicted in [`GeometryPool`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,6 +52,9 @@ pub struct StreamingStats {
     pub uploaded_bytes_frame: u64,
     pub evicted_groups_frame: u32,
     pub requested_groups_frame: u32,
+    /// Requested groups that found no room, neither free nor held by less wanted ones. Their
+    /// parents are drawn instead. A steady value means that the budget or a buffer is too small.
+    pub refused_groups_frame: u32,
     pub slab_count: u32,
 }
 
@@ -176,6 +182,33 @@ impl StreamedAsset {
     }
 }
 
+/// A view that was drawn once and stays on screen, such as a cached shadow cascade. It asks for
+/// no pages while it is reused, yet losing one of them draws it again.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct CachedCut<'a> {
+    /// [`VirtualStreamer::frame_counter`] when it was drawn.
+    pub since: u64,
+    /// `(geometry key, object-space error)`: it shows no change below that error.
+    pub min_errors: &'a [(usize, f32)],
+}
+
+impl CachedCut<'_> {
+    pub fn min_error(&self, key: usize) -> Option<f32> {
+        self.min_errors
+            .iter()
+            .filter_map(|&(k, error)| (k == key).then_some(error))
+            .reduce(f32::min)
+    }
+}
+
+/// A [`CachedCut`] kept between frames, for a hierarchy that comes after
+/// [`GeometryPool::tick_streaming_with`] and needs room.
+#[derive(Clone, Debug, Default)]
+pub struct KeptCut {
+    pub since: u64,
+    pub min_errors: Vec<(usize, f32)>,
+}
+
 /// Overflow virtual slab allocated when resident virtual pages exceed one `max_slab_bytes` buffer.
 pub struct VirtualSlab {
     pub clusters: w::Buffer,
@@ -229,6 +262,10 @@ pub struct VirtualStreamer {
     pub frame_stamp: u32,
     pub frame_counter: u64,
     pub resident_bytes: u64,
+    /// Pages evicted since creation.
+    pub exits: u64,
+    /// [`Self::frame_counter`] when pages last came. They may not leave in that frame.
+    pub last_entry: Option<u64>,
     pub latest_stats: StreamingStats,
     pub overflow_slabs: Vec<VirtualSlab>,
     /// Reusable scratch queues, retained at the high-water mark.
@@ -241,7 +278,11 @@ pub struct VirtualStreamer {
     pub shadow_waits: u32,
     /// Reused zero words for newly registered DAGs.
     pub clean_scratch: Vec<u32>,
+    /// Copies of the free lists for [`Self::plan_room`].
+    pub room_scratch: [SlabRoom; 3],
     pub light: PageLight,
+    /// The cached views of the frame, see [`Self::keep_cuts`].
+    pub kept_cuts: Vec<KeptCut>,
 }
 
 /// High bit of [`ResidentGroupAlloc::priority`]: set when a camera view demanded the group,
@@ -269,6 +310,8 @@ impl VirtualStreamer {
             frame_stamp: 1,
             frame_counter: 0,
             resident_bytes: 0,
+            exits: 0,
+            last_entry: None,
             latest_stats: StreamingStats::default(),
             overflow_slabs: Vec::new(),
             req_scratch: Vec::with_capacity(256),
@@ -278,7 +321,9 @@ impl VirtualStreamer {
             ancestor_stack: Vec::with_capacity(32),
             shadow_waits: 0,
             clean_scratch: Vec::with_capacity(256),
+            room_scratch: Default::default(),
             light: PageLight::default(),
+            kept_cuts: Vec::with_capacity(4),
         }
     }
 
@@ -317,21 +362,49 @@ impl VirtualStreamer {
             | u64::from(error)
     }
 
+    /// Remember the cached views of this frame for [`Self::rank_leaves`]. One that was not drawn
+    /// again is there already.
+    pub fn keep_cuts(&mut self, cached: &[CachedCut<'_>]) {
+        self.kept_cuts.resize_with(cached.len(), KeptCut::default);
+        for (kept, cut) in self.kept_cuts.iter_mut().zip(cached) {
+            if kept.since != cut.since || kept.min_errors.len() != cut.min_errors.len() {
+                kept.since = cut.since;
+                kept.min_errors.clear();
+                kept.min_errors.extend_from_slice(cut.min_errors);
+            }
+        }
+    }
+
+    /// [`Self::rank_leaves_with`] the views of [`Self::keep_cuts`].
+    pub fn rank_leaves(&mut self) {
+        let kept = std::mem::take(&mut self.kept_cuts);
+        let mut cuts = Vec::with_capacity(kept.len());
+        cuts.extend(kept.iter().map(|cut| CachedCut {
+            since: cut.since,
+            min_errors: &cut.min_errors,
+        }));
+        self.rank_leaves_with(&cuts);
+        self.kept_cuts = kept;
+    }
+
     /// Build once on first pressure. Newly uploaded groups cannot themselves
     /// be evicted until a later readback, even if the frame has budget left.
-    pub fn rank_leaves(&mut self) {
-        self.evict_scratch.clear();
+    ///
+    /// A page of a cached view counts as visible although that view no longer asks for it.
+    /// Otherwise a camera that wants more than fits evicts it, the view is drawn again, asks
+    /// for the page, and so on for as long as the camera rests.
+    pub fn rank_leaves_with(&mut self, cached: &[CachedCut<'_>]) {
+        let mut ranked = std::mem::take(&mut self.evict_scratch);
+        ranked.clear();
         for (ai, asset) in self.assets.iter().enumerate() {
+            let cut = |c: &CachedCut<'_>| Some((c.since, c.min_error(asset.key)?));
             for (gid, alloc) in asset
                 .groups
                 .iter()
                 .enumerate()
                 .skip(asset.dag.pinned_group_count())
             {
-                if !alloc.resident
-                    || alloc.active_child_refs != 0
-                    || alloc.priority == 0 && alloc.last_used_frame == self.frame_counter
-                {
+                if !self.is_evictable(alloc) {
                     continue;
                 }
                 let score = if self.frame_counter.wrapping_sub(alloc.last_used_frame) <= 1 {
@@ -346,15 +419,15 @@ impl VirtualStreamer {
                 self.evict_scratch.push((score, ai, gid));
             }
         }
-        self.evict_scratch.sort_unstable_by(|a, b| b.cmp(a));
+        ranked.sort_unstable_by(|a, b| b.cmp(a));
+        self.evict_scratch = ranked;
     }
 
     /// Reserve enough eligible bytes before evicting anything. An oversize
-    /// request must not degrade the current cut. Recheck child counts:
-    /// a leaf in the snapshot may have gained children earlier in this tick.
+    /// request must not degrade the current cut. [`Self::plan_room`] also minds the buffers.
     pub fn plan_evictions(
         &mut self,
-        mut missing: u64,
+        missing: u64,
         asset: usize,
         parents: &[u32],
         depth: u16,

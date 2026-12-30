@@ -17,8 +17,9 @@ const fails = async (run) => {
   try { await run(); } catch (error) { return error; }
   throw new Error(`no error from ${run}`);
 };
+// Its limit also holds on a page that gets no animation frames any more.
 const until = async (what, ready, ms = 20000) => {
-  for (const end = performance.now() + ms; performance.now() < end; await frame()) {
+  for (const end = performance.now() + ms; performance.now() < end; await Promise.race([frame(), wait(1000)])) {
     const got = await ready();
     if (got) return got;
   }
@@ -34,7 +35,8 @@ addEventListener('unhandledrejection', (event) => loud.push(`unhandled: ${event.
 
 // What the host may not do: compile while the page waits.
 const lost = new WeakSet();
-const built = { sync: 0, async: 0, slow: [] };
+// `asked` is there only for the step that waits for them: a pipeline keeps its device in memory.
+const built = { sync: 0, async: 0, slow: [], asked: undefined };
 for (const kind of ['Render', 'Compute']) {
   const device = globalThis.GPUDevice?.prototype;
   if (!device) break;
@@ -44,7 +46,9 @@ for (const kind of ['Render', 'Compute']) {
       built[count] += 1;
       // Whatever is asked of a lost card is refused at once and costs no time.
       if (count === 'sync' && !lost.has(this)) built.slow.push(all[0].label);
-      return made.apply(this, all);
+      const answer = made.apply(this, all);
+      if (count === 'async') built.asked?.push(answer);
+      return answer;
     };
   }
 }
@@ -59,12 +63,27 @@ if (configure) GPUCanvasContext.prototype.configure = function (wish) {
   return configure.call(this, { ...wish, usage: (wish.usage ?? GPUTextureUsage.RENDER_ATTACHMENT) | GPUTextureUsage.COPY_SRC });
 };
 
+// What a page asks of the browser and of the graphics card.
+const work = { frames: 0, textures: 0, sent: 0 };
+const counted = (of, name, what) => {
+  const real = of?.[name];
+  if (real) of[name] = function (...all) { work[what] += 1; return real.apply(this, all); };
+};
+counted(globalThis, 'requestAnimationFrame', 'frames');
+counted(globalThis.GPUCanvasContext?.prototype, 'getCurrentTexture', 'textures');
+counted(globalThis.GPUQueue?.prototype, 'submit', 'sent');
+
+// A court on which nothing changes rests. Who waits for its frames asks for them.
+let court;
+const opened = (open) => async (...all) => (court = await open(...all));
+
 // The texture holds the picture only until the end of the animation frame that drew it.
 // Resolves in the next frame, after the host has drawn: it asks for that frame inside its
 // own, so whoever asks in a later task comes second.
 const drawn = async () => {
   await frame();
   await wait(0);
+  court.request();
   await frame();
 };
 const picture = async (name) => {
@@ -129,11 +148,141 @@ const key = (code, down, text) => chrome('Input.dispatchKeyEvent', { type: down 
 const mouse = (type, x, y, more = {}) => chrome('Input.dispatchMouseEvent', { type, x, y, ...more });
 const touch = (type, ...points) => chrome('Input.dispatchTouchEvent', { type, touchPoints: points.map(([id, x, y]) => ({ id, x, y })) });
 
+// A court on which nothing moves sends nothing to the graphics card, and draws at once when
+// something happens. Small, so that the frames come fast on any machine.
+const resting = async (open) => {
+  Object.assign(canvas.style, { width: '61px', height: '41px' });
+  // As in Safari, which does not measure in pixels of the screen: only the ratio itself tells.
+  const { observe } = ResizeObserver.prototype;
+  ResizeObserver.prototype.observe = function (target, options) {
+    if (options) throw new TypeError('no such box');
+    return observe.call(this, target);
+  };
+  // Chrome tells scripts about an emulated ratio only where a style asks for one too.
+  const style = document.createElement('style');
+  style.textContent = '@media (min-resolution: 1.2dppx) { canvas { image-rendering: auto; } }';
+  document.head.append(style);
+  const page = await open(canvas, '/');
+  ResizeObserver.prototype.observe = observe;
+  const count = () => page.stats()[4];
+  const asleep = (after) => until(`a rest ${after}`, () => page.stats()[7] === 1);
+  // The page looks at the court meanwhile, which is no reason to draw.
+  const nothing = async (ms) => {
+    const before = JSON.stringify([work, count()]);
+    for (const end = performance.now() + ms; performance.now() < end; await wait(100)) [page.visitor(), page.size(), page.trouble(), page.fetched()];
+    same([work, count()], JSON.parse(before), 'work of a court that rests');
+  };
+  const wakes = async (what, act) => {
+    await asleep(`before ${what}`);
+    const from = count();
+    await act();
+    await until(`a frame for ${what}`, () => count() > from);
+  };
+  // A step to the side, and the camera no longer circles.
+  await key('KeyD', true, 'd');
+  await key('KeyD', false, 'd');
+  await asleep('after a step');
+  const from = [count(), performance.now(), work.textures];
+  await until('frames', () => { page.request(); return count() >= from[0] + 20; });
+  const usual = (performance.now() - from[1]) / 20;
+  await asleep('after the frames');
+  // To take the texture of a canvas is to clear it: once for a frame, never for a rest.
+  same(work.textures - from[2], count() - from[0], 'textures of the canvas for the frames');
+
+  // The canvas keeps the picture, where headless Chrome shows it at all: that is what the page
+  // shows while the court draws. The panel lies over the canvas and has colours of its own.
+  const over = [...canvas.parentNode.children].filter((one) => one !== canvas);
+  need(over.length > 0, 'no panel beside the canvas');
+  const screen = async () => {
+    const { data } = await chrome('Page.captureScreenshot', { clip: { x: 0, y: 0, width: 61, height: 41, scale: 1 } });
+    const bitmap = await createImageBitmap(await (await fetch(`data:image/png;base64,${data}`)).blob());
+    const paper = new OffscreenCanvas(bitmap.width, bitmap.height).getContext('2d');
+    paper.drawImage(bitmap, 0, 0);
+    return paper.getImageData(0, 0, bitmap.width, bitmap.height);
+  };
+  for (const one of over) one.style.visibility = 'hidden';
+  const awake = setInterval(() => page.request(), 5);
+  await wait(200);
+  const live = await screen();
+  clearInterval(awake);
+  await asleep('after the live picture');
+  await nothing(3000);
+  const kept = await screen();
+  for (const one of over) one.style.visibility = '';
+  const colours = new Set(new Uint32Array(live.data.buffer)).size;
+  let off = 0;
+  live.data.forEach((value, i) => { off = Math.max(off, Math.abs(value - kept.data[i])); });
+  if (colours > 20) need(off <= 2, `the picture changed by ${off} of 255 during a rest`);
+  said.push(colours > 20 ? 'a resting canvas keeps its picture' : `the picture of a resting canvas is unchecked here (${colours} colours)`);
+
+  // The first key draws in the next frame, and the first step is no longer than the others.
+  const south = page.visitor();
+  let pressed;
+  const first = new Promise((done) => {
+    pressed = () => {
+      const sent = work.sent;
+      requestAnimationFrame(() => setTimeout(() => done([work.sent - sent, page.visitor()])));
+    };
+    addEventListener('keydown', pressed, { capture: true });
+  });
+  await key('KeyW', true, 'w');
+  const [sent, now] = await first;
+  removeEventListener('keydown', pressed, { capture: true });
+  need(sent > 0, 'the first key after a rest did not draw in the next frame');
+  const step = Math.hypot(now[0] - south[0], now[2] - south[2]);
+  // Three metres per second. The longest step there is takes 100 ms.
+  if (usual < 50) need(step > 0 && step < 0.003 * usual * 1.7 + 0.01, `the first step took ${(step / 0.003).toFixed(0)} ms, a frame ${usual.toFixed(0)}`);
+  said.push(`${usual.toFixed(0)} ms a frame, ${(step / 0.003).toFixed(0)} ms the first after a rest${usual < 50 ? '' : ', too slow to judge'}`);
+  await key('KeyW', false, 'w');
+
+  // Everything else that ends a rest.
+  await wakes('a finger', async () => { await touch('touchStart', [1, 30, 20]); await touch('touchEnd'); });
+  await wakes('a request', () => page.request());
+  await wakes('another size', async () => { canvas.style.width = '70px'; });
+  await wakes('another pixel ratio', () => chrome('Emulation.setDeviceMetricsOverride', { width: 0, height: 0, deviceScaleFactor: 1, mobile: false }));
+  same(page.size()[2], 1, 'pixel ratio');
+  await wakes('the old pixel ratio', () => chrome('Emulation.clearDeviceMetricsOverride'));
+  same(page.size()[2], 1.5, 'pixel ratio');
+  await wakes('a call into the court', () => page.fetch('slow/statue'));
+  await asleep('during the transfer');
+  need(page.fetched() === undefined, 'the file came too soon for this check');
+  await wakes('a file', () => {});
+  same(await until('the file', () => page.fetched()), 3, 'new objects');
+  await wakes('the tab that comes back', () => document.dispatchEvent(new Event('visibilitychange')));
+  await wakes('a press on the panel', () => [...document.querySelectorAll('button')].find((button) => button.textContent === 'Pause').click());
+  await page.tool('control', '{"action":"resume"}');
+
+  // An error of the card is told without a frame, a lost card is replaced.
+  same(page.trouble() ?? null, null, 'trouble');
+  await asleep('before an error');
+  const drawnBefore = count();
+  shown.device.createBuffer({ size: 4, usage: 0 });
+  await until('the error', () => page.trouble() === 'gpu');
+  need(count() <= drawnBefore + 1, 'an error kept the court awake');
+  await asleep('before a loss');
+  shown.device.destroy();
+  await until('another card', () => { try { return page.stats()[6] === 1; } catch { return false; } }, 30000);
+  same(page.trouble(), 'lost', 'trouble');
+  await asleep('on another card');
+  need(count() > drawnBefore + 20, 'the picture did not settle on another card');
+  await nothing(500);
+  same(page.stats()[5], 0, 'pipelines a frame waited for');
+  page.free();
+  same(loud.splice(0).length, 2, 'errors in the console: the refused buffer and the lost card');
+  style.remove();
+  Object.assign(canvas.style, { width: '401px', height: '267px' });
+};
+
 // Keys, mouse, fingers, tabs, a lost graphics card, and many courts one after another.
 const life = async (open, memory) => {
   const page = await open(canvas, '/');
   const visitor = () => { const [x, y, z, yaw, pitch] = page.visitor(); return { x, y, z, yaw, pitch }; };
-  const frames = async (count) => { const from = page.stats()[4]; await until('frames', () => page.stats()[4] >= from + count); };
+  // Without a graphics card a frame of this size takes half a second, on a busy machine more.
+  const frames = async (count) => {
+    const from = page.stats()[4];
+    const came = () => { page.request(); return page.stats()[4] >= from + count; };
+    try { await until('frames', came, Math.max(20000, 3000 * count)); } catch (error) { throw new Error(`${error.message}: ${page.stats()[4] - from} of ${count}`, { cause: error }); }
+  };
   const rest = async (what) => {
     await frames(3);
     const [before] = [visitor(), await frames(15)];
@@ -177,6 +326,8 @@ const life = async (open, memory) => {
   await frames(3);
   same(visitor().yaw, start.yaw, 'yaw after passing by');
   const turn = async (what, from, held = { button: 'left', buttons: 1 }) => {
+    // Moves that came before count into `before`, not into this turn.
+    await frames(2);
     const before = visitor().yaw;
     await mouse('mouseMoved', from + 60, 140, held);
     await until(what, () => visitor().yaw < before - 0.1);
@@ -342,7 +493,8 @@ const life = async (open, memory) => {
 const said = [];
 
 const checks = async () => {
-  const { default: start, open } = await import('/page.js');
+  const { default: start, open: bare } = await import('/page.js');
+  const open = opened(bare);
   const { memory } = await start();
 
   // A browser without WebGPU gets an error with a name, not a panic.
@@ -361,13 +513,31 @@ const checks = async () => {
 
   // The first file missing: the application does not start, and the page knows why.
   refuse = 0;
+  Object.assign(built, { async: 0, asked: [] });
   const missing = await fails(() => open(canvas, '/nowhere/'));
   same([missing.code, missing.status, missing.url.startsWith('/nowhere/court.')], ['http', 404, true], 'a missing first file');
+  // What it compiled ahead comes to an end without a word.
+  need(built.async > 0, 'nothing compiled while the first file was on its way');
+  await Promise.allSettled(built.asked);
+  built.asked = undefined;
+  await wait(100);
+  same(loud, [], 'errors in the console');
 
   [refuse, asked] = [3, 0];
   Object.assign(built, { sync: 0, async: 0 });
+  // How many pipelines the page has asked for when the first file answers.
+  let ahead;
+  const { fetch: load } = globalThis;
+  globalThis.fetch = async (...all) => {
+    const answer = await load(...all);
+    if ((all[0].url ?? String(all[0])).includes('/court.')) ahead ??= built.async;
+    return answer;
+  };
   let page = await open(canvas, '/');
+  globalThis.fetch = load;
   same(asked, 4, 'requests for an adapter');
+  // The first of those behind the first frame may be among them.
+  need(ahead > 0 && built.async - ahead <= 1, `${ahead} pipelines were asked for ahead, ${built.async} until the first frame`);
   const [device, loaded, compiled, first_ms] = page.stats();
   need(built.async > 0 && built.sync === 0, `before the first frame ${built.sync} pipelines were built the slow way`);
 
@@ -379,14 +549,14 @@ const checks = async () => {
 
   // The file is on the canvas, in the right colours.
   await page.tool('control', '{"action":"pause"}');
-  const court = await picture('court');
-  const sky = at(court, 4, 4);
+  const whole = await picture('court');
+  const sky = at(whole, 4, 4);
   // `SKY` of the example after tone mapping, in sRGB. Without that last step it is 118, 157, 192.
   need([181, 206, 225].every((want, i) => Math.abs(want - sky[i]) < 4), `the sky is ${sky}`);
   const seen = await onPage();
   need(seen[3] === 0 || sky.every((value, i) => Math.abs(value - seen[i]) < 4), `the page shows ${seen}, the canvas holds ${sky}`);
   const colours = new Set();
-  for (let i = 0; i < court.data.length; i += 4) colours.add((court.data[i] >> 3 << 10) | (court.data[i + 1] >> 3 << 5) | court.data[i + 2] >> 3);
+  for (let i = 0; i < whole.data.length; i += 4) colours.add((whole.data[i] >> 3 << 10) | (whole.data[i + 1] >> 3 << 5) | whole.data[i + 2] >> 3);
   need(colours.size > 60, `only ${colours.size} colours`);
 
   // Sizes: exact pixels, a change, nothing at all, back again.
@@ -406,13 +576,16 @@ const checks = async () => {
   box(401, 267);
   await until('frames again', () => page.stats()[4] > hidden);
 
+  // The court of a pause soon rests: these frames are drawn because the page asks for them.
+  const goes = (what, from) => until(what, () => { page.request(); return page.stats()[4] > from; });
+
   // Failures on the way reach the page, and the picture goes on.
   const errors = {};
   for (const where of ['nothing', 'cut/statue', 'garbage/statue']) {
     const before = page.stats()[4];
     errors[where] = await fails(() => fetched(page, where));
     need(errors[where].url.includes(where) && errors[where].message.includes(where), `${errors[where]} names no file`);
-    await until('frames after an error', () => page.stats()[4] > before + 2);
+    await goes('frames after an error', before + 2);
   }
   same(Object.values(errors).map((error) => error.code), ['http', 'network', 'asset'], 'errors');
 
@@ -420,12 +593,16 @@ const checks = async () => {
   const requests = async () => (await (await fetch('/asked')).text()).split('\n');
   need(!(await requests()).some((path) => /^\/statue/.test(path)), 'the statue was loaded too early');
   const count = async () => (await page.tool('scene', '{}')).split('statue').length;
-  const slow = page.stats()[4];
-  same(await fetched(page, 'slow/statue'), 3, 'new objects');
-  need(page.stats()[4] > slow + 10, 'the picture stood still during the transfer');
+  // The end of the file waits for these frames, however long this machine takes to draw them.
+  const held = page.stats()[4];
+  page.fetch('held/statue');
+  await goes('frames during the transfer', held + 10);
+  same(page.fetched() ?? null, null, 'a file that is still on its way');
+  await fetch('/go');
+  same(await until('held/statue', () => page.fetched()), 3, 'new objects');
   const statue = await picture('statue');
   let changed = 0;
-  for (let i = 0; i < court.data.length; i += 4) changed += [0, 1, 2].some((c) => Math.abs(court.data[i + c] - statue.data[i + c]) > 24);
+  for (let i = 0; i < whole.data.length; i += 4) changed += [0, 1, 2].some((c) => Math.abs(whole.data[i + c] - statue.data[i + c]) > 24);
   need(changed > 200, `the statue changed ${changed} pixels`);
 
   // DevTools holds the court, and lets it go one step at a time.
@@ -454,10 +631,11 @@ const checks = async () => {
   page.free();
 
   same(loud, [], 'errors in the console');
+  await resting(open);
   await life(open, memory);
   const software = (await gpu.requestAdapter()).info.isFallbackAdapter;
   return `First frame after ${first_ms.toFixed(0)} ms (device ${device.toFixed(0)}, files ${loaded.toFixed(0)}, `
-    + `pipelines ${compiled.toFixed(0)}), ${built.async} pipelines in all, none waited for, at ${panel.split('\n')[0]}`
+    + `pipelines ${compiled.toFixed(0)}), ${built.async} pipelines in all, ${ahead} of them ahead of the first file, none waited for, at ${panel.split('\n')[0]}`
     + `. ${said.join(', ')}`
     + (seen[3] ? ', on the page too' : ', the page cannot copy it here')
     + (software ? ', on software' : '');

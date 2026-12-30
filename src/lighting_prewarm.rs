@@ -85,9 +85,16 @@ impl LightingPipeline {
                 .iter::<crate::three::InstancedMesh>()
                 .map(|(_, many)| &many.mesh);
             for mesh in meshes.chain(instanced) {
+                #[cfg(feature = "advanced-lighting")]
+                let by_clusters = mesh.use_clusters
+                    && (self.materials.mapped.as_ref())
+                        .filter(|_| self.supports_gpu_cull())
+                        .is_none_or(|mapped| !mapped.draws_whole(mesh));
+                #[cfg(not(feature = "advanced-lighting"))]
+                let by_clusters = mesh.use_clusters;
                 let levels = mesh.lods().map(|(_, geometry)| geometry);
                 for geometry in std::iter::once(&mesh.geometry).chain(levels) {
-                    let clustered = mesh.use_clusters && geometry.clusters().is_some();
+                    let clustered = by_clusters && geometry.clusters().is_some();
                     let tree = clustered && geometry.dag().is_some();
                     cluster_trees |= tree;
                     clusters |= clustered && !tree;
@@ -239,7 +246,7 @@ impl LightingPipeline {
         set
     }
 
-    /// The passes of [`Self::draw_optics`] for what is in `scene`.
+    /// The passes of [`Self::draw_optics`] for a scene that has what `needs` says.
     #[cfg(feature = "transmission")]
     pub fn add_glass_pipelines(&self, set: &mut PipelineSet, scene: &Scene) {
         let needs = FrameNeeds {

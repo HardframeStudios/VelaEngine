@@ -579,6 +579,7 @@ pub fn upload_environment(
     let texture = image.upload(&renderer.device, queue)?;
     let diffuse = diffuse.ok_or(TextureError::InvalidSize)?;
     install_environment(renderer, queue, &texture, diffuse);
+    renderer.environment.owned = true;
     Ok(true)
 }
 

@@ -183,16 +183,15 @@ impl LitRenderer {
                     .timers
                     .as_mut()
                     .and_then(|t| t.compute_writes(SLOT_PYRAMID));
-                if let Some(occ) = &mut self.occlusion {
-                    occ.pyramid.build_cached_timed(
+                if let Some(pyramid) = &mut self.screen.pyramid {
+                    pyramid.build_cached_timed(
                         &self.device,
                         encoder,
                         (&depth_view, depth_size, screen_gen),
                         cam.clip,
                         ts_pyr,
                     );
-                    occ.pyramid
-                        .set_camera_params(cam.view, cam.proj, cam.near, cam.is_ortho);
+                    pyramid.set_camera_params(cam.view, cam.proj, cam.near, cam.is_ortho);
                 }
                 let ts_l0 = self
                     .timers

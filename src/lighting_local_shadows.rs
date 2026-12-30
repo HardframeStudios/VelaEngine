@@ -98,6 +98,8 @@ pub struct LocalShadowSlotCache {
     pub movable_count: u32,
     pub shadow_layers: u32,
     pub lod_texels_bits: u32,
+    /// Digest of the poses drawn, see `lighting::pose`.
+    pub pose: Option<u64>,
 }
 
 pub struct LocalShadowExtractState {
@@ -127,6 +129,8 @@ pub struct LocalShadowExtractState {
     pub cull_bits: Vec<u64>,
     /// Slots whose `slot_cache` entry describes depth that is planned but not encoded yet.
     pub unconfirmed: u32,
+    /// Slots of `movable_dirty_mask` that are drawn only if a pose in them has changed.
+    pub pose_checks: u32,
 }
 
 impl Default for LocalShadowExtractState {
@@ -151,6 +155,7 @@ impl Default for LocalShadowExtractState {
             pending: Vec::new(),
             cull_bits: Vec::new(),
             unconfirmed: 0,
+            pose_checks: 0,
         }
     }
 }
@@ -246,6 +251,7 @@ impl LocalShadowExtractState {
             telemetry,
         } = input;
         self.drop_unconfirmed();
+        self.pose_checks = 0;
         let cfg = settings.local_shadows;
         let budget = (cfg.budget as usize).min(MAX_LOCAL_SHADOWS);
         let enabled = budget > 0
@@ -535,16 +541,28 @@ impl LocalShadowExtractState {
                     movable_count,
                     shadow_layers,
                     lod_texels_bits: lod_texels.to_bits(),
+                    pose: None,
                 };
                 let static_hit = matching.is_some_and(|prev| prev.static_count == static_count);
-                let full_hit = static_hit
-                    && !any_deformable
-                    && matching.is_some_and(|prev| {
-                        !prev.any_deformable
-                            && prev.movable_count == movable_count
-                            && prev.movable_digest == movable_digest
-                    });
-                self.slot_cache[slot] = Some(next_cache);
+                let same_rows = matching.filter(|prev| {
+                    static_hit
+                        && prev.any_deformable == any_deformable
+                        && prev.movable_count == movable_count
+                        && prev.movable_digest == movable_digest
+                });
+                let full_hit = same_rows.is_some() && !any_deformable;
+                // The digest does not hold everything a mesh edit can change.
+                let posed = same_rows.filter(|prev| {
+                    any_deformable
+                        && table.id != 0
+                        && prev.table_id == table.id
+                        && prev.caster_version == table.caster_version
+                });
+                self.pose_checks |= u32::from(posed.is_some()) << slot;
+                self.slot_cache[slot] = Some(LocalShadowSlotCache {
+                    pose: posed.and_then(|prev| prev.pose),
+                    ..next_cache
+                });
 
                 let persp_err_per_m = texel_per_m * lod_texels;
                 let push_persp = |list: &mut CasterList, row: usize| {

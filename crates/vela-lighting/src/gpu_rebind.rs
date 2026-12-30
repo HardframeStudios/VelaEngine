@@ -63,17 +63,54 @@ impl LitRenderer {
             fog_uniform: &self.volumetric.fog_ubo,
             lfv_instances: &self.volumetric.lfv_instances,
             lfv_tiles: &self.volumetric.lfv_tiles,
-            froxel_lut: self.volumetric.froxel_lut_view(),
-            god_rays_view: self.volumetric.god_rays_view(),
-            half_depth_view: self
-                .occlusion
-                .as_ref()
-                .and_then(|o| o.pyramid.levels.first())
-                .unwrap_or_else(|| self.volumetric.half_depth_view()),
+            froxel_lut: self.volumetric.froxel_lut_view(&self.screen.fog),
+            god_rays_view: self.volumetric.god_rays_view(&self.screen.fog),
+            half_depth_view: self.half_depth_view(),
         }
     }
 
+    /// The first level of the pyramid of the screen, for fog.
+    pub fn half_depth_view(&self) -> &w::TextureView {
+        let levels = self.screen.pyramid.as_ref().map(|p| &p.levels);
+        levels
+            .and_then(|levels| levels.first())
+            .unwrap_or(&self.volumetric.dummy_r32_view)
+    }
+
+    /// See [`ScreenTargets::depth_pyramid`].
+    pub fn depth_pyramid(&mut self) -> &mut DepthPyramid {
+        self.screen
+            .depth_pyramid(&self.device, &self.pyramid_pipeline)
+    }
+
+    /// Screen targets of another size in place of these. [`Self::rebuild_bind_groups`] is next.
+    pub fn renew_screen(&mut self, width: u32, height: u32, gtao_downsample: u32) {
+        let mut screen = ScreenTargets::new(&self.device, width, height, gtao_downsample);
+        screen.retired = self.retired.clone();
+        // The grid of froxels often stays the same at a slightly different size.
+        screen.fog = std::mem::take(&mut self.screen.fog);
+        if let Some(pyramid) = self.screen.pyramid.take() {
+            // The groups made next bind it, so it needs its new levels now.
+            let resized = pyramid.source != [screen.width, screen.height];
+            if resized && self.occlusion.is_none() {
+                screen.fog.forget_history();
+            }
+            screen.pyramid = Some(pyramid);
+            screen.depth_pyramid(&self.device, &self.pyramid_pipeline);
+        }
+        self.screen.retire();
+        self.screen = screen;
+        // The next transparent surface makes it again. Until then it would keep the old screen.
+        #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
+        {
+            self.blend_ssr_bg = None;
+        }
+    }
+
+    /// Bind the screen and the shared buffers again. A frame does it by itself when one of them
+    /// was replaced, also when the program put other targets into [`Self::screen`].
     pub fn rebuild_bind_groups(&mut self) {
+        self.bound_screen = self.screen.generation;
         #[cfg(feature = "gtao")]
         {
             self.gtao_bg = build_ao_bg(
@@ -128,6 +165,13 @@ impl LitRenderer {
 
         #[cfg(feature = "hdr")]
         {
+            // A screen that is new here gets its mips from its first frame.
+            #[cfg(feature = "mip-blur")]
+            if let Some(mips) = &mut self.vis_resolve.mips
+                && self.screen.hdr_texture.mip_level_count() >= 3
+            {
+                mips.rebind(&self.device, &self.screen);
+            }
             let [gtao_v, contact_v] = self.screen_occlusion_views();
             #[cfg(feature = "mip-blur")]
             let view = if self.vis_resolve.mips.is_some() {
@@ -226,6 +270,32 @@ impl LitRenderer {
 }
 
 impl LitRenderer {
+    /// Destroy buffers and textures that others replace, after the next frame. In a browser
+    /// they would take memory until the garbage collector runs. For a caller that takes a hold
+    /// of [`Self::retired`] for every encoder it records into, as `LightingPipeline` does.
+    pub fn free_replaced(&mut self) {
+        if !self.retired.is_on() {
+            self.retired = Retired::on();
+        }
+        let retired = &self.retired;
+        self.screen.retired = retired.clone();
+        self.volumetric.retired = retired.clone();
+        #[cfg(feature = "local-shadows")]
+        {
+            self.local_shadows.retired = retired.clone();
+        }
+        let culler = &mut self.culler;
+        culler.whole_insts.retired = retired.clone();
+        culler.main_clusters.retired = retired.clone();
+        #[cfg(feature = "csm")]
+        for slot in (culler.shadow_static_clusters.iter_mut())
+            .chain(&mut culler.shadow_movable_clusters)
+            .chain(&mut culler.shadow_combined_clusters)
+        {
+            slot.retired = retired.clone();
+        }
+    }
+
     pub fn ensure_targets(&mut self, inputs: &FrameInputs<'_>) {
         let mut dirty = false;
         #[cfg(feature = "gtao")]
@@ -340,9 +410,7 @@ impl LitRenderer {
                         || self.vis_resolve.mips.is_none())
                 {
                     use crate::gpu_mip_blur::MipPass;
-                    if let Some(mips) = &mut self.vis_resolve.mips {
-                        mips.rebind(&self.device, &self.screen);
-                    } else {
+                    if self.vis_resolve.mips.is_none() {
                         self.vis_resolve.mips = Some(MipPass::new(
                             &self.device,
                             &self.screen,
@@ -356,12 +424,18 @@ impl LitRenderer {
 
         #[cfg(feature = "csm")]
         {
-            let target_shadow = if inputs.settings.stage_enabled(crate::STAGE_CSM) {
-                inputs.settings.csm.shadow_size.max(1)
+            let csm = &inputs.settings.csm;
+            let target_shadow = if inputs.draws_sun_shadows() {
+                self.sunless_frames = 0;
+                csm.shadow_size.max(1)
             } else {
-                1
+                self.sunless_frames = self.sunless_frames.saturating_add(1);
+                let keep = inputs.settings.stage_enabled(crate::STAGE_CSM)
+                    && self.sunless_frames <= csm.keep_frames;
+                if keep { self.shadow_targets.size } else { 1 }
             };
             if self.shadow_targets.size != target_shadow {
+                self.retired.retire_after_next(&self.shadow_targets.texture);
                 self.shadow_targets = ShadowTargets::new(&self.device, target_shadow);
                 dirty = true;
             }
@@ -380,6 +454,7 @@ impl LitRenderer {
                     .checked_next_power_of_two()
                     .unwrap_or(max_lights)
                     .min(max_lights);
+                self.retired.retire_after_next(&self.lights_buffer);
                 self.lights_buffer = storage_buffer(
                     &self.device,
                     "vela-lighting local lights",
@@ -399,6 +474,7 @@ impl LitRenderer {
                     .checked_next_power_of_two()
                     .unwrap_or(max_cells)
                     .min(max_cells);
+                self.retired.retire_after_next(&self.cell_headers);
                 self.cell_headers = storage_buffer(
                     &self.device,
                     "vela-lighting cell headers",
@@ -459,7 +535,7 @@ impl LitRenderer {
         self.volumetric.keep_frames = self.idle_keep_frames;
         if self
             .volumetric
-            .ensure_resources(&self.device, inputs, vol_mask, shared_pyr)
+            .ensure_resources(&self.device, inputs, vol_mask, &mut self.screen.fog)
         {
             dirty = true;
         }

@@ -557,6 +557,8 @@ pub fn import_selected_with_options(
             normal_variances = output;
         }
     }
+    let layers = Vec::from_iter(bake.layer_warnings());
+    bake.warnings.extend(layers);
     Ok(bake)
 }
 

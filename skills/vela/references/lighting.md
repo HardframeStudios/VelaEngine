@@ -52,6 +52,7 @@ pipe.render(&queue, &mut scene, camera, &target)?;
 let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, local_shadow_slots, local_shadow_renders, local_shadow_cache_hits, lost_fog_volumes (more than 256 `LocalFogVolume`s in view)
 ```
 
+- **Sun shadow memory:** the maps take `shadow_size² × 32` bytes (134 MB at 2048) from the first frame with sun until `settings.csm.keep_frames` (300) frames without it. `settings.set_stage(STAGE_CSM, false)` frees them at once. Their size is `settings.csm.shadow_size`, not the argument of `LightingPipeline::new`.
 - **Diagnose:** `pipe.settings.debug_view = DebugView::{Lit, Cascades, CacheStatus, DirectOnly, IndirectOnly, Gtao, BentNormals, ContactShadows, LightClusters, GeometryClusters, FogTransmittance, VolumetricInscatter, LocalFogTiles}`. Return to `Lit` before tuning post-processing.
 - **ScreenViews & reverse-Z sampler:** `pipe.screen_views()` exposes `{ depth_view, vis_view, surface_view, hdr_view, hdr_pyramid_view, hdr_blur_view, hdr_mip_count, width, height, generation, hdr_generation }` (key custom bind groups on `generation`/`hdr_generation`). Use `vela::lighting::gpu::reverse_z_shadow_sampler(&device)` (`CompareFunction::GreaterEqual`) for custom reverse-Z shadow sampling.
 
@@ -82,11 +83,27 @@ scene.get_mut::<BakedGroup>(group).ok_or("group")?.set_weight(1, 0.4);
 - **`STAGE_GTAO` and `STAGE_CONTACT_SHADOWS` stay on until disabled:** GTAO still dims reflections, live-sky surfaces without `SKY`, and unbaked meshes; contact shadows still occlude the live sun. In a fully baked scene with no live sun, disable them before `frame_pipelines`:
   `for stage in [STAGE_GTAO, STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS] { pipe.settings.set_stage(stage, false); }`
 - `pipe.baked.options: BakedLightOptions { map_places: 5, spare_layers: 1 }` (read on first load / buffer growth). Cross-fade: load B, activate `(A, 1.), (B, 0.)`, ramp weights, drop A. New maps reuse a free slot, then the oldest unused slot from the prior frame, else `LightMapError::Full`. Changing map size/format/mips/encoding requires `unload_maps()` first.
-- `prepare`/`render` return `RenderError::BakedLight(..)` (`NeedsHdr`, `Map`, `Geometry`, `Surfaces`, `Layers`, `Group`) rather than drawing invalid lighting.
+- `prepare`/`render` return `RenderError::BakedLight(NeedsHdr)`. Every other `BakedLightError` leaves only what it is about to the live light, the rest keeps its baked light, and `pipe.take_refused()` returns `Refused::BakedLight(error)` once. Print it (`render.md`).
+  - `Geometry`, `Surfaces`, `Layers`, `Group`: a mistake in one object or group. All: `pipe.extractor.baked.wrong`.
+  - `Map { group, layer }`: a layer has a weight and its map is not loaded; once per map. Live light until `load_map`, then baked light by itself. This is a safety net and visible as a jump: **load the map first, then give the weight**.
+  - `NoRoom { objects, required, limit }`: light by vertex + light UVs over the device's buffer limit (4 B per vertex and active layer). Meshes on the GPU get room first, in scene order. Told again when more objects lose theirs. Also counts objects drawn from hierarchy pages while the pool has no room for pages with light (12 B per cluster), and objects whose records do not fit (28 B per record, plus 28 B per level; `surfaces` per instance makes a record for each). Fix: fewer active layers, light maps, fewer lit vertices, or one `surfaces` list for all instances. Now: `pipe.baked.live.why`.
 - Levels of one mesh must be all-map or all-vertex (`None` = live light). `gpu::Renderer` and `Canvas` ignore baked light.
 - **Virtual geometry:** build with `virtualized_lit` (baked `.vela` files include it) and attach normally. Per-vertex light pages load/evict per group (`max_resident_bytes` counts `4 B * light_verts * active_planes + 12 B/cluster`; weight-0 layers still consume memory). Inspect `pipe.extractor.baked.paged_levels` and `pipe.baked.page_writes`. If the 12 B/cluster do not fit the device's buffer limit, frames go on with live light on objects drawn from pages, and `pipe.baked.pages_full` is `Some` with the error (report it once); baked light comes by itself once geometry is freed.
 - **Buffer-limit isolation:** if per-vertex/light-UV planes or baked-light records exceed `max_storage_buffer_binding_size`, whole objects that do not fit draw with live light (`pipe.baked.planes_full`, `pipe.baked.records_full` hold `Option<BakedRefusal>`), and recover automatically when scene edits free room. Meshes exceeding pool limits in main, shadow, or transparent passes are skipped and cached in `pipe.refused_meshes` (`PoolRefusals { entries: Vec<RefusedMesh>, .. }`; drain new refusals once via `take_new()`); on pool releases/repacks (or DAG `resident_bytes` drop/`policy` change), only entries whose stored footprint fits `pool.live + need <= limit` are retried (invalidating cached shadows for same-frame recovery), leaving unready entries and their `reported` flag untouched; dropped geometries are pruned automatically.
 - **`AlphaMode::{Blend, Glass}`** (`hdr-transparency`) draw the source mesh with baked light (with or without `ssr`), no screen AO/contact shadows, and keep the full mesh + light resident.
+- **Next scene without a hitch:** prepare it while the old one is drawn (`examples/baked_light --rooms`):
+  ```rust
+  let mut ahead = SceneAhead::new(&next)?; // lighting::ahead; geometry + LODs always, light with `baked-light`
+  pipe.reserve_ahead(&queue, &mut ahead)?; // optional: buffers grow once, now
+  // Each frame, not between `prepare` and `encode`:
+  let progress = pipe.prepare_ahead(&queue, &mut ahead, 1 << 20)?; // whole meshes and planes, ~bytes per frame
+  if progress.is_done() { scene = next; drop(ahead); } // earlier is allowed: that frame sends the rest
+  ```
+  - Wrong baked light stops neither `SceneAhead::new` nor `follow`: `ahead.wrong` lists the mistakes that the first frame would tell, and `ahead.missing_maps` (after each `prepare_ahead`) the maps with a weight that are not loaded.
+  - A living `SceneAhead` pins its light and maps; dropping it (scene abandoned) frees them. `Err(BufferTooLarge)` names bytes needed; nothing prepared is lost.
+  - Moving a `Mesh` + its light `Arc`s to another scene sends nothing. After changing the prepared scene or its `AssetLight`: `ahead.follow(&next)?`, then `prepare_ahead` again; keep the `Arc`s of unchanged planes. Maps of a replaced asset: `pipe.baked.follow_light(&old, &new)`.
+  - Light maps: call `load_map` for the next scene yourself, one per frame, and raise `map_places` to hold both scenes. All scenes share one array: another size/format is `LightMapError::Array { loaded, given }`.
+  - Known sizes: `pipe.baked.reserve_exact(&device, &queue, bytes)`. Never edit `planes.held`: `pipe.baked.release_dead()`.
 - **Cost & precompile:** zero binding overhead until a baked surface enters view (`pipe.baked.{visible, rebuilds, group_writes, planes.written_bytes}`). Attach the first `BakedLight` before `frame_pipelines(&scene)` so baked-light pipelines compile in place of live-light ones.
 
 ## Offscreen Linear-HDR Camera (PiP Scopes / Monitors)

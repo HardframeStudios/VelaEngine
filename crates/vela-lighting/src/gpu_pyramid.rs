@@ -1,7 +1,7 @@
 //! Depth pyramid (hierarchical Z) for occlusion tests against the previous frame.
 use crate::gpu_prewarm::lazy_compute;
 use glam::Mat4;
-use vela_shader::LazyCompute;
+use vela_shader::{LazyCompute, Retired};
 use wgpu as w;
 
 pub const DEPTH_PYRAMID_SHADER: &str =
@@ -11,6 +11,13 @@ pub const PYRAMID_FORMAT: w::TextureFormat = w::TextureFormat::R32Float;
 /// Size of the level below one of `size`: half, rounded down, at least one texel.
 pub fn halved(size: [u32; 2]) -> [u32; 2] {
     size.map(|n| (n / 2).max(1))
+}
+
+/// The pipeline of a [`DepthPyramid`]. Those of one renderer share it.
+#[derive(Clone)]
+pub struct PyramidPipeline {
+    pub pipeline: LazyCompute,
+    pub layout: w::BindGroupLayout,
 }
 
 /// An `R32Float` mip chain over a reverse-Z depth texture. Level 0 is half the
@@ -40,8 +47,10 @@ pub struct DepthPyramid {
     pub near_ortho: [f32; 4],
     /// Whether the pyramid has been built since the levels were made.
     pub valid: bool,
+    /// Takes what others replace, see [`crate::gpu::LitRenderer::free_replaced`].
+    pub retired: Retired,
 }
-impl DepthPyramid {
+impl PyramidPipeline {
     pub fn new(device: &w::Device) -> Self {
         // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::depth_pyramid_contract().
         let module = unsafe {
@@ -68,6 +77,16 @@ impl DepthPyramid {
             &module,
             "reduce",
         );
+        Self { pipeline, layout }
+    }
+}
+
+impl DepthPyramid {
+    pub fn new(device: &w::Device) -> Self {
+        Self::with_pipeline(PyramidPipeline::new(device))
+    }
+
+    pub fn with_pipeline(PyramidPipeline { pipeline, layout }: PyramidPipeline) -> Self {
         Self {
             pipeline,
             layout,
@@ -76,13 +95,20 @@ impl DepthPyramid {
             levels: Vec::with_capacity(16),
             groups: Vec::with_capacity(16),
             cached_first: None,
-            texture_generation: 0,
+            texture_generation: vela_shader::first_generation(),
             source: [0; 2],
             clip: Mat4::IDENTITY,
             view: Mat4::IDENTITY,
             proj_info: [1.0, 1.0, 0.0, 0.1],
             near_ortho: [0.1, 0.0, 0.0, 0.0],
             valid: false,
+            retired: Retired::default(),
+        }
+    }
+    /// Hand the texture over to [`Self::retired`].
+    pub fn retire(&self) {
+        if let Some(texture) = &self.texture {
+            self.retired.retire_after_next(texture);
         }
     }
     /// Size of a level. Level 0 is half the source.
@@ -157,7 +183,9 @@ impl DepthPyramid {
             .map(|pair| self.group(device, &pair[0], &pair[1]))
             .collect();
         self.full_view = Some(texture.create_view(&w::TextureViewDescriptor::default()));
-        self.texture = Some(texture);
+        if let Some(old) = self.texture.replace(texture) {
+            self.retired.retire_after_next(&old);
+        }
         self.cached_first = None;
         self.texture_generation = self.texture_generation.wrapping_add(1);
         self.source = source;

@@ -67,7 +67,8 @@ pub struct LightingPipeline {
     /// Bytes written to the instance buffer during the last `prepare`.
     pub uploaded_bytes: u64,
     /// Reserve the full conservative DAG cut bound for each pass, within device limits.
-    /// Useful for dense instancing where fixed scratch budgets can truncate draws.
+    /// Off, fixed scratch budgets can truncate the draws of dense instancing. Either way
+    /// [`LightingTelemetry::lost_triangles`] tells how many triangles had no room.
     pub reserve_dag_leaves: bool,
     #[cfg(feature = "temporal-upscaling")]
     pub texture_gradient_scale: [f32; 2],
@@ -400,13 +401,17 @@ impl LightingPipeline {
         settings: LightingSettings,
         extent: [u32; 2],
     ) -> Result<(), RenderError> {
+        #[cfg(feature = "advanced-lighting")]
+        self.materials.check_clusters(view)?;
         extracted.telemetry.timings = self.renderer.poll_timings();
         extracted.telemetry.occlusion = self.renderer.poll_occlusion_stats();
+        extracted.telemetry.lost_triangles = self.renderer.lost_triangles();
         let device = self.renderer.device.clone();
         self.frame_clip = view.view_projection();
 
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
+        self.begin_holds(&mut gpu);
         gpu.pool.release_dead();
         self.refresh_refused_in_pool(&gpu.pool, extracted);
         // Without room for light in the pages the frame goes on: `pages_full` keeps the error.
@@ -572,6 +577,7 @@ impl LightingPipeline {
             (&extracted.baked, view),
             &settings,
         )?;
+        self.prepared = self.holds(&gpu.pool);
 
         #[cfg(feature = "vertex-colors")]
         self.sync_vertex_colors(queue, &gpu.pool);
@@ -598,11 +604,8 @@ impl LightingPipeline {
         };
         self.renderer.frame_cam = frame_cam;
 
-        if occ_active
-            && let Some(occ) = &mut self.renderer.occlusion
-            && (occ.pyramid.source != extent || occ.pyramid.texture.is_none())
-        {
-            occ.pyramid.resize(&device, extent);
+        if occ_active {
+            self.renderer.depth_pyramid();
         }
 
         let (cluster_budget, color_budget) = if self.reserve_dag_leaves {
@@ -643,6 +646,8 @@ impl LightingPipeline {
                     total_groups: self.color.total_dag_groups,
                     max_cut_clusters: self.color.max_dag_cut_clusters.min(cluster_budget),
                     max_cut_tris: self.color.max_dag_cut_tris.min(color_budget),
+                    over_budget: self.color.max_dag_cut_clusters > cluster_budget
+                        || self.color.max_dag_cut_tris > color_budget,
                 },
             );
 
@@ -665,6 +670,7 @@ impl LightingPipeline {
                 });
             } else {
                 let culler = &mut self.renderer.culler;
+                culler.lost.clear_shadows();
                 for slot in (culler.shadow_static_clusters.iter_mut())
                     .chain(&mut culler.shadow_movable_clusters)
                     .chain(&mut culler.shadow_combined_clusters)
@@ -694,11 +700,7 @@ impl LightingPipeline {
             } else {
                 None
             };
-            let pyr_ref = if occ_active {
-                self.renderer.occlusion.as_ref().map(|o| &o.pyramid)
-            } else {
-                None
-            };
+            let pyr_ref = self.renderer.screen.pyramid.as_ref().filter(|_| occ_active);
             self.renderer.culler.prepare_whole_instances(
                 &device,
                 queue,
@@ -719,7 +721,12 @@ impl LightingPipeline {
                             boxes,
                             count,
                         });
-                occlusion.prepare(&device, queue, candidates, (self.frame_clip, extent));
+                let screen = &mut self.renderer.screen;
+                let candidates = candidates.filter(|c| c.count > 0).map(|c| {
+                    let pyramid = screen.depth_pyramid(&device, &self.renderer.pyramid_pipeline);
+                    (c, &*pyramid)
+                });
+                occlusion.prepare(&device, queue, candidates, self.frame_clip);
             }
         }
         self.sync_shadow_cache(extracted);
@@ -947,6 +954,9 @@ pub mod moved_slots;
 #[cfg(feature = "gpu")]
 #[path = "lighting_prewarm.rs"]
 pub mod prewarm;
+#[cfg(feature = "gpu")]
+#[path = "lighting_sharing.rs"]
+pub mod sharing;
 #[cfg(feature = "gpu")]
 #[path = "lighting_stream.rs"]
 pub mod stream;

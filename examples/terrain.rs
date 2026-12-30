@@ -31,7 +31,10 @@ use vela::{
     diagnostics::FrameTimes,
     gpu::{self, wgpu as w},
     hud::Hud,
-    lighting::{LightingPipeline, OcclusionStats, PassTimings, gpu::Occlusion, sun_from_light},
+    lighting::{
+        LightingPipeline, LostTriangles, OcclusionStats, PassTimings, gpu::Occlusion,
+        sun_from_light,
+    },
     prelude::*,
     winit::{
         event::WindowEvent,
@@ -207,6 +210,7 @@ pub fn publish_terrain_devtools(bridge: &mut LiveBridge, demo: &TerrainStats<'_>
         frame.sample.wall_ms = demo.wall_ms;
         frame.sample.extract_ms = demo.cpu_ms;
         frame.sample.render_ms = demo.timings.total_ms().unwrap_or(demo.cpu_ms);
+        vela::devtools::lost_triangle_metrics(frame, demo.lost_triangles);
         frame
             .metric(
                 "Application",
@@ -263,6 +267,7 @@ pub struct TerrainStats<'a> {
     pub triangles: usize,
     pub timings: PassTimings,
     pub occlusion_stats: OcclusionStats,
+    pub lost_triangles: LostTriangles,
     pub wall_ms: f64,
     pub cpu_ms: f64,
 }
@@ -489,6 +494,9 @@ impl TerrainDemo {
             settings,
             [width, height],
         )?;
+        for refused in self.pipeline.take_refused() {
+            eprintln!("{refused}");
+        }
         let cpu_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.pipeline
@@ -542,6 +550,7 @@ impl TerrainDemo {
             triangles,
             timings,
             occlusion_stats,
+            lost_triangles: extractor.telemetry.lost_triangles,
             wall_ms: wall.as_secs_f64() * 1000.0,
             cpu_ms,
         };

@@ -152,6 +152,7 @@ impl ShadowCache {
 
     /// Synchronize with the owning GPU shadow target texture generation.
     /// Automatically invalidates all layers whenever the texture array was created or resized.
+    /// Layers planned for this frame stay pending: they are drawn into the new array.
     pub fn sync_target_generation(&mut self, generation: u64) {
         if generation == 0 {
             return;
@@ -159,7 +160,10 @@ impl ShadowCache {
         if self.target_generation == 0 {
             self.target_generation = generation;
         } else if self.target_generation != generation {
-            self.invalidate();
+            for entry in &mut self.entries {
+                entry.static_valid = false;
+                entry.composite_clean = false;
+            }
             self.target_generation = generation;
         }
     }

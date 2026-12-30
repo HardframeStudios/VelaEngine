@@ -203,6 +203,9 @@ pub struct SceneLightingExtractor {
     pub receivers: [Option<super::receivers::ReceiverFootprint>; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub shadow_content: (u32, u64),
+    /// What a movable layer holds that is drawn again only if a pose in it has changed.
+    #[cfg(all(feature = "gpu", feature = "csm"))]
+    pub pose_checks: [Option<super::MovableLayer>; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
     pub static_lists: [CasterList; csm::MAX_CASCADES],
     #[cfg(feature = "csm")]
@@ -236,6 +239,9 @@ pub struct SceneLightingExtractor {
     pub movable_cascade_mask: u8,
     pub volumetrics: VolumetricExtractState,
     pub telemetry: LightingTelemetry,
+    /// Meshes that found room on the GPU after they had been refused, when shadows were last
+    /// invalidated for it.
+    pub lifted: u64,
 }
 
 include!("lighting_shadow_settle.rs");
@@ -524,6 +530,7 @@ impl SceneLightingExtractor {
             self.extract_shadows(scene, &cam, sun, settings, static_rev, &view.table);
         } else {
             let mut table = std::mem::take(&mut self.table);
+            table.row_limit = view.table.row_limit;
             table.sync(scene);
             self.extract_shadows(scene, &cam, sun, settings, static_rev, &table);
             self.table = table;
@@ -547,6 +554,7 @@ impl SceneLightingExtractor {
                     });
             } else {
                 let mut table = std::mem::take(&mut self.table);
+                table.row_limit = view.table.row_limit;
                 if !table.is_current(scene) {
                     table.sync(scene);
                 }

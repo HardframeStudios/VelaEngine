@@ -431,8 +431,21 @@ impl<A: WebApp> State<A> {
         if let Some(panel) = &mut self.panel {
             panel.show(context, time_ms);
         }
+        for refused in self.context.lighting.take_refused() {
+            self.page
+                .error(&mut self.context, &WebError::Refused(refused));
+        }
         self.tell_gpu_errors();
         Ok(Turn::Drawn)
+    }
+
+    /// Compile what the first frame needs and draw it. Returns the pipelines that can wait.
+    pub async fn first_frame(&mut self, started_ms: f64) -> Result<PipelineSet> {
+        let rest = self.prepare().await?;
+        self.context.stats.compiled_ms = dom::now() - started_ms;
+        self.last_ms = dom::now();
+        self.frame(self.last_ms)?;
+        Ok(rest)
     }
 
     /// Compile what the first frame needs and draw it. Returns the pipelines that can wait.

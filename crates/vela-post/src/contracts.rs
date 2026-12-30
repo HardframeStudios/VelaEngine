@@ -1,7 +1,7 @@
 //! Pure-data shader contracts and GLSL wrapper helpers for `vela-post`.
 //! Has zero `wgpu` dependency so build scripts can compile custom post hooks offline.
 #[cfg(feature = "glsl")]
-use vela_shader::{CompiledShader, ShaderError};
+use vela_shader::{CompiledShader, ShaderError, ShaderFeatures};
 use vela_shader::{ShaderContract, StageMask, StorageFormat, StorageTextureAccess};
 
 pub const FRAME_BYTES: u64 = 37 * 16;
@@ -106,6 +106,15 @@ vec3 display_transform(vec3 color, vec2 uv) {{ {body} }}
 /// Compile a GLSL function body with `vec3 radiance` and `vec2 uv` in scope. Needs no GPU device.
 #[cfg(feature = "glsl")]
 pub fn custom_tonemap_shader(body: &str) -> Result<CompiledShader, ShaderError> {
+    custom_tonemap_shader_with(body, ShaderFeatures::DEFAULT)
+}
+
+/// [`custom_tonemap_shader`] for a device with `features`.
+#[cfg(feature = "glsl")]
+pub fn custom_tonemap_shader_with(
+    body: &str,
+    features: ShaderFeatures,
+) -> Result<CompiledShader, ShaderError> {
     let glsl = pre_tonemap_glsl_source(body);
     vela_shader::compile_glsl_str(
         &glsl,
@@ -113,7 +122,7 @@ pub fn custom_tonemap_shader(body: &str) -> Result<CompiledShader, ShaderError> 
             ("fullscreen.glsl", include_str!("shaders/fullscreen.glsl")),
             ("frame.glsl", include_str!("shaders/frame.glsl")),
         ],
-        pre_tonemap_contract(),
+        pre_tonemap_contract().features(features),
     )
 }
 
@@ -122,6 +131,15 @@ pub fn custom_tonemap_shader(body: &str) -> Result<CompiledShader, ShaderError> 
 /// filmic/AgX transform inside the final composite pass. Needs no GPU device.
 #[cfg(feature = "glsl")]
 pub fn display_transform_shader(body: &str) -> Result<CompiledShader, ShaderError> {
+    display_transform_shader_with(body, ShaderFeatures::DEFAULT)
+}
+
+/// [`display_transform_shader`] for a device with `features`.
+#[cfg(feature = "glsl")]
+pub fn display_transform_shader_with(
+    body: &str,
+    features: ShaderFeatures,
+) -> Result<CompiledShader, ShaderError> {
     let glsl = display_transform_glsl_source(body);
     vela_shader::compile_glsl_str(
         &glsl,
@@ -130,6 +148,6 @@ pub fn display_transform_shader(body: &str) -> Result<CompiledShader, ShaderErro
             ("frame.glsl", include_str!("shaders/frame.glsl")),
             ("composite.glsl", include_str!("shaders/composite.glsl")),
         ],
-        display_transform_contract(),
+        display_transform_contract().features(features),
     )
 }

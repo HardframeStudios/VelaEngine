@@ -124,15 +124,21 @@ impl RenderList {
         let Some(clouds) = scene.components.get::<SphereCloud>() else {
             self.cloud_instances.clear();
             self.cloud_objects.clear();
+            self.cloud_rows.clear();
             return Ok(());
         };
         if clouds.ids.len() > u32::MAX as usize {
             return Err(ViewError::TooManyInstances);
         }
+        self.cloud_rows.plan(scene, clouds);
+        let short = !self.cloud_rows.left_out.objects.is_empty();
         let mut last = (usize::MAX, 0usize);
         for (i, (&id, c)) in clouds.ids.iter().zip(&clouds.values).enumerate() {
             self.stats.spheres_considered += c.spheres().len();
             if c.layers & cam_layers == 0 || c.spheres().is_empty() {
+                continue;
+            }
+            if short && self.cloud_rows.refused.contains(&c.key()) {
                 continue;
             }
             let Some(&model) = scene.slot_visible_world(id) else {

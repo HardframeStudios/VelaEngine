@@ -38,6 +38,11 @@ pub mod weld;
 
 pub use warning::{Warning, WarningKind};
 
+/// Layers of one texture array that every WebGPU device takes.
+pub const PORTABLE_LAYERS: u32 = 256;
+/// The most that `vela::gpu::device_limits` asks a device for.
+pub const MAX_LAYERS: u32 = 2048;
+
 /// Compression effort level for BC/mobile encoders.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BakeEffort {
@@ -229,6 +234,26 @@ pub struct Bake {
 }
 
 impl Bake {
+    /// One warning for each texture array with more than [`PORTABLE_LAYERS`] layers, which some
+    /// devices refuse. An import of glTF adds them to [`Self::warnings`]. Call it for arrays of
+    /// your own: [`Self::encode`] refuses only more than [`MAX_LAYERS`].
+    pub fn layer_warnings(&self) -> impl Iterator<Item = Warning> {
+        let headers = self.textures.iter().flatten().map(|t| t.header);
+        headers
+            .filter(|header| header.layers > PORTABLE_LAYERS)
+            .map(|header| {
+                Warning::new(
+                    WarningKind::Material,
+                    format!("texture array {}", header.binding()),
+                    format!(
+                        "{} maps, but a device may take only {PORTABLE_LAYERS} in one array and \
+                         then shows none of them",
+                        header.layers
+                    ),
+                )
+            })
+    }
+
     pub fn open(path: &Path, size: u32, samples: u32) -> Result<Self> {
         Self::open_profile(path, size, samples, Profile::Bc)
     }
@@ -529,6 +554,14 @@ impl Bake {
             cfg!(target_endian = "little"),
             "VELA v1 requires little-endian storage"
         );
+        for header in self.textures.iter().flatten().map(|t| t.header) {
+            ensure!(
+                header.layers <= MAX_LAYERS,
+                "texture array {} has {} layers, the engine loads at most {MAX_LAYERS}",
+                header.binding(),
+                header.layers
+            );
+        }
         let has_dag = self.build_dag || self.geometries.iter().any(|g| g.dag().is_some());
         let mut version = if self.textures.iter().flatten().any(|t| t.header.slot >= 256) {
             PROFILE_VERSION

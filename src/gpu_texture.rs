@@ -161,12 +161,7 @@ impl TextureBindings {
         main: &w::RenderPipeline,
         table: &InstanceTable,
     ) {
-        let stamp = (
-            table.scene_id,
-            table.mesh_epoch,
-            table.instanced_epoch,
-            table.len(),
-        );
+        let stamp = table.row_stamp();
         if self.stamp == Some(stamp) {
             return;
         }

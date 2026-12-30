@@ -169,6 +169,7 @@ impl LitRenderer {
             self.encode_main_gpu_cull_into(encoder, target, main_stream, clear, hdr_on);
         } else {
             self.encode_main_legacy_into(encoder, target, main_stream, clear, hdr_on);
+            self.culler.finish_stats(encoder);
         }
     }
 
@@ -177,17 +178,17 @@ impl LitRenderer {
     /// fog, retaining the coarse tail only for that same two-phase prepass.
     #[cfg(feature = "volumetric-fog")]
     pub fn encode_volume_depth(&mut self, encoder: &mut w::CommandEncoder, two_phase: bool) {
-        let full = self
-            .occlusion
+        let whole = self
+            .screen
+            .pyramid
             .as_ref()
-            .filter(|o| two_phase && o.pyramid.valid)
-            .map(|o| (o.pyramid.texture_generation, o.pyramid.clip));
+            .filter(|pyramid| two_phase && pyramid.valid)
+            .map(|pyramid| (pyramid.texture_generation, pyramid.clip));
         self.encode_volumetrics(encoder);
-        if let (Some((generation, clip)), Some(occ)) = (full, &mut self.occlusion)
-            && occ.pyramid.texture_generation == generation
-            && occ.pyramid.clip == clip
-        {
-            occ.pyramid.valid = true;
+        if let Some(pyramid) = &mut self.screen.pyramid {
+            // Culling installed later must not start from what fog alone left.
+            pyramid.valid &= self.occlusion.is_some();
+            pyramid.valid |= whole == Some((pyramid.texture_generation, pyramid.clip));
         }
     }
 
@@ -255,13 +256,15 @@ impl LitRenderer {
                         .timers
                         .as_mut()
                         .and_then(|t| t.compute_writes(SLOT_PYRAMID));
-                    occlusion.pyramid.build_cached_timed(
-                        &self.device,
-                        encoder,
-                        (&depth.0, depth.1, depth.2),
-                        clip,
-                        ts_pyr,
-                    );
+                    if let Some(pyramid) = &mut self.screen.pyramid {
+                        pyramid.build_cached_timed(
+                            &self.device,
+                            encoder,
+                            (&depth.0, depth.1, depth.2),
+                            clip,
+                            ts_pyr,
+                        );
+                    }
                     let ts_late = self
                         .timers
                         .as_mut()
@@ -635,7 +638,7 @@ impl LitRenderer {
         pass.set_bind_group(0, &self.prepass_bg, &[]);
         #[cfg(feature = "baked-light")]
         if let Some(baked) = self.baked.get()
-            && let Some((group, _)) = baked.prepass()
+            && let Some(group) = baked.prepass()
         {
             pass.set_bind_group(3, group, &[]);
             return (&baked.prepass_pipeline, &baked.prepass_virtual);

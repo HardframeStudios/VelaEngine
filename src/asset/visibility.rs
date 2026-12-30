@@ -164,12 +164,17 @@ impl ResidencyManager {
         let bytes = metadata + payload;
         // Each page publishes its address after the initial residency clear.
         let upload = bytes + groups as u64 * 4;
-        let limit = self.budget.upload_bytes_per_frame;
-        if upload > limit {
-            return Err(BufferTooLarge {
-                required: upload,
-                limit,
-            });
+        let admitted = self.reserve_geometry(pool, bytes, upload).and_then(|room| {
+            if room {
+                pool.ensure(&self.device, &self.queue, geometry)?;
+                self.flat_bytes += metadata;
+                self.stats.geometry_uploaded += upload;
+                self.stats.geometry_bytes += bytes;
+            }
+            Ok(room)
+        });
+        if let Err(error) = admitted {
+            self.reject(geometry.key(), error);
         }
         if upload > self.remaining_upload() {
             return Ok(false);

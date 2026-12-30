@@ -9,7 +9,7 @@ pub use stage::*;
 use super::{BufferTooLarge, GeometryPool, w};
 use crate::{
     shader::{
-        FAST_PIPELINE_OPTIONS, StageResources, create_trusted_shader_module,
+        FAST_PIPELINE_OPTIONS, ShaderFeatures, StageResources, create_trusted_shader_module,
         gpu_bridge::{LazyCompute, LazyPipeline},
     },
     view::{Instance, InstanceTable},
@@ -194,6 +194,8 @@ pub struct InstanceBuffer {
     /// Encoder-ordered staging slots and pending uploads for [`Self::upload_scattered`].
     pub staged: InstanceStager,
     pub scatter_pipeline: ScatterPipeline,
+    /// Takes `buffer` when a larger one replaces it, see [`GeometryPool::retired`].
+    pub retired: Retired,
 }
 
 impl InstanceBuffer {
@@ -221,7 +223,15 @@ impl InstanceBuffer {
             scatter: None,
             staged: InstanceStager::default(),
             scatter_pipeline: ScatterPipeline::new(device),
+            retired: Retired::default(),
         }
+    }
+
+    /// How many rows the device can hold. [`Self::upload`] refuses a longer table as a whole;
+    /// [`RenderList::fit_device`](crate::view::RenderList::fit_device) keeps it short enough.
+    pub fn max_rows(device: &w::Device) -> usize {
+        let bytes = GeometryPool::storage_limit(device) / Self::BYTES;
+        bytes.min(1 << crate::view::lod::ROW_BITS) as usize
     }
 
     /// Have the way for sparse edits ready before the first of them.
@@ -418,8 +428,7 @@ impl InstanceBuffer {
         let mut switched = false;
         let mut brand_new = false;
         if rows > self.capacity {
-            let limit = GeometryPool::storage_limit(device)
-                .min((1u64 << crate::view::lod::ROW_BITS) * Self::BYTES);
+            let limit = Self::max_rows(device) as u64 * Self::BYTES;
             if rows * Self::BYTES > limit {
                 return Err(BufferTooLarge {
                     required: rows * Self::BYTES,
@@ -430,6 +439,8 @@ impl InstanceBuffer {
                 .checked_next_power_of_two()
                 .unwrap_or(limit / Self::BYTES)
                 .min(limit / Self::BYTES);
+            // Another renderer of the scene can have prepared a frame with it.
+            self.retired.retire_after_next(&self.buffer);
             self.buffer = Self::storage(device, self.capacity);
             self.lease = crate::gpu::GpuRef::new(());
             self.flight = Arc::new(BufferFlight::default());
@@ -753,6 +764,17 @@ pub struct GpuScene {
 }
 
 impl GpuScene {
+    /// Destroy every buffer that a larger one replaces, once no frame uses it. For renderers
+    /// that hold [`GeometryPool::retired`] for whatever they record.
+    pub fn free_replaced(&mut self) {
+        if !self.pool.retired.is_on() {
+            self.pool.retired = Retired::on();
+            self.instances.retired = self.pool.retired.clone();
+        }
+    }
+}
+
+impl GpuScene {
     pub fn new(device: &w::Device) -> Self {
         Self {
             pool: GeometryPool::new(device),
@@ -801,6 +823,17 @@ pub const OPTIONAL_FEATURES: w::Features = w::Features::TIMESTAMP_QUERY
     } else {
         w::Features::empty()
     });
+
+// A shader compiled with the default features must run on the device of [`device_descriptor`],
+// and what that device has must be in the default. If Vela starts to ask for a feature that
+// shaders depend on, this fails: add it to the default if every device has it.
+// 16-bit textures are for sampling, contracts have no such storage format.
+const _: () = assert!(
+    ShaderFeatures::DEFAULT.contains(ShaderFeatures::from_wgpu(
+        OPTIONAL_FEATURES.difference(TEXTURE_FEATURES)
+    )),
+    "OPTIONAL_FEATURES has a feature for shaders that ShaderFeatures::DEFAULT lacks"
+);
 
 /// Instance flags for Vela: wgpu's defaults for the build, minus its re-validation
 /// of indirect draw and dispatch arguments in release builds. That check runs

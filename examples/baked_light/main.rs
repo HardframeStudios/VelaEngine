@@ -3,10 +3,13 @@
 //! light map, the rest by vertex. The hour only moves weights. A lantern stays live and adds
 //! to it. Space holds the hour, left and right move it, `B` compares with live light alone.
 //! `--headless [--frames N] [--hour 0..1] [--live] [--output PNG]`, `--benchmark [--save]`.
+//! `--rooms [--cold]` goes from the courtyard to a hall and back, see [`rooms`].
 #[path = "bake.rs"]
 pub mod bake;
 #[path = "../garden_sim/report.rs"]
 pub mod report;
+#[path = "rooms.rs"]
+pub mod rooms;
 
 use anyhow::{Context, Result, bail, ensure};
 use bake::{Bake, Block, Sky};
@@ -41,6 +44,9 @@ pub struct Options {
     pub benchmark: bool,
     pub save: bool,
     pub live: bool,
+    pub rooms: bool,
+    /// Change rooms without having prepared the next one.
+    pub cold: bool,
     pub frames: Option<u32>,
     pub hour: Option<f32>,
     pub output: Option<String>,
@@ -56,6 +62,8 @@ impl Options {
                 "--benchmark" => (o.benchmark, o.headless) = (true, true),
                 "--save" => o.save = true,
                 "--live" => o.live = true,
+                "--rooms" => o.rooms = true,
+                "--cold" => o.cold = true,
                 "--frames" => o.frames = Some(value()?.parse()?),
                 "--hour" => o.hour = Some(value()?.parse()?),
                 "--output" => o.output = Some(value()?),
@@ -101,10 +109,10 @@ impl Demo {
         let blocks = bake::courtyard();
         let mut geometries = Vec::with_capacity(blocks.len());
         for block in &blocks {
-            geometries.push(bake::cells(block.half)?);
+            geometries.push(bake::cells(block.half, bake::COURTYARD.cell)?);
         }
         let start = Instant::now();
-        let Bake { light, maps } = bake::bake(&blocks, &geometries)?;
+        let Bake { light, maps } = bake::bake(&blocks, &geometries, bake::COURTYARD.rays)?;
         let bake_ms = start.elapsed().as_secs_f64() * 1e3;
         let layout = TextureLayout {
             size: w::Extent3d {
@@ -285,6 +293,9 @@ impl Demo {
                 hud.render_overlay(encoder, &self.device, &self.queue, target);
             },
         )?;
+        for refused in self.pipe.take_refused() {
+            eprintln!("{refused}");
+        }
         let target = LiveTarget {
             scene: &self.scene,
             time: self.time,
@@ -372,6 +383,11 @@ pub fn main() -> Result<()> {
             frames: opts.frames,
             ..Default::default()
         };
+        if opts.rooms {
+            return run_window_with(config, move |adapter, format, size| {
+                rooms::Rooms::new(adapter, format, size, &opts)
+            });
+        }
         return run_window_with(config, move |adapter, format, size| {
             Demo::new(adapter, format, size, &opts)
         });
@@ -385,6 +401,9 @@ pub fn main() -> Result<()> {
         },
     ))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
+    if opts.rooms {
+        return rooms::headless(&adapter, format, &opts);
+    }
     let mut demo = Demo::new(&adapter, format, SIZE, &opts)?;
     let target = demo.device.create_texture(&w::TextureDescriptor {
         label: Some("baked light"),

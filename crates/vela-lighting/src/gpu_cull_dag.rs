@@ -518,11 +518,16 @@ impl GpuClusterCuller {
         let ran_w = std::mem::replace(&mut self.frame_ran_whole, false);
         let ran_any = ran_c || ran_d || ran_w;
         self.last_encoded_any = ran_any;
+        if !ran_d && !self.camera_may_overflow() {
+            self.lost.camera = 0;
+        }
         if !ran_any {
             if !self.stats_pending {
                 self.latest_stats = OcclusionStats::default();
             }
-            return;
+            if !self.has_unread_losses() {
+                return;
+            }
         }
         if self.stats_pending {
             return;
@@ -554,6 +559,7 @@ impl GpuClusterCuller {
                 CLUSTER_STATS_BYTES,
             );
         }
+        self.copy_losses(encoder, ran_d);
         let tx = self.stats_tx.clone();
         encoder.map_buffer_on_submit(&self.stats_staging, w::MapMode::Read, .., move |r| {
             let _ = tx.try_send(r.is_ok());
@@ -589,10 +595,11 @@ impl GpuClusterCuller {
                         };
                     }
                     let [de, dl, dc, _] = if self.inflight_dag {
-                        bytemuck::pod_read_unaligned::<[u32; 4]>(&bytes[dag..])
+                        bytemuck::pod_read_unaligned::<[u32; 4]>(&bytes[dag..dag + 16])
                     } else {
                         [0; 4]
                     };
+                    Self::read_losses(&mut self.lost, &bytes);
                     let early_drawn = ce.saturating_add(de).saturating_add(we);
                     let late_drawn = cl.saturating_add(dl).saturating_add(wl);
                     let candidates = cc.saturating_add(dc).saturating_add(wc);

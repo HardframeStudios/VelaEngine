@@ -133,7 +133,11 @@ pub struct MeshKind {
     pub layers: u32,
     pub cast_shadows: bool,
     pub static_caster: bool,
+    /// Whether the kind is drawn by clusters. `key` has what the mesh asks for.
     pub use_clusters: bool,
+    /// The material whose maps the clusters would lose, see [`super::mapped`].
+    #[cfg(feature = "advanced-lighting")]
+    pub whole_for: Option<u32>,
     pub max_distance: f32,
     pub min_screen_pixels: f32,
     pub lod_bias: f32,
@@ -156,6 +160,12 @@ pub struct MeshKinds {
     pub slots: u32,
     /// Slots of the kinds in use.
     pub live_slots: u32,
+    /// The materials with maps, if meshes that would lose them are to be drawn whole.
+    #[cfg(feature = "advanced-lighting")]
+    pub mapped: Option<std::sync::Arc<super::mapped::MappedMaterials>>,
+    /// Kinds in use that are drawn whole for that reason.
+    #[cfg(feature = "advanced-lighting")]
+    pub whole: usize,
 }
 impl MeshKind {
     pub fn blank() -> Self {
@@ -171,6 +181,8 @@ impl MeshKind {
             static_caster: false,
             deformable: false,
             use_clusters: false,
+            #[cfg(feature = "advanced-lighting")]
+            whole_for: None,
             max_distance: 0.0,
             min_screen_pixels: 0.0,
             lod_bias: 1.0,
@@ -197,6 +209,10 @@ impl MeshKinds {
         self.last = None;
         self.slots = 0;
         self.live_slots = 0;
+        #[cfg(feature = "advanced-lighting")]
+        {
+            self.whole = 0;
+        }
     }
     /// Index of the kind of `mesh`, created on first sight. Does not count the row.
     #[inline]
@@ -245,6 +261,8 @@ impl MeshKinds {
             static_caster: mesh.static_caster && !mesh.deformable(),
             deformable: mesh.deformable(),
             use_clusters: mesh.use_clusters,
+            #[cfg(feature = "advanced-lighting")]
+            whole_for: None,
             max_distance: f32::from_bits(key.max_distance),
             min_screen_pixels: f32::from_bits(key.min_screen_pixels),
             lod_bias: f32::from_bits(key.lod_bias),
@@ -257,6 +275,11 @@ impl MeshKinds {
         kind.first_slot = self.slots;
         self.slots += count;
         self.live_slots += count;
+        #[cfg(feature = "advanced-lighting")]
+        {
+            Self::choose_clusters(self.mapped.as_deref(), &mut kind);
+            self.whole += usize::from(kind.whole_for.is_some());
+        }
         let key = kind.key;
         let index = match self.free.pop() {
             Some(index) => {
@@ -283,6 +306,10 @@ impl MeshKinds {
             return;
         }
         self.live_slots -= kind.levels.len() as u32;
+        #[cfg(feature = "advanced-lighting")]
+        {
+            self.whole -= usize::from(kind.whole_for.take().is_some());
+        }
         kind.levels = Box::default();
         kind.owner = None;
         self.map.remove(&kind.key);

@@ -379,6 +379,8 @@ impl Probe {
                 "area": 0.5 * normal.length()
             })
         });
+        #[cfg(feature = "gpu")]
+        warnings.extend(refused_warnings(scene, view));
         Ok(Frame {
             sample: Sample {
                 frame: time.frame(),
@@ -432,6 +434,67 @@ pub fn lens(camera: &Camera) -> Lens {
         far: camera.far,
         layers: camera.layers,
         lod_pixels: camera.lod_pixels,
+    }
+}
+
+/// One line for each [`crate::gpu::Refused`] of the last frame that is in the scene.
+#[cfg(feature = "gpu")]
+pub fn refused_warnings<'a>(
+    scene: &'a Scene,
+    view: &'a RenderList,
+) -> impl Iterator<Item = String> + 'a {
+    use crate::gpu::Refused;
+    view.refused.iter().filter_map(move |refused| {
+        let room = match refused {
+            Refused::Mesh(room) | Refused::Clusters(room) | Refused::Cloud(room) => room,
+            Refused::Instances(rows) | Refused::Clouds(rows) => {
+                return Some(match rows.object {
+                    Some(id) => format!("{} · {refused}", id.debug_id()),
+                    None => refused.to_string(),
+                });
+            }
+            #[cfg(feature = "baked-light")]
+            Refused::BakedLight(_) => return Some(refused.to_string()),
+            #[cfg(feature = "advanced-lighting")]
+            Refused::UntexturedClusters(why) => {
+                return Some(match why.object {
+                    Some(id) => format!("{} · {refused}", id.debug_id()),
+                    None => refused.to_string(),
+                });
+            }
+        };
+        let drawn_with = |mesh: &Mesh| {
+            mesh.geometry.key() == room.key || mesh.lods().any(|(_, level)| level.key() == room.key)
+        };
+        let single = scene.iter::<Mesh>().filter(|(_, mesh)| drawn_with(mesh));
+        let many = scene
+            .iter::<crate::three::InstancedMesh>()
+            .filter(|(_, many)| drawn_with(&many.mesh));
+        let mut ids = (single.map(|(id, _)| id)).chain(many.map(|(id, _)| id));
+        #[cfg(feature = "clouds")]
+        let mut ids = ids.by_ref().chain(
+            (scene.iter::<crate::cloud::SphereCloud>())
+                .filter(|(_, cloud)| cloud.key() == room.key)
+                .map(|(id, _)| id),
+        );
+        let first = ids.next()?.debug_id();
+        Some(match ids.count() {
+            0 => format!("{first} · {refused}"),
+            more => format!("{first} and {more} more · {refused}"),
+        })
+    })
+}
+
+/// Show how many triangles full buffers left out of the picture, if any.
+#[cfg(feature = "lighting")]
+pub fn lost_triangle_metrics(frame: &mut Frame, lost: crate::lighting::LostTriangles) {
+    for (name, count) in [
+        ("Triangles lost: camera", lost.camera),
+        ("Triangles lost: shadows", lost.shadows),
+    ] {
+        if count > 0 {
+            frame.metric(name, count);
+        }
     }
 }
 

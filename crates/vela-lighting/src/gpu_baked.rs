@@ -1,5 +1,6 @@
-//! Baked light on the GPU: its own prepass and resolve pipelines, one screen target and
-//! bind group 3. Transparent surfaces have a pipeline of their own, see `gpu_baked_blend.rs`.
+//! Baked light on the GPU: its own prepass and resolve pipelines, bind group 3 and one target
+//! of the screen, [`ScreenTargets::baked_view`]. Transparent surfaces have a pipeline of their
+//! own, see `gpu_baked_blend.rs`.
 //!
 //! [`crate::gpu::LitRenderer`] draws with them only in a frame that sees a lit surface, see
 //! [`BakedState::active`]. Any other frame uses the pipelines, targets and bindings it always
@@ -87,8 +88,8 @@ pub struct BakedState {
     /// Bound while there are no maps.
     pub no_maps: w::TextureView,
     pub inputs: Option<BakedInputs>,
-    /// The screen target and the [`ScreenTargets::generation`] it belongs to.
-    pub target: Option<(u64, w::TextureView)>,
+    /// The [`ScreenTargets::generation`] of the target in `groups`.
+    pub screen_generation: u64,
     /// Group 3 of the prepass and of the resolve.
     pub groups: Option<(w::BindGroup, w::BindGroup)>,
     #[cfg(feature = "hdr-transparency")]
@@ -223,7 +224,7 @@ impl BakedState {
             resolve_bgl,
             no_maps,
             inputs: None,
-            target: None,
+            screen_generation: 0,
             groups: None,
             #[cfg(feature = "hdr-transparency")]
             blend: crate::gpu_baked_blend::BakedBlend::new(renderer),
@@ -242,40 +243,42 @@ impl BakedState {
         set.add(&self.blend.pipeline);
     }
 
-    /// Bind `inputs` and the target of `screen`. Nothing is created while both stay the same.
-    pub fn bind(&mut self, device: &w::Device, screen: &ScreenTargets, inputs: &BakedInputs) {
-        let resized = !matches!(&self.target, Some((made, _)) if *made == screen.generation);
-        if !resized && self.groups.is_some() && self.inputs.as_ref() == Some(inputs) {
+    /// Bind `inputs` and the target of `screen`, made at the first call for it. Nothing is
+    /// created while both stay the same.
+    pub fn bind(&mut self, device: &w::Device, screen: &mut ScreenTargets, inputs: &BakedInputs) {
+        let same_inputs = self.groups.is_some() && self.inputs.as_ref() == Some(inputs);
+        if same_inputs && self.screen_generation == screen.generation {
             return;
         }
-        if resized {
-            let target = create_2d(
+        let (width, height) = (screen.width, screen.height);
+        let target = &*screen.baked_view.get_or_insert_with(|| {
+            create_2d(
                 device,
                 "vela-lighting baked light",
-                screen.width,
-                screen.height,
+                width,
+                height,
                 BAKED_FORMAT,
                 w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
-            );
-            self.target = Some((screen.generation, target.create_view(&Default::default())));
-        }
-        let Some((_, target)) = &self.target else {
-            return;
-        };
+            )
+            .create_view(&Default::default())
+        });
         let records = w::BindGroupEntry {
             binding: 0,
             resource: inputs.records.as_entire_binding(),
         };
-        let prepass = device.create_bind_group(&w::BindGroupDescriptor {
-            label: Some("vela-lighting baked prepass bg"),
-            layout: &self.prepass_bgl,
-            entries: &[
-                records.clone(),
-                w::BindGroupEntry {
-                    binding: 1,
-                    resource: inputs.vertices.as_entire_binding(),
-                },
-            ],
+        let made = self.groups.take().filter(|_| same_inputs);
+        let prepass = made.map(|(prepass, _)| prepass).unwrap_or_else(|| {
+            device.create_bind_group(&w::BindGroupDescriptor {
+                label: Some("vela-lighting baked prepass bg"),
+                layout: &self.prepass_bgl,
+                entries: &[
+                    records.clone(),
+                    w::BindGroupEntry {
+                        binding: 1,
+                        resource: inputs.vertices.as_entire_binding(),
+                    },
+                ],
+            })
         });
         let resolve = device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("vela-lighting baked resolve bg"),
@@ -299,11 +302,14 @@ impl BakedState {
             ],
         });
         self.groups = Some((prepass, resolve));
-        #[cfg(feature = "hdr-transparency")]
-        {
-            self.blend.group = None;
+        if !same_inputs {
+            #[cfg(feature = "hdr-transparency")]
+            {
+                self.blend.group = None;
+            }
+            self.inputs = Some(inputs.clone());
         }
-        self.inputs = Some(inputs.clone());
+        self.screen_generation = screen.generation;
     }
 
     /// The resolve into the HDR intermediate, or straight into the target.
@@ -394,7 +400,7 @@ impl LitRenderer {
         };
         baked.active = inputs.is_some();
         if let Some(inputs) = inputs {
-            baked.bind(&self.device, &self.screen, inputs);
+            baked.bind(&self.device, &mut self.screen, inputs);
         }
     }
 }

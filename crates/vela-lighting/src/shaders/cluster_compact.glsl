@@ -246,15 +246,20 @@ void main() {
     uint draw_idx_slot = (params.limits.y != 0u) ? 20u : 8u;
     uint max_idx = (params.limits.x / 3u) * 3u;
     if (params.limits.z == 0u) {
-        atomicMin(ctrl[draw_idx_slot], max_idx);
+        uint wanted = atomicMin(ctrl[draw_idx_slot], max_idx);
+        atomicAdd(ctrl[39], (max(wanted, max_idx) - max_idx) / 3u);
         return;
     }
     // Both kinds share the buffer from its two ends. Where they met, neither is whole.
     uint cut_idx_slot = (params.limits.y != 0u) ? 56u : 48u;
-    uint solid = min(atomicAdd(ctrl[draw_idx_slot], 0u), max_idx);
-    uint cut = min(atomicAdd(ctrl[cut_idx_slot], 0u), max_idx);
-    atomicExchange(ctrl[draw_idx_slot], min(solid, max_idx - cut));
+    uint solid_wanted = atomicAdd(ctrl[draw_idx_slot], 0u);
+    uint cut_wanted = atomicAdd(ctrl[cut_idx_slot], 0u);
+    uint solid = min(solid_wanted, max_idx);
+    uint cut = min(cut_wanted, max_idx);
+    uint solid_drawn = min(solid, max_idx - cut);
+    atomicExchange(ctrl[draw_idx_slot], solid_drawn);
     cut = min(cut, max_idx - solid);
+    atomicAdd(ctrl[39], (solid_wanted - solid_drawn + cut_wanted - cut) / 3u);
     atomicExchange(ctrl[cut_idx_slot], cut);
     atomicExchange(ctrl[cut_idx_slot + 2u], max_idx - cut);
 }

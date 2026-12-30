@@ -15,6 +15,7 @@ use wgpu as w;
 
 pub mod admission;
 pub mod handoff;
+pub mod meshes;
 
 #[derive(Debug, Clone, Copy)]
 pub struct ResourceBudget {
@@ -52,6 +53,8 @@ impl ResourceBudget {
 #[derive(Default, Clone, Copy, Debug)]
 pub struct ResourceStats {
     pub created: usize,
+    /// Requested this frame and skipped: images ([`Entry::error`]), geometry
+    /// ([`ResidencyManager::rejected`]) and instance pages (`InstanceStream::failed`).
     pub failed: usize,
     pub geometry_bytes: u64,
     /// Includes partially uploaded allocations and old versions during replacement.
@@ -308,6 +311,9 @@ pub struct ResidencyManager {
     pub sequence: u64,
     /// Fixed geometry payload: indexed ranges, flat clusters and DAG metadata.
     pub flat_bytes: u64,
+    /// Geometry ([`crate::geometry::Geometry::key`]) that no later frame can admit under
+    /// this budget, and why. Cleared by [`Self::begin_frame`].
+    pub rejected: Vec<(usize, BufferTooLarge)>,
     #[cfg(feature = "range-streaming")]
     pub pages: super::ranges::PageCache,
     #[cfg(feature = "pbr")]
@@ -335,6 +341,7 @@ impl ResidencyManager {
             generation: 0,
             sequence: 0,
             flat_bytes: 0,
+            rejected: Vec::with_capacity(8),
             #[cfg(feature = "range-streaming")]
             pages: super::ranges::PageCache::new(32 << 20),
             #[cfg(feature = "pbr")]
@@ -347,6 +354,7 @@ impl ResidencyManager {
         #[cfg(feature = "range-streaming")]
         self.pages.poll();
         self.stats = ResourceStats::default();
+        self.rejected.clear();
         pool.release_dead();
         pool.strict_budget = true;
         pool.policy = StreamingPolicy::Budgeted {

@@ -165,6 +165,13 @@ pub struct InstanceTable {
     pub rebuilds: u64,
     /// Rows written by the last sync.
     pub refreshed: usize,
+    /// The most rows that the table may have. `None`: as many as the scene needs.
+    /// [`Self::left_out`] tells what found no place.
+    pub row_limit: Option<usize>,
+    pub plan: RowPlan,
+    pub left_out: LeftOut,
+    #[cfg(feature = "advanced-lighting")]
+    pub drawn_whole: super::mapped::DrawnWhole,
 }
 impl InstanceTable {
     /// Pre-allocate all row streams for `rows` meshes.
@@ -212,6 +219,11 @@ impl InstanceTable {
             caster_version: 0,
             rebuilds: 0,
             refreshed: 0,
+            row_limit: None,
+            plan: RowPlan::default(),
+            left_out: LeftOut::default(),
+            #[cfg(feature = "advanced-lighting")]
+            drawn_whole: Default::default(),
         }
     }
 }
@@ -295,6 +307,20 @@ impl Rows<'_> {
             self.double_sided[i] = sides(&im.mesh, world);
             self.lod_scale[i] = stretch(world.matrix3);
         }
+    }
+}
+/// A single-sided row whose world matrix mirrors it: its front faces wind the other way.
+pub const MIRRORED: u8 = 2;
+
+/// Value of [`InstanceTable::double_sided`] for a mesh under `world`.
+#[inline]
+pub fn sides(mesh: &Mesh, world: Affine3A) -> u8 {
+    if mesh.double_sided {
+        1
+    } else if world.matrix3.determinant() < 0. {
+        MIRRORED
+    } else {
+        0
     }
 }
 /// A single-sided row whose world matrix mirrors it: its front faces wind the other way.
@@ -435,10 +461,7 @@ impl InstanceTable {
             && self.graph_epoch == scene.graph.epoch
             && self.mesh_epoch == meshes.map_or(0, |m| m.epoch)
             && self.instanced_epoch == instanced.map_or(0, |c| c.epoch)
-            && self.base_mesh_rows == meshes.map_or(0, |m| m.ids.len())
-            && self.len()
-                == meshes.map_or(0, |m| m.ids.len())
-                    + instanced.map_or(0, |c| c.values.iter().map(InstancedMesh::len).sum())
+            && self.is_planned(Self::wanted_rows(meshes, instanced))
     }
     /// Mirror a clean scene (see [`Scene::update_world`]). Returns the rows written.
     pub fn sync(&mut self, scene: &Scene) -> usize {
@@ -453,6 +476,13 @@ impl InstanceTable {
         if instanced.is_some() || !self.instanced_spans.is_empty() {
             return self.sync_with_instanced(scene, meshes, instanced);
         }
+        let wanted = Self::wanted_rows(meshes, None);
+        let planned = self.plan.limit == self.row_limit;
+        let rows = if self.is_planned(wanted) && self.left_out.skipped.is_empty() {
+            self.plan.base
+        } else {
+            self.plan_rows(scene, None, wanted).base
+        };
         let Some(meshes) = meshes else {
             if !self.is_empty() {
                 self.dirty.clear();
@@ -477,7 +507,7 @@ impl InstanceTable {
         };
         let graph = &scene.graph;
         let old_graph_epoch = self.graph_epoch;
-        let same_scene = !self.force_rebuild && self.scene_id == scene.id.get();
+        let same_scene = !self.force_rebuild && planned && self.scene_id == scene.id.get();
         let moved = graph.moved_since(self.graph_epoch);
         let edited = meshes.rows_since(self.mesh_epoch);
         self.refreshed = match (moved, edited) {
@@ -485,7 +515,7 @@ impl InstanceTable {
             // Preserve the last delta for GPU readers still one version behind.
             (Some(slots), Some(([], [])))
                 if same_scene
-                    && self.len() == meshes.ids.len()
+                    && self.len() == rows
                     && slots.iter().copied().flatten().all(|&slot| {
                         meshes
                             .sparse
@@ -499,7 +529,7 @@ impl InstanceTable {
                 0
             }
             (Some(slots), Some(edited_runs)) if same_scene => {
-                self.fit_rows(meshes.ids.len());
+                self.fit_rows(rows);
                 self.dirty.clear();
                 self.version = self.version.wrapping_add(1);
                 self.prev_graph_epoch = old_graph_epoch;
@@ -735,7 +765,9 @@ impl InstanceTable {
         worlds: &[Affine3A],
         inherited: &[u8],
     ) -> usize {
-        let rows = meshes.ids.len();
+        let rows = self
+            .row_limit
+            .map_or(meshes.ids.len(), |limit| meshes.ids.len().min(limit));
         self.resize(rows);
         self.kinds.clear();
         self.dirty.clear();

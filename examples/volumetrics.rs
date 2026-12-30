@@ -639,6 +639,9 @@ impl vela::preview::WindowHost for VolumetricsHost {
                 }
             },
         )?;
+        for refused in self.pipeline.take_refused() {
+            eprintln!("{refused}");
+        }
         self.cpu_ms = t0.elapsed().as_secs_f64() * 1000.0;
         devtools::publish(
             &mut self.dt_bridge,

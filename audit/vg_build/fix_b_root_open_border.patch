@@ -1,0 +1,13 @@
+diff --git a/src/dag_hierarchy.rs b/src/dag_hierarchy.rs
+index ad66036..4a0eab2 100644
+--- a/src/dag_hierarchy.rs
++++ b/src/dag_hierarchy.rs
+@@ -117,7 +117,7 @@ pub fn simplify_one_group(
+                         ws.local_locked
+                             .push(!ctx.unlock_all && ctx.locked_canon[cv as usize]);
+                         ws.local_open
+-                            .push(!ctx.unlock_all && ctx.open_canon[cv as usize]);
++                            .push(ctx.open_canon[cv as usize]); // AUDIT PoC fix B: keep open borders in the root merge
+                         ws.local_rep.push(next);
+                         ws.local_quadrics.push(Quadric::default());
+                         if next_idx < ws.local_vtris.len() {

@@ -1,0 +1,13 @@
+ 22:56:37 up 8 days,  3:19,  1 user,  load average: 12.00, 12.47, 15.74
+meshoptimizer 67a14bf clusterlod, clodDefaultConfig(128), single thread, taskset -c 0
+terrain256.bin: 131072 tris, 7 runs median 141.5 ms (min 140.2 max 143.0) = 0.93 Mtri/s; groups 133 clusters 2140 total tris 261862 levels 11; tris/level: 131072 65511 32731 16352 8169 4082 2040 1019 508 253 125
+terrain512.bin: 524288 tris, 7 runs median 597.7 ms (min 584.6 max 742.5) = 0.88 Mtri/s; groups 526 clusters 8574 total tris 1047961 levels 13; tris/level: 524288 262095 130951 65422 32685 16335 8161 4079 2038 1019 508 254 126
+terrain1024.bin: 2097152 tris, 3 runs median 2441.3 ms (min 2438.8 max 2480.6) = 0.86 Mtri/s; groups 2092 clusters 34201 total tris 4192346 levels 15; tris/level: 2097152 1048415 523861 261729 130760 65327 32638 16308 8151 4070 2033 1016 508 253 125
+terrain1500.bin: 4500000 tris, 3 runs median 4776.6 ms (min 4765.6 max 5058.0) = 0.94 Mtri/s; groups 4509 clusters 73462 total tris 8996045 levels 17; tris/level: 4500000 2249612 1124103 561637 280596 140182 70040 34999 17485 8737 4364 2180 1090 544 272 136 68
+ 22:57:04 up 8 days,  3:20,  1 user,  load average: 10.01, 11.98, 15.49
+vela single thread, taskset -c 0
+terrain 256x256: 131072 tris, 15 runs: median 221.0 ms (min 217.3 max 227.9) = 0.59 Mtri/s; allocs 31711 reallocs 6196 (289.2 per 1k tris), 95.1 MiB requested; groups 272 levels 8
+terrain 512x512: 524288 tris, 15 runs: median 909.3 ms (min 894.6 max 923.2) = 0.58 Mtri/s; allocs 94111 reallocs 18430 (214.7 per 1k tris), 368.5 MiB requested; groups 1062 levels 10
+terrain 1024x1024: 2097152 tris, 5 runs: median 3713.5 ms (min 3687.2 max 3780.3) = 0.56 Mtri/s; allocs 330122 reallocs 59492 (185.8 per 1k tris), 1465.8 MiB requested; groups 4254 levels 13
+terrain 1500x1500: 4500000 tris, 5 runs: median 8020.6 ms (min 7928.0 max 8141.9) = 0.56 Mtri/s; allocs 688908 reallocs 118499 (179.4 per 1k tris), 3109.7 MiB requested; groups 9207 levels 16
+ 22:58:46 up 8 days,  3:22,  1 user,  load average: 6.76, 10.21, 14.47

@@ -1,0 +1,33 @@
+test g1_g2_cone_perspective ... cone-persp | terrain 96x96 / 200 m  | identity             | tested  201984 culled  28312 culled-but-front-facing 0 front tris lost 0
+cone-persp | terrain 96x96 / 200 m  | scale (4,1,1)        | tested  201984 culled  61550 culled-but-front-facing 0 front tris lost 0
+cone-persp | terrain 96x96 / 200 m  | scale (1,0.1,1)      | tested  201984 culled  85523 culled-but-front-facing 0 front tris lost 0
+cone-persp | terrain 96x96 / 200 m  | shear xy 1.5 + rot   | tested  201984 culled  36785 culled-but-front-facing 0 front tris lost 0
+cone-persp | sphere r=2.5           | identity             | tested   33408 culled   2875 culled-but-front-facing 0 front tris lost 0
+cone-persp | sphere r=2.5           | scale (4,1,1)        | tested   33408 culled   5744 culled-but-front-facing 0 front tris lost 0
+cone-persp | sphere r=2.5           | scale (1,0.1,1)      | tested   33408 culled   6753 culled-but-front-facing 0 front tris lost 0
+cone-persp | sphere r=2.5           | shear xy 1.5 + rot   | tested   33408 culled   4810 culled-but-front-facing 0 front tris lost 0
+test g6_cone_ortho ... cone-ortho | sphere | identity             | tested 5568 culled 1261 culled-but-front-facing 0 front tris lost 0
+cone-ortho | sphere | scale (4,1,1)        | tested 5568 culled 1337 culled-but-front-facing 0 front tris lost 0
+cone-ortho | sphere | scale (1,0.1,1)      | tested 5568 culled 1379 culled-but-front-facing 0 front tris lost 0
+cone-ortho | sphere | shear xy 1.5 + rot   | tested 5568 culled 1269 culled-but-front-facing 0 front tris lost 0
+test n1_crossfade_rank_monotone ... rank | terrain 96x96 / 200 m  | identity             | width 0.1: parent edges 88400 inverted 0 (max 0 ranks); max projected error still drawn coarse 1.142 px (budget 1 px)
+rank | terrain 96x96 / 200 m  | identity             | width 0.5: parent edges 88400 inverted 0 (max 0 ranks); max projected error still drawn coarse 1.893 px (budget 1 px)
+rank | terrain 96x96 / 200 m  | scale (4,1,1)        | width 0.1: parent edges 88400 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | terrain 96x96 / 200 m  | scale (4,1,1)        | width 0.5: parent edges 88400 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | terrain 96x96 / 200 m  | scale (1,0.1,1)      | width 0.1: parent edges 88400 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | terrain 96x96 / 200 m  | scale (1,0.1,1)      | width 0.5: parent edges 88400 inverted 0 (max 0 ranks); max projected error still drawn coarse 1.868 px (budget 1 px)
+rank | terrain 96x96 / 200 m  | shear xy 1.5 + rot   | width 0.1: parent edges 88400 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | terrain 96x96 / 200 m  | shear xy 1.5 + rot   | width 0.5: parent edges 88400 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | sphere r=2.5           | identity             | width 0.1: parent edges 14800 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | sphere r=2.5           | identity             | width 0.5: parent edges 14800 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | sphere r=2.5           | scale (4,1,1)        | width 0.1: parent edges 14800 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | sphere r=2.5           | scale (4,1,1)        | width 0.5: parent edges 14800 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | sphere r=2.5           | scale (1,0.1,1)      | width 0.1: parent edges 14800 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | sphere r=2.5           | scale (1,0.1,1)      | width 0.5: parent edges 14800 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | sphere r=2.5           | shear xy 1.5 + rot   | width 0.1: parent edges 14800 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+rank | sphere r=2.5           | shear xy 1.5 + rot   | width 0.5: parent edges 14800 inverted 0 (max 0 ranks); max projected error still drawn coarse 0.000 px (budget 1 px)
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.19s
+test g10_pool_repack_mixed_flat_and_dag ... pool | adapter llvmpipe (LLVM 21.1.8, 256 bits)
+pool | after DAG upload: cluster_len 23, cluster_capacity 256; flat geometry: 242 clusters
+pool | ensure returned Ok; cluster_len 265 cluster_capacity 512 (overrun if len > capacity: false)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 0.49s

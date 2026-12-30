@@ -1,0 +1,8 @@
+
+running 1 test
+test z_screen_triangle_sizes ... first-person 1.7 m: cut 6895 clusters; 176017 on-screen tris; area px^2 median 4.04; share < 0.5 px^2 11.3%, < 1 20.4%, < 4 49.8%, < 16 80.2%
+aerial 300 m: cut 5589 clusters; 303861 on-screen tris; area px^2 median 1.85; share < 0.5 px^2 22.7%, < 1 36.3%, < 4 68.1%, < 16 91.1%
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 2.85s
+

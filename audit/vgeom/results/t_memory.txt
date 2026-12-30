@@ -1,0 +1,10 @@
+
+running 1 test
+test t_memory_and_packing_bound ... == garden_ground(0,0) 56x56: base pool copy 0.15 MiB; DAG payload 0.13 MiB (meta 0.00, vert words 0.08 incl. lattice headers 0.00, tris 0.04); base / payload 1.15
+   positions 0.05 -> 0.05 MiB (55.9 bits/vert), normals 32 -> 24 bits (oct12 max err 0.0442 deg, mean 0.0078 deg), tris 0.04 -> 0.03 MiB; payload 0.13 -> 0.10 MiB (19.7% smaller); clusters 101 verts 7172
+== terrain 1500x1500: base pool copy 103.07 MiB; DAG payload 96.29 MiB (meta 3.17, vert words 64.96 incl. lattice headers 1.06, tris 28.16); base / payload 1.07
+   positions 42.60 -> 29.80 MiB (44.8 bits/vert), normals 32 -> 24 bits (oct12 max err 0.0626 deg, mean 0.0138 deg), tris 28.16 -> 21.12 MiB; payload 96.29 -> 70.07 MiB (27.2% smaller); clusters 69263 verts 5583996
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 19 filtered out; finished in 4.79s
+

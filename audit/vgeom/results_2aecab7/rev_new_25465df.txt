@@ -1,0 +1,54 @@
+
+running 2 tests
+test aa_shapes ... empty: Some(Empty)
+NaN vertex: Some(InvalidVertex)
+inf vertex: Some(InvalidVertex)
+one triangle: 1 tris, build 0.2 ms (200.03 us/tri), tris/level [1]; terminal 1 pages 1 clusters 1 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 100.0%; bad bounds/errors 0
+one point triangle: 1 tris, build 0.0 ms (6.43 us/tri), tris/level [1]; terminal 1 pages 1 clusters 1 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 0.0%; bad bounds/errors 0
+collinear 3000: 3000 tris, build 9.6 ms (3.21 us/tri), tris/level [3000, 3000, 3000, 128, 64]; terminal 1 pages 1 clusters 64 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 0.0%; bad bounds/errors 0
+all same point 5000: 5000 tris, build 3.2 ms (0.64 us/tri), tris/level [5000, 0]; terminal 1 pages 0 clusters 0 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 0.0%; bad bounds/errors 0
+same triangle x5000: 5000 tris, build 14.9 ms (2.98 us/tri), tris/level [5000, 5000, 224, 224, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 2.6%; bad bounds/errors 0
+hard box: 6912 tris, build 13.9 ms (2.00 us/tri), tris/level [6912, 2616, 1000, 378, 188, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 100.0%; bad bounds/errors 0
+hard box x2 exact copy: 13824 tris, build 39.2 ms (2.84 us/tri), tris/level [13824, 13824, 13824, 13824, 480, 166, 68]; terminal 1 pages 1 clusters 68 tris; unbalanced edges 1466 at 52.0R, holes 729 at 52.0R; min area 0.7%; bad bounds/errors 0
+sphere: 12096 tris, build 10.2 ms (0.84 us/tri), tris/level [12096, 4578, 1764, 680, 340, 170, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 99.3%; bad bounds/errors 0
+sphere x2 exact copy: 24192 tris, build 23.1 ms (0.95 us/tri), tris/level [24192, 24192, 24192, 864, 466, 224, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 1410 at 27.7R, holes 705 at 27.7R; min area 0.9%; bad bounds/errors 0
+sphere x3 exact copy: 36288 tris, build 90.4 ms (2.49 us/tri), tris/level [36288, 36288, 36288, 36288, 1280, 498, 210, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 3087 at 27.7R, holes 1036 at 27.7R; min area 0.6%; bad bounds/errors 0
+terrain 120: 28800 tris, build 19.3 ms (0.67 us/tri), tris/level [28800, 10912, 4152, 1646, 625, 313, 157, 127]; terminal 1 pages 1 clusters 127 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 86.8%; bad bounds/errors 0
+terrain 120 x2 exact copy: 57600 tris, build 38.1 ms (0.66 us/tri), tris/level [57600, 57600, 2112, 834, 280, 132, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 4356 at 12.6R, holes 2178 at 12.6R; min area 0.3%; bad bounds/errors 0
+terrain 120 + 10% repeated faces: 31680 tris, build 30.9 ms (0.98 us/tri), tris/level [31680, 12067, 8916, 8217, 7902, 7820, 7738, 7718, 288, 107, 107]; terminal 1 pages 1 clusters 107 tris; unbalanced edges 4708 at 12.6R, holes 563 at 213.5R; min area 9.2%; bad bounds/errors 0
+book of 3 sheets: 9600 tris, build 6.4 ms (0.67 us/tri), tris/level [9600, 3635, 1379, 523, 262, 131, 127]; terminal 1 pages 1 clusters 127 tris; unbalanced edges 69 at 341.9R, holes 0 at 0.0R; min area 100.0%; bad bounds/errors 0
+book of 8 sheets: 25600 tris, build 20.3 ms (0.79 us/tri), tris/level [25600, 9709, 3796, 1438, 697, 349, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 184 at 877.0R, holes 135 at 1404.6R; min area 45.0%; bad bounds/errors 0
+random soup 60k: 60000 tris, build 27.1 ms (0.45 us/tri), tris/level [60000, 22765, 8631, 3273, 1241, 474, 237, 119, 85]; terminal 1 pages 1 clusters 85 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 0.5%; bad bounds/errors 0
+20k tetrahedra: 80000 tris, build 35.7 ms (0.45 us/tri), tris/level [80000, 30286, 11424, 4312, 1624, 610, 230, 114, 114]; terminal 1 pages 1 clusters 114 tris; unbalanced edges 0 at 0.0R, holes 41178 at 2.6R; min area 0.4%; bad bounds/errors 0
+8000 separate cubes: 96000 tris, build 55.1 ms (0.57 us/tri), tris/level [96000, 36308, 13748, 5186, 1952, 732, 276, 138, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 0 at 0.0R, holes 17156 at 52.0R; min area 0.2%; bad bounds/errors 0
+8000 touching cubes: 96000 tris, build 222.0 ms (2.31 us/tri), tris/level [96000, 95754, 95754, 95752, 95752, 95752, 95750, 95750, 95750, 95750, 95750, 95750, 95750, 3424, 1293, 490, 238, 118]; terminal 1 pages 1 clusters 118 tris; unbalanced edges 9457 at 292.2R, holes 6742 at 341.9R; min area 1.0%; bad bounds/errors 0
+disc fan 10k: 10000 tris, build 4.7 ms (0.47 us/tri), tris/level [10000, 3796, 1439, 545, 273, 137, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 100.0%; bad bounds/errors 0
+disc fan 100k: 100000 tris, build 24.7 ms (0.25 us/tri), tris/level [100000, 37968, 14400, 5461, 2072, 786, 393, 197, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 100.0%; bad bounds/errors 0
+30k faces through the origin: 30000 tris, build 21.5 ms (0.72 us/tri), tris/level [30000, 11382, 4314, 1635, 620, 234, 117, 85]; terminal 1 pages 1 clusters 85 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 0.4%; bad bounds/errors 0
+grid 1:1e5 aspect: 45000 tris, build 8.5 ms (0.19 us/tri), tris/level [45000, 3900, 1477, 559, 280, 140, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 100.0%; bad bounds/errors 0
+grid + far offset 1e6: 28800 tris, build 13.1 ms (0.46 us/tri), tris/level [28800, 2194, 831, 341, 171, 127]; terminal 1 pages 1 clusters 127 tris; unbalanced edges 0 at 0.0R, holes 41 at 249.7R; min area 82.9%; bad bounds/errors 27537
+tiny terrain 1e-6: 28800 tris, build 15.4 ms (0.53 us/tri), tris/level [28800, 10912, 4152, 1647, 625, 313, 156, 127]; terminal 1 pages 1 clusters 127 tris; unbalanced edges 0 at 0.0R, holes 0 at 0.0R; min area 87.6%; bad bounds/errors 0
+tiny terrain 1e-8: 28800 tris, build 22.2 ms (0.77 us/tri), tris/level [28800, 28800, 1056, 386, 185, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 1928 at 14.8R, holes 1928 at 14.8R; min area 0.7%; bad bounds/errors 0
+huge terrain 1e12: 28800 tris, build 27.8 ms (0.96 us/tri), tris/level [28800, 28800, 1056, 515, 236, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 931 at 14.8R, holes 931 at 14.8R; min area NaN%; bad bounds/errors 0
+flat terrain soup (unwelded) 300: 180000 tris, build 70.0 ms (0.39 us/tri), tris/level [180000, 69752, 29504, 14180, 7306, 4052, 1864, 811, 405, 202, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 0 at 0.0R, holes 6 at 400.0R; min area 89.8%; bad bounds/errors 0
+ok
+test ab_assets ... akm_view: topology: repeated same-winding faces 0, edges with 3+ opposite corners 0 of 25572 (0.0%), open edges 48, largest fan 16, zero-area faces 0
+akm_view: 17032 tris, build 13.3 ms (0.78 us/tri), tris/level [17032, 6472, 2459, 943, 375, 187, 127]; terminal 1 pages 1 clusters 127 tris; unbalanced edges 0 at 0.0R, holes 103 at 113.9R; min area 60.9%; bad bounds/errors 0
+asset: topology: repeated same-winding faces 18, edges with 3+ opposite corners 41 of 12282 (0.3%), open edges 720, largest fan 22, zero-area faces 0
+asset: 7988 tris, build 7.6 ms (0.96 us/tri), tris/level [7988, 3036, 1149, 405, 187, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 56 at 1026.1R, holes 47 at 1026.1R; min area 41.4%; bad bounds/errors 0
+asset without repeats: 7970 tris, build 7.5 ms (0.94 us/tri), tris/level [7970, 3033, 1149, 341, 158, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 46 at 877.0R, holes 26 at 877.0R; min area 40.5%; bad bounds/errors 0
+ref_cc0_akm54: topology: repeated same-winding faces 0, edges with 3+ opposite corners 3 of 8123 (0.0%), open edges 283, largest fan 20, zero-area faces 0
+ref_cc0_akm54: 5322 tris, build 8.3 ms (1.56 us/tri), tris/level [5322, 2012, 762, 381, 191, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 57 at 292.2R, holes 68 at 292.2R; min area 33.2%; bad bounds/errors 0
+shell: topology: repeated same-winding faces 27092, edges with 3+ opposite corners 1161 of 91328 (1.3%), open edges 20855, largest fan 31, zero-area faces 0
+shell: 81860 tris, build 78.4 ms (0.96 us/tri), tris/level [81860, 46094, 37173, 33410, 31240, 29810, 28835, 28135, 27079, 26385, 26119, 1024, 482, 227, 128]; terminal 1 pages 1 clusters 128 tris; unbalanced edges 1450 at 1643.4R, holes 486 at 1643.4R; min area 24.3%; bad bounds/errors 0
+shell without repeats: 54768 tris, build 68.8 ms (1.26 us/tri), tris/level [54768, 21945, 12299, 9111, 7411, 6344, 5633, 5262, 4925, 4670, 4437, 4281, 4199, 4057, 3895, 3820, 160, 79]; terminal 1 pages 1 clusters 79 tris; unbalanced edges 230 at 3603.0R, holes 181 at 3603.0R; min area 10.9%; bad bounds/errors 0
+wd_sofa: topology: repeated same-winding faces 14407, edges with 3+ opposite corners 1977 of 21243 (9.3%), open edges 1616, largest fan 27, zero-area faces 0
+wd_sofa: 28886 tris, build 45.1 ms (1.56 us/tri), tris/level [28886, 23850, 23328, 21946, 20962, 20402, 20402, 20400, 704, 254, 118]; terminal 1 pages 1 clusters 118 tris; unbalanced edges 1907 at 1200.5R, holes 659 at 1200.5R; min area 44.3%; bad bounds/errors 0
+wd_sofa without repeats: 14479 tris, build 24.5 ms (1.69 us/tri), tris/level [14479, 7670, 5996, 4978, 3829, 3656, 3446, 128, 64]; terminal 1 pages 1 clusters 64 tris; unbalanced edges 732 at 292.2R, holes 212 at 2632.0R; min area 53.6%; bad bounds/errors 0
+wd_sports_coupe_mid_engine: topology: repeated same-winding faces 47, edges with 3+ opposite corners 147 of 74498 (0.2%), open edges 0, largest fan 16, zero-area faces 0
+wd_sports_coupe_mid_engine: 49784 tris, build 43.9 ms (0.88 us/tri), tris/level [49784, 20762, 11228, 7498, 5734, 4044, 3636, 3202, 3020, 2924, 128, 64]; terminal 1 pages 1 clusters 64 tris; unbalanced edges 345 at 1643.4R, holes 217 at 1643.4R; min area 4.0%; bad bounds/errors 0
+wd_sports_coupe_mid_engine without repeats: 49737 tris, build 49.1 ms (0.99 us/tri), tris/level [49737, 20630, 11100, 7674, 5621, 4861, 3990, 3598, 3048, 2896, 2848, 96, 47]; terminal 1 pages 1 clusters 47 tris; unbalanced edges 333 at 1922.7R, holes 217 at 1922.7R; min area 2.6%; bad bounds/errors 0
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 13.14s
+

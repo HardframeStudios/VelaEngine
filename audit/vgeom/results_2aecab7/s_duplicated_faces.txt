@@ -1,0 +1,51 @@
+
+running 1 test
+test s_duplicated_faces ...    groups@L0 error/R 1.17e-4..4.56e-4 -> L1 visible from 0.1 R
+   groups@L1 error/R 6.16e-4..2.92e-3 -> L2 visible from 0.6 R
+   groups@L2 error/R 2.85e-3..3.75e-3 -> L3 visible from 2.7 R
+   groups@L3 error/R 5.32e-3..5.32e-3 -> L4 visible from 5.0 R
+   groups@L4 error/R 8.26e-3..8.26e-3 -> L5 visible from 7.7 R
+   groups@L5 error/R 1.24e-2..1.24e-2 -> L6 visible from 11.6 R
+   cuts: 0.5R: 5300 tris, holes 0 half-edges, area +0.0% | 1R: 4260 tris, holes 0 half-edges, area +0.0% | 2R: 1982 tris, holes 0 half-edges, area +0.0% | 4R: 1676 tris, holes 0 half-edges, area +0.0% | 8R: 338 tris, holes 0 half-edges, area +0.0% | 16R: 128 tris, holes 0 half-edges, area +0.0% | 32R: 128 tris, holes 0 half-edges, area +0.0% | 64R: 128 tris, holes 0 half-edges, area +0.0% | 128R: 128 tris, holes 0 half-edges, area +0.0%
+== garden_ground(0,0) 56x56 x2 reversed: 12544 tris, build 17.8 ms, 7 levels, 26 groups
+   L0: 12544 tris front A 291.990 back A 0.000 front cracks 0
+   L1: 4744 tris front A 291.992 back A 0.000 front cracks 0
+   L2: 1798 tris front A 292.000 back A 0.000 front cracks 0
+   L3: 682 tris front A 291.998 back A 0.000 front cracks 0
+   L4: 338 tris front A 292.012 back A 0.000 front cracks 0
+   L5: 168 tris front A 292.032 back A 0.000 front cracks 0
+   L6: 128 tris front A 292.053 back A 0.000 front cracks 0
+   groups@L0 error/R 2.15e-3..1.05e-2 -> L1 visible from 2.0 R
+   groups@L1 error/R 6.42e-3..2.41e-2 -> L2 visible from 6.0 R
+   groups@L2 error/R 2.29e-2..5.90e-2 -> L3 visible from 21.4 R
+   groups@L3 error/R 5.93e-2..7.85e-2 -> L4 visible from 55.5 R
+   groups@L4 error/R 1.10e-1..1.10e-1 -> L5 visible from 102.5 R
+   groups@L5 error/R 1.73e-1..1.73e-1 -> L6 visible from 161.6 R
+   groups@L6 error/R 2.43e-1..2.43e-1 -> L7 visible from 226.8 R
+   cuts: 0.5R: 57600 tris, holes 0 half-edges, area +0.0% | 1R: 57600 tris, holes 0 half-edges, area +0.0% | 2R: 56326 tris, holes 0 half-edges, area +0.0% | 4R: 22992 tris, holes 0 half-edges, area +0.3% | 8R: 18140 tris, holes 0 half-edges, area +0.3% | 16R: 9302 tris, holes 0 half-edges, area +0.0% | 32R: 7072 tris, holes 0 half-edges, area -0.1% | 64R: 2978 tris, holes 0 half-edges, area -0.4% | 128R: 604 tris, holes 0 half-edges, area -4.5%
+== terrain 120x120 x2 reversed: 57600 tris, build 57.6 ms, 8 levels, 106 groups
+   L0: 0 tris front A 0.000 back A 6669337.780 front cracks 0
+   L1: 0 tris front A 0.000 back A 6692549.127 front cracks 0
+   L2: 2 tris front A 135.064 back A 6661991.407 front cracks 0
+   L3: 0 tris front A 0.000 back A 6634486.103 front cracks 0
+   L4: 0 tris front A 0.000 back A 6600406.971 front cracks 0
+   L5: 0 tris front A 0.000 back A 6372029.791 front cracks 0
+   L6: 0 tris front A 0.000 back A 5933109.348 front cracks 0
+   L7: 0 tris front A 0.000 back A 5735317.797 front cracks 0
+   groups@L0 error/R 2.12e-3..4.60e-3 -> L1 visible from 2.0 R
+   groups@L1 error/R 1.26e-2..1.64e-2 -> L2 visible from 11.8 R
+   groups@L2 error/R 2.94e-2..2.94e-2 -> L3 visible from 27.5 R
+   groups@L3 error/R 4.82e-2..4.82e-2 -> L4 visible from 45.1 R
+   groups@L4 error/R 8.16e-2..8.16e-2 -> L5 visible from 76.3 R
+   cuts: 0.5R: 5952 tris, holes 0 half-edges, area +0.0% | 1R: 5952 tris, holes 0 half-edges, area +0.0% | 2R: 5952 tris, holes 0 half-edges, area +0.0% | 4R: 2568 tris, holes 0 half-edges, area -0.1% | 8R: 2248 tris, holes 0 half-edges, area -0.1% | 16R: 848 tris, holes 0 half-edges, area -0.5% | 32R: 424 tris, holes 0 half-edges, area -0.6% | 64R: 212 tris, holes 0 half-edges, area -1.1% | 128R: 128 tris, holes 0 half-edges, area -1.8%
+== sphere r2.5 48x32 x2 reversed: 5952 tris, build 8.8 ms, 6 levels, 14 groups
+   L0: 5952 tris front A 156.667 back A 0.000 front cracks 0
+   L1: 2248 tris front A 156.478 back A 0.000 front cracks 0
+   L2: 848 tris front A 155.878 back A 0.000 front cracks 0
+   L3: 424 tris front A 155.737 back A 0.000 front cracks 0
+   L4: 212 tris front A 154.918 back A 0.000 front cracks 0
+   L5: 128 tris front A 153.789 back A 0.000 front cracks 0
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.26s
+

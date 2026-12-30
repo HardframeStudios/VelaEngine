@@ -1,0 +1,29 @@
+
+running 1 test
+test k_folds_per_level ... terrain 300 L0: tris   180000 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 300 L1: tris    68219 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 300 L2: tris    25835 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 300 L3: tris     9818 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 300 L4: tris     3724 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 300 L5: tris     1413 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 300 L6: tris      706 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 300 L7: tris      353 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 300 L8: tris      176 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 300 L9: tris      127 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L0: tris  4500000 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L1: tris  1704835 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L2: tris   647022 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L3: tris   246312 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L4: tris    93569 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L5: tris    35582 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L6: tris    13638 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L7: tris     5175 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L8: tris     1964 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L9: tris      743 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L10: tris      371 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L11: tris      185 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+terrain 1500 L12: tris      128 folded (n.y>0)     0 (0.000% of tris, 0.0000% of area)
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 1.55s
+

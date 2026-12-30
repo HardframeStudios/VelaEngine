@@ -1,0 +1,26 @@
+
+running 1 test
+test m_level_uniform_cracks ... == garden_ground(0,0) 56x56: fallback per level [0, 0, 0, 0]
+   L0:0cr/0dup/145.9950A L1:0cr/0dup/145.9952A L2:0cr/0dup/145.9961A L3:0cr/0dup/146.0049A L4:0cr/0dup/146.0086A L5:0cr/0dup/146.0128A
+== garden_ground(12,12) 56x56: fallback per level [0, 0, 0, 0]
+   L0:0cr/0dup/145.9950A L1:0cr/0dup/145.9955A L2:0cr/0dup/145.9967A L3:0cr/0dup/146.0009A L4:0cr/0dup/146.0044A L5:0cr/0dup/146.0049A
+== garden_outcrop(seed 0) 40x40: fallback per level [0, 0, 0]
+   L0:0cr/0dup/17.7647A L1:0cr/0dup/17.7157A L2:0cr/0dup/17.3909A L3:0cr/0dup/17.2425A L4:0cr/0dup/17.0288A
+== garden_outcrop(seed 41.1) 40x40: fallback per level [0, 0, 0]
+   L0:0cr/0dup/17.9164A L1:0cr/0dup/17.8639A L2:0cr/0dup/17.4886A L3:0cr/0dup/17.3589A L4:0cr/0dup/17.3095A
+== terrain 300x300: fallback per level [0, 0, 0, 0, 0, 0, 0]
+   L0:0cr/0dup/3354311.6133A L1:0cr/0dup/3356622.0714A L2:0cr/0dup/3367218.7406A L3:0cr/2dup/3345362.7549A L4:0cr/2dup/3298755.6701A L5:0cr/2dup/3227087.9511A L6:0cr/4dup/3192297.5312A L7:0cr/4dup/3185610.1321A L8:0cr/4dup/3035157.2078A L9:0cr/4dup/2979527.3958A
+== sphere r2.5 48x32: fallback per level [0, 0, 0]
+   L0:0cr/0dup/78.3333A L1:0cr/0dup/78.2545A L2:0cr/0dup/78.0746A L3:0cr/0dup/77.9169A L4:0cr/0dup/77.7286A
+== flat-shaded outcrop(seed 0): fallback per level [0, 0, 0]
+   L0:0cr/0dup/17.7647A L1:0cr/0dup/17.6697A L2:0cr/0dup/17.4010A L3:0cr/0dup/17.1966A L4:0cr/0dup/17.1831A
+== flat-shaded sphere 32x24: fallback per level [0, 0]
+   L0:0cr/0dup/12.4992A L1:0cr/0dup/12.4761A L2:0cr/0dup/12.4507A L3:0cr/0dup/12.3987A L4:0cr/0dup/12.3936A
+== hard-edged box 24x24/face: fallback per level [0, 0, 0, 0]
+   L0:0cr/0dup/24.0000A L1:0cr/0dup/24.0000A L2:0cr/0dup/24.0000A L3:0cr/0dup/24.0000A L4:0cr/0dup/24.0000A L5:0cr/0dup/24.0000A
+== cards 64x64: fallback per level [0, 0, 0, 0]
+   L0:0cr/0dup/3317.7605A L1:0cr/0dup/1257.9527A L2:0cr/0dup/477.1052A L3:0cr/0dup/181.0421A L4:0cr/0dup/90.7238A L5:0cr/0dup/51.0321A
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 15 filtered out; finished in 0.70s
+

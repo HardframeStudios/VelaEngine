@@ -1,0 +1,16 @@
+
+running 1 test
+test b_cut_cracks ... == garden_ground(0,0) 56x56: 44 cuts, tris 128..6191, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== garden_ground(12,12) 56x56: 44 cuts, tris 127..6272, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== garden_outcrop(seed 0) 40x40: 44 cuts, tris 229..3200, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== garden_outcrop(seed 41.1) 40x40: 44 cuts, tris 460..3120, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== terrain 300x300: 44 cuts, tris 706..157731, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== sphere r2.5 48x32: 44 cuts, tris 128..2976, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== flat-shaded outcrop(seed 0): 44 cuts, tris 457..3200, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== flat-shaded sphere 32x24: 44 cuts, tris 128..1472, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== hard-edged box 24x24/face: 44 cuts, tris 128..6752, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+== cards 64x64: 44 cuts, tris 3104..8192, cuts with cracks 0 (max 0 crack half-edges), cuts with duplicate half-edges 0; LOD0-only crack half-edges 0
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 4.13s
+

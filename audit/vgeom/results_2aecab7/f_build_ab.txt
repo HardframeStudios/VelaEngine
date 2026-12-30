@@ -1,0 +1,40 @@
+## old round 0 load 29.99 25.71 24.91
+terrain 256x256: 131072 tris, 15 runs: median 61.1 ms (min 53.6 max 84.7) = 2.15 Mtri/s; allocs 186342 reallocs 25009 (1612.5 per 1k tris), 161.5 MiB requested; groups 278 levels 9
+terrain 512x512: 524288 tris, 15 runs: median 204.1 ms (min 182.8 max 231.0) = 2.57 Mtri/s; allocs 339710 reallocs 54099 (751.1 per 1k tris), 422.2 MiB requested; groups 1106 levels 12
+terrain 1024x1024: 2097152 tris, 5 runs: median 767.2 ms (min 677.5 max 819.1) = 2.73 Mtri/s; allocs 683187 reallocs 112892 (379.6 per 1k tris), 1272.7 MiB requested; groups 4394 levels 15
+terrain 1500x1500: 4500000 tris, 5 runs: median 1814.7 ms (min 1689.0 max 2851.7) = 2.48 Mtri/s; allocs 954536 reallocs 145622 (244.5 per 1k tris), 2433.8 MiB requested; groups 9454 levels 16
+## new round 0 load 37.60 27.83 25.63
+terrain 256x256: 131072 tris, 15 runs: median 52.9 ms (min 47.1 max 90.2) = 2.48 Mtri/s; allocs 171040 reallocs 20399 (1460.6 per 1k tris), 168.9 MiB requested; groups 234 levels 9
+terrain 512x512: 524288 tris, 15 runs: median 162.4 ms (min 138.6 max 273.3) = 3.23 Mtri/s; allocs 332670 reallocs 43837 (718.1 per 1k tris), 431.7 MiB requested; groups 919 levels 11
+terrain 1024x1024: 2097152 tris, 5 runs: median 725.4 ms (min 564.2 max 1352.9) = 2.89 Mtri/s; allocs 607235 reallocs 84656 (329.9 per 1k tris), 1210.3 MiB requested; groups 3698 levels 12
+terrain 1500x1500: 4500000 tris, 5 runs: median 1362.4 ms (min 1113.6 max 1639.6) = 3.30 Mtri/s; allocs 852073 reallocs 119376 (215.9 per 1k tris), 2272.1 MiB requested; groups 7901 levels 13
+## old round 1 load 42.22 29.56 26.25
+terrain 256x256: 131072 tris, 15 runs: median 131.5 ms (min 70.1 max 305.7) = 1.00 Mtri/s; allocs 178317 reallocs 24107 (1544.4 per 1k tris), 155.0 MiB requested; groups 278 levels 9
+terrain 512x512: 524288 tris, 15 runs: median 234.1 ms (min 196.9 max 324.7) = 2.24 Mtri/s; allocs 338724 reallocs 53409 (747.9 per 1k tris), 418.6 MiB requested; groups 1106 levels 12
+terrain 1024x1024: 2097152 tris, 5 runs: median 848.3 ms (min 732.2 max 1280.4) = 2.47 Mtri/s; allocs 661408 reallocs 108613 (367.2 per 1k tris), 1262.6 MiB requested; groups 4394 levels 15
+terrain 1500x1500: 4500000 tris, 5 runs: median 1995.9 ms (min 1846.1 max 2633.8) = 2.25 Mtri/s; allocs 947158 reallocs 147271 (243.2 per 1k tris), 2432.6 MiB requested; groups 9454 levels 16
+## new round 1 load 45.93 31.65 27.05
+terrain 256x256: 131072 tris, 15 runs: median 80.4 ms (min 63.0 max 180.2) = 1.63 Mtri/s; allocs 171975 reallocs 20453 (1468.1 per 1k tris), 168.2 MiB requested; groups 234 levels 9
+terrain 512x512: 524288 tris, 15 runs: median 241.6 ms (min 185.3 max 400.3) = 2.17 Mtri/s; allocs 315140 reallocs 42318 (681.8 per 1k tris), 421.3 MiB requested; groups 919 levels 11
+terrain 1024x1024: 2097152 tris, 5 runs: median 675.6 ms (min 635.6 max 830.0) = 3.10 Mtri/s; allocs 593857 reallocs 83963 (323.2 per 1k tris), 1202.6 MiB requested; groups 3698 levels 12
+terrain 1500x1500: 4500000 tris, 5 runs: median 1323.1 ms (min 1188.6 max 1428.8) = 3.40 Mtri/s; allocs 872067 reallocs 118673 (220.2 per 1k tris), 2283.1 MiB requested; groups 7901 levels 13
+## old round 2 load 48.66 33.18 27.65
+terrain 256x256: 131072 tris, 15 runs: median 80.4 ms (min 69.9 max 101.2) = 1.63 Mtri/s; allocs 169577 reallocs 22974 (1469.0 per 1k tris), 152.5 MiB requested; groups 278 levels 9
+terrain 512x512: 524288 tris, 15 runs: median 371.7 ms (min 272.3 max 721.6) = 1.41 Mtri/s; allocs 346855 reallocs 54644 (765.8 per 1k tris), 424.2 MiB requested; groups 1106 levels 12
+terrain 1024x1024: 2097152 tris, 5 runs: median 1099.9 ms (min 809.5 max 1401.6) = 1.91 Mtri/s; allocs 569916 reallocs 95369 (317.2 per 1k tris), 1221.3 MiB requested; groups 4394 levels 15
+terrain 1500x1500: 4500000 tris, 5 runs: median 1996.2 ms (min 1949.8 max 2288.9) = 2.25 Mtri/s; allocs 954750 reallocs 144375 (244.2 per 1k tris), 2436.4 MiB requested; groups 9454 levels 16
+## new round 2 load 47.54 34.57 28.32
+terrain 256x256: 131072 tris, 15 runs: median 69.1 ms (min 53.4 max 79.8) = 1.90 Mtri/s; allocs 167362 reallocs 19931 (1428.9 per 1k tris), 166.7 MiB requested; groups 234 levels 9
+terrain 512x512: 524288 tris, 15 runs: median 152.4 ms (min 142.8 max 225.2) = 3.44 Mtri/s; allocs 334021 reallocs 43984 (721.0 per 1k tris), 432.9 MiB requested; groups 919 levels 11
+terrain 1024x1024: 2097152 tris, 5 runs: median 539.2 ms (min 511.4 max 616.5) = 3.89 Mtri/s; allocs 611293 reallocs 84600 (331.8 per 1k tris), 1212.9 MiB requested; groups 3698 levels 12
+terrain 1500x1500: 4500000 tris, 5 runs: median 1193.8 ms (min 1128.0 max 1606.1) = 3.77 Mtri/s; allocs 873635 reallocs 119078 (220.6 per 1k tris), 2287.3 MiB requested; groups 7901 levels 13
+## old round 3 load 47.12 35.15 28.61
+terrain 256x256: 131072 tris, 15 runs: median 62.6 ms (min 53.5 max 69.0) = 2.09 Mtri/s; allocs 167661 reallocs 22507 (1450.9 per 1k tris), 151.4 MiB requested; groups 278 levels 9
+terrain 512x512: 524288 tris, 15 runs: median 249.3 ms (min 198.9 max 485.5) = 2.10 Mtri/s; allocs 325465 reallocs 51884 (719.7 per 1k tris), 411.7 MiB requested; groups 1106 levels 12
+terrain 1024x1024: 2097152 tris, 5 runs: median 1021.9 ms (min 861.0 max 1319.1) = 2.05 Mtri/s; allocs 643898 reallocs 107686 (358.4 per 1k tris), 1255.3 MiB requested; groups 4394 levels 15
+terrain 1500x1500: 4500000 tris, 5 runs: median 2096.7 ms (min 1955.4 max 2574.3) = 2.15 Mtri/s; allocs 943254 reallocs 147374 (242.4 per 1k tris), 2432.0 MiB requested; groups 9454 levels 16
+## new round 3 load 51.19 37.31 29.54
+terrain 256x256: 131072 tris, 15 runs: median 79.1 ms (min 49.7 max 107.1) = 1.66 Mtri/s; allocs 157904 reallocs 19155 (1350.9 per 1k tris), 159.8 MiB requested; groups 234 levels 9
+terrain 512x512: 524288 tris, 15 runs: median 165.5 ms (min 135.7 max 319.4) = 3.17 Mtri/s; allocs 322593 reallocs 43267 (697.8 per 1k tris), 425.4 MiB requested; groups 919 levels 11
+terrain 1024x1024: 2097152 tris, 5 runs: median 734.7 ms (min 665.8 max 895.2) = 2.85 Mtri/s; allocs 611916 reallocs 84694 (332.2 per 1k tris), 1212.8 MiB requested; groups 3698 levels 12
+terrain 1500x1500: 4500000 tris, 5 runs: median 1341.8 ms (min 1220.6 max 1508.0) = 3.35 Mtri/s; allocs 864875 reallocs 120382 (218.9 per 1k tris), 2283.9 MiB requested; groups 7901 levels 13

@@ -1,0 +1,22 @@
+
+running 1 test
+test q_unquantized_dag_decode ... == garden_ground(0,0) 56x56: clusters q 101 / u 101
+   L0: clusters    62, decoded vertices outside own box or missing     0; max |p_unquantized - p_quantized| / extent 3.843e-7
+   L1: clusters    23, decoded vertices outside own box or missing    23; max |p_unquantized - p_quantized| / extent 9.006e-1
+   L2: clusters     9, decoded vertices outside own box or missing     9; max |p_unquantized - p_quantized| / extent 8.671e-1
+   L3: clusters     4, decoded vertices outside own box or missing     3; max |p_unquantized - p_quantized| / extent 9.772e-1
+   L4: clusters     2, decoded vertices outside own box or missing     1; max |p_unquantized - p_quantized| / extent 8.874e-1
+   L5: clusters     1, decoded vertices outside own box or missing     0; max |p_unquantized - p_quantized| / extent 8.693e-1
+== terrain 120x120: clusters q 437 / u 437
+   L0: clusters   268, decoded vertices outside own box or missing     0; max |p_unquantized - p_quantized| / extent 3.124e-7
+   L1: clusters   102, decoded vertices outside own box or missing   102; max |p_unquantized - p_quantized| / extent 9.254e-1
+   L2: clusters    39, decoded vertices outside own box or missing    39; max |p_unquantized - p_quantized| / extent 8.727e-1
+   L3: clusters    16, decoded vertices outside own box or missing    16; max |p_unquantized - p_quantized| / extent 7.979e-1
+   L4: clusters     6, decoded vertices outside own box or missing     6; max |p_unquantized - p_quantized| / extent 9.088e-1
+   L5: clusters     3, decoded vertices outside own box or missing     2; max |p_unquantized - p_quantized| / extent 8.973e-1
+   L6: clusters     2, decoded vertices outside own box or missing     1; max |p_unquantized - p_quantized| / extent 7.828e-1
+   L7: clusters     1, decoded vertices outside own box or missing     0; max |p_unquantized - p_quantized| / extent 8.423e-1
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 16 filtered out; finished in 0.11s
+

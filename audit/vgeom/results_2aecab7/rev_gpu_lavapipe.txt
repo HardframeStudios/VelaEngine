@@ -1,0 +1,8 @@
+
+running 1 test
+test gb_occlusion_fuzz ... adapter llvmpipe (LLVM 21.1.8, 256 bits) (Vulkan)
+200 frames: 0 differ (worst 0 px); occlusion skipped 167316 of 455306 candidates (36.7%); first bad (frame, kind, size, projection, px) []
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 3 filtered out; finished in 21.21s
+

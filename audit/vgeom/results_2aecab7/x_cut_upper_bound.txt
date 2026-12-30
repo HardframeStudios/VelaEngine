@@ -1,0 +1,9 @@
+
+running 1 test
+test x_cut_upper_bound ... terrain 300x300: 300 eyes; hard cut above bound 0; crossfade cut above band bound 0; bound/actual tris median 1.50 p90 2.88 max 4.14
+garden_ground(0,0) 56x56: 300 eyes; hard cut above bound 0; crossfade cut above band bound 0; bound/actual tris median 1.01 p90 2.64 max 4.54
+sphere r2.5 48x32: 300 eyes; hard cut above bound 0; crossfade cut above band bound 0; bound/actual tris median 1.00 p90 1.60 max 3.01
+ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.11s
+

@@ -96,7 +96,6 @@ void main() {
 
     uvec4 vis = uvec4(0u);
     uint tri_count = 0u;
-    bool double_sided = true;
     uint v0 = 0u;
     uint v1 = 0u;
     uint v2 = 0u;
@@ -110,10 +109,9 @@ void main() {
             draw_idx_slot = (params.limits.y != 0u) ? 56u : 48u;
         }
         tri_count = (vis.w & 127u) + 1u;
-        double_sided = (vis.z & 0x80000000u) != 0u;
         if (tid < tri_count) {
             active_tri = true;
-            uint pt = cluster_tris[(vis.z & 0x1FFFFFFFu) + tid];
+            uint pt = cluster_tris[(vis.z & 0x0FFFFFFFu) + tid];
             v0 = pt & 511u;
             v1 = (pt >> 9u) & 511u;
             v2 = (pt >> 18u) & 511u;
@@ -160,12 +158,15 @@ void main() {
         keep = !(out_w || out_l || out_r || out_b || out_t || out_f || out_n);
 
         // Stage B: Olano & Greer (1997) 0-division homogeneous 3x3 determinant backface & zero-area cull.
-        // In +X right, +Y up clip space with w > 0, CCW front-facing triangles have det > 0.
+        // In +X right, +Y up clip space with w > 0, CCW front-facing triangles have det > 0,
+        // unless the instance is mirrored. The record names the sign to drop: bit 31 the
+        // negative one, bit 28 the positive one, none for a double-sided mesh.
         if (keep && c0.w > 0.0 && c1.w > 0.0 && c2.w > 0.0) {
             float det = c0.x * (c1.y * c2.w - c2.y * c1.w)
                 - c0.y * (c1.x * c2.w - c2.x * c1.w)
                 + c0.w * (c1.x * c2.y - c2.x * c1.y);
-            if (det == 0.0 || (!double_sided && det < 0.0)) {
+            uint dropped = (det < 0.0) ? 0x80000000u : 0x10000000u;
+            if (det == 0.0 || (vis.z & dropped) != 0u) {
                 keep = false;
             }
         }

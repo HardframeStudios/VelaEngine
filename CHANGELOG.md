@@ -29,6 +29,10 @@ same bytes as before, except with `--profile astc`.
   baked before read as they did. An older engine refuses a file with a mirrored or clamped
   material. In `material_maps.glsl` the `*_sample` functions take the mode after the layer,
   and `layers.z` and `layers.w` carry it: read them with `mat_orm` and `mat_emissive`.
+- Single-sided meshes with clusters or a cluster tree are drawn under a mirroring transform,
+  and cast a shadow. Their front faces were dropped. `InstanceTable::double_sided` holds 2
+  for such a row. A pool takes at most 2^28 clusters and 2^28 cluster triangles, more is
+  `BufferTooLarge`.
 - `scene_pipeline`, `create_prepass_pipeline`, `shadow_depth_pipeline` and the other functions
   that make a pipeline with `material_maps.glsl` take the options of its fragment stage. Pass
   `WRAP_PIPELINE_OPTIONS` if the table mirrors or clamps, else `FAST_PIPELINE_OPTIONS`.

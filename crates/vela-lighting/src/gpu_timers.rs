@@ -130,6 +130,10 @@ pub struct StageTimers {
     /// [`Self::frame_view`] of the frame that [`Self::frame_ms`] measured, some frames ago.
     #[cfg(feature = "frame-timing")]
     pub frame_ms_view: u32,
+    /// Unconsumed (view, milliseconds) preceding `frame_ms`, oldest first.
+    /// Keep a full ring when a single poll retires several frames.
+    #[cfg(feature = "frame-timing")]
+    pub earlier_ms: Vec<(u32, f32)>,
     /// Number of the view being recorded. Raise it when the window or the budget changes, to
     /// tell the intervals of the new view from those still in flight.
     #[cfg(feature = "frame-timing")]
@@ -161,6 +165,8 @@ impl StageTimers {
             frame_ms: None,
             #[cfg(feature = "frame-timing")]
             frame_ms_view: 0,
+            #[cfg(feature = "frame-timing")]
+            earlier_ms: Vec::with_capacity(TIMER_RING),
             #[cfg(feature = "frame-timing")]
             frame_view: 0,
             ring,
@@ -324,11 +330,6 @@ impl StageTimers {
                                 frame_ms_opt = end
                                     .checked_sub(first)
                                     .map(|dt| dt as f64 * self.ms_per_tick);
-                                #[cfg(feature = "frame-timing")]
-                                {
-                                    self.frame_ms = frame_ms_opt.map(|ms| ms as f32);
-                                    self.frame_ms_view = slot_ref.view;
-                                }
                             }
                         }
                     }
@@ -343,10 +344,14 @@ impl StageTimers {
                             .map(|dt| dt as f64 * self.ms_per_tick)
                     });
                     #[cfg(feature = "frame-timing")]
-                    if frame_ms_opt.is_none()
-                        && let Some(ms) = frame_ms
-                    {
-                        self.frame_ms = Some(ms as f32);
+                    if let Some(ms) = frame_ms {
+                        if let Some(previous) = self.frame_ms.replace(ms as f32) {
+                            if self.earlier_ms.len() == TIMER_RING {
+                                self.earlier_ms.remove(0);
+                            }
+                            self.earlier_ms.push((self.frame_ms_view, previous));
+                        }
+                        self.frame_ms_view = slot_ref.view;
                     }
                     let (slot_extent, slot_realloc) = (slot_ref.extent, slot_ref.reallocated);
                     self.latest = PassTimings {

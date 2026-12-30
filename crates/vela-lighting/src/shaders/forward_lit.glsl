@@ -696,6 +696,7 @@ struct Lighting {
 
 Lighting shade(Surface i, vec4 reflection) {
     float metal = clamp(i.base.w, 0.0, 1.0);
+    // The highlight of a lamp, a point, needs this limit; the reflection of an environment does not.
     float rough = clamp(abs(i.glow.w), 0.08, 1.0);
     vec3 to_eye = frame.eye.xyz - i.p;
     float cam_dist = length(to_eye);
@@ -793,7 +794,7 @@ Lighting shade(Surface i, vec4 reflection) {
 #ifdef VELA_IBL
     if (environment_installed(i.environment)) {
         hemi = environment_diffuse(i.environment, indirect_n);
-        env_spec = environment_specular(i.environment, refl, rough);
+        env_spec = environment_specular(i.environment, refl, abs(i.glow.w));
     }
 #endif
 #ifdef VELA_BAKED

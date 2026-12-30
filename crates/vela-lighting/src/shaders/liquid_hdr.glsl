@@ -145,7 +145,7 @@ void main() {
 #ifdef VELA_IBL
     if (environment_installed(0u)) {
         env_irrad = environment_diffuse(0u, n);
-        env_refl = environment_specular(0u, reflect(-v, n), rough);
+        env_refl = environment_specular(0u, reflect(-v, n), liq.absorption_rough.w);
     }
 #endif
 

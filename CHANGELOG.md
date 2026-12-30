@@ -60,6 +60,7 @@ same bytes as before, except with `--profile astc`.
   first frame. Wait for `frame_pipelines(&scene).compile()` before it and spawn
   `pipelines().compile_each()` behind it; what is left out is built at its first use,
   and the picture stops for it. Native programs still build all of them in `new`.
+- GLSL functions declared by prototypes compile in any order of the prototypes.
 - Pipeline fields of `LitRenderer`, `GpuClusterCuller`, `DagCullPipelines`,
   `Occlusion`, `DepthPyramid`, `VolumetricGpuState` and `VisResolveState` are
   `LazyPipeline` handles that dereference to the `wgpu` pipeline, and

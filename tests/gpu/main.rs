@@ -26,6 +26,14 @@ pub mod light_grid;
 pub mod limits;
 #[cfg(all(feature = "gpu-liquid", not(target_arch = "wasm32")))]
 pub mod liquid;
+#[cfg(all(
+    feature = "clouds",
+    feature = "motion-vectors",
+    feature = "taa",
+    feature = "hdr",
+    not(target_arch = "wasm32")
+))]
+pub mod micro_owner;
 pub mod optics;
 #[cfg(all(
     feature = "packed-vertices",

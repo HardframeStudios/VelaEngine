@@ -118,7 +118,7 @@ pub fn instance_scatter_contract() -> ShaderContract {
         .compute_entry("scatter", [64, 1, 1])
 }
 
-/// Contract for `src/shaders/cloud_compute.glsl` (QAVR v3 5-entry compute pipeline).
+/// Contract for `src/shaders/cloud_compute.glsl` (QAVR v3 compute pipeline).
 #[cfg(feature = "clouds")]
 pub fn cloud_compute_contract() -> ShaderContract {
     ShaderContract::new("cloud_compute")
@@ -136,6 +136,8 @@ pub fn cloud_compute_contract() -> ShaderContract {
         .compute_entry("prepare_work_dispatch", [64, 1, 1])
         .compute_entry("expand_cull_and_splat", [128, 1, 1])
         .compute_entry("expand_cull_and_splat_fog", [128, 1, 1])
+        .compute_entry("expand_motion", [128, 1, 1])
+        .compute_entry("expand_motion_fog", [128, 1, 1])
 }
 
 /// Contract for `src/shaders/cloud_render.glsl` (QAVR v3 macro, micro, and orbital passes).

@@ -21,7 +21,7 @@ layout(std140, set = 0, binding = 0) uniform CloudFrame {
     vec4 batch_bounds;  // local bounds center xyz, bounding sphere radius
     vec4 tuning;        // split_px, lod_density, time_seconds, ortho_flag
     uvec4 extra_u;      // max_orbital, linear_output, ndc_shift.x bits, ndc_shift.y bits
-    uvec4 tile_u;       // tile_start, tile_end, 0, 0
+    uvec4 tile_u;       // tile_start, tile_end, packed owner planes (0, 1 or 2), 0
     vec4 fog_layer0;    // density, height, falloff, curve_mode_f
     vec4 fog_layer1;    // density, height, falloff, sky_dissolve
     vec4 fog_inscatter; // inscatter_rgb, min_transmittance
@@ -174,6 +174,11 @@ uint pack_depth_z17(float rev_z) {
     uint u = floatBitsToUint(clamp(rev_z, 1e-10, 1.0));
     return min((u + 0x1000u) >> 13u, 0x1FC00u);
 }
+
+// pack_depth_z17 maps [1e-10, 1] to [95967, 130048]. The 34082 ranks
+// times three instances fit in 17 bits, leaving all 15 color bits intact.
+const uint MIN_CLOUD_Z17 = 95967u;
+const uint OWNERS_PER_WORD = 3u;
 
 uint pack_micro_vis(float rev_z, vec3 linear_rgb) {
     return (pack_depth_z17(rev_z) << 15u) | pack_rgb555(linear_rgb);

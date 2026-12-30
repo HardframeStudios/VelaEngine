@@ -16,6 +16,14 @@ pub const OWNER_PIPELINE_OPTIONS: w::PipelineCompilationOptions<'static> =
         zero_initialize_workgroup_memory: false,
     };
 
+/// Two passes over the same tiles when the instance cannot fit beside the color.
+#[derive(Clone)]
+pub struct CloudElection {
+    pub elect: LazyCompute,
+    /// Shade only the elected instance, without and with fog.
+    pub shade: [LazyCompute; 2],
+}
+
 #[derive(Clone)]
 pub struct CloudPipelines {
     pub comp_bgl: w::BindGroupLayout,
@@ -28,6 +36,8 @@ pub struct CloudPipelines {
     pub expand_fog_pipe: LazyCompute,
     /// Splats with per-pixel motion owners, without and with fog.
     pub owners_pipe: Option<[LazyCompute; 2]>,
+    /// Depth and owner election for more than six moving instances.
+    pub election: Option<CloudElection>,
     pub macro_pipe: LazyRender,
     pub macro_fog_pipe: LazyRender,
     pub micro_pipe: LazyRender,
@@ -43,7 +53,7 @@ impl CloudPipelines {
 
     /// What a frame draws with; `owners` if it has several clouds and a pass that needs motion.
     pub fn frame(&self, owners: bool) -> PipelineSet {
-        let mut set = PipelineSet::with_capacity(14);
+        let mut set = PipelineSet::with_capacity(if owners { 17 } else { 14 });
         set.add(&self.reset_pipe)
             .add(&self.reset_batch_pipe)
             .add(&self.classify_pipe)
@@ -54,6 +64,9 @@ impl CloudPipelines {
             .add(&self.orbital_pipe);
         if let Some(pipes) = self.owners_pipe.as_ref().filter(|_| owners) {
             set.add(&pipes[0]);
+        }
+        if let Some(passes) = self.election.as_ref().filter(|_| owners) {
+            set.add(&passes.elect).add(&passes.shade[0]);
         }
         set
     }
@@ -66,6 +79,9 @@ impl CloudPipelines {
         let mut set = self.frame(owners);
         if let Some(pipes) = self.owners_pipe.as_ref().filter(|_| owners) {
             set.add(&pipes[1]);
+        }
+        if let Some(passes) = self.election.as_ref().filter(|_| owners) {
+            set.add(&passes.shade[1]);
         }
         set.add(&self.expand_fog_pipe)
             .add(&self.macro_fog_pipe)
@@ -166,7 +182,9 @@ pub unsafe fn cloud_pipelines(
         bind_group_layouts: &[Some(&comp_bgl)],
         immediate_size: 0,
     });
-    let mk_comp = |label: &'static str, entry: &'static str, owners: bool| {
+    let mk_comp = |label: &'static str,
+                   entry: &'static str,
+                   options: w::PipelineCompilationOptions<'static>| {
         let (layout, module) = (comp_pl.clone(), comp_mod.clone());
         LazyPipeline::new(device, move |device| {
             device.create_compute_pipeline(&w::ComputePipelineDescriptor {
@@ -174,31 +192,48 @@ pub unsafe fn cloud_pipelines(
                 layout: Some(&layout),
                 module: &module,
                 entry_point: Some(entry),
-                compilation_options: if owners {
-                    OWNER_PIPELINE_OPTIONS
-                } else {
-                    FAST_PIPELINE_OPTIONS
-                },
+                compilation_options: options.clone(),
                 cache: vela_shader::pipeline_cache!(device),
             })
         })
     };
-    let reset_pipe = mk_comp("vela cloud reset", "reset_frame", false);
-    let reset_batch_pipe = mk_comp("vela cloud reset batch", "reset_batch_tiles", false);
-    let classify_pipe = mk_comp("vela cloud classify", "classify_instances", false);
-    let prepare_pipe = mk_comp("vela cloud prepare", "prepare_work_dispatch", false);
-    let expand_pipe = mk_comp("vela cloud expand", "expand_cull_and_splat", false);
-    let expand_fog_pipe = mk_comp("vela cloud expand fog", "expand_cull_and_splat_fog", false);
-
-    let owners_pipe = motion.then(|| {
+    use crate::shader::FAST_PIPELINE_OPTIONS as FAST;
+    let reset_pipe = mk_comp("vela cloud reset", "reset_frame", FAST);
+    let reset_batch_pipe = mk_comp("vela cloud reset batch", "reset_batch_tiles", FAST);
+    let classify_pipe = mk_comp("vela cloud classify", "classify_instances", FAST);
+    let prepare_pipe = mk_comp("vela cloud prepare", "prepare_work_dispatch", FAST);
+    let expand_pipe = mk_comp("vela cloud expand", "expand_cull_and_splat", FAST);
+    let expand_fog_pipe = mk_comp("vela cloud expand fog", "expand_cull_and_splat_fog", FAST);
+    let expand = |label, fog_label, options: w::PipelineCompilationOptions<'static>| {
         [
-            mk_comp("vela cloud expand motion", "expand_cull_and_splat", true),
-            mk_comp(
-                "vela cloud expand fog motion",
-                "expand_cull_and_splat_fog",
-                true,
-            ),
+            mk_comp(label, "expand_motion", options.clone()),
+            mk_comp(fog_label, "expand_motion_fog", options),
         ]
+    };
+    let owners_pipe = motion.then(|| {
+        expand(
+            "vela cloud expand motion",
+            "vela cloud expand fog motion",
+            OWNER_PIPELINE_OPTIONS,
+        )
+    });
+    let election = motion.then(|| CloudElection {
+        elect: mk_comp(
+            "vela cloud elect owner",
+            "expand_motion",
+            w::PipelineCompilationOptions {
+                constants: &[("104", 1.)],
+                ..FAST
+            },
+        ),
+        shade: expand(
+            "vela cloud shade winner",
+            "vela cloud shade winner fog",
+            w::PipelineCompilationOptions {
+                constants: &[("105", 1.)],
+                ..FAST
+            },
+        ),
     });
     let rend_bgl = device.create_bind_group_layout(&w::BindGroupLayoutDescriptor {
         label: Some("vela cloud rend bgl"),
@@ -398,6 +433,7 @@ pub unsafe fn cloud_pipelines(
         expand_pipe,
         expand_fog_pipe,
         owners_pipe,
+        election,
         macro_pipe,
         macro_fog_pipe,
         micro_pipe,

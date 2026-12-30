@@ -268,7 +268,27 @@ void main() {
     // Instance + 1. Zero moves with the camera alone: never reuse visibility from behind the sphere.
     uint owner = uint(frame.sun_view.w);
     if (owner == 2u) {
-        owner = micro_vis[frame.config.x * frame.config.y + pidx] & 0x7FFFu;
+        uint planes = frame.tile_u.z;
+        if (planes == 0u) {
+            owner = micro_vis[frame.config.x * frame.config.y + pidx] & 0x7FFFu;
+        } else {
+            uint plane = 0u;
+            if (planes == 2u) {
+                uint other = micro_vis[frame.config.x * frame.config.y + pidx];
+                // At the same depth and rank the odd instance has the greater ID.
+                if ((other >> 15u) >= (mv >> 15u)) {
+                    mv = other;
+                    plane = 1u;
+                }
+            }
+            if (mv == 0u) {
+                discard;
+            }
+            uint key = (mv >> 15u) - 1u;
+            owner = (key % OWNERS_PER_WORD) * planes + plane + 1u;
+            uint z17 = MIN_CLOUD_Z17 + key / OWNERS_PER_WORD;
+            mv = (z17 << 15u) | (mv & 0x7FFFu);
+        }
     }
     o_visibility = uvec2(owner > 0u ? 0x40000000u + owner : 0u, 0u);
 #endif

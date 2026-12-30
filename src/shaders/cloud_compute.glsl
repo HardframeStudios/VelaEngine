@@ -1,4 +1,11 @@
 #version 450
+#ifdef ENTRY_expand_motion_fog
+#define ENTRY_expand_motion
+#define CLOUD_FOG
+#endif
+#ifdef ENTRY_expand_motion
+#define ENTRY_expand_cull_and_splat
+#endif
 #ifdef ENTRY_expand_cull_and_splat_fog
 #define ENTRY_expand_cull_and_splat
 #define CLOUD_FOG
@@ -49,7 +56,7 @@ layout(std430, set = 0, binding = 4) buffer WorkTilesBuf {
 layout(std430, set = 0, binding = 5) buffer MacroSpheresBuf {
     Sphere macro_spheres[];
 };
-// Depth and color of every pixel, then depth and instance of every pixel if sun_view.w is 2.
+// One Z17/RGB555 plane. For motion the second plane holds another color or a Z17/owner key.
 layout(std430, set = 0, binding = 6) buffer MicroVisBuf {
     uint micro_vis[];
 };
@@ -253,16 +260,48 @@ void main() {
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 shared uint wg_micro_count;
-// The pipeline that writes the instance of every pixel. The usual one has no trace of it.
-layout(constant_id = 103) const bool MICRO_OWNERS = false;
+// The word can only grow during expansion. Reuse its first load to reject
+// losing colors. atomicMax still resolves all writes that raced with it.
+// Keep the single-plane hot path independent of all motion pipelines.
+#ifdef ENTRY_expand_motion
+layout(constant_id = 103) const bool PACKED_OWNERS = false;
+layout(constant_id = 104) const bool ELECT_OWNER = false;
+layout(constant_id = 105) const bool SHADE_WINNER = false;
 
-// Call it for what has just won the pixel. Depth is in the same high bits as beside the color,
-// so the nearest instance wins here too.
-void own_micro_pixel(uint pidx, uint z17, uint inst_idx) {
-    if (MICRO_OWNERS) {
-        atomicMax(micro_vis[frame.config.x * frame.config.y + pidx], (z17 << 15u) | (inst_idx + 1u));
+// Interleave consecutive instances across one or two planes. Within each plane
+// a single atomicMax orders the complete (depth, instance, color) tuple.
+uint micro_key(uint z17, uint inst_idx) {
+    if (PACKED_OWNERS) {
+        uint rank = frame.tile_u.z == 2u ? inst_idx >> 1u : inst_idx;
+        return (z17 - MIN_CLOUD_Z17) * OWNERS_PER_WORD + rank + 1u;
     }
+    return z17;
 }
+
+// For more than six instances elect the owner separately before shading.
+// A finished dispatch keeps equal-depth ties. Only a strictly nearer depth can
+// replace it, so its color will also lose the packed atomicMax in the next pass.
+bool shade_micro_pixel(uint pixel, uint key, uint inst_idx, uint previous) {
+    if (ELECT_OWNER) {
+        if (key > (previous >> 15u)) {
+            atomicMax(micro_vis[frame.config.x * frame.config.y + pixel],
+                      (key << 15u) | (inst_idx + 1u));
+        }
+        return false;
+    }
+    if (SHADE_WINNER) {
+        uint winner = micro_vis[frame.config.x * frame.config.y + pixel];
+        if (winner != ((key << 15u) | (inst_idx + 1u))) {
+            return false;
+        }
+    }
+    return ((key << 15u) | 0x7FFFu) > previous;
+}
+#else
+#define ELECT_OWNER false
+#define micro_key(z, id) z
+#define shade_micro_pixel(pixel, key, id, previous) (((key << 15u) | 0x7FFFu) > previous)
+#endif
 
 void main() {
     uvec3 wid = gl_WorkGroupID;
@@ -274,6 +313,14 @@ void main() {
     barrier();
 
     WorkTile tile = work_tiles[wid.x];
+#ifdef ENTRY_expand_motion
+    uint plane = 0u;
+    if (PACKED_OWNERS && frame.tile_u.z == 2u) {
+        plane = (tile.inst_idx & 1u) * frame.config.x * frame.config.y;
+    }
+#else
+    const uint plane = 0u;
+#endif
     if (lid < (tile.count & 0xffffu)) {
         CloudInstance inst = instances[tile.inst_idx];
         uint pins = tile.count >> 16u;
@@ -300,7 +347,7 @@ void main() {
             vec2 shift = cloud_ndc_shift();
 
             // Emit volumetric / GTO orbital shell into additive indirect render stream.
-            if (has_orbital && !is_ortho) {
+            if (!ELECT_OWNER && has_orbital && !is_ortho) {
                 float ratio = 1.0 + float(s_local.orbital & 0xFFu) * (1.0 / 16.0);
                 float r_outer = ((raw_r >= 0.0) ? (raw_r * ratio) : abs(raw_r)) * abs_scale * boost;
                 if (r_outer > 0.0 && cz + r_outer > near_z && cz - r_outer < far_z) {
@@ -357,9 +404,10 @@ void main() {
                                 float rev_z = is_ortho
                                     ? (frame.proj_params.z * (-z_front) + frame.proj_params.w)
                                     : (-frame.proj_params.z + frame.proj_params.w / z_front);
-                                uint z17 = pack_depth_z17(rev_z);
-                                uint pidx = uint(cy * wi + cx);
-                                if (((z17 << 15u) | 0x7FFFu) > micro_vis[pidx]) {
+                                uint key = micro_key(pack_depth_z17(rev_z), tile.inst_idx);
+                                uint pidx = plane + uint(cy * wi + cx);
+                                uint previous = micro_vis[pidx];
+                                if (shade_micro_pixel(pidx, key, tile.inst_idx, previous)) {
                                     vec4 ar = unpackUnorm4x8(s_local.albedo_roughness);
                                     vec2 erg = unpackHalf2x16(s_local.emission_rg);
                                     vec2 ebm = unpackHalf2x16(s_local.emission_b_metallic);
@@ -401,10 +449,9 @@ void main() {
                                         v_view
                                     );
 #endif
-                                    uint cand = (z17 << 15u) | pack_rgb555(rgb);
-                                    if (cand > micro_vis[pidx]) {
+                                    uint cand = (key << 15u) | pack_rgb555(rgb);
+                                    if (cand > previous) {
                                         atomicMax(micro_vis[pidx], cand);
-                                        own_micro_pixel(pidx, z17, tile.inst_idx);
                                     }
                                     wrote = true;
                                 }
@@ -461,9 +508,10 @@ void main() {
                                             }
                                             if (valid) {
                                                 float rev_z = frame.proj_params.z * z_hit + frame.proj_params.w;
-                                                uint z17 = pack_depth_z17(rev_z);
-                                                uint pidx = uint(py * wi + px);
-                                                if (((z17 << 15u) | 0x7FFFu) > micro_vis[pidx]) {
+                                                uint key = micro_key(pack_depth_z17(rev_z), tile.inst_idx);
+                                                uint pidx = plane + uint(py * wi + px);
+                                                uint previous = micro_vis[pidx];
+                                                if (shade_micro_pixel(pidx, key, tile.inst_idx, previous)) {
 #ifdef CLOUD_FOG
                                                     vec3 lin = shade_pbr_linear(
                                                         frame.sun_view.xyz,
@@ -497,10 +545,9 @@ void main() {
                                                         vec3(0.0, 0.0, 1.0)
                                                     );
 #endif
-                                                    uint cand = (z17 << 15u) | pack_rgb555(rgb);
-                                                    if (cand > micro_vis[pidx]) {
+                                                    uint cand = (key << 15u) | pack_rgb555(rgb);
+                                                    if (cand > previous) {
                                                         atomicMax(micro_vis[pidx], cand);
-                                                        own_micro_pixel(pidx, z17, tile.inst_idx);
                                                     }
                                                     wrote = true;
                                                 }
@@ -531,9 +578,10 @@ void main() {
                                             }
                                             if (valid) {
                                                 float rev_z = -frame.proj_params.z + frame.proj_params.w / z_dist;
-                                                uint z17 = pack_depth_z17(rev_z);
-                                                uint pidx = uint(py * wi + px);
-                                                if (((z17 << 15u) | 0x7FFFu) > micro_vis[pidx]) {
+                                                uint key = micro_key(pack_depth_z17(rev_z), tile.inst_idx);
+                                                uint pidx = plane + uint(py * wi + px);
+                                                uint previous = micro_vis[pidx];
+                                                if (shade_micro_pixel(pidx, key, tile.inst_idx, previous)) {
                                                     vec3 n_raw = inside ? (c_view - p_view) : (p_view - c_view);
                                                     vec3 n_view = (dot(n_raw, n_raw) > 1e-10) ? normalize(n_raw) : (-d);
 #ifdef CLOUD_FOG
@@ -569,10 +617,9 @@ void main() {
                                                         -d
                                                     );
 #endif
-                                                    uint cand = (z17 << 15u) | pack_rgb555(rgb);
-                                                    if (cand > micro_vis[pidx]) {
+                                                    uint cand = (key << 15u) | pack_rgb555(rgb);
+                                                    if (cand > previous) {
                                                         atomicMax(micro_vis[pidx], cand);
-                                                        own_micro_pixel(pidx, z17, tile.inst_idx);
                                                     }
                                                     wrote = true;
                                                 }
@@ -585,7 +632,7 @@ void main() {
                         if (wrote) {
                             atomicAdd(wg_micro_count, 1u);
                         }
-                    } else {
+                    } else if (!ELECT_OWNER) {
                         uint slot = atomicAdd(state[MACRO_INST], 1u);
                         if (slot < frame.config.w) {
                             macro_spheres[slot] = Sphere(

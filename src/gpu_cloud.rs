@@ -30,6 +30,8 @@ pub const CLOUD_RENDER_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/cl
 pub const STATE_BYTES: u64 = 112;
 /// Instances that a micro pixel can name in the 15 bits below its depth.
 pub const MAX_MICRO_OWNERS: usize = 0x7FFF;
+/// The clamped Z17 range leaves room for three distinct instances per word.
+pub const OWNERS_PER_WORD: usize = 3;
 
 pub const DEFAULT_MAX_TILES: u32 = 65_536;
 pub const DEFAULT_MAX_MACRO: u32 = 262_144;
@@ -150,7 +152,8 @@ pub struct CloudRenderer {
     pub orbital_spheres: w::Buffer,
     pub micro_vis: w::Buffer,
     /// Tell which of several instances a micro pixel belongs to, for the visibility attachment
-    /// of [`Self::composite`]. Costs a second word a pixel and another atomic a splat.
+    /// of [`Self::composite`]. Up to three instances fit one word per pixel, up to six
+    /// fit two. Larger sets elect the owner before shading, still in two words.
     pub micro_owners: bool,
 
     pub templates: HashMap<usize, CloudBuffers>,
@@ -198,7 +201,9 @@ impl CloudRenderer {
             2..=MAX_MICRO_OWNERS
                 if self.micro_owners
                     && self.pipelines.owners_pipe.is_some()
-                    && self.micro_vis.size() >= 2 * self.micro_bytes() =>
+                    && (instances <= 2 * OWNERS_PER_WORD || self.pipelines.election.is_some())
+                    && (instances <= OWNERS_PER_WORD
+                        || self.micro_vis.size() >= 2 * self.micro_bytes()) =>
             {
                 2.
             }
@@ -345,14 +350,14 @@ impl CloudRenderer {
         }
         // Keep the larger buffer across still frames. The shader falls back to
         // camera motion if the second word would exceed the binding limit.
-        let owners = self.micro_owners
-            && (2..=MAX_MICRO_OWNERS).contains(&(instances as usize))
+        let two_words = self.micro_owners
+            && (OWNERS_PER_WORD + 1..=MAX_MICRO_OWNERS).contains(&(instances as usize))
             && self.pipelines.owners_pipe.is_some()
             && need <= limit / 2;
-        if w != self.width || h != self.height || (owners && self.micro_vis.size() < 2 * need) {
+        if w != self.width || h != self.height || (two_words && self.micro_vis.size() < 2 * need) {
             self.width = w;
             self.height = h;
-            self.micro_vis = create_micro_vis(&self.device, w, if owners { 2 * h } else { h });
+            self.micro_vis = create_micro_vis(&self.device, w, if two_words { 2 * h } else { h });
             self.rebind();
         }
         let target_tiles = self.max_tiles.max(1);
@@ -704,6 +709,11 @@ impl CloudRenderer {
         let sun_dir = pass.light.direction.normalize_or_zero();
         let sun_view = view_mat.transform_vector3(sun_dir).normalize_or_zero();
         let owner = self.micro_owner_mode(instances.len());
+        let packed_planes = if owner > 1. && instances.len() <= 2 * OWNERS_PER_WORD {
+            instances.len().div_ceil(OWNERS_PER_WORD) as u32
+        } else {
+            0
+        };
         let ortho = if pass.list.parallel().is_some() {
             1.0
         } else {
@@ -760,7 +770,7 @@ impl CloudRenderer {
                     ndc_shift[0].to_bits(),
                     ndc_shift[1].to_bits(),
                 ],
-                tile_u: [dispatch.tiles.start, dispatch.tiles.end, 0, 0],
+                tile_u: [dispatch.tiles.start, dispatch.tiles.end, packed_planes, 0],
                 fog_layer0: self.fog.layer0,
                 fog_layer1: self.fog.layer1,
                 fog_inscatter: self.fog.inscatter,
@@ -772,15 +782,22 @@ impl CloudRenderer {
         }
 
         // Native fill avoids a screen-sized compute dispatch (and its 1D limit).
-        let used = self.micro_bytes() * if owner > 1. { 2 } else { 1 };
+        let two_words = owner > 1. && packed_planes != 1;
+        let used = self.micro_bytes() * if two_words { 2 } else { 1 };
         encoder.clear_buffer(
             &self.micro_vis,
             0,
             (used < self.micro_vis.size()).then_some(used),
         );
         let fog_active = self.fog.is_active();
-        let expand_pipe = match &self.pipelines.owners_pipe {
-            Some(pipes) if owner > 1. => &pipes[usize::from(fog_active)],
+        let election = self
+            .pipelines
+            .election
+            .as_ref()
+            .filter(|_| owner > 1. && packed_planes == 0);
+        let expand_pipe = match (&self.pipelines.owners_pipe, election) {
+            (_, Some(passes)) => &passes.shade[usize::from(fog_active)],
+            (Some(pipes), _) if owner > 1. => &pipes[usize::from(fog_active)],
             _ if fog_active => &self.pipelines.expand_fog_pipe,
             _ => &self.pipelines.expand_pipe,
         };
@@ -824,6 +841,11 @@ impl CloudRenderer {
                     timestamp_writes: ts,
                 });
                 cp.set_bind_group(0, bg, &[dyn_off]);
+                // Dispatch boundaries make all winning keys visible before the color pass.
+                if let Some(passes) = election {
+                    cp.set_pipeline(&passes.elect);
+                    cp.dispatch_workgroups_indirect(&self.work_indirect, 0);
+                }
                 cp.set_pipeline(expand_pipe);
                 cp.dispatch_workgroups_indirect(&self.work_indirect, 0);
             }

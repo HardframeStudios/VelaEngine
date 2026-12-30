@@ -141,12 +141,12 @@ void main() {
     }
 
     bool is_ortho = frame.tuning.w > 0.5;
-    vec2 bx = is_ortho
+    vec2 bx = ordered(is_ortho
         ? (vec2(c_view.x - r_world, c_view.x + r_world) * frame.proj_params.x)
-        : (axis_bounds(c_view.x, cz, r_world, near_z) * frame.proj_params.x);
-    vec2 by = is_ortho
+        : (axis_bounds(c_view.x, cz, r_world, near_z) * frame.proj_params.x));
+    vec2 by = ordered(is_ortho
         ? (vec2(c_view.y - r_world, c_view.y + r_world) * frame.proj_params.y)
-        : (axis_bounds(c_view.y, cz, r_world, near_z) * frame.proj_params.y);
+        : (axis_bounds(c_view.y, cz, r_world, near_z) * frame.proj_params.y));
     float w = frame.viewport.x;
     float h = frame.viewport.y;
     vec2 shift = cloud_ndc_shift();
@@ -160,8 +160,8 @@ void main() {
     }
 
     float diam_px = is_ortho
-        ? (r_world * frame.proj_params.y * h)
-        : (r_world * frame.proj_params.y * h / max(cz, near_z));
+        ? (r_world * abs(frame.proj_params.y) * h)
+        : (r_world * abs(frame.proj_params.y) * h / max(cz, near_z));
 
     uint total = frame.batch_u.z;
     uint pin_total = min(frame.batch_u.w, total);
@@ -273,8 +273,8 @@ void main() {
                 float ratio = 1.0 + float(s_local.orbital & 0xFFu) * (1.0 / 16.0);
                 float r_outer = ((raw_r >= 0.0) ? (raw_r * ratio) : abs(raw_r)) * abs_scale * boost;
                 if (r_outer > 0.0 && cz + r_outer > near_z && cz - r_outer < far_z) {
-                    vec2 obx = axis_bounds(c_view.x, cz, r_outer, near_z) * frame.proj_params.x;
-                    vec2 oby = axis_bounds(c_view.y, cz, r_outer, near_z) * frame.proj_params.y;
+                    vec2 obx = ordered(axis_bounds(c_view.x, cz, r_outer, near_z) * frame.proj_params.x);
+                    vec2 oby = ordered(axis_bounds(c_view.y, cz, r_outer, near_z) * frame.proj_params.y);
                     float opx0 = ((obx.x + shift.x) * 0.5 + 0.5) * w;
                     float opx1 = ((obx.y + shift.x) * 0.5 + 0.5) * w;
                     float opy0 = (0.5 - (oby.y + shift.y) * 0.5) * h;
@@ -298,12 +298,12 @@ void main() {
             }
 
             if (r_core > 0.0 && cz + r_core > near_z && cz - r_core < far_z) {
-                vec2 bx = is_ortho
+                vec2 bx = ordered(is_ortho
                     ? (vec2(c_view.x - r_core, c_view.x + r_core) * frame.proj_params.x)
-                    : (axis_bounds(c_view.x, cz, r_core, near_z) * frame.proj_params.x);
-                vec2 by = is_ortho
+                    : (axis_bounds(c_view.x, cz, r_core, near_z) * frame.proj_params.x));
+                vec2 by = ordered(is_ortho
                     ? (vec2(c_view.y - r_core, c_view.y + r_core) * frame.proj_params.y)
-                    : (axis_bounds(c_view.y, cz, r_core, near_z) * frame.proj_params.y);
+                    : (axis_bounds(c_view.y, cz, r_core, near_z) * frame.proj_params.y));
                 float px0 = ((bx.x + shift.x) * 0.5 + 0.5) * w;
                 float px1 = ((bx.y + shift.x) * 0.5 + 0.5) * w;
                 float py0 = (0.5 - (by.y + shift.y) * 0.5) * h;

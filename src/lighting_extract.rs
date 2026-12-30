@@ -1,12 +1,10 @@
 //! Shadow caster and local-light extraction for [`crate::lighting::LightingPipeline`].
-//! Uses per-row [`crate::store::Column::changed_since`] digests so material-only edits
-//! never invalidate static shadow layers or scan all meshes.
+//! [`caster_rows`] follows every mesh row, so material-only edits never invalidate static
+//! shadow layers, and a birth or a death neither scans all meshes nor draws them again.
 
 use crate::{
-    geometry::Mesh,
     lighting::{CameraSliceInput, LightingSettings, LightingTelemetry, SunLight},
     scene::Scene,
-    store::VACANT,
     view::{InstanceTable, RenderList},
 };
 use std::num::NonZeroU32;
@@ -18,7 +16,10 @@ use vela_lighting::{STAGE_CSM, csm};
 use vela_lighting::{STAGE_SHADOW_CACHE, cache};
 
 #[cfg(feature = "csm")]
-use crate::{geometry::Geometry, simd};
+use crate::{
+    geometry::{Geometry, Mesh},
+    simd,
+};
 
 /// Convert Vela's core [`crate::view::Light`] into a [`SunLight`] with angular source radius in radians.
 pub fn sun_from_light(light: crate::view::Light, source_radius: f32) -> SunLight {
@@ -43,43 +44,9 @@ pub fn camera_slice_from_view(view: &RenderList) -> CameraSliceInput {
     )
 }
 
-/// Per-row shadow caster metadata used to filter out material-only `Mesh` edits in O(|edited|).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct RowCasterMeta {
-    #[cfg(feature = "advanced-lighting")]
-    pub material_id: Option<u32>,
-    pub geometry_key: usize,
-    pub layers: u32,
-    pub lod_bias_bits: u32,
-    pub static_caster: bool,
-    pub cast_shadows: bool,
-}
-
-impl RowCasterMeta {
-    /// LOD edits can move a caster into or out of a transition without
-    /// replacing its finest geometry. Ignore shading-only material edits.
-    pub fn from_mesh(mesh: &Mesh) -> Self {
-        let geometry_key = mesh
-            .lods()
-            .fold(mesh.geometry.key(), |key, (error, level)| {
-                key.rotate_left(11) ^ level.key().rotate_left(5) ^ error.to_bits() as usize
-            });
-        Self {
-            #[cfg(feature = "advanced-lighting")]
-            material_id: mesh.material_id,
-            geometry_key,
-            layers: mesh.layers,
-            lod_bias_bits: mesh.lod_bias.to_bits(),
-            static_caster: Self::is_static(mesh),
-            cast_shadows: mesh.cast_shadows,
-        }
-    }
-
-    /// Whether the mesh belongs to static pages whatever moves around it.
-    pub fn is_static(mesh: &Mesh) -> bool {
-        mesh.cast_shadows && mesh.static_caster && !mesh.deformable()
-    }
-}
+#[path = "lighting_caster_rows.rs"]
+pub mod caster_rows;
+pub use caster_rows::{CasterRows, MAX_BACKOFF, PageRows, RowCasterMeta};
 
 #[cfg(feature = "csm")]
 #[path = "lighting_casters.rs"]
@@ -146,17 +113,12 @@ pub struct SceneLightingExtractor {
     pub last_scene_id: Option<NonZeroU32>,
     pub last_graph_epoch: u64,
     pub last_mesh_epoch: u64,
-    pub last_removals: u64,
     pub last_origin_generation: u64,
-    pub last_static_count: usize,
-    pub last_static_digest: u64,
-    /// Incremental caster mutations advance the revision without a full hash.
-    pub static_digest_stale: bool,
     pub initialized: bool,
-    pub movable_rows: Vec<u32>,
+    /// The casters by mesh row, and which of them a static page does not account for.
+    pub casters: CasterRows,
     /// Per-cascade bitsets of non-static casters drawn into that static page.
     /// A set bit is omitted from the cascade's movable redraw until its pose changes.
-    /// Empty when the page holds none.
     pub settled_pages: [Vec<u64>; 4],
     /// Per-cascade bitsets of static casters drawn into that static page for per-cascade invalidation.
     pub static_pages: [Vec<u64>; 4],
@@ -168,12 +130,6 @@ pub struct SceneLightingExtractor {
     pub settle_backoff: [u32; 4],
     /// Configurable thrash cooldown copied from `CascadeCacheConfig::settle_thrash_cooldown`.
     pub settle_thrash_cooldown: u32,
-    /// Bitset of mesh rows that moved since the last extraction (see [`Self::mark_moved`]).
-    pub moved_bits: Vec<u64>,
-    /// Words of `moved_bits` that may be non-zero.
-    pub moved_words: std::ops::Range<usize>,
-    /// Per-row shadow caster digest for O(|edited|) static-only invalidation via `Column::changed_since`.
-    pub row_caster_meta: Vec<RowCasterMeta>,
     /// Used only when the view passed to `extract` does not mirror the scene.
     pub table: InstanceTable,
     /// One bitset of mesh rows per cascade: scratch of the batched caster cull.
@@ -250,8 +206,6 @@ pub struct SceneLightingExtractor {
     pub lifted: u64,
 }
 
-include!("lighting_shadow_settle.rs");
-
 impl SceneLightingExtractor {
     /// With every per-frame buffer reserved. `default()` is empty and does not allocate.
     pub fn new() -> Self {
@@ -272,8 +226,6 @@ impl SceneLightingExtractor {
         #[cfg(feature = "local-shadows")]
         self.local_shadows.forget_maps();
     }
-
-    lighting_shadow_settle_methods!();
 
     /// Confirm that the shadow passes planned by the last [`Self::extract`] were encoded:
     /// static cascade pages into `target_generation`, and local shadow slots.
@@ -550,6 +502,7 @@ impl SceneLightingExtractor {
         self.extract_local_lights(scene, view, settings, width, height);
         #[cfg(feature = "local-shadows")]
         {
+            let static_rev = self.static_revision;
             if view.table.is_current(scene) {
                 self.local_shadows
                     .extract(local_shadows::LocalShadowExtractInput {
@@ -608,13 +561,18 @@ impl SceneLightingExtractor {
         static_rev: u64,
         table: &InstanceTable,
     ) {
+        let static_rev = if self.follow_table(scene, table) {
+            self.static_revision
+        } else {
+            static_rev
+        };
         let sun_active = sun.radiance.max_element() > 1e-6;
         let sun_debug = matches!(
             settings.debug_view,
             vela_lighting::DebugView::Cascades | vela_lighting::DebugView::CacheStatus
         );
         if !settings.stage_enabled(STAGE_CSM) || (!sun_active && !sun_debug) {
-            self.clear_moved();
+            self.casters.clear_moved();
             self.drop_settled_shadows();
             // Nothing of the previous plan is drawn, so nothing of it may be confirmed.
             #[cfg(feature = "shadow-cache")]
@@ -667,13 +625,6 @@ impl SceneLightingExtractor {
             self.telemetry.cache_misses_frame = plan.frame_misses;
             self.telemetry.cache_hits_total = self.shadow_cache.total_hits;
             self.telemetry.cache_misses_total = self.shadow_cache.total_misses;
-            for c in 0..count {
-                if (plan.rebuild_static_mask & (1u8 << c)) != 0
-                    && (!settings.cache.settle_resting || self.settle_cooldown[c] > 0)
-                {
-                    self.settled_pages[c].clear();
-                }
-            }
             (plan.caching_active, plan.rebuild_static_mask)
         };
         #[cfg(not(feature = "shadow-cache"))]
@@ -743,7 +694,9 @@ impl SceneLightingExtractor {
             && self.last_scene_id == Some(scene.id)
             && instanced.is_none()
             && table.instanced_meta.is_empty()
-            && meshes.is_some_and(|m| self.last_mesh_epoch == m.epoch);
+            && meshes.is_some_and(|m| {
+                self.last_mesh_epoch == m.epoch && m.ids.len() == self.casters.len()
+            });
 
         // A rebuild uses a different, padded grid. Only miss lanes are
         // current-basis static pages; hits need neither culling nor drawing.
@@ -989,12 +942,21 @@ impl SceneLightingExtractor {
                 if mov_len > 0 {
                     movable_mask |= 1u8 << i;
                 }
+                #[cfg(feature = "shadow-cache")]
+                if use_movable_fast_path
+                    && settings.cache.settle_resting
+                    && self.settle_cooldown[i] == 0
+                    && rebuild_static_mask & (1u8 << i) == 0
+                    && self.casters.owe(i, &self.movable_lists[i].rows)
+                {
+                    self.invalidate_static_page(i);
+                }
             } else {
                 self.combined_lists[i].finalize();
                 movable_total += self.combined_lists[i].caster_count();
             }
         }
-        self.clear_moved();
+        self.casters.clear_moved();
         self.movable_cascade_mask = if caching_active { movable_mask } else { 0 };
         self.telemetry.static_shadow_instances = static_total;
         self.telemetry.movable_shadow_instances = movable_total;

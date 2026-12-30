@@ -41,6 +41,7 @@ pub mod renderer;
 #[cfg(all(feature = "gpu-sand", not(target_arch = "wasm32")))]
 pub mod sand;
 pub mod shader_backends;
+pub mod shader_layouts;
 pub mod shaders;
 pub mod shadow_projection;
 pub mod shadow_settle;

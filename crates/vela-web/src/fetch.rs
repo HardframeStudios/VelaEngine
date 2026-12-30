@@ -27,7 +27,7 @@ use web_sys::{AbortController, ReadableStreamDefaultReader, RequestInit, Respons
 
 /// Bytes of the file so far. `total` is missing when the server does not name it, or
 /// compresses the transfer: then it counts other bytes than the ones that arrive. Who knows
-/// the length says it: [`Loading::sized`].
+/// the length says it: [`Loading::exact`], or [`Loading::sized`] for an estimate.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Progress {
     pub received: usize,
@@ -40,6 +40,17 @@ impl Progress {
         let total = self.total.filter(|total| *total > 0)?;
         Some((self.received as f32 / total as f32).min(1.))
     }
+}
+
+/// What the caller knows of the unpacked length of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Length {
+    /// An estimate, for the buffer and the progress of a transfer that does not name its length.
+    /// A wrong one costs only the growth of the buffer.
+    About(usize),
+    /// Another number of bytes is an error. It goes before `Content-Length`, which counts packed
+    /// bytes when another origin compresses, and does not say so.
+    Exact(usize),
 }
 
 /// Where a transfer and its [`Loading`] meet.
@@ -62,12 +73,30 @@ impl<T: 'static> Loading<T> {
         Self::sized(url, None, decode)
     }
 
-    /// [`Self::new`] of a file that has `length` bytes, unpacked. A compressed transfer does
-    /// not name them: without a length its buffer grows by doubling, and the memory of a
+    /// [`Self::new`] of a file that has about `length` bytes, unpacked. A compressed transfer
+    /// does not name them: without a length its buffer grows by doubling, and the memory of a
     /// WebAssembly program never shrinks again. A wrong length costs only that growth.
     pub fn sized(
         url: &str,
         length: Option<usize>,
+        decode: impl FnOnce(Vec<u8>) -> Result<T> + 'static,
+    ) -> Self {
+        Self::start(url, length.map(Length::About), decode)
+    }
+
+    /// [`Self::sized`] of a file that has `length` bytes, neither more nor less. Another number
+    /// is a `network` error, even if the server ends its answer as if it were whole.
+    pub fn exact(
+        url: &str,
+        length: usize,
+        decode: impl FnOnce(Vec<u8>) -> Result<T> + 'static,
+    ) -> Self {
+        Self::start(url, Some(Length::Exact(length)), decode)
+    }
+
+    pub fn start(
+        url: &str,
+        length: Option<Length>,
         decode: impl FnOnce(Vec<u8>) -> Result<T> + 'static,
     ) -> Self {
         let abort = AbortController::new().ok();
@@ -79,7 +108,7 @@ impl<T: 'static> Loading<T> {
         let (sent, asked, signal) = (Rc::downgrade(&slot), url.to_owned(), abort.clone());
         let progress = Rc::clone(&slot.progress);
         spawn_local(async move {
-            let bytes = download(&asked, signal.as_ref(), &progress, length).await;
+            let bytes = download_as(&asked, signal.as_ref(), &progress, length).await;
             // Nobody waits for it any more, so do not decode it either.
             let Some(slot) = sent.upgrade() else { return };
             slot.result.replace(Some(bytes.and_then(decode)));
@@ -137,9 +166,14 @@ pub fn bytes(url: &str) -> Loading<Vec<u8>> {
     Loading::new(url, Ok)
 }
 
-/// [`bytes`] of a file whose unpacked length is known: [`Loading::sized`].
+/// [`bytes`] of a file of about `length` bytes, unpacked: [`Loading::sized`].
 pub fn bytes_sized(url: &str, length: usize) -> Loading<Vec<u8>> {
     Loading::sized(url, Some(length), Ok)
+}
+
+/// [`bytes`] of a file that has `length` bytes, unpacked, or an error: [`Loading::exact`].
+pub fn bytes_exact(url: &str, length: usize) -> Loading<Vec<u8>> {
+    Loading::exact(url, length, Ok)
 }
 
 /// A `.vela` file. The asset owns its bytes, and they are freed with it.
@@ -162,13 +196,34 @@ pub fn asset_with(
     })
 }
 
-/// Fetch `url` whole and count what arrives in `progress`. `length`: its bytes, for a transfer
-/// that does not name them.
+/// `bytes`, unless the file has exactly another number of them.
+pub fn whole(url: &str, bytes: Vec<u8>, length: Option<Length>) -> Result<Vec<u8>> {
+    match length {
+        Some(Length::Exact(length)) if length != bytes.len() => Err(WebError::Network {
+            url: url.to_owned(),
+            message: format!("{} of {length} bytes arrived", bytes.len()),
+        }),
+        _ => Ok(bytes),
+    }
+}
+
+/// Fetch `url` whole and count what arrives in `progress`. `length`: about its bytes, for a
+/// transfer that does not name them.
 pub async fn download(
     url: &str,
     abort: Option<&AbortController>,
     progress: &Cell<Progress>,
     length: Option<usize>,
+) -> Result<Vec<u8>> {
+    download_as(url, abort, progress, length.map(Length::About)).await
+}
+
+/// [`download`] with a length that may be binding.
+pub async fn download_as(
+    url: &str,
+    abort: Option<&AbortController>,
+    progress: &Cell<Progress>,
+    length: Option<Length>,
 ) -> Result<Vec<u8>> {
     let network = |error: JsValue| WebError::Network {
         url: url.to_owned(),
@@ -190,12 +245,15 @@ pub async fn download(
     }
     let header = |name| response.headers().get(name).ok().flatten();
     let total = header("content-length").and_then(|length| length.parse().ok());
-    let total = total
-        .filter(|_| header("content-encoding").is_none())
-        .or(length);
+    let total = total.filter(|_| header("content-encoding").is_none());
+    let total = match length {
+        Some(Length::Exact(length)) => Some(length),
+        Some(Length::About(length)) => total.or(Some(length)),
+        None => total,
+    };
     progress.set(Progress { received: 0, total });
     let Some(body) = response.body() else {
-        return Ok(Vec::new());
+        return whole(url, Vec::new(), length);
     };
     let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
     let mut bytes = Vec::new();
@@ -212,7 +270,7 @@ pub async fn download(
         if field("done")?.is_truthy() {
             // What asks how much of a file it uses goes by the capacity.
             bytes.shrink_to_fit();
-            return Ok(bytes);
+            return whole(url, bytes, length);
         }
         let chunk: Uint8Array = field("value")?.unchecked_into();
         let length = chunk.length() as usize;

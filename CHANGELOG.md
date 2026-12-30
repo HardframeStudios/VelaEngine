@@ -112,6 +112,8 @@ same bytes as before, except with `--profile astc`.
   A shader of the application that read them samples `textureCubeArray` and `probes[id]`.
   `gpu_ibl::Environment` has `layout`, `places` and `installed` for its places;
   `Environment::none(&device)` is the empty one.
+- TSL writes float literals with the suffix `f`, so literals among themselves are computed with
+  32 bits like everything else: `float(16777216.0) + float(1.0) - float(16777216.0)` is 0, not 1.
 
 ### Fixed
 

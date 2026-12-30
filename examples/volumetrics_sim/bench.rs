@@ -2,7 +2,7 @@
 //! Saves merged `"volumetrics"` results into `benchmarks/<date>_<commit>_<hardware>.{json,md}`.
 
 use crate::{
-    HEIGHT, POST_PRESETS, PostMode, WIDTH, report,
+    POST_PRESETS, PostMode, frame_height, frame_width, report,
     scene::{
         PRESET_COUNT, PRESETS, VolumetricWorld, apply_preset, build_world, step_post_camera,
         step_world,
@@ -215,7 +215,12 @@ impl VolumetricBenchCtx<'_> {
 pub fn run_post_benchmark(mut ctx: VolumetricBenchCtx<'_>) -> Result<()> {
     println!(
         "\n=== Vela Post-Processing A/B Benchmark ({} · {:?}, {}x{}, warmup={}, frames={}) ===",
-        ctx.info.name, ctx.info.backend, WIDTH, HEIGHT, ctx.warmup, ctx.frames
+        ctx.info.name,
+        ctx.info.backend,
+        frame_width(),
+        frame_height(),
+        ctx.warmup,
+        ctx.frames
     );
 
     let mut rows = Vec::with_capacity(POST_PRESETS.len() + 1);
@@ -253,7 +258,7 @@ pub fn run_post_benchmark(mut ctx: VolumetricBenchCtx<'_>) -> Result<()> {
         let payload = build_post_payload(&rows, &ctx);
         report::save_section(report::SaveRequest {
             info: ctx.info,
-            resolution: [WIDTH, HEIGHT],
+            resolution: [frame_width(), frame_height()],
             key: "post",
             payload,
             explicit_path: ctx.json_path,
@@ -285,7 +290,7 @@ fn build_post_payload(rows: &[PostBenchRow], ctx: &VolumetricBenchCtx<'_>) -> Va
             "camera_motion": "deterministic gentle pan/yaw toward sun, hero orb, and lanterns",
             "warmup": ctx.warmup,
             "frames": ctx.frames,
-            "resolution": [WIDTH, HEIGHT],
+            "resolution": [frame_width(), frame_height()],
         },
         "rows": post_rows,
     })
@@ -294,7 +299,12 @@ fn build_post_payload(rows: &[PostBenchRow], ctx: &VolumetricBenchCtx<'_>) -> Va
 pub fn run_volumetrics_benchmark(mut ctx: VolumetricBenchCtx<'_>) -> Result<()> {
     println!(
         "\n=== Vela Volumetric & Fog Benchmark ({} · {:?}, {}x{}, warmup={}, frames={}) ===",
-        ctx.info.name, ctx.info.backend, WIDTH, HEIGHT, ctx.warmup, ctx.frames
+        ctx.info.name,
+        ctx.info.backend,
+        frame_width(),
+        frame_height(),
+        ctx.warmup,
+        ctx.frames
     );
 
     let mut rows = Vec::with_capacity(PRESET_COUNT + 1);
@@ -338,7 +348,7 @@ pub fn run_volumetrics_benchmark(mut ctx: VolumetricBenchCtx<'_>) -> Result<()> 
         let payload = build_payload(&rows, &simd);
         report::save_section(report::SaveRequest {
             info: ctx.info,
-            resolution: [WIDTH, HEIGHT],
+            resolution: [frame_width(), frame_height()],
             key: "volumetrics",
             payload,
             explicit_path: ctx.json_path,

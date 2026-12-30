@@ -335,6 +335,10 @@ name = "garden"
 required-features = ["lighting", "virtual-geometry", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "clouds", "devtools", "software", "glsl", "input", "ui", "preview"]
 
 [[example]]
+name = "audit_floor"
+required-features = ["gpu", "devtools"]
+
+[[example]]
 name = "terrain"
 required-features = ["lighting", "virtual-geometry", "devtools", "input", "ui", "preview"]
 

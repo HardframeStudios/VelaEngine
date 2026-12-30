@@ -30,6 +30,8 @@ use vela::{
 
 const TITLE: &str = "Vela / Afterlight   ·   Magnetic bubble chamber";
 const SIZE: [u32; 2] = [1600, 900];
+#[path = "../shared/frame_size.rs"]
+mod frame_size;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Look {
@@ -467,6 +469,7 @@ impl Chamber {
 }
 
 fn main() -> Result<()> {
+    vela::audit::mark("start:main");
     let options = Options::parse()?;
     if !options.headless {
         return window::run(options);
@@ -474,12 +477,14 @@ fn main() -> Result<()> {
     let instance = w::Instance::new(gpu::instance_descriptor());
     let adapter = pollster::block_on(gpu::request_adapter(&instance, &Default::default()))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
-    let mut demo = Chamber::new(&adapter, format, SIZE, options)?;
+    vela::audit::mark("start:adapter");
+    let mut demo = Chamber::new(&adapter, format, frame_size::size(SIZE), options)?;
+    vela::audit::mark("start:chamber");
     let target = demo.renderer.device.create_texture(&w::TextureDescriptor {
         label: Some("afterlight print"),
         size: w::Extent3d {
-            width: SIZE[0],
-            height: SIZE[1],
+            width: frame_size::size(SIZE)[0],
+            height: frame_size::size(SIZE)[1],
             depth_or_array_layers: 1,
         },
         format,
@@ -494,7 +499,11 @@ fn main() -> Result<()> {
     let start = Instant::now();
     for _ in 0..frames {
         demo.draw(&view, Duration::from_secs_f64(1. / 60.))?;
+        vela::audit::mark("cpu:after");
+        vela::audit::pace(&demo.renderer.device, &demo.renderer.queue)?;
+        vela::audit::mark("wait");
     }
+    vela::audit::report(60);
     let r = &demo.renderer;
     r.device.poll(w::PollType::wait_indefinitely())?;
     let wall_ms = start.elapsed().as_secs_f64() * 1000. / f64::from(frames);

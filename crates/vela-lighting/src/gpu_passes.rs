@@ -55,12 +55,18 @@ pub fn draw_mesh_stream(pass: &mut w::RenderPass<'_>, stream: &MeshStreamRef<'_>
     pass.set_vertex_buffer(0, buffers.vertices.slice(..));
     pass.set_vertex_buffer(1, rows.slice(..));
     pass.set_index_buffer(buffers.indices.slice(..), w::IndexFormat::Uint32);
-    for d in stream.draws {
-        pass.draw_indexed(
-            d.first_index..d.first_index + d.index_count,
-            d.base_vertex,
-            d.instances.clone(),
-        );
+    if let Some((buffer, offset)) = stream.args
+        && !stream.draws.is_empty()
+    {
+        pass.multi_draw_indexed_indirect(buffer, offset, stream.draws.len() as u32);
+    } else {
+        for d in stream.draws {
+            pass.draw_indexed(
+                d.first_index..d.first_index + d.index_count,
+                d.base_vertex,
+                d.instances.clone(),
+            );
+        }
     }
     if let Some((buffer, count)) = stream.indirect {
         pass.multi_draw_indexed_indirect(buffer, 0, count);
@@ -751,16 +757,16 @@ impl LitRenderer {
         let (color_view, pipeline, depth_load) = if hdr_on {
             (
                 &self.screen.hdr_view,
-                &self.lit_hdr_pipeline,
+                &*self.lit_hdr_pipeline,
                 w::LoadOp::Load,
             )
         } else {
-            (target, &self.lit_ldr_pipeline, w::LoadOp::Clear(0.0))
+            (target, &*self.lit_ldr_pipeline, w::LoadOp::Clear(0.0))
         };
         #[cfg(not(feature = "hdr"))]
         let (color_view, pipeline, depth_load) = {
             let _ = hdr_on;
-            (target, &self.lit_ldr_pipeline, w::LoadOp::Clear(0.0))
+            (target, &*self.lit_ldr_pipeline, w::LoadOp::Clear(0.0))
         };
 
         let mut pass = encoder.begin_render_pass(&w::RenderPassDescriptor {

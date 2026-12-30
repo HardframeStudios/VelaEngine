@@ -52,6 +52,7 @@ pub const PATTERN_SPAN: f64 = 1280.;
 
 /// Multi-stage GPU renderer implementing Stages 1-6 via additive Cargo features.
 pub struct LitRenderer {
+    pub queue: w::Queue,
     pub device: w::Device,
     /// Origin of the scene in the world. Patterns that lie in the world, such as soil and
     /// stone, stay in place when it shifts; `frame.origin` wraps modulo [`PATTERN_SPAN`].
@@ -226,6 +227,14 @@ pub struct LitRenderer {
     pub retired: Retired,
     /// Of the encoder that the next frame is recorded into, if somebody watches it already.
     pub submission: Option<Submission>,
+}
+
+/// The value of a start-up thread; its panic continues on the caller.
+pub fn joined<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    match handle.join() {
+        Ok(value) => value,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
 }
 
 impl LitRenderer {
@@ -504,15 +513,6 @@ impl LitRenderer {
             });
             (buf, bgl, pipe)
         };
-        #[cfg(feature = "hdr")]
-        let vis_resolve = VisResolveState::new(
-            device,
-            &lit_bgl,
-            &row_bgl,
-            &lit_mod,
-            surface_format,
-            &screen,
-        );
 
         #[cfg(feature = "gtao")]
         let (gtao_uniform, gtao_bgl, gtao_filter_bgl, gtao_pipeline, gtao_filter_pipeline) = {
@@ -667,8 +667,6 @@ impl LitRenderer {
             &cell_indices,
             &grid_allocator,
         );
-
-        let volumetric = VolumetricGpuState::new(device);
 
         let lit_bg = {
             #[cfg(feature = "gtao")]

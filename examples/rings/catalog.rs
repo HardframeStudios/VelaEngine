@@ -1,7 +1,7 @@
 //! Orbital cells in the same immutable pack as the texture tails. Only the
 //! spatial index and reusable mesh templates survive the bake.
 use super::{
-    FRAGMENTS_PER_TEXTURE, HEIGHT, OBJECTS, WIDTH,
+    FRAGMENTS_PER_TEXTURE, OBJECTS, frame_height, frame_width,
     orbits::{self, GM, Orbit, random},
 };
 use anyhow::{Context, Result};
@@ -217,7 +217,7 @@ impl Catalog {
         let projection = scene
             .get::<Camera>(camera)
             .context("missing camera")?
-            .projection_matrix(WIDTH as f32 / HEIGHT as f32)?;
+            .projection_matrix(frame_width() as f32 / frame_height() as f32)?;
         let clip = projection * Mat4::from(transform.affine().inverse());
         let [x, y, z, w] = clip.transpose().to_cols_array_2d().map(Vec4::from);
         let planes = [w + x, w - x, w + y, w - y, z, w - z];

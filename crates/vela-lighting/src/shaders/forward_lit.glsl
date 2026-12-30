@@ -148,7 +148,7 @@ void main() {
     vec3 y = cross(inst.c.xyz, inst.a.xyz);
     vec3 z = cross(inst.a.xyz, inst.b.xyz);
     vec3 n = normalize(vec3(dot(x, vn), dot(y, vn), dot(z, vn))) * sign(dot(x, inst.a.xyz));
-    vec4 base = (frame.flags.z == DEBUG_GEOMETRY_CLUSTERS)
+    vec4 base = (DEBUG_VIEW == DEBUG_GEOMETRY_CLUSTERS)
         ? vec4(float((vis.y & 0x3FFFFFFFu) + 2u), 0.0, 0.0, 0.0)
         : inst.base;
     gl_Position = frame.clip * vec4(world, 1.0);
@@ -277,7 +277,7 @@ float fog_sun(vec3 p, float depth) {
         if (depth < frame.cascade_end[c]) { break; }
     }
     if (c >= count) { return beam; }
-    uint layers = ((frame.flags.x & STAGE_SHADOW_CACHE) != 0u)
+    uint layers = ((STAGES & STAGE_SHADOW_CACHE) != 0u)
         ? (15u | ((frame.flags.w >> 4u) & 240u)) : 240u;
     return beam * volume_shadow(c, volume_uvz(frame.cascade_vp[c], p),
                                 volume_uvz(frame.movable_vp[c], p), layers);
@@ -288,7 +288,7 @@ float fog_sun(vec3 p, float depth) {
 vec4 evaluate_volumetric_stack(
     vec2 pixel, vec2 screen_uv, vec3 direction, float distance_in, out uint tile_lfv_count
 ) {
-    uint vmask = fog_u.vol_flags.x;
+    uint vmask = VOLUME_STAGES;
     tile_lfv_count = 0u;
     vec3 ray_dir = direction;
     float ray_dist = distance_in;
@@ -545,7 +545,7 @@ float shadow_layer(vec3 p, vec3 n, float cam_dist, uint c, bool pinned, bool thi
 }
 
 float sample_cascade(vec3 p, vec3 n, float cam_dist, uint c, bool thin) {
-    bool cached = (frame.flags.x & STAGE_SHADOW_CACHE) != 0u;
+    bool cached = (STAGES & STAGE_SHADOW_CACHE) != 0u;
     float vis = 1.0;
     if (cached) {
         vis = shadow_layer(p, n, cam_dist, c, true, thin);
@@ -558,7 +558,7 @@ float sample_cascade(vec3 p, vec3 n, float cam_dist, uint c, bool thin) {
 
 vec2 evaluate_csm(vec3 world_p, vec3 n, vec3 ng, bool thin, float view_depth, float cam_dist) {
     uint count = frame.flags.y;
-    if ((frame.flags.x & STAGE_CSM) == 0u || count == 0u) {
+    if ((STAGES & STAGE_CSM) == 0u || count == 0u) {
         return vec2(1.0, 0.0);
     }
     uint idx = select_cascade(view_depth, count);
@@ -775,7 +775,7 @@ Lighting shade(Surface i, vec4 reflection) {
     if (!i.blend && (frame.flags.x & STAGE_GTAO) != 0u) {
         vec4 ao_sample = textureLod(sampler2D(gtao_tex, linear_sampler), screen_uv, 0.0);
         gtao_vis = ao_sample.a;
-        if ((frame.flags.x & STAGE_BENT_NORMAL) != 0u) {
+        if ((STAGES & STAGE_BENT_NORMAL) != 0u) {
             vec3 decoded = ao_sample.rgb * 2.0 - vec3(1.0);
             if (dot(decoded, decoded) > 1e-4) {
                 indirect_n = normalize(decoded);
@@ -910,7 +910,7 @@ vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
         hdr = (tile_lfv_count > 0u) ? mix(hdr * 0.35, heat * 1.35, 0.75) : (hdr * 0.25);
     }
 
-    if ((frame.flags.x & STAGE_HDR) == 0u) {
+    if ((STAGES & STAGE_HDR) == 0u) {
         return vec4(tonemap(hdr * frame.eye.w), 1.0);
     }
     return vec4(hdr, 1.0);
@@ -941,7 +941,7 @@ vec3 resolve_color(vec3 radiance) {
     return tonemap(radiance * frame.eye.w);
 }
 void main() {
-    uint debug_mode = frame.flags.z;
+    uint debug_mode = DEBUG_VIEW;
     vec2 screen_uv = gl_FragCoord.xy * frame.viewport.zw;
     if (debug_mode == DEBUG_GTAO) {
         float ao = textureLod(sampler2D(gtao_tex, linear_sampler), screen_uv, 0.0).a;

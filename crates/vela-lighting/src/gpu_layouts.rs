@@ -71,6 +71,8 @@ pub struct MeshStreamRef<'a> {
     pub draws: &'a [IndexedDraw],
     /// More draws as tightly packed `DrawIndexedIndirectArgs` and their number:
     /// index ranges of the shared buffers for single instances (clusters).
+    /// `draws` as `DrawIndexedIndirectArgs` at a byte offset: one call draws them all.
+    pub args: Option<(&'a w::Buffer, u64)>,
     pub indirect: Option<(&'a w::Buffer, u32)>,
     /// None of it discards a pixel. In a shadow stream this is about `indirect` alone.
     pub solid: bool,
@@ -83,6 +85,7 @@ impl<'a> MeshStreamRef<'a> {
         buffers: None,
         rows: None,
         draws: &[],
+        args: None,
         indirect: None,
         solid: false,
         candidates: None,

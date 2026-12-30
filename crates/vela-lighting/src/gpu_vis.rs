@@ -52,6 +52,15 @@ pub fn build_vis_resolve_bg(
     })
 }
 
+/// What one resolve pipeline is specialised for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolveKey {
+    pub format: w::TextureFormat,
+    pub debug_view: u32,
+    pub stages: u32,
+    pub volume_stages: u32,
+}
+
 /// Create the fullscreen single-pass Visibility Buffer resolve + fused ACES tonemap pipeline.
 pub fn create_vis_resolve_pipeline(
     device: &w::Device,
@@ -59,8 +68,17 @@ pub fn create_vis_resolve_pipeline(
     instances_bgl: &w::BindGroupLayout,
     vis_bgl: &w::BindGroupLayout,
     shader: &w::ShaderModule,
-    surface_format: w::TextureFormat,
+    key: ResolveKey,
 ) -> w::RenderPipeline {
+    let constants = [
+        ("0", f64::from(key.debug_view)),
+        ("1", f64::from(key.stages)),
+        ("2", f64::from(key.volume_stages)),
+    ];
+    let compilation_options = w::PipelineCompilationOptions {
+        constants: &constants,
+        ..crate::gpu_layouts::FAST_PIPELINE_OPTIONS
+    };
     let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
         label: Some("vela-lighting vis resolve pl"),
         bind_group_layouts: &[Some(lit_bgl), Some(instances_bgl), Some(vis_bgl)],
@@ -91,8 +109,8 @@ pub fn create_resolve_pipeline(
         fragment: Some(w::FragmentState {
             module: shader,
             entry_point: Some("vis_resolve_fs"),
-            compilation_options: crate::gpu_layouts::FAST_PIPELINE_OPTIONS,
-            targets: &[Some(surface_format.into())],
+            compilation_options,
+            targets: &[Some(key.format.into())],
         }),
         multiview_mask: None,
         cache: vela_shader::pipeline_cache!(device),
@@ -242,10 +260,8 @@ impl VisResolveState {
 
     pub fn new(
         device: &w::Device,
-        lit_bgl: &w::BindGroupLayout,
         instances_bgl: &w::BindGroupLayout,
         lit_mod: &w::ShaderModule,
-        surface_format: w::TextureFormat,
         screen: &crate::gpu_targets::ScreenTargets,
     ) -> Self {
         let bgl = create_vis_resolve_bgl(device);
@@ -293,7 +309,8 @@ impl VisResolveState {
         Self {
             bgl,
             bg,
-            pipeline,
+            variants: Vec::with_capacity(4),
+            debug_view: 0,
             shader: lit_mod.clone(),
             filtered_pipeline,
             #[cfg(feature = "area-lights")]

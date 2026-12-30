@@ -50,8 +50,15 @@ use vela::{
 pub const TEXTURES: usize = 4096;
 pub const FRAGMENTS_PER_TEXTURE: usize = 6;
 pub const OBJECTS: usize = TEXTURES * FRAGMENTS_PER_TEXTURE;
-pub const WIDTH: u32 = 1600;
-pub const HEIGHT: u32 = 900;
+pub const DEFAULT_SIZE: [u32; 2] = [1600, 900];
+#[path = "shared/frame_size.rs"]
+pub mod frame_size;
+pub fn frame_width() -> u32 {
+    frame_size::size(DEFAULT_SIZE)[0]
+}
+pub fn frame_height() -> u32 {
+    frame_size::size(DEFAULT_SIZE)[1]
+}
 
 pub struct Pack(pub PathBuf);
 impl Drop for Pack {
@@ -322,8 +329,8 @@ impl Survey {
         let descriptor = w::TextureDescriptor {
             label: Some("world"),
             size: w::Extent3d {
-                width: WIDTH,
-                height: HEIGHT,
+                width: frame_width(),
+                height: frame_height(),
                 depth_or_array_layers: 1,
             },
             mip_level_count: 1,
@@ -345,7 +352,8 @@ impl Survey {
             .create_view(&Default::default());
         let library = gpu::PipelineLibrary::new(&device);
         let mut pipe = library.scope(|| {
-            let mut pipe = LightingPipeline::new(&device, &queue, format, WIDTH, HEIGHT, 512);
+            let mut pipe =
+                LightingPipeline::new(&device, &queue, format, frame_width(), frame_height(), 512);
             pipe.renderer.occlusion = Some(Occlusion::new(&device));
             pipe.list.lod_fade = 0.12;
             // No terrain or atmosphere in the mesh pass. Meter-scale contact
@@ -484,8 +492,9 @@ impl Survey {
         manager.begin_frame(&mut gpu::lock_scene(&pipe.scene_gpu).pool);
         catalog.select(scene, camera, flight.seconds as f32, stream, manager)?;
         if prefetch {
-            next.capture(scene, cameras[1 - active], WIDTH, HEIGHT)?;
+            next.capture(scene, cameras[1 - active], frame_width(), frame_height())?;
         }
+        vela::audit::mark("cpu:sim");
         pipe.capture_view(scene, camera, view)?;
         let stats = {
             let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
@@ -559,6 +568,7 @@ impl Survey {
                 && (window.is_none() || inspector.recorder.hub.watch.watched()));
         let capture = (publish || window.is_none()).then_some(&*target);
         let extract = start.elapsed();
+        vela::audit::mark("cpu:stream");
         pipe.render_captured(&manager.queue, scene, camera, view, |encoder| {
             observatory.debris.draw(encoder, view);
             for output in window.into_iter().chain(capture) {
@@ -666,6 +676,7 @@ impl Survey {
 }
 
 pub fn main() -> Result<()> {
+    vela::audit::mark("start:main");
     let opts = Options::parse()?;
     if opts.window {
         return window::run(opts);
@@ -676,6 +687,9 @@ pub fn main() -> Result<()> {
     let start = Instant::now();
     while survey.time.frame < survey.opts.frames {
         survey.draw(None)?;
+        vela::audit::mark("cpu:after");
+        vela::audit::pace(&survey.manager.device, &survey.manager.queue)?;
+        vela::audit::mark("wait");
     }
     survey
         .pipe

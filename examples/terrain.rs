@@ -43,8 +43,15 @@ use vela::{
     },
 };
 
-pub const WIDTH: u32 = 1280;
-pub const HEIGHT: u32 = 720;
+pub const DEFAULT_SIZE: [u32; 2] = [1280, 720];
+#[path = "shared/frame_size.rs"]
+pub mod frame_size;
+pub fn frame_width() -> u32 {
+    frame_size::size(DEFAULT_SIZE)[0]
+}
+pub fn frame_height() -> u32 {
+    frame_size::size(DEFAULT_SIZE)[1]
+}
 /// Side of the square terrain in meters.
 pub const EXTENT: f32 = 1600.0;
 
@@ -305,6 +312,7 @@ impl TerrainDemo {
         (width, height): (u32, u32),
     ) -> Result<Self> {
         let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
+        vela::audit::mark("start:device");
         let mut pipeline = LightingPipeline::new(&device, &queue, format, width, height, 2048);
         if let Some(budget_kb) = opts.stream_budget_kb {
             let cap_mb = opts.stream_cap_mb.unwrap_or(256);
@@ -317,6 +325,7 @@ impl TerrainDemo {
         let mut hud = Hud::new(&device, format);
         hud.glyphs.reserve(1536);
         let base_geo = build_terrain(opts.size)?;
+        vela::audit::mark("start:mesh");
         let build_t0 = Instant::now();
         let geometry = if opts.flat_clusters {
             base_geo.clustered(opts.cluster_triangles)?
@@ -324,6 +333,7 @@ impl TerrainDemo {
             base_geo.virtualized(opts.cluster_triangles)?
         };
         let build_ms = build_t0.elapsed().as_secs_f64() * 1000.0;
+        vela::audit::mark("start:dag");
         if let Some(dag) = geometry.dag() {
             eprintln!(
                 "Built virtualized terrain DAG in {build_ms:.2}ms: {} leaves, {} groups, {} tiles, {} LODs",
@@ -470,6 +480,7 @@ impl TerrainDemo {
 
         // The explicit form of `pipeline.render`, so the HUD shares the frame's encoder.
         let cpu_start = Instant::now();
+        vela::audit::mark("cpu:sim");
         let (mut view, mut extractor) = (
             std::mem::take(&mut self.pipeline.list),
             std::mem::take(&mut self.pipeline.extractor),
@@ -482,10 +493,12 @@ impl TerrainDemo {
             0
         };
         view.capture(&mut self.scene, self.camera, width, height)?;
+        vela::audit::mark("cpu:view");
         let sun = sun_from_light(Light::from_scene(&self.scene), self.pipeline.sun_radius);
         let settings = self.pipeline.settings;
         self.pipeline.sync_shadow_cache(&mut extractor);
         extractor.extract(&self.scene, &view, sun, &settings, width, height);
+        vela::audit::mark("cpu:light");
         self.pipeline.prepare(
             &self.queue,
             &view,
@@ -498,6 +511,7 @@ impl TerrainDemo {
             eprintln!("{refused}");
         }
         let cpu_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
+        vela::audit::mark("cpu:prepare");
         let mut encoder = self.device.create_command_encoder(&Default::default());
         self.pipeline
             .encode(&mut encoder, target, &mut extractor, self.scene.background);
@@ -621,12 +635,17 @@ pub fn run_headless(opts: Options) -> Result<()> {
         },
     ))?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
-    let mut demo = TerrainDemo::new(opts.clone(), &adapter, format, (WIDTH, HEIGHT))?;
+    let mut demo = TerrainDemo::new(
+        opts.clone(),
+        &adapter,
+        format,
+        (frame_width(), frame_height()),
+    )?;
     let texture = demo.device.create_texture(&w::TextureDescriptor {
         label: Some("vela terrain offscreen"),
         size: w::Extent3d {
-            width: WIDTH,
-            height: HEIGHT,
+            width: frame_width(),
+            height: frame_height(),
             depth_or_array_layers: 1,
         },
         mip_level_count: 1,
@@ -646,6 +665,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
             cpu.push(demo.draw(&view, WIDTH, HEIGHT)?);
             let _ = demo.device.poll(w::PollType::Poll);
         }
+        vela::audit::report(60);
         println!("{}", demo.status);
         // `vela-compare` judges by it: the status shows the last frame only.
         println!("cpu_median={}", fmt_ms(bench::median_opt(&mut cpu)));
@@ -762,6 +782,7 @@ impl vela::preview::WindowHost for TerrainHost {
 }
 
 fn main() -> Result<()> {
+    vela::audit::mark("start:main");
     let opts = parse_args()?;
     if opts.headless {
         return run_headless(opts);

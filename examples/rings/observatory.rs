@@ -5,9 +5,10 @@
 //! space that `draw` letterboxes into the window.
 
 use super::{
-    HEIGHT, TEXTURES, WIDTH,
+    TEXTURES,
     catalog::PER_PAGE,
     debris::Debris,
+    frame_height, frame_width,
     orbits::{Flight, GM, SUN},
 };
 use anyhow::Result;
@@ -209,7 +210,7 @@ impl Observatory {
             GM,
             f32::from(flight.velocity),
             PER_PAGE as f32,
-            HEIGHT as f32,
+            frame_height() as f32,
         ];
         manager.queue.write_buffer(
             &self.uniform,
@@ -257,10 +258,10 @@ impl Observatory {
         });
         let size = target.texture().size();
         let (w, h) = (size.width as f32, size.height as f32);
-        let scale = (w / WIDTH as f32).min(h / HEIGHT as f32);
+        let scale = (w / frame_width() as f32).min(h / frame_height() as f32);
         let (vw, vh) = (
-            (WIDTH as f32 * scale).min(w),
-            (HEIGHT as f32 * scale).min(h),
+            (frame_width() as f32 * scale).min(w),
+            (frame_height() as f32 * scale).min(h),
         );
         pass.set_viewport((w - vw) * 0.5, (h - vh) * 0.5, vw, vh, 0., 1.);
         pass.set_pipeline(&self.pipeline);

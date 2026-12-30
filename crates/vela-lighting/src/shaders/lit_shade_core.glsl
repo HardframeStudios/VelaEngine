@@ -365,10 +365,10 @@ vec4 evaluate_volumetric_stack(
     if ((vmask & STAGE_LOCAL_FOG) != 0u && fog_u.lfv_dims.w > 0u) {
         uvec2 tile = min(uvec2(pixel) >> uvec2(fog_u.lfv_dims.z), fog_u.lfv_dims.xy - uvec2(1u));
         uint hdr = lfv_tiles[tile.y * fog_u.lfv_dims.x + tile.x];
-        tile_lfv_count = min(hdr & 0xFFFFu, fog_u.lfv_dims.w);
+        tile_lfv_count = min(hdr & 0x1FFu, fog_u.lfv_dims.w);
         float mu = dot(ray_dir, frame.sun.xyz);
         for (uint k = 0u; k < tile_lfv_count; k += 1u) {
-            uint word = lfv_tiles[(hdr >> 16u) + (k >> 1u)];
+            uint word = lfv_tiles[(hdr >> 9u) + (k >> 1u)];
             uint idx = ((k & 1u) == 0u) ? (word & 0xFFFFu) : (word >> 16u);
             GpuFogVolume vol = lfv_instances[idx];
             float a = (vol.meta.y != 0u) ? handoff : 0.0;

@@ -193,7 +193,8 @@ impl Renderer {
         let shader = create_checked_shader_module(device, Some("vela scene"), source);
         Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
     }
-    /// Build a renderer from the build-time validated default `scene.glsl` shader (unchecked fast path).
+    /// Use the unchecked fast path only for the engine's build-time validated `scene.glsl`.
+    /// Other WGSL gets the same runtime checks as [`Self::with_shader_and_scene`].
     pub fn with_trusted_shader_and_scene(
         device: &w::Device,
         format: w::TextureFormat,
@@ -201,8 +202,11 @@ impl Renderer {
         source: &str,
         scene_gpu: SharedGpuScene,
     ) -> Self {
-        // SAFETY: Build-time Naga-validated `scene.glsl` shader matching `scene_contract()`.
-        let shader = unsafe { create_trusted_shader_module(device, Some("vela scene"), source) };
+        if source != SHADER {
+            return Self::with_shader_and_scene(device, format, shadow_size, source, scene_gpu);
+        }
+        // SAFETY: Only the engine's exact build-time validated shader reaches this path.
+        let shader = unsafe { create_trusted_shader_module(device, Some("vela scene"), SHADER) };
         Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
     }
     /// Shared constructor wiring pipelines, uniforms, shadow resources, and bind groups for `shader`.

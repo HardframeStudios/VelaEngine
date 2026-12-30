@@ -117,6 +117,12 @@ impl VolumetricExtractState {
                 self.volumes
                     .push(ExtractedFogVolume::from_transform(vol, world, cam.eye, idx));
             }
+            if self.volumes.len() > MAX_LOCAL_FOG_VOLUMES {
+                // Only volumes that can reach the view may displace a visible one.
+                self.culler
+                    .prepare_frustum(cam.projection, width, height, 5);
+                self.volumes.retain(|v| self.culler.in_view(cam, v));
+            }
             if !self.volumes.is_empty() {
                 self.volumes.sort_unstable_by_key(|v| v.sort_key);
                 if self.volumes.len() > MAX_LOCAL_FOG_VOLUMES {

@@ -232,6 +232,8 @@ pub struct VirtualPipelineLayouts<'a> {
     pub prepass_bgl: &'a w::BindGroupLayout,
     #[cfg(feature = "hdr")]
     pub prepass_mod: &'a w::ShaderModule,
+    #[cfg(feature = "baked-light")]
+    pub baked_bgl: &'a w::BindGroupLayout,
     #[cfg(feature = "csm")]
     pub shadow_bgl: &'a w::BindGroupLayout,
     #[cfg(feature = "csm")]

@@ -19,6 +19,8 @@ pub const DEPTH_FORMAT: w::TextureFormat = w::TextureFormat::Depth32Float;
 pub const IDLE_KEEP_FRAMES: u32 = 60;
 #[cfg(feature = "materials")]
 pub const SURFACE_FORMAT: w::TextureFormat = w::TextureFormat::Rgba32Uint;
+/// Baked light of a pixel as RGB9E5: a format every device renders to, unlike `Rgb9e5Ufloat`.
+pub const BAKED_FORMAT: w::TextureFormat = w::TextureFormat::R32Uint;
 pub const VIS_FORMAT: w::TextureFormat = w::TextureFormat::Rg32Uint;
 pub const HDR_FORMAT: w::TextureFormat = w::TextureFormat::Rgba16Float;
 pub const AO_FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
@@ -132,6 +134,8 @@ pub struct ScreenTargets {
     pub vis_texture: w::Texture,
     #[cfg(feature = "hdr")]
     pub vis_view: w::TextureView,
+    #[cfg(all(feature = "baked-light", not(feature = "baked-light-packed")))]
+    pub baked_view: w::TextureView,
     #[cfg(feature = "materials")]
     pub surface_view: w::TextureView,
     #[cfg(feature = "hdr")]
@@ -497,6 +501,16 @@ impl ScreenTargets {
             vis_texture,
             #[cfg(feature = "hdr")]
             vis_view,
+            #[cfg(all(feature = "baked-light", not(feature = "baked-light-packed")))]
+            baked_view: create_2d(
+                device,
+                "vela-lighting baked light",
+                width,
+                height,
+                BAKED_FORMAT,
+                w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::TEXTURE_BINDING,
+            )
+            .create_view(&Default::default()),
             #[cfg(feature = "materials")]
             surface_view: create_2d(
                 device,

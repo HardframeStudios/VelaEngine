@@ -37,5 +37,9 @@ web-sys = { version = "0.3", features = ["Window", "console"] }
 vela-web = { path = "../../crates/vela-web", default-features = false }
 wasm-bindgen-test = "0.3"
 
+[features]
+packed = ["vela/baked-light-packed"]
+resolve = ["vela/baked-light-resolve"]
+
 [lints]
 workspace = true

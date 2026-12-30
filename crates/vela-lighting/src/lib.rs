@@ -132,6 +132,8 @@ pub mod audit_probe;
 #[cfg(feature = "gpu")]
 pub mod gpu_upload;
 
+#[cfg(feature = "baked-light")]
+pub mod gpu_baked;
 #[cfg(all(feature = "gpu", feature = "hdr"))]
 pub mod gpu_vis;
 

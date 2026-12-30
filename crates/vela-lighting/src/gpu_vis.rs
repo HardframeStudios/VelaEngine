@@ -40,6 +40,11 @@ pub fn build_vis_resolve_bg(
                 binding: 12,
                 resource: w::BindingResource::TextureView(&screen.surface_view),
             },
+            #[cfg(all(feature = "baked-light", not(feature = "baked-light-packed")))]
+            w::BindGroupEntry {
+                binding: 14,
+                resource: w::BindingResource::TextureView(&screen.baked_view),
+            },
             w::BindGroupEntry {
                 binding: 10,
                 resource: w::BindingResource::TextureView(&screen.vis_view),
@@ -81,7 +86,13 @@ pub fn create_vis_resolve_pipeline(
     };
     let layout = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
         label: Some("vela-lighting vis resolve pl"),
-        bind_group_layouts: &[Some(lit_bgl), Some(instances_bgl), Some(vis_bgl)],
+        bind_group_layouts: &[
+            Some(lit_bgl),
+            Some(instances_bgl),
+            Some(vis_bgl),
+            #[cfg(feature = "baked-light-resolve")]
+            Some(&crate::passes::vis_resolve_contract().create_bind_group_layout(device, 3, None)),
+        ],
         immediate_size: 0,
     });
     create_resolve_pipeline(device, &layout, shader, surface_format)

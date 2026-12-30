@@ -1,6 +1,7 @@
 //! The page of the Chrome check: draws a lit scene through [`LightingPipeline`] with
 //! DevTools attached, reads the pixels back and says what is wrong with them.
 #![cfg(target_arch = "wasm32")]
+mod baked;
 use std::{
     sync::{Arc, Mutex, PoisonError, mpsc},
     time::Duration,
@@ -339,6 +340,7 @@ pub async fn draw() -> Checked<String> {
         .map_err(text)?;
     judge(&read_back(&device, &queue, &target).await?, false)
         .map_err(|error| format!("without HDR: {error}"))?;
+    let baked = baked::baked(&device, &queue, &target).await;
     if stalls() != 0 {
         return Err(format!(
             "the frames stopped to build {} pipelines",
@@ -382,6 +384,7 @@ pub async fn draw() -> Checked<String> {
     if !errors.is_empty() {
         return Err(format!("WebGPU errors: {}", errors.join("; ")));
     }
+    let baked = baked?;
     let built = built.call0(&JsValue::NULL).ok().and_then(|n| n.as_f64());
     if built != Some(0.) {
         return Err(format!("the browser built {built:?} pipelines at once"));

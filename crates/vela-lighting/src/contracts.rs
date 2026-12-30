@@ -189,6 +189,10 @@ pub fn forward_lit_contract() -> ShaderContract {
         .fragment_entry("vis_resolve_fs");
     #[cfg(feature = "materials")]
     let contract = contract.utexture_2d(2, 12, "surface_tex", StageMask::FRAGMENT);
+    #[cfg(all(feature = "baked-light", not(feature = "baked-light-packed")))]
+    let contract = contract.utexture_2d(2, 14, "baked_tex", StageMask::FRAGMENT);
+    #[cfg(feature = "baked-light-resolve")]
+    let contract = baked_contract(contract, StageMask::FRAGMENT);
     #[cfg(all(feature = "hdr-transparency", feature = "ssr"))]
     let contract = contract.texture_2d(2, 13, "hdr_snapshot", StageMask::FRAGMENT, false);
     #[cfg(feature = "hdr-transparency")]

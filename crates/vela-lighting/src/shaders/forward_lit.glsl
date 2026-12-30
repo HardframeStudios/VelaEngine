@@ -928,6 +928,12 @@ layout(set = 2, binding = 11) uniform texture2D vis_depth_tex;
 
 layout(location = 0) out vec4 o_color;
 
+#ifdef VELA_BAKED
+#include "baked_light.glsl"
+#ifndef VELA_BAKED_PACKED
+layout(set = 2, binding = 14) uniform utexture2D baked_tex;
+#endif
+#endif
 #include "visibility_surface.glsl"
 #ifdef VELA_SSR
 #include "reflections.glsl"

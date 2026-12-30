@@ -130,6 +130,8 @@ pub struct LitRenderer {
     pub shadow_masked: LazyRender,
     #[cfg(feature = "hdr")]
     pub prepass_uniform: w::Buffer,
+    #[cfg(feature = "baked-light")]
+    pub baked: crate::gpu_baked::BakedLight,
     #[cfg(feature = "hdr")]
     pub prepass_bg: w::BindGroup,
     #[cfg(feature = "hdr")]
@@ -425,6 +427,8 @@ impl LitRenderer {
         #[cfg(feature = "local-shadows")]
         let local_shadows = crate::gpu_local_shadows::LocalShadowGpu::new(device, &shadow_bgl);
 
+        #[cfg(feature = "baked-light")]
+        let baked = crate::gpu_baked::BakedLight::new(device, queue);
         #[cfg(feature = "hdr")]
         let (prepass_uniform, prepass_bgl, prepass_bg, prepass_mod, prepass_pipeline) = {
             let buf = uniform_buffer(
@@ -447,7 +451,10 @@ impl LitRenderer {
             );
             let pl = device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
                 label: Some("vela-lighting prepass pl"),
+                #[cfg(not(feature = "baked-light"))]
                 bind_group_layouts: &[Some(&bgl), Some(&instances_bgl)],
+                #[cfg(feature = "baked-light")]
+                bind_group_layouts: &[Some(&bgl), Some(&instances_bgl), None, Some(&baked.bgl)],
                 immediate_size: 0,
             });
             let pipe = crate::gpu_coverage::PrepassPipelines::new(
@@ -480,6 +487,8 @@ impl LitRenderer {
                 prepass_bgl: &prepass_bgl,
                 #[cfg(feature = "hdr")]
                 prepass_mod: &prepass_mod,
+                #[cfg(feature = "baked-light")]
+                baked_bgl: &baked.bgl,
                 #[cfg(feature = "csm")]
                 shadow_bgl: &shadow_bgl,
                 #[cfg(feature = "csm")]
@@ -814,6 +823,8 @@ impl LitRenderer {
             #[cfg(feature = "csm")]
             shadow_masked,
             #[cfg(feature = "hdr")]
+            #[cfg(feature = "baked-light")]
+            baked,
             prepass_uniform,
             #[cfg(feature = "hdr")]
             prepass_bg,

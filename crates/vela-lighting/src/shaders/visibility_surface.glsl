@@ -36,10 +36,20 @@ Surface visible_surface(ivec2 px, vec2 pixel, uvec4 vis) {
     uint face = ((packed.x >> 16u) & 0xff00u) | ((vis.y & 15u) << 24u) | ((vis.y & 0xf0000u) << 12u);
     ng = unpack_oct_normal(face);
     vec3 orm = unpackUnorm4x8(packed.x).rgb;
+#ifdef VELA_BAKED_PACKED
+    vec3 tint = vec3(uvec3(packed.y, packed.y >> 11u, packed.y >> 22u) & uvec3(2047u, 2047u, 1023u))
+        * vec3(1.0 / 2047.0, 1.0 / 2047.0, 1.0 / 1023.0);
+    inst.base.rgb *= tint * tint;
+#else
     vec2 be = unpackHalf2x16(packed.z);
     inst.base.rgb *= vec3(unpackHalf2x16(packed.y), be.x);
+#endif
     if (inst.base.w >= 0.0) { inst.base.w *= orm.b; }
+#ifdef VELA_BAKED_PACKED
+    inst.glow *= vec4(unpack_rgb9e5(packed.z), orm.g);
+#else
     inst.glow *= vec4(be.y, unpackHalf2x16(packed.w), orm.g);
+#endif
     ao = orm.r;
 #endif
 #ifdef VELA_APP_SURFACE

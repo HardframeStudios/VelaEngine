@@ -243,6 +243,8 @@ impl RenderList {
         self.lod_pixels = src.lod_pixels;
         self.eye = src.eye;
         self.parallel = src.parallel;
+        self.bias_depth = src.bias_depth;
+        self.layers = src.layers;
         self.instances.clear();
         self.rows.clear();
         self.clusters.clone_from(&src.clusters);
@@ -277,6 +279,7 @@ impl RenderList {
 
     /// Extract shadow-casting meshes directly from an already-synced [`InstanceTable`]
     /// for an orthographic directional light frustum, avoiding a duplicate table sync.
+    /// A mesh casts only if it is on one of `shadow_layers`; the camera's layers do not matter.
     pub fn extract_casters_from_table(
         &mut self,
         scene: &Scene,
@@ -284,6 +287,7 @@ impl RenderList {
         light_world: Affine3A,
         projection: Mat4,
         (near, far): (f32, f32),
+        shadow_layers: u32,
     ) -> Result<(), ViewError> {
         if scene.is_dirty() {
             return Err(ViewError::DirtyScene);
@@ -308,6 +312,8 @@ impl RenderList {
         self.lod_pixels = 0.0;
         self.eye = light_world.translation.into();
         self.parallel = Some(Vec3::from(light_world.matrix3.z_axis).normalize_or(Vec3::Y));
+        self.bias_depth = None;
+        self.layers = shadow_layers;
         self.groups.clear();
         self.batches.clear();
         self.visible.clear();
@@ -340,7 +346,12 @@ impl RenderList {
         self.visible.reserve(found);
         let base = table.base_mesh_rows;
         let mask = std::mem::take(&mut self.mask);
-        let mut last = (usize::MAX, 0usize);
+        // Whether a mesh casts, and in which batch, is decided once for its kind.
+        const UNSEEN: u32 = u32::MAX;
+        const CASTS_NOT: u32 = u32::MAX - 1;
+        let mut kinds = std::mem::take(&mut self.kind_batches);
+        kinds.clear();
+        kinds.resize(table.kinds.kinds.len(), UNSEEN);
         simd::for_each_bit(&mask, |row| {
             // The blank kind of an unwritten row casts nothing, nor does a mesh on no layer.
             let kind = &table.kinds.kinds[table.kind[row] as usize];
@@ -354,7 +365,7 @@ impl RenderList {
                 last.1
             } else {
                 let batches = &mut self.batches;
-                let b = *self.groups.entry(key).or_insert_with(|| {
+                let batch = *self.groups.entry(g.key()).or_insert_with(|| {
                     batches.push(Batch {
                         geometry: g.clone(),
                         instances: 0..0,
@@ -362,13 +373,14 @@ impl RenderList {
                     });
                     batches.len() - 1
                 });
-                last = (key, b);
-                b
-            };
+                kinds[index] = batch as u32;
+            }
+            let batch = kinds[index] as usize;
             self.batches[batch].instances.end += 1;
             self.visible.push((batch, row));
         });
         self.mask = mask;
+        self.kind_batches = kinds;
         let mut offset = 0u32;
         for b in &mut self.batches {
             let count = b.instances.end;

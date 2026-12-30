@@ -41,7 +41,7 @@ let hit = list.pick(Vec2::ZERO); // NDC [-1,1]^2 (+Y up); picks Mesh + Instanced
 // let nearest = Raycaster::new(origin, dir).intersect_scene_nearest(&scene);
 ```
 
-- **Hierarchy & layers:** `set_parent(child, Option<parent>)` preserves local TRS; `set_visible(id, bool)` inherits; `remove(id)` is recursive; `scene.group(name)`, `scene.get_object_by_name(name)`, `scene.traverse(root, |id| ...)`; `slot_visible_world(id)` is the unchecked fast path after sync. Visible iff `cam.layers & mesh.layers != 0` (default `Mesh.layers = 1`).
+- **Hierarchy & layers:** `set_parent(child, Option<parent>)` preserves local TRS; `set_visible(id, bool)` inherits; `remove(id)` is recursive; `scene.group(name)`, `scene.get_object_by_name(name)`, `scene.traverse(root, |id| ...)`; `slot_visible_world(id)` is the unchecked fast path after sync. Visible iff `cam.layers & mesh.layers != 0` (default `Mesh.layers = 1`); shadows ignore the camera's layers (`shadow_layers` in [`lighting.md`](lighting.md)).
 - **`Prefab` (`prefab`):** `Prefab::capture(&scene, root: Option<Object>) -> Result<Self, Error>`, `prefab.instantiate(&mut scene, parent: Option<Object>) -> Result<Vec<Object>, Error>`, `prefab.level() -> Result<Scene, Error>`, `prefab.validate()`, `prefab.encode() -> Result<Vec<u8>, Error>`, `Prefab::decode(&bytes)`, `Prefab::decode_with(&bytes, resolve)` (requires `MeshKey` for encoded meshes). Custom runtime components are **not** reflected — store app state in `Props`.
 - **`WorldPos` (`large_world`):** `WorldPos(pub [f64; 3])` world coordinates eliminate `f32` jitter.
   - `scene.spawn_at_world(name, world_pos)`, `scene.set_world_pos(id, world_pos)`, `scene.world_pos(id) -> Option<[f64; 3]>`.

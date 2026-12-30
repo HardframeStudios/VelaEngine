@@ -321,6 +321,11 @@ pub struct RenderList {
     pub lod_pixels: f32,
     pub eye: Vec3,
     pub parallel: Option<Vec3>,
+    /// Depth in metres that a bias given as a share of the depth is meant for, if this view was
+    /// made deeper than that. See [`RenderList::bias_scale`].
+    pub bias_depth: Option<f32>,
+    /// Layers this view was extracted for: those of its camera, or the shadow layers of a light.
+    pub layers: u32,
     pub instances: Vec<Instance>,
     /// Mesh column row (and record of the GPU instance buffer) of every instance.
     pub rows: Vec<u32>,
@@ -360,6 +365,9 @@ pub struct RenderList {
     pub cloud_layers: Vec<u32>,
     /// Geometry key to batch index.
     pub groups: KeyMap<usize>,
+    /// Batch of every mesh kind while casters are extracted. See
+    /// [`RenderList::extract_casters_from_table`].
+    pub kind_batches: Vec<u32>,
     /// (batch, mesh column row) of every accepted mesh.
     pub visible: Vec<(usize, usize)>,
     /// World boxes and packed instances of every mesh row.
@@ -507,6 +515,8 @@ impl RenderList {
             lod_pixels: self.lod_pixels,
             eye: self.eye,
             parallel: self.parallel,
+            bias_depth: self.bias_depth,
+            layers: self.layers,
             instances,
             objects: self.objects.clone(),
             instance_layers,
@@ -524,6 +534,11 @@ impl RenderList {
             extract_ms: self.extract_ms,
             ..Self::default()
         }
+    }
+    /// Factor for a shadow bias given as a share of the depth of this light view. It keeps the
+    /// distance that the bias stands for when the view was made deeper to reach a receiver.
+    pub fn bias_scale(&self) -> f32 {
+        self.bias_depth.map_or(1., |d| d / (self.far - self.near))
     }
     pub fn instances(&self) -> &[Instance] {
         &self.instances
@@ -721,6 +736,8 @@ impl RenderList {
         self.lod_pixels = cam.lod_pixels;
         self.eye = world.translation.into();
         self.parallel = (!perspective).then(|| Vec3::from(world.matrix3.z_axis).normalize());
+        self.bias_depth = None;
+        self.layers = cam.layers;
         self.groups.clear();
         self.batches.clear();
         self.visible.clear();

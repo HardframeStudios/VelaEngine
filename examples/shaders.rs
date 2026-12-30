@@ -491,6 +491,7 @@ impl ShaderLab {
                         self.light.direction,
                         sun.shadow_extent,
                         SHADOW_SIZE,
+                        u32::MAX,
                     )
             });
         Ok(use_shadow)

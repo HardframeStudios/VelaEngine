@@ -73,6 +73,11 @@ pub struct Renderer {
     /// perspective takes it in texels, where the default is half a texel, and the
     /// shader divides by the clip `w`.
     pub shadow_bias: f32,
+    /// Render-layer bitmask of meshes allowed to cast shadows (default `u32::MAX`), as
+    /// `CascadeConfig::shadow_layers` of `LightingPipeline`. The camera's layers do not matter,
+    /// so a mesh hidden from it by layers still casts. Set this to the camera's layers for the
+    /// default of three.js, where only what the camera sees casts.
+    pub shadow_layers: u32,
     /// Application-controlled shader input, packed into `frame.eye.w`.
     pub time_seconds: f32,
     /// Opt-in directional shadow-map cache for camera-only flythroughs (`None` = disabled).
@@ -834,7 +839,7 @@ impl Renderer {
         data[10] = light
             .direction
             .normalize_or_zero()
-            .extend(self.shadow_bias)
+            .extend(self.shadow_bias * shadow.map_or(1., RenderList::bias_scale))
             .to_array();
         data[11] = light
             .radiance

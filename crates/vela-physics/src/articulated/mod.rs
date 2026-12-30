@@ -265,7 +265,10 @@ pub struct ArticulatedContact {
     pub normal_impulse: f32,
     pub tangent_impulse: [f32; 2],
     pub push_impulse: f32,
+    /// Speed at which the contact has to part after a bounce.
     pub restitution_bias: f32,
+    /// Speed at which the rest of the overlap is pushed out.
+    pub push_bias: f32,
     pub inv_mass_n: f32,
     pub inv_mass_t1: f32,
     pub inv_mass_t2: f32,

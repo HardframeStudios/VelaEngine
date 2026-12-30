@@ -21,7 +21,11 @@ void main(){
     // Conservative projection of an axis-aligned bounding box.
     ray=axis+uv*(1.0+abs(axis))*k.center.w/max(z-k.center.w,0.0001);
     gl_Position=vec4(ray*frame.projection.xy,0.5,1.0);
-    if(origin.z>k.center.w) gl_Position=vec4(2.0,2.0,0.5,1.0);
+    // Behind the eye or beside the frustum. A quad next to the eye plane covers the screen,
+    // so test the box. A sphere of its half size cuts the ends off a kernel that lies askew.
+    vec2 edge=1.0/abs(frame.projection.xy);
+    bvec2 beside=greaterThan(abs(origin.xy)+origin.z*edge,k.center.w*(1.0+edge));
+    if(origin.z>k.center.w||any(beside)) gl_Position=vec4(2.0,2.0,0.5,1.0);
 }
 #endif
 #ifdef ENTRY_fragment

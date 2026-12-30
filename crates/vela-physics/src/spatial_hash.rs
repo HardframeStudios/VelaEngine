@@ -661,9 +661,11 @@ impl SpatialHash3D {
             });
             return;
         }
-        for dz in -reach..=reach {
-            for dy in -reach..=reach {
-                for dx in -reach..=reach {
+        // The linear scan above already handled any reach large enough to overflow this end.
+        let offsets = -reach..reach + 1;
+        for dz in offsets.clone() {
+            for dy in offsets.clone() {
+                let mut scan = |dx: i32| {
                     let cell = [
                         cx.wrapping_add(dx),
                         cy.wrapping_add(dy),
@@ -673,7 +675,7 @@ impl SpatialHash3D {
                     // SAFETY: `h <= mask` and `checked_len` ran. `range` ends by `len`.
                     unsafe {
                         let Some((range, pure)) = self.bucket(h, cell) else {
-                            continue;
+                            return;
                         };
                         assert!(range.end <= len, "a bucket ends past its particles");
                         if pure {
@@ -687,6 +689,16 @@ impl SpatialHash3D {
                                 visit(orig, Vec3::from_array(d), d2);
                             });
                         }
+                    }
+                };
+                if reach == 1 {
+                    // The common 3x3x3 neighborhood needs no inner loop counter.
+                    scan(-1);
+                    scan(0);
+                    scan(1);
+                } else {
+                    for dx in offsets.clone() {
+                        scan(dx);
                     }
                 }
             }
@@ -721,7 +733,9 @@ impl SpatialHash3D {
                 let start = *self.starts.get_unchecked(h) as usize;
                 let end = *self.ends.get_unchecked(h) as usize;
                 assert!(end <= len, "a bucket ends past its particles");
-                if *self.state.get_unchecked(h) == BUCKET_PURE {
+                // For a single particle, use the per-particle path so the compiler can
+                // keep its position and index across all thirteen neighbors.
+                if end.wrapping_sub(start) != 1 && *self.state.get_unchecked(h) == BUCKET_PURE {
                     for a in start..end.saturating_sub(1) {
                         let (pa, ia) = self.particle(a);
                         self.scan_pure_range_unchecked(pa, r2, a + 1..end, |b, d, d2| {

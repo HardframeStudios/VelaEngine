@@ -60,6 +60,7 @@ impl VoiceBudget {
         }
     }
 
+    #[inline(never)]
     pub fn prune(&mut self, voices: &mut [Voice], frames: usize, rate: u32, limit: usize) {
         if self.candidates.len() <= limit {
             return;
@@ -220,6 +221,7 @@ impl VoiceBudget {
 impl Voice {
     /// No sample reads, convolution or resampling. Only the short pitch ramp
     /// needs individual increments; the steady span is one phase advance.
+    #[inline]
     pub fn advance_virtual(&mut self, frames: usize, rate: u32, params: MixParams) {
         let period = self.clip.frame_count() as f64 * f64::from(rate);
         if period == 0. || frames == 0 {

@@ -289,21 +289,19 @@ pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
     if px[1..].iter().all(|p| p == &px[0]) {
         return encode_bc1_solid(px[0]);
     }
+    let colors = px.map(|[r, g, b, _]| [f32::from(r), f32::from(g), f32::from(b)]);
     let mut mean = [0.0f32; 3];
-    for p in px {
-        mean[0] += f32::from(p[0]);
-        mean[1] += f32::from(p[1]);
-        mean[2] += f32::from(p[2]);
+    for p in colors {
+        mean[0] += p[0];
+        mean[1] += p[1];
+        mean[2] += p[2];
     }
     mean[0] *= 1.0 / 16.0;
     mean[1] *= 1.0 / 16.0;
     mean[2] *= 1.0 / 16.0;
 
     let mut cov = [0.0f32; 6];
-    for p in px {
-        let r = f32::from(p[0]);
-        let g = f32::from(p[1]);
-        let b = f32::from(p[2]);
+    for [r, g, b] in colors {
         let dr = r - mean[0];
         let dg = g - mean[1];
         let db = b - mean[2];
@@ -339,8 +337,7 @@ pub fn encode_bc1_block(px: [[u8; 4]; 16]) -> [u8; 8] {
     let mut max_t = f32::NEG_INFINITY;
     let mut ep0 = [0.0f32; 3];
     let mut ep1 = [0.0f32; 3];
-    for p in px {
-        let c = [f32::from(p[0]), f32::from(p[1]), f32::from(p[2])];
+    for c in colors {
         let t = c[0] * axis[0] + c[1] * axis[1] + c[2] * axis[2];
         if t < min_t {
             min_t = t;

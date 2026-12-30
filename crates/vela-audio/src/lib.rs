@@ -37,6 +37,7 @@ pub mod resample;
 pub mod reverb;
 #[cfg(feature = "room")]
 pub mod room;
+pub mod sends;
 pub mod simd;
 #[cfg(feature = "spatial")]
 pub mod spatial;
@@ -44,29 +45,11 @@ pub mod spatial;
 pub mod stream;
 #[cfg(feature = "voices")]
 pub mod voices;
+pub use sends::*;
 #[cfg(feature = "voices")]
 pub use voices::*;
 
 pub type Frame = [f32; 2];
-/// Dry / auxiliary reverb send gains for a voice or submix.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SendGain {
-    pub dry: f32,
-    pub reverb: f32,
-}
-impl Default for SendGain {
-    fn default() -> Self {
-        Self {
-            dry: 1.,
-            reverb: 0.,
-        }
-    }
-}
-impl SendGain {
-    pub const fn new(dry: f32, reverb: f32) -> Self {
-        Self { dry, reverb }
-    }
-}
 
 #[derive(Clone, Debug)]
 pub struct Clip {
@@ -899,16 +882,42 @@ impl Mixer {
             default_stop_fade_seconds: 0.004,
         }
     }
+    /// The one loop over voices: every render path goes through it, so none can miss the
+    /// optional voice budget. The budget picks who sounds in a block of `frames` by the gain
+    /// on `routing`; `sink` mixes each winner with [`Voice::mix_prepared`], wherever it likes.
+    #[inline]
+    pub fn each_voice(
+        &mut self,
+        frames: usize,
+        routing: Routing,
+        mut sink: impl FnMut(&mut Voice, &Bus, MixParams),
+    ) {
+        #[cfg(feature = "voices")]
+        if let Some(budget) = &mut self.budget {
+            budget.select(&mut self.voices, frames, &self.bus, routing);
+            for c in &budget.candidates {
+                sink(&mut self.voices[c.slot], &self.bus, c.params);
+            }
+            return;
+        }
+        // Without a budget nobody is left out, whatever the routing.
+        let _ = routing;
+        if frames == 0 {
+            return;
+        }
+        for voice in &mut self.voices {
+            if let Some(params) = voice.prepare(&self.bus) {
+                sink(voice, &self.bus, params);
+            }
+        }
+    }
+
     /// Add resident voices to the block, respecting the optional voice budget.
     #[inline]
     pub fn render_voices(&mut self, output: &mut [Frame]) {
-        #[cfg(feature = "voices")]
-        if let Some(budget) = &mut self.budget {
-            return budget.mix(&mut self.voices, output, &self.bus);
-        }
-        for voice in &mut self.voices {
-            voice.mix(output, &self.bus);
-        }
+        self.each_voice(output.len(), Routing::Output, |voice, bus, params| {
+            voice.mix_prepared(output, bus, params)
+        });
     }
 
     /// Add resident voices to equally sized `dry` and `rev` blocks by each voice's [`SendGain`],

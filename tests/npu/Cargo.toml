@@ -5,6 +5,9 @@ edition.workspace = true
 publish = false
 description = "Native accelerator experiments: cargo npu --help"
 
+[lib]
+test = false
+
 [features]
 staging = ["dep:vela"]
 # Reuse the branch's actual render_methods scenes and image metrics, not a proxy shader.

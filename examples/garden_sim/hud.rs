@@ -94,7 +94,7 @@ pub struct Overlay {
     pub dock: Ui<Command>,
     pub panels: Ui<Command>,
     pub nav: [String; 6],
-    pub telemetry: [String; 6],
+    pub telemetry: [String; 7],
     pub stats: [String; 8],
     pub passes: [String; 8],
     pub shader_tab: String,
@@ -249,7 +249,7 @@ impl GardenDemo {
         let st = self.view.stats();
         let o = &mut self.overlay;
         o.telemetry.iter_mut().for_each(String::clear);
-        let [fps, present, ms, gpu, vis, shader] = &mut o.telemetry;
+        let [fps, present, ms, gpu, resources, vis, shader] = &mut o.telemetry;
         write!(fps, "{:>4.0}", sum.fps)?;
         chrome::fmt_upper(present, &self.present_label);
         let height = self.pipeline.renderer.screen.height;
@@ -260,6 +260,15 @@ impl GardenDemo {
         gpu.push_str("GPU ");
         chrome::fmt_millis(gpu, readout.gpu_ms)?;
         write!(gpu, "  CPU {:5.2}", readout.cpu_ms)?;
+        let diagnostics = &self.dt_bridge.inspector.diagnostics;
+        if let Some(game) = diagnostics.hardware.latest.as_ref().and_then(|s| s.process) {
+            write!(resources, "RAM {} MIB", game.resident_bytes / (1024 * 1024))?;
+            if let Some(cpu) = game.cpu_percent {
+                write!(resources, "  CPU {cpu:.0}%")?;
+            }
+        } else {
+            resources.push_str("RAM --  CPU --");
+        }
         write!(
             vis,
             "VIS {}/{}  LOD {}",
@@ -276,15 +285,15 @@ impl GardenDemo {
         {
             shader.push_str(weather.readout());
         }
-        #[cfg(feature = "neural-lighting")]
+        #[cfg(feature = "npu")]
         if shader.is_empty()
             && let Some(pass) = &self.pipeline.neural
         {
             crate::neural_lighting::readout(shader, pass)?;
         }
-        let shown = if shader.is_empty() { 5 } else { 6 };
+        let shown = if shader.is_empty() { 6 } else { 7 };
         let cells = spark::<Command, 120>(
-            &self.frames,
+            &diagnostics.frames,
             Spark {
                 size: [240. * k, 26. * k],
                 ceiling: 2. * FRAME_BUDGET_MS as f32,
@@ -306,6 +315,7 @@ impl GardenDemo {
             row(&graph).gap(0.),
             chrome::value(ms, k),
             chrome::value(gpu, k).color(if over { chrome::AMBER } else { chrome::INK }),
+            chrome::label(resources, k),
             chrome::label(vis, k),
             chrome::value(shader, k),
         ];

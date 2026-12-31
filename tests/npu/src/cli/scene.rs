@@ -23,12 +23,16 @@ pub struct Scene {
 }
 
 impl Scene {
-    pub fn build(preset: u32, directory: &Path) -> Result<Self> {
-        let name = if preset == TERRAIN {
+    pub fn name(preset: u32) -> &'static str {
+        if preset == TERRAIN {
             "terrain"
         } else {
             "garden"
-        };
+        }
+    }
+
+    pub fn build(preset: u32, directory: &Path) -> Result<Self> {
+        let name = Self::name(preset);
         // Cargo reports the actual artifact even with a custom target dir or target triple.
         let output = Command::new(env!("CARGO"))
             .current_dir(env!("CARGO_MANIFEST_DIR"))

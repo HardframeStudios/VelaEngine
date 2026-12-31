@@ -272,7 +272,13 @@ impl WindowHost for GardenHost {
             println!(
                 "{} | scene {w}x{h} -> {width}x{height} | P95 {:.2}ms",
                 self.demo.status,
-                self.demo.frames.summary().p95_ms
+                self.demo
+                    .dt_bridge
+                    .inspector
+                    .diagnostics
+                    .frames
+                    .summary()
+                    .p95_ms
             );
             self.report = Instant::now();
         }
@@ -336,7 +342,7 @@ impl WindowHost for GardenHost {
                 if !event.state.is_pressed() {
                     return Ok(());
                 }
-                #[cfg(feature = "neural-lighting")]
+                #[cfg(feature = "npu")]
                 if !event.repeat
                     && event.physical_key == PhysicalKey::Code(KeyN)
                     && let Some(pass) = &mut self.demo.pipeline.neural

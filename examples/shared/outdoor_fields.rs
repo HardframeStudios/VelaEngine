@@ -29,10 +29,11 @@ impl Worker {
             .parent()
             .and_then(|dir| dir.parent())
             .context("missing target directory")?;
-        let worker = std::env::var_os("VELA_NPU_WORKER").map_or_else(
-            || release.join(format!("vela-npu{}", std::env::consts::EXE_SUFFIX)),
-            std::path::PathBuf::from,
-        );
+        let worker = match std::env::var_os("VELA_NPU_WORKER") {
+            Some(worker) => worker.into(),
+            None if cfg!(feature = "npu") && mode == "--weather-stream" => exe,
+            None => release.join(format!("vela-npu{}", std::env::consts::EXE_SUFFIX)),
+        };
         Ok(Self(
             Command::new(worker)
                 .args([request, mode])

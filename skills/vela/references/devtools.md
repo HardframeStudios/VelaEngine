@@ -5,6 +5,8 @@ Features: `devtools`, `devtools-capture` (default: `readback`/`capture_surface`/
 
 ## Invariants
 
+- `Inspector::publish_frame` adds asynchronous game/worker and system metrics to captures. Call `inspector.diagnostics.record(wall_dt, work)` once per real frame for rolling FPS, p95 and CPU/GPU/NPU timings. Do not derive FPS from throttled captures. `LiveBridge::start` and `Inspector::for_mode` disable hardware polling in headless mode.
+
 - **`devtools` never auto-starts a listener:** retain `Inspector` + `web::listen_with_fallback(inspector.hub(), None)?` (`:53353` fallback) on the owner thread.
 - **Call `capture_surface` on every draw before publish-throttle early-returns and before `queue.present`.** Without `Frame::pixels(...)`, set `frame.size = Some([w, h])` explicitly.
 - **Telemetry & picking:** `Sample.triangles` counts indexed triangles, CPU-selected cluster runs, and GPU cluster candidates per instance before GPU rejection (use renderer readback for actual GPU draws). Historical picking keeps the selected geometry across same-aspect resizes.

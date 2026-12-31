@@ -48,7 +48,7 @@ Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`, `GreaterEq
   - [streaming.md](references/streaming.md) — `AssetLoader`, `ResidencyManager`, `ResourceBudget`, texture/range/visibility/instance streaming
 - **Rendering, Lighting & Shaders:**
   - [render.md](references/render.md) — `gpu::Renderer`, `Canvas`, `RenderError`, frustum planes, hooks, browser `PipelineSet`, `PassTimings`
-  - [lighting.md](references/lighting.md) — `LightingPipeline`, lights, CSM/local shadows, `neural-lighting` (NPU fog, smoke, steam), clustered lights, `ScreenViews`, `baked-light`, `surface-shader`, decals, `DebugView`
+  - [lighting.md](references/lighting.md) — `LightingPipeline`, lights, CSM/local shadows, `npu` (fog, smoke, steam), clustered lights, `ScreenViews`, `baked-light`, `surface-shader`, decals, `DebugView`
   - [materials.md](references/materials.md) — `PbrMaterial`, `MaterialTable`, `AlphaMode` (`Blend`/`Glass`), wrap modes, `SurfaceDetail`
   - [material-arrays.md](references/material-arrays.md) — `texture-buckets*`, `upload_materials_with_extra`, in-place layer edits, ORM+height POM
   - [environment.md](references/environment.md) — `ibl` probes, `Environment`/`EnvironmentLayout`, multi-environment slots, `Probe::bake`

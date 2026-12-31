@@ -95,7 +95,7 @@ impl Overlay {
 /// Borrowed state the overlay reads each frame.
 pub struct Frame<'a> {
     pub frames: &'a FrameTimes<120>,
-    #[cfg(feature = "neural-lighting")]
+    #[cfg(feature = "npu")]
     pub neural: Option<&'a vela::lighting::neural::Lighting>,
     pub summary: vela::diagnostics::Summary,
     pub cpu_ms: f64,
@@ -148,7 +148,7 @@ impl Overlay {
             timing,
             title,
         ] = &mut self.slots;
-        #[cfg(feature = "neural-lighting")]
+        #[cfg(feature = "npu")]
         if let Some(pass) = f.neural {
             if f.preset < 4 {
                 title.push_str("ONNX / USE PRESET 5 OR 6");

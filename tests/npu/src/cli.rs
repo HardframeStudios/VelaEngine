@@ -1,5 +1,5 @@
-//! Build and launch the real examples using Cargo. Keep native ORT in the lab
-//! and in the existing isolated worker, not in either example's dependency tree.
+//! The Cargo launcher and standalone examples share scene inputs, endpoint
+//! validation and the isolated inference process. No nested build in examples.
 pub mod probe;
 pub mod runtime;
 pub mod scene;
@@ -81,6 +81,46 @@ pub enum Job {
 pub enum Quality {
     Balanced,
     High,
+}
+
+impl Scene {
+    pub fn weather_case(&self, lab: &Lab, quality: Quality) -> Result<(Case, Layout)> {
+        let (folder, side) = match quality {
+            Quality::High => ("high", 512),
+            Quality::Balanced => ("balanced", 256),
+        };
+        let assets = Path::new(ASSETS).join(folder);
+        let input = self.weather(&assets, side)?;
+        let mut case = lab.case(
+            assets.join(format!("{}.onnx", Self::name(self.preset))),
+            input,
+        );
+        case.weather_preset = Some(self.preset);
+        Ok((case, Layout::new(self.preset, side as u32)?))
+    }
+}
+
+/// Prepare a live balanced field from the running example, without building a
+/// second binary. Keep the temporary inputs until the worker reads its first frame.
+pub fn example_weather<T>(preset: u32, open: impl FnOnce(&str) -> Result<T>) -> Result<T> {
+    let runtime = runtime::example()?;
+    let selections = probe::candidates(runtime.devices()?, Target::Npu, None, Vec::new())?;
+    let temp = tempfile::Builder::new().prefix("vela-weather-").tempdir()?;
+    let lab = Lab {
+        directory: temp.path().canonicalize()?,
+        runtime: runtime.library,
+        plugins: Vec::new(),
+        selections,
+        threads: 1,
+    };
+    let scene = Scene {
+        program: env::current_exe()?,
+        preset,
+        directory: lab.directory.clone(),
+    };
+    let (mut case, layout) = scene.weather_case(&lab, Quality::Balanced)?;
+    let sample = lab.select(Scene::name(preset), &mut case, Mode::Weather(layout))?;
+    open(sample.request.to_str().context("non-UTF-8 request path")?)
 }
 
 #[derive(Args)]
@@ -191,19 +231,14 @@ impl Weather {
     }
 
     pub fn launch(&self, lab: &Lab, river: bool, terrain: bool) -> Result<()> {
-        let name = if terrain { "terrain" } else { "garden" };
         let preset = if terrain { TERRAIN } else { self.scale };
         let quality = self.quality.unwrap_or(if river {
             Quality::High
         } else {
             Quality::Balanced
         });
-        let (folder, side) = match quality {
-            Quality::High => ("high", 512),
-            Quality::Balanced => ("balanced", 256),
-        };
-        let assets = Path::new(ASSETS).join(folder);
         let scene = Scene::build(preset, &lab.directory)?;
+        let name = Scene::name(preset);
         let mut demo = scene.demo()?;
         if river {
             demo.args(["--position", "-1", "-36"]);
@@ -214,11 +249,9 @@ impl Weather {
         {
             demo.args(["--render-height", "auto"]);
         }
-        let input = scene.weather(&assets, side)?;
-        let mut case = lab.case(assets.join(format!("{name}.onnx")), input);
-        case.weather_preset = Some(preset);
-        let mut layout = Layout::new(preset, side as u32)?;
+        let (mut case, mut layout) = scene.weather_case(lab, quality)?;
         if river || self.transport {
+            let assets = case.model.parent().context("missing model directory")?;
             let ambient = river || self.replace_gtao;
             let variant = if ambient { "ambient" } else { "transport" };
             case.transport = Some(assets.join(format!("{name}-{variant}.onnx")));

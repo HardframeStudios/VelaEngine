@@ -242,7 +242,7 @@ impl TerrainDemo {
 
         // Telemetry MFD: frame pacing and the drawn triangle count.
         let cells = spark::<Command, 120>(
-            &self.frames,
+            &self.devtools.inspector.diagnostics.frames,
             Spark {
                 size: [240. * k, 26. * k],
                 ceiling: 2. * FRAME_BUDGET_MS as f32,

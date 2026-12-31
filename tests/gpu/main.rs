@@ -26,7 +26,7 @@ pub mod light_grid;
 pub mod limits;
 #[cfg(all(feature = "gpu-liquid", not(target_arch = "wasm32")))]
 pub mod liquid;
-#[cfg(all(feature = "neural-lighting", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
 pub mod neural_lighting;
 pub mod optics;
 #[cfg(all(

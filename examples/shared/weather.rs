@@ -1,6 +1,6 @@
 //! World weather and optional eye-dependent light transport. N bypasses
 //! the whole resolve; J/K/U/F/Y toggle light, water, cover, mist and shade.
-//! X cycles climates with a live worker. No ONNX dependencies in the game.
+//! X cycles climates with a live worker. Baked fields need no native runtime.
 #[path = "weather/link.rs"]
 pub mod link;
 #[path = "weather/protocol.rs"]
@@ -64,6 +64,8 @@ pub const CLIMATES: [(&str, [f32; 2]); 3] = [
 
 #[derive(Clone, Debug)]
 pub enum Source {
+    #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+    Auto,
     Field(String),
     Live(String),
 }
@@ -105,6 +107,24 @@ pub fn uniform_vectors(layout: Layout) -> usize {
 }
 
 impl Options {
+    /// Explicit fields and renderer choices take priority over demo defaults.
+    #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+    pub fn auto(&mut self, method: &mut RenderMethod) -> bool {
+        if self.source.is_some()
+            || self.field_hz.is_some()
+            || !matches!(method.key(), "vis-prepass" | "hybrid")
+        {
+            return false;
+        }
+        if !std::env::args_os().any(|arg| arg == "--method")
+            && let Some(hybrid) = RenderMethod::from_key("hybrid")
+        {
+            *method = hybrid;
+        }
+        self.source = Some(Source::Auto);
+        true
+    }
+
     pub fn parse(&mut self, flag: &str, value: String) -> Result<()> {
         match flag {
             "--weather" | "--weather-live" => {
@@ -144,7 +164,7 @@ impl Options {
 
     pub fn validate(&self, method: RenderMethod, conflict: bool) -> Result<()> {
         ensure!(
-            self.hz.is_none() || matches!(self.source, Some(Source::Live(_))),
+            self.hz.is_none() || !matches!(self.source, None | Some(Source::Field(_))),
             "--weather-hz needs --weather-live"
         );
         if let Some(hz) = self.field_hz {
@@ -177,6 +197,18 @@ impl Options {
     ) -> Result<Option<Weather>> {
         let (mut link, initial) = match &self.source {
             None => return Ok(None),
+            #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+            Some(Source::Auto) => {
+                match vela_npu::cli::example_weather(preset, |path| {
+                    Link::open(path, preset, view(eye, sun))
+                }) {
+                    Ok((link, frame)) => (Some(link), frame),
+                    Err(error) => {
+                        eprintln!("NPU weather unavailable; using native GPU rendering: {error:#}");
+                        return Ok(None);
+                    }
+                }
+            }
             Some(Source::Field(path)) => {
                 let mut file = File::open(path)?;
                 let layout = Layout::read(&mut file, preset)?;
@@ -311,6 +343,7 @@ pub struct Stats {
     pub fog: u64,
     pub uploaded: u64,
     pub model_ms: f64,
+    pub last_inference_ms: f64,
     pub round_trip_ms: f64,
     pub upload_ms: f64,
     pub slowest_ms: f64,
@@ -335,6 +368,22 @@ pub struct Weather {
 impl Weather {
     pub fn integrates_mist(&self) -> bool {
         self.layout.transport && self.spare.is_none() && self.mask & FOG != 0
+    }
+
+    pub fn frame_work(
+        &self,
+        mut work: vela::diagnostics::FrameWork,
+    ) -> vela::diagnostics::FrameWork {
+        if let Some(link) = &self.link {
+            work.worker_pid = Some(link.worker.0.id());
+            if link.target == "NPU" && self.spare.is_none() && self.stats.updates > 0 {
+                work.npu = Some(vela::diagnostics::NpuStats {
+                    last_inference_ms: self.stats.last_inference_ms,
+                    updates: self.stats.updates,
+                });
+            }
+        }
+        work
     }
 
     pub fn readout(&self) -> &str {
@@ -482,6 +531,7 @@ impl Weather {
                 Update::Fog => self.stats.fog += 1,
             }
             self.stats.model_ms += frame.model_ms;
+            self.stats.last_inference_ms = frame.model_ms;
             self.stats.round_trip_ms += frame.round_trip_ms;
             self.stats.slowest_ms = self.stats.slowest_ms.max(frame.round_trip_ms);
             idle = Some(frame.data);

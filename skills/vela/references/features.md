@@ -6,8 +6,8 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 
 ## Default-Feature Caveats
 
-- **Pulled by `default` (may surprise lean apps):** `example-sound` (`audio-voices, audio-output` → `cpal`), `pelagia` (`devtools, glsl, spatial, droplet, gpu-liquid, aetherloom, particle-sprites`), `gpu-sand`, `clouds`, `virtual-geometry`. Use `default-features = false` unless you want them.
-- **OFF in `default` (must opt in):** `pbr`, `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `texture-render-target`, `advanced-lighting`, `ibl`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `hdr-transparency`, `parallax`, `baked-light`, `surface-shader`, `decals`, `hdr-water`, `hdr-liquid`, `gpu-crawlers`, `asset`, `asset-compress`, `asset-scene`, `asset-light`, `animation`, `time`, `replay`, `texture-buckets`, `texture-buckets-4`, `profile-bc`, `hud-images`, `ui-editor`.
+- **Pulled by `default` (may surprise lean apps):** `npu`, `render-hybrid`, `neural-outdoors` (includes `surface-shader`, `advanced-lighting`, `pbr`), `example-sound` (`audio-voices, audio-output` → `cpal`), `pelagia` (`devtools, glsl, spatial, droplet, gpu-liquid, aetherloom, particle-sprites`), `gpu-sand`, `clouds`, `virtual-geometry`. Use `default-features = false` unless you want them.
+- **OFF in `default` (must opt in):** `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `texture-render-target`, `ibl`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `hdr-transparency`, `parallax`, `baked-light`, `decals`, `hdr-water`, `hdr-liquid`, `gpu-crawlers`, `asset`, `asset-compress`, `asset-scene`, `asset-light`, `animation`, `time`, `replay`, `texture-buckets`, `texture-buckets-4`, `profile-bc`, `hud-images`, `ui-editor`.
 
 ## Recipes (`default-features = false`)
 
@@ -24,7 +24,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 | DAG UVs + blend + TAA | `devtools,lighting,showcase,taa` |
 | Lean height fog / decals / HDR liquid / QOA / physics serde | `height-fog` (`STAGE_HEIGHT_FOG`, no `VELA_AERIAL`/froxels) · `decals` · `hdr-liquid` · `audio-qoa` · `physics-serde` |
 | Analytic haze + sky + blur | `devtools,aerial-perspective,sunset-clouds,mip-blur` |
-| ONNX models / optional NPU volumetrics | `onnx` (`vela::onnx`, native inference, no GPU dependency) / `neural-lighting` (`onnx,gpu,clustered-lights,volumetric-fog`) |
+| ONNX models / NPU acceleration | `onnx` (`vela::onnx`, native inference, no GPU dependency) / `npu` (`onnx,gpu,clustered-lights,volumetric-fog`; runtime loaded on demand) |
 | 3D liquid + sprites | `pelagia` (`devtools,glsl,spatial,droplet,gpu-liquid,aetherloom,particle-sprites`) |
 | Static sand, pouring and avalanches | `sand` (`vela-sand`, CPU) / `gpu-sand` (`sand,gpu`, in default; `vela::gpu::sand`) |
 | CPU muscle chains / HDR crawlers / interactive view | `crawlers` (`spatial`) / `gpu-crawlers` (`crawlers,hdr,gpu`) / `crawler-view` (`crawlers,devtools,preview`); `preview` = `desktop + anyhow` |

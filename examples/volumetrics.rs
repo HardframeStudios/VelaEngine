@@ -4,8 +4,8 @@
 //!   cargo run --release --example volumetrics -- --headless --software --output /tmp/volumetrics_sw.ppm
 //!   cargo run --release --example volumetrics -- --headless --benchmark --save
 //!
-//!   cargo run --release --features neural-lighting --example volumetrics -- --neural-lighting auto
-//!   cargo run --release --features neural-lighting --example volumetrics -- --neural-lighting npu --lamps-only
+//!   cargo run --release --example volumetrics -- --no-npu
+//!   cargo run --release --example volumetrics -- --froxels npu --lamps-only
 //!   cargo run --release --example volumetrics -- --post taa
 //!   cargo run --release --features motion-vectors --example volumetrics -- --post vectors
 //!   cargo run --release --features temporal-upscaling --example volumetrics -- --post upscale
@@ -26,7 +26,7 @@ pub mod devtools;
 pub mod feedback;
 #[path = "volumetrics_sim/hud.rs"]
 pub mod hud;
-#[cfg(feature = "neural-lighting")]
+#[cfg(feature = "npu")]
 #[path = "shared/neural_lighting.rs"]
 pub mod neural_lighting;
 #[cfg(any(
@@ -51,7 +51,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vela::{
-    diagnostics::FrameTimes,
+    diagnostics::FrameWork,
     gpu::wgpu as w,
     hud::Hud,
     lighting::{DebugView, LightingPipeline, LightingSettings, simd_fog::VolumetricSimdIsa},
@@ -223,7 +223,7 @@ pub struct Options {
     pub port: Option<u16>,
     pub post: PostMode,
     pub lamps_only: bool,
-    #[cfg(feature = "neural-lighting")]
+    #[cfg(feature = "npu")]
     pub neural_lighting: Option<vela::onnx::Target>,
 }
 
@@ -244,7 +244,7 @@ impl Default for Options {
             port: None,
             post: PostMode::Off,
             lamps_only: false,
-            #[cfg(feature = "neural-lighting")]
+            #[cfg(feature = "npu")]
             neural_lighting: None,
         }
     }
@@ -286,7 +286,7 @@ impl Options {
                 light.intensity = 360.;
             }
         }
-        #[cfg(feature = "neural-lighting")]
+        #[cfg(feature = "npu")]
         if let Some(target) = &self.neural_lighting {
             neural_lighting::install(pipeline, target)?;
         }
@@ -296,6 +296,8 @@ impl Options {
 
 pub fn parse_args() -> Result<Options> {
     let mut opts = Options::default();
+    #[cfg(feature = "npu")]
+    let mut auto_npu = true;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -303,16 +305,18 @@ pub fn parse_args() -> Result<Options> {
             "--maximized" => opts.maximized = true,
             "--software" => opts.software = true,
             "--lamps-only" => opts.lamps_only = true,
-            #[cfg(feature = "neural-lighting")]
-            "--neural-lighting" => {
+            #[cfg(feature = "npu")]
+            "--no-npu" => auto_npu = false,
+            #[cfg(feature = "npu")]
+            "--froxels" => {
                 opts.neural_lighting = Some(
                     it.next()
-                        .context("--neural-lighting needs auto|npu|cpu|gpu")?
+                        .context("--froxels needs auto|npu|cpu|gpu")?
                         .parse()?,
                 );
             }
-            #[cfg(not(feature = "neural-lighting"))]
-            "--neural-lighting" => anyhow::bail!("build with --features neural-lighting"),
+            #[cfg(not(feature = "npu"))]
+            "--froxels" => anyhow::bail!("build with --features npu"),
             "--benchmark" => {
                 opts.benchmark = true;
                 opts.headless = true;
@@ -375,7 +379,11 @@ pub fn parse_args() -> Result<Options> {
         !opts.maximized || !(opts.headless || opts.software),
         "--maximized needs a GPU window"
     );
-    #[cfg(feature = "neural-lighting")]
+    #[cfg(feature = "npu")]
+    if auto_npu && !opts.headless && !opts.software && opts.preset >= 4 {
+        opts.neural_lighting.get_or_insert(vela::onnx::Target::Auto);
+    }
+    #[cfg(feature = "npu")]
     if opts.neural_lighting.is_some() {
         anyhow::ensure!(
             opts.preset >= 4,
@@ -571,7 +579,7 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
             total_wall / n
         );
     }
-    #[cfg(feature = "neural-lighting")]
+    #[cfg(feature = "npu")]
     neural_lighting::report(&pipeline, opts.neural_lighting.as_ref())?;
     let tm = pipeline.renderer.poll_timings();
     println!(
@@ -613,7 +621,6 @@ struct VolumetricsHost {
     post: PostMode,
     paused: bool,
     lamps_only: bool,
-    frames: FrameTimes<120>,
     time: Time,
     dt_bridge: vela::devtools::LiveBridge,
     overlay: hud::Overlay,
@@ -698,9 +705,23 @@ impl vela::preview::WindowHost for VolumetricsHost {
             step_post_camera(&mut self.world, self.cam_pos.z - 28., self.yaw);
         }
         let cpu_ms = self.cpu_ms;
-        self.frames.record(Duration::from_secs_f32(dt.max(1e-4)));
-        let summary = self.frames.summary();
         let tm = self.pipeline.renderer.poll_timings();
+        let diagnostics = &mut self.dt_bridge.inspector.diagnostics;
+        diagnostics.record(
+            tick.dt,
+            FrameWork {
+                cpu_ms: (self.time.frame > 0).then_some(cpu_ms),
+                gpu_ms: tm.total_ms(),
+                #[cfg(feature = "npu")]
+                npu: self
+                    .pipeline
+                    .neural
+                    .as_deref()
+                    .and_then(vela::diagnostics::NpuStats::from_lighting),
+                ..Default::default()
+            },
+        );
+        let summary = diagnostics.frames.summary();
         self.time.frame = self.time.frame.wrapping_add(1);
         self.time.elapsed += Duration::from_secs_f32(dt);
         let timing = ("pre-post", tm.total_ms().unwrap_or(0.0));
@@ -725,8 +746,8 @@ impl vela::preview::WindowHost for VolumetricsHost {
         let show_hud = self.show_hud;
         if show_hud {
             let frame = hud::Frame {
-                frames: &self.frames,
-                #[cfg(feature = "neural-lighting")]
+                frames: &diagnostics.frames,
+                #[cfg(feature = "npu")]
                 neural: self.pipeline.neural.as_deref(),
                 summary,
                 cpu_ms,
@@ -800,7 +821,7 @@ impl vela::preview::WindowHost for VolumetricsHost {
             && event.state == ElementState::Pressed
             && let PhysicalKey::Code(code) = event.physical_key
         {
-            #[cfg(feature = "neural-lighting")]
+            #[cfg(feature = "npu")]
             if !event.repeat
                 && code == KeyCode::KeyN
                 && let Some(pass) = &mut self.pipeline.neural
@@ -848,7 +869,9 @@ fn main() -> Result<()> {
                 .into(),
         size: [WIDTH, HEIGHT],
         vsync: false,
-        frames: None,
+        frames: std::env::args_os()
+            .any(|arg| arg == "--frames")
+            .then_some(opts.frames),
         maximized: opts.maximized,
         ..Default::default()
     };
@@ -878,7 +901,6 @@ fn main() -> Result<()> {
             droplet_um,
             post,
             paused: false,
-            frames: FrameTimes::default(),
             time: Time::default(),
             dt_bridge: {
                 let mut b =

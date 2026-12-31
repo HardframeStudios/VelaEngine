@@ -143,7 +143,7 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
     ),
     (
         "VELA_EXTERNAL_FROXELS",
-        cfg!(feature = "neural-lighting"),
+        cfg!(feature = "npu"),
         Some("VELA_VOLUMES"),
     ),
 ];

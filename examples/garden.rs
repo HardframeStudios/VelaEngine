@@ -1,7 +1,7 @@
 //! cargo run --release --example garden
 //! cargo run --release --example garden -- --headless --benchmark --frames 120 --output /tmp/garden.ppm
 //! Endless woodland. Hold Space to ascend, release to land. P pauses the wind.
-//! Start at the sunset overlook, or pass `--altitude 0` to start on the trail.
+//! Start on the trail with live NPU weather; `--no-npu` restores the stock overlook.
 //! `--position -1 -36 --altitude 0` starts by the stream. For the animated
 //! weather and light transport preset run `cargo river` or `cargo river --target npu`.
 //! `--maximized --render-height 900` caps the 3D view but not the HUD.
@@ -10,7 +10,7 @@
 //! Add `--features showcase` for baked skylight and mapped surfaces.
 //! `--features neural-outdoors` adds `--canopy FILE` and `--clouds FILE` (N).
 //! `cargo npu sci --model MODEL.onnx` runs a supplied FP16 SCI graph (L).
-//! `cargo run --release --features neural-lighting --example garden -- --neural-lighting auto`
+//! `cargo run --release --example garden -- --froxels auto`
 //! runs built-in volumetric lighting from the scene (N toggles native/ONNX).
 //! `cargo npu garden` runs world-space weather (N).
 //! Add `--transport` to pre-integrate lighting and mist instead of GPU shafts.
@@ -39,7 +39,7 @@ pub use headless::{run_headless, run_software};
 pub mod horizon;
 #[path = "garden_sim/hud.rs"]
 pub mod hud;
-#[cfg(feature = "neural-lighting")]
+#[cfg(feature = "npu")]
 #[path = "shared/neural_lighting.rs"]
 pub mod neural_lighting;
 #[cfg(feature = "neural-outdoors")]
@@ -73,7 +73,7 @@ use std::{
     time::{Duration, Instant},
 };
 use vela::{
-    diagnostics::FrameTimes,
+    diagnostics::FrameWork,
     gpu::wgpu as w,
     hud::Hud,
     lighting::{
@@ -111,7 +111,6 @@ pub struct GardenDemo {
     pub world: GardenWorld,
     pub view: RenderList,
     pub settings: LightingSettings,
-    pub frames: FrameTimes<120>,
     pub cam_pos: Vec3,
     pub yaw: f32,
     pub pitch: f32,
@@ -247,7 +246,7 @@ impl GardenDemo {
             };
             settings.set_stage(STAGE_GOD_RAYS, !pass.integrates_mist());
         }
-        #[cfg(feature = "neural-lighting")]
+        #[cfg(feature = "npu")]
         if let Some(target) = &opts.neural_lighting {
             // Garden drives extract/prepare manually with its own settings copy.
             pipeline.settings = settings;
@@ -301,7 +300,6 @@ impl GardenDemo {
             world,
             view,
             settings,
-            frames: FrameTimes::default(),
             cam_pos,
             yaw: 0.,
             pitch: world::flight_pitch(altitude),
@@ -449,7 +447,6 @@ impl GardenDemo {
         let now = Instant::now();
         let wall = self.last.map_or(Duration::ZERO, |t| now.duration_since(t));
         self.last = Some(now);
-        self.frames.record(wall);
         self.time.frame += 1;
         self.time.delta = wall;
         self.time.elapsed += wall;
@@ -560,8 +557,13 @@ impl GardenDemo {
             weather.advance(&self.queue, self.cam_pos, self.world.sun, elapsed)?;
         }
         if self.opts.shader_mode != shader_bench::ShaderMode::Lighting {
+            self.dt_bridge
+                .inspector
+                .diagnostics
+                .record(wall, FrameWork::default());
             let extract_ms =
                 shader_bench::draw_shader_mode(self, target, width, height, cpu_start)?;
+            self.dt_bridge.inspector.diagnostics.work.cpu_ms = Some(extract_ms);
             devtools::publish(
                 &mut self.dt_bridge,
                 self.paused,
@@ -663,7 +665,25 @@ impl GardenDemo {
             timers.finish(&mut encoder);
         }
 
-        let summary = self.frames.summary();
+        let work = FrameWork {
+            cpu_ms: Some(extract_ms),
+            gpu_ms: self.extractor.telemetry.timings.total_ms(),
+            #[cfg(feature = "npu")]
+            npu: self
+                .pipeline
+                .neural
+                .as_deref()
+                .and_then(vela::diagnostics::NpuStats::from_lighting),
+            ..Default::default()
+        };
+        #[cfg(feature = "neural-outdoors")]
+        let work = self
+            .weather
+            .as_ref()
+            .map_or(work, |weather| weather.frame_work(work));
+        let diagnostics = &mut self.dt_bridge.inspector.diagnostics;
+        diagnostics.record(wall, work);
+        let summary = diagnostics.frames.summary();
         if self.opts.hud {
             self.build_hud(
                 display[0],
@@ -671,7 +691,7 @@ impl GardenDemo {
                 hud::Readout {
                     summary,
                     cpu_ms: extract_ms,
-                    gpu_ms: self.extractor.telemetry.timings.total_ms(),
+                    gpu_ms: work.gpu_ms,
                     shader: None,
                 },
             )?;
@@ -739,6 +759,23 @@ impl GardenDemo {
             status.push_str(" | ");
             status.push_str(weather.readout());
         }
+        if let Some(game) = self
+            .dt_bridge
+            .inspector
+            .diagnostics
+            .hardware
+            .latest
+            .as_ref()
+            .and_then(|s| s.process)
+        {
+            let _ = write!(status, " | RSS {} MiB", game.resident_bytes / (1024 * 1024));
+            if let Some(cpu) = game.cpu_percent {
+                let _ = write!(status, " | CPU {cpu:.0}%");
+            }
+            if let Some(gpu) = game.gpu_percent {
+                let _ = write!(status, " | GPU {gpu:.0}%");
+            }
+        }
         self.status = status;
     }
 
@@ -800,6 +837,14 @@ pub fn fmt_ms(v: Option<f64>) -> String {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(
+        feature = "npu",
+        feature = "neural-outdoors",
+        not(target_arch = "wasm32")
+    ))]
+    if vela_npu::example_worker()? {
+        return Ok(());
+    }
     let opts = parse_args()?;
     #[cfg(feature = "neural-outdoors")]
     {

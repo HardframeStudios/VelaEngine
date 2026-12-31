@@ -8,7 +8,7 @@
 //! Add `--features showcase` for baked skylight and mapped surfaces.
 //! `--features neural-outdoors` adds `--alpine FILE` (N toggles it); use
 //! `--replace-gtao` to trade screen-space AO for cached terrain visibility.
-//! `cargo npu terrain` runs world-space weather (N).
+//! Live NPU weather is automatic in the window. `--no-npu` keeps the stock scene.
 //! Add `--transport` to compute surface lighting and integrated valley mist.
 #[cfg(feature = "neural-outdoors")]
 #[path = "terrain_sim/alpine.rs"]
@@ -41,7 +41,7 @@ use std::{
 };
 use vela::{
     devtools::{LiveBridge, LiveTarget},
-    diagnostics::FrameTimes,
+    diagnostics::FrameWork,
     gpu::{self, wgpu as w},
     hud::Hud,
     lighting::{LightingPipeline, OcclusionStats, PassTimings, gpu::Occlusion, sun_from_light},
@@ -145,10 +145,22 @@ impl Default for Options {
 }
 pub fn parse_args() -> Result<Options> {
     let mut o = Options::default();
+    #[cfg(all(
+        feature = "npu",
+        feature = "neural-outdoors",
+        not(target_arch = "wasm32")
+    ))]
+    let mut auto_weather = true;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("{name} needs a value"));
         match arg.as_str() {
+            #[cfg(all(
+                feature = "npu",
+                feature = "neural-outdoors",
+                not(target_arch = "wasm32")
+            ))]
+            "--no-npu" => auto_weather = false,
             #[cfg(feature = "neural-outdoors")]
             "--alpine" => o.alpine = Some(value("--alpine")?),
             #[cfg(feature = "neural-outdoors")]
@@ -209,6 +221,20 @@ pub fn parse_args() -> Result<Options> {
             "--no-hud" => o.hud = false,
             other => anyhow::bail!("unknown option: {other}"),
         }
+    }
+    #[cfg(all(
+        feature = "npu",
+        feature = "neural-outdoors",
+        not(target_arch = "wasm32")
+    ))]
+    if auto_weather
+        && !o.headless
+        && o.alpine.is_none()
+        && o.ambient != outdoor_fields::Ambient::Replace
+        && o.weather.auto(&mut o.render_method)
+        && !std::env::args_os().any(|arg| arg == "--size")
+    {
+        o.size = 1024;
     }
     Ok(o)
 }
@@ -352,7 +378,6 @@ pub struct TerrainDemo {
     pub yaw: f32,
     pub pitch: f32,
     pub paused: bool,
-    pub frames: FrameTimes<120>,
     pub last: Option<Instant>,
     pub time: Time,
     pub status: String,
@@ -503,7 +528,6 @@ impl TerrainDemo {
             yaw: 0.96,
             pitch: -0.22,
             paused: false,
-            frames: FrameTimes::default(),
             last: None,
             time: Time::default(),
             status: String::with_capacity(256),
@@ -541,7 +565,6 @@ impl TerrainDemo {
         let now = Instant::now();
         let wall = self.last.map_or(Duration::ZERO, |t| now.duration_since(t));
         self.last = Some(now);
-        self.frames.record(wall);
         self.time.frame += 1;
         self.time.delta = wall;
         self.time.elapsed += wall;
@@ -609,8 +632,20 @@ impl TerrainDemo {
             .latest_stats
             .resident_groups;
         let view_stats = view.stats();
-        let sum = self.frames.summary();
         let timings = extractor.telemetry.timings;
+        let work = FrameWork {
+            cpu_ms: Some(cpu_ms),
+            gpu_ms: timings.total_ms(),
+            ..Default::default()
+        };
+        #[cfg(feature = "neural-outdoors")]
+        let work = self
+            .weather
+            .as_ref()
+            .map_or(work, |weather| weather.frame_work(work));
+        let diagnostics = &mut self.devtools.inspector.diagnostics;
+        diagnostics.record(wall, work);
+        let sum = diagnostics.frames.summary();
         let occlusion_stats = extractor.telemetry.occlusion;
         let triangles = self.geometry.indices().len() / 3;
         if self.opts.hud {
@@ -884,6 +919,14 @@ impl vela::preview::WindowHost for TerrainHost {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(
+        feature = "npu",
+        feature = "neural-outdoors",
+        not(target_arch = "wasm32")
+    ))]
+    if vela_npu::example_worker()? {
+        return Ok(());
+    }
     let opts = parse_args()?;
     #[cfg(feature = "neural-outdoors")]
     if let Some(path) = &opts.dump_heights {

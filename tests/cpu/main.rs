@@ -22,7 +22,7 @@ pub mod lighting;
 pub mod lighting_brdf;
 #[cfg(all(feature = "pbr", feature = "texture-encode-bc"))]
 pub mod loader_mips;
-#[cfg(all(feature = "neural-lighting", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
 pub mod neural_lighting;
 #[cfg(all(feature = "onnx", not(target_arch = "wasm32")))]
 pub mod onnx;

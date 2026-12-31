@@ -7,6 +7,13 @@ use vela::{
 };
 
 pub fn install(pipeline: &mut LightingPipeline, target: &Target) -> Result<()> {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Err(error) = vela_npu::cli::runtime::example() {
+        if target != &Target::Auto {
+            return Err(error);
+        }
+        eprintln!("NPU runtime unavailable: {error:#}");
+    }
     let status = pipeline.enable_neural_lighting(NeuralLighting {
         target: target.clone(),
         ..Default::default()

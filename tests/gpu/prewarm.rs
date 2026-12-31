@@ -2,7 +2,7 @@
 //! meets stops the picture.
 #![cfg(all(feature = "lighting", feature = "pbr", not(target_arch = "wasm32")))]
 use crate::support;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use vela::{
     gpu::{self, wgpu as w},
     lighting::{self, LightingPipeline, STAGE_HDR, gpu::LitRenderer},
@@ -314,6 +314,7 @@ fn dress(
 #[cfg(all(feature = "hdr-transparency", feature = "texture-rgba8"))]
 #[test]
 fn blended_frame_is_ready() -> Result<()> {
+    use anyhow::Context;
     use vela::texture::{AlphaMode, PbrMaterial};
     let glass = PbrMaterial {
         alpha: AlphaMode::Blend,

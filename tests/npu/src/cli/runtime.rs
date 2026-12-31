@@ -1,5 +1,5 @@
-//! Only the opt-in lab installs a native runtime. The engine, normal examples,
-//! JSON replays and Cargo builds never download anything. The archive and the
+//! Runtime provisioning for Cargo demos only, never for the engine, JSON
+//! replays or Cargo builds. The archive and the
 //! cached library have separate pins; don't load an unchecked file from target/.
 use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
@@ -13,6 +13,18 @@ use std::{
 };
 
 pub const VERSION: &str = "1.32.0";
+
+/// Cargo places examples one directory deeper than the lab executable.
+/// Share its verified runtime, including custom target directories and triples.
+pub fn example() -> Result<vela_onnx::Runtime> {
+    let exe = env::current_exe()?;
+    let target = exe
+        .ancestors()
+        .nth(3)
+        .context("missing Cargo target directory")?;
+    let path = resolve(None, &target.join("npu"), env::var_os("CARGO").is_none())?;
+    vela_onnx::Runtime::open(path)
+}
 
 pub struct Dist {
     pub platform: &'static str,

@@ -1,6 +1,7 @@
 //! Opt-in owner-thread debugger. No listener is started by enabling a feature.
 //! See `examples/atom_sim/devtools.rs` for a host with HTTP and MCP support.
 pub mod capture;
+pub mod metrics;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod readback;
 pub use capture::*;
@@ -29,6 +30,7 @@ pub struct Inspector {
     #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
     pub occluded_seeded: bool,
     pub recorder: Recorder,
+    pub diagnostics: crate::diagnostics::Diagnostics,
     pub probe: Probe,
     pub paused: bool,
     pub previous: Option<Instant>,
@@ -48,6 +50,7 @@ impl Inspector {
             #[cfg(all(feature = "devtools-capture", not(target_arch = "wasm32")))]
             occluded_seeded: false,
             recorder: Recorder::new(capacity),
+            diagnostics: Default::default(),
             probe: Probe::default(),
             paused: false,
             previous: None,
@@ -220,7 +223,7 @@ impl Inspector {
                     .push(format!("Skipped {} fixed ticks", stats.skipped_ticks));
             }
             s.warnings = frame.warnings.len();
-            self.recorder.publish(frame, self.paused);
+            self.publish_frame(frame, self.paused);
         } else if reply.is_some() {
             self.recorder.set_paused(self.paused);
         }
@@ -322,7 +325,8 @@ impl Inspector {
         port: u16,
         headless: bool,
     ) -> std::io::Result<(Self, Option<web::Server>)> {
-        let inspector = Self::new(capacity);
+        let mut inspector = Self::new(capacity);
+        inspector.diagnostics.hardware.enabled = !headless;
         let server = if headless {
             None
         } else {
@@ -378,7 +382,7 @@ impl Inspector {
             return false;
         }
         let frame = build_frame();
-        let seq = self.recorder.publish(frame, self.paused);
+        let seq = self.publish_frame(frame, self.paused);
         if let Some((reply, payload)) = pending {
             let body = match payload {
                 Some(v) => v,
@@ -438,7 +442,8 @@ impl LiveBridge {
         headless: bool,
         interval: std::time::Duration,
     ) -> std::io::Result<Self> {
-        let inspector = Inspector::new(capacity);
+        let mut inspector = Inspector::new(capacity);
+        inspector.diagnostics.hardware.enabled = !headless;
         let server = if headless {
             None
         } else {
@@ -554,7 +559,7 @@ impl LiveBridge {
             ) {
                 Ok(mut frame) => {
                     fill(&mut frame);
-                    self.inspector.recorder.publish(frame, target.paused);
+                    self.inspector.publish_frame(frame, target.paused);
                 }
                 Err(e) => {
                     if let Some(tx) = reply {
@@ -623,7 +628,7 @@ impl LiveBridge {
                         s.warnings = frame.warnings.len();
                     }
                     fill(&mut frame);
-                    self.inspector.recorder.publish(frame, target.paused);
+                    self.inspector.publish_frame(frame, target.paused);
                 }
                 Err(e) => {
                     if let Some(tx) = reply {

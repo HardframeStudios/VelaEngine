@@ -1,9 +1,9 @@
 //! Feature-gated bridge connecting [`vela_lighting`] Stages 1-6 to Vela's
 //! [`crate::scene::Scene`], [`crate::view::RenderList`], and shared [`crate::gpu::GpuScene`].
 pub use vela_lighting::*;
-#[cfg(feature = "neural-lighting")]
+#[cfg(feature = "npu")]
 pub mod neural;
-#[cfg(feature = "neural-lighting")]
+#[cfg(feature = "npu")]
 pub use neural::{NeuralLighting, NeuralStatus};
 #[cfg(feature = "baked-light")]
 #[path = "lighting_baked.rs"]
@@ -59,7 +59,7 @@ const _: () = assert!(
 #[cfg(feature = "gpu")]
 pub struct LightingPipeline {
     pub renderer: gpu::LitRenderer,
-    #[cfg(feature = "neural-lighting")]
+    #[cfg(feature = "npu")]
     pub neural: Option<Box<neural::Lighting>>,
     #[cfg(feature = "advanced-lighting")]
     pub materials: materials::LightingMaterials,
@@ -247,7 +247,7 @@ impl LightingPipeline {
             },
             extractor: SceneLightingExtractor::new(),
             settings: LightingSettings::default(),
-            #[cfg(feature = "neural-lighting")]
+            #[cfg(feature = "npu")]
             neural: None,
             #[cfg(feature = "post")]
             post: None,
@@ -578,7 +578,7 @@ impl LightingPipeline {
             #[cfg(feature = "clustered-lights")]
             local_lights: &extracted.local_lights,
         };
-        #[cfg(all(feature = "neural-lighting", not(target_arch = "wasm32")))]
+        #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
         let inputs = self.prepare_neural(queue, inputs, extracted);
         self.renderer.upload_frame(queue, &inputs);
         #[cfg(feature = "baked-light")]

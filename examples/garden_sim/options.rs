@@ -5,7 +5,7 @@ use anyhow::Context;
 #[derive(Clone, Debug)]
 pub struct Options {
     pub scale: usize,
-    #[cfg(feature = "neural-lighting")]
+    #[cfg(feature = "npu")]
     pub neural_lighting: Option<vela::onnx::Target>,
     #[cfg(feature = "neural-outdoors")]
     pub weather: weather::Options,
@@ -73,7 +73,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             scale: 2,
-            #[cfg(feature = "neural-lighting")]
+            #[cfg(feature = "npu")]
             neural_lighting: None,
             #[cfg(feature = "neural-outdoors")]
             canopy: None,
@@ -139,19 +139,31 @@ impl Default for Options {
 
 pub fn parse_args() -> Result<Options> {
     let mut o = Options::default();
+    #[cfg(all(
+        feature = "npu",
+        feature = "neural-outdoors",
+        not(target_arch = "wasm32")
+    ))]
+    let mut auto_weather = true;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
-            #[cfg(feature = "neural-lighting")]
-            "--neural-lighting" => {
+            #[cfg(all(
+                feature = "npu",
+                feature = "neural-outdoors",
+                not(target_arch = "wasm32")
+            ))]
+            "--no-npu" => auto_weather = false,
+            #[cfg(feature = "npu")]
+            "--froxels" => {
                 o.neural_lighting = Some(
                     it.next()
-                        .context("--neural-lighting needs auto|npu|cpu|gpu")?
+                        .context("--froxels needs auto|npu|cpu|gpu")?
                         .parse()?,
                 );
             }
-            #[cfg(not(feature = "neural-lighting"))]
-            "--neural-lighting" => anyhow::bail!("build with --features neural-lighting"),
+            #[cfg(not(feature = "npu"))]
+            "--froxels" => anyhow::bail!("build with --features npu"),
             #[cfg(feature = "neural-outdoors")]
             "--canopy" => o.canopy = Some(it.next().context("--canopy requires a field")?),
             #[cfg(feature = "neural-outdoors")]
@@ -341,12 +353,35 @@ pub fn parse_args() -> Result<Options> {
             other => anyhow::bail!("unknown option: {other}"),
         }
     }
+    #[cfg(all(
+        feature = "npu",
+        feature = "neural-outdoors",
+        not(target_arch = "wasm32")
+    ))]
+    if auto_weather
+        && !o.headless
+        && !o.software
+        && o.shader_mode == shader_bench::ShaderMode::Lighting
+        && o.neural_lighting.is_none()
+        && o.canopy.is_none()
+        && o.clouds.is_none()
+        && o.exposure.is_none()
+        && !o.replace_shafts
+        && o.ambient != outdoor_fields::Ambient::Replace
+        && o.weather.auto(&mut o.render_method)
+    {
+        if !std::env::args_os().any(|arg| arg == "--altitude") {
+            o.altitude = 0.;
+        }
+        o.render_height
+            .get_or_insert(resolution::RenderHeight::Auto);
+    }
     #[cfg(feature = "neural-outdoors")]
     {
         o.weather.ambient =
             o.weather.source.is_some() && o.ambient == outdoor_fields::Ambient::Replace;
     }
-    #[cfg(feature = "neural-lighting")]
+    #[cfg(feature = "npu")]
     if o.neural_lighting.is_some() {
         if !o.headless {
             o.render_height
@@ -363,7 +398,7 @@ pub fn parse_args() -> Result<Options> {
         #[cfg(feature = "neural-outdoors")]
         anyhow::ensure!(
             o.weather.source.is_none(),
-            "choose built-in --neural-lighting or the outdoor --weather experiment"
+            "choose built-in --froxels or the outdoor --weather experiment"
         );
     }
     anyhow::ensure!(

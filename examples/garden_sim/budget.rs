@@ -6,7 +6,8 @@ pub struct Budget {
     pub config: DynamicResolution,
     pub controller: ResolutionController,
     pub last_sample: Option<u64>,
-    /// Start timed windows at the scene floor and grow with measured headroom.
+    /// Leave room to downscale even when the window starts at or below 720p.
+    pub max_floor_scale: f32,
     pub timed_window: bool,
 }
 
@@ -20,6 +21,7 @@ impl Default for Budget {
             },
             controller: ResolutionController::default(),
             last_sample: None,
+            max_floor_scale: 0.75,
             timed_window: false,
         }
     }
@@ -43,16 +45,17 @@ impl Budget {
 
     pub fn resize(&mut self, display: [u32; 2], min_height: u32) -> DynamicResolution {
         let mut config = self.config;
-        let floor = min_height as f32 / display[1].max(1) as f32;
+        let initial = min_height as f32 / display[1].max(1) as f32;
         config.min_scale = if self.timed_window {
-            floor
+            initial.min(self.max_floor_scale)
         } else {
-            config.min_scale.max(floor)
+            config.min_scale.max(initial)
         };
         if self.timed_window && self.controller.view.is_none_or(|(size, _)| size != display) {
             // Avoid allocating multiple high-DPI targets while stepping down from native.
             self.controller.update(display, config, None);
-            self.controller.scale = config.clamp(config.min_scale);
+            // Start small windows at native resolution. Reduce only on measured overload.
+            self.controller.scale = config.clamp(initial);
             self.controller.reset_stats();
         }
         config

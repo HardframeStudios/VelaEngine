@@ -6,12 +6,22 @@
 //! mountains in front of them are not drawn either. `C` switches clusters off.
 
 //! Add `--features showcase` for baked skylight and mapped surfaces.
+//! `--features neural-outdoors` adds `--alpine FILE` (N toggles it); use
+//! `--replace-gtao` to trade screen-space AO for cached terrain visibility.
+//! `uv run tests/npu/weather.py --show terrain` runs world-space weather (N).
+//! Add `--transport` to compute surface lighting and integrated valley mist.
+#[cfg(feature = "neural-outdoors")]
+#[path = "terrain_sim/alpine.rs"]
+pub mod alpine_field;
 #[path = "terrain_sim/bench.rs"]
 pub mod bench;
 #[path = "shared/feedback.rs"]
 pub mod feedback;
 #[path = "terrain_sim/hud.rs"]
 pub mod hud;
+#[cfg(feature = "neural-outdoors")]
+#[path = "shared/outdoor_fields.rs"]
+pub mod outdoor_fields;
 #[cfg(any(
     feature = "ibl",
     all(feature = "textured-geometry", feature = "texture-rgba8")
@@ -20,6 +30,9 @@ pub mod hud;
 pub mod outdoors;
 #[path = "garden_sim/report.rs"]
 pub mod report;
+#[cfg(feature = "neural-outdoors")]
+#[path = "shared/weather.rs"]
+pub mod weather;
 
 use anyhow::{Context, Result};
 use std::{
@@ -49,6 +62,14 @@ pub const EXTENT: f32 = 1600.0;
 pub struct Options {
     /// Quads per side: `size * size * 2` triangles.
     pub size: u32,
+    #[cfg(feature = "neural-outdoors")]
+    pub weather: weather::Options,
+    #[cfg(feature = "neural-outdoors")]
+    pub alpine: Option<String>,
+    #[cfg(feature = "neural-outdoors")]
+    pub ambient: outdoor_fields::Ambient,
+    #[cfg(feature = "neural-outdoors")]
+    pub dump_heights: Option<String>,
     pub cluster_triangles: u32,
     /// Use Stage 2 flat clusters instead of Stage 3 watertight virtualized DAG.
     pub flat_clusters: bool,
@@ -85,6 +106,14 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             size: 1500,
+            #[cfg(feature = "neural-outdoors")]
+            weather: weather::Options::default(),
+            #[cfg(feature = "neural-outdoors")]
+            alpine: None,
+            #[cfg(feature = "neural-outdoors")]
+            ambient: outdoor_fields::Ambient::Screen,
+            #[cfg(feature = "neural-outdoors")]
+            dump_heights: None,
             cluster_triangles: vela::clusters::CLUSTER_TRIANGLES,
             flat_clusters: false,
             stream_budget_kb: None,
@@ -120,6 +149,15 @@ pub fn parse_args() -> Result<Options> {
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("{name} needs a value"));
         match arg.as_str() {
+            #[cfg(feature = "neural-outdoors")]
+            "--alpine" => o.alpine = Some(value("--alpine")?),
+            #[cfg(feature = "neural-outdoors")]
+            "--weather" | "--weather-live" | "--weather-off" | "--weather-hz"
+            | "--weather-field-hz" => o.weather.parse(&arg, value(&arg)?)?,
+            #[cfg(feature = "neural-outdoors")]
+            "--replace-gtao" | "--no-gtao" => o.ambient.select(&arg)?,
+            #[cfg(feature = "neural-outdoors")]
+            "--dump-heights" => o.dump_heights = Some(value("--dump-heights")?),
             "--size" => o.size = value("--size")?.parse::<u32>()?.clamp(16, 4000),
             "--cluster" => o.cluster_triangles = value("--cluster")?.parse::<u32>()?.max(1),
             "--flat-clusters" => o.flat_clusters = true,
@@ -296,6 +334,10 @@ pub struct TerrainDemo {
     pub device: w::Device,
     pub queue: w::Queue,
     pub pipeline: LightingPipeline,
+    #[cfg(feature = "neural-outdoors")]
+    pub alternative: Option<alpine_field::Alternative>,
+    #[cfg(feature = "neural-outdoors")]
+    pub weather: Option<weather::Weather>,
     pub hud: Hud,
     pub overlay: hud::Overlay,
     pub scene: Scene,
@@ -417,7 +459,34 @@ impl TerrainDemo {
         pipeline.settings.clustered_shadows = opts.clustered_shadows;
         pipeline.list.table.force_rebuild = !opts.retained_table;
         pipeline.renderer.occlusion = opts.occlusion.then(|| Occlusion::new(&device));
+        #[cfg(feature = "neural-outdoors")]
+        let alternative = {
+            let saved = opts
+                .ambient
+                .configure(&mut pipeline.settings, opts.alpine.is_some())?;
+            opts.alpine
+                .as_deref()
+                .map(|path| alpine_field::Alternative::install(&mut pipeline, &queue, path, saved))
+                .transpose()?
+        };
+        let cam_pos = Vec3::new(76., ground(76., 0.) + 12., 0.);
+        #[cfg(feature = "neural-outdoors")]
+        let weather = {
+            scene.update_world();
+            let light = sun_from_light(Light::from_scene(&scene), pipeline.sun_radius);
+            opts.weather.install(
+                &mut pipeline,
+                &queue,
+                weather::protocol::TERRAIN,
+                cam_pos,
+                light,
+            )?
+        };
         Ok(Self {
+            #[cfg(feature = "neural-outdoors")]
+            weather,
+            #[cfg(feature = "neural-outdoors")]
+            alternative,
             clustered: opts.clustered,
             opts,
             device,
@@ -430,7 +499,7 @@ impl TerrainDemo {
             terrain,
             geometry,
             build_ms,
-            cam_pos: Vec3::new(76., ground(76., 0.) + 12., 0.),
+            cam_pos,
             yaw: 0.96,
             pitch: -0.22,
             paused: false,
@@ -507,6 +576,15 @@ impl TerrainDemo {
         };
         view.capture(&mut self.scene, self.camera, width, height)?;
         let sun = sun_from_light(Light::from_scene(&self.scene), self.pipeline.sun_radius);
+        #[cfg(feature = "neural-outdoors")]
+        if !self.paused
+            && let Some(weather) = &mut self.weather
+        {
+            if self.opts.benchmark && self.time.frame == u64::from(self.opts.warmup) + 1 {
+                weather.stats = weather::Stats::default();
+            }
+            weather.advance(&self.queue, self.cam_pos, sun, wall.as_secs_f64())?;
+        }
         let settings = self.pipeline.settings;
         self.pipeline.sync_shadow_cache(&mut extractor);
         extractor.extract(&self.scene, &view, sun, &settings, width, height);
@@ -622,6 +700,11 @@ impl TerrainDemo {
             vela::simd::level().name(),
         );
         let _ = write!(self.status, "{line1} | {line2}");
+        #[cfg(feature = "neural-outdoors")]
+        if let Some(weather) = &self.weather {
+            self.status.push_str(" | ");
+            self.status.push_str(weather.readout());
+        }
         self.queue.submit([encoder.finish()]);
         publish_terrain_devtools(&mut self.devtools, &stats);
         (self.pipeline.list, self.pipeline.extractor) = (view, extractor);
@@ -745,6 +828,17 @@ impl vela::preview::WindowHost for TerrainHost {
         } = event
             && event.state.is_pressed()
         {
+            #[cfg(feature = "neural-outdoors")]
+            if !event.repeat
+                && let Some(weather) = &mut self.demo.weather
+                && weather.key(
+                    event.physical_key,
+                    &mut self.demo.pipeline,
+                    &self.demo.queue,
+                )
+            {
+                return Ok(());
+            }
             let mut command = None;
             match event.logical_key {
                 Key::Named(NamedKey::Escape) => events.exit(),
@@ -766,6 +860,12 @@ impl vela::preview::WindowHost for TerrainHost {
                     "c" => command = Some(hud::Command::Clusters),
                     "o" => command = Some(hud::Command::Occlusion),
                     "v" => command = Some(hud::Command::Vsync),
+                    #[cfg(feature = "neural-outdoors")]
+                    "n" => {
+                        if let Some(other) = &mut self.demo.alternative {
+                            other.swap(&mut self.demo.pipeline)?;
+                        }
+                    }
                     "h" => self.demo.opts.hud = !self.demo.opts.hud,
                     "r" => {
                         let next = self.demo.pipeline.settings.render_method.next();
@@ -785,11 +885,31 @@ impl vela::preview::WindowHost for TerrainHost {
 
 fn main() -> Result<()> {
     let opts = parse_args()?;
+    #[cfg(feature = "neural-outdoors")]
+    if let Some(path) = &opts.dump_heights {
+        return weather::dump_heights(path, alpine_field::SIDE, EXTENT, ground);
+    }
+    #[cfg(feature = "neural-outdoors")]
+    {
+        opts.weather
+            .validate(opts.render_method, opts.alpine.is_some())?;
+        anyhow::ensure!(
+            opts.weather.source.is_none() || !opts.benchmark || opts.single,
+            "weather benchmarks require --single"
+        );
+    }
     if opts.headless {
         return run_headless(opts);
     }
+    let title = "Vela · Terrain Clusters & GPU Hi-Z Occlusion | WASD/Arrows | C: clusters | O: occlusion | V: VSync | Space: pause";
+    #[cfg(feature = "neural-outdoors")]
+    let title = if opts.weather.source.is_some() {
+        weather::TERRAIN_TITLE
+    } else {
+        title
+    };
     let cfg = vela::preview::WindowConfig {
-        title: "Vela · Terrain Clusters & GPU Hi-Z Occlusion | WASD/Arrows | C: clusters | O: occlusion | V: VSync | Space: pause".into(),
+        title: title.into(),
         size: [WIDTH, HEIGHT],
         vsync: opts.vsync,
         frames: opts.frames,

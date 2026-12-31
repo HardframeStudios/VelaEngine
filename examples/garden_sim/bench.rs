@@ -303,6 +303,10 @@ pub fn measure_row(
         frame_samples.push(frame_ms);
 
         let tm: PassTimings = demo.pipeline.renderer.poll_timings();
+        #[cfg(feature = "neural-outdoors")]
+        if let (Some(effect), Some(ms)) = (&mut demo.exposure, tm.post_ms) {
+            effect.samples.push(ms);
+        }
         // Include culling, compaction, both visibility passes and Hi-Z. A
         // cheaper prepass alone can just mean more work moved to compute.
         if let Some(ms) = geometry_ms(&tm) {

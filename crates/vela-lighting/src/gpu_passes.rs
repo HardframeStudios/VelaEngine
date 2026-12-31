@@ -739,6 +739,11 @@ impl LitRenderer {
         pass.set_pipeline(&self.contact_pipeline);
         pass.set_bind_group(0, &self.contact_bg, &[]);
         pass.dispatch_workgroups(wx, wy, 1);
+        #[cfg(feature = "contact-filter")]
+        if let Some(filter) = &mut self.contact_filter {
+            drop(pass);
+            filter(encoder, &self.screen);
+        }
     }
 
     pub fn encode_forward_lit(

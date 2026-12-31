@@ -41,6 +41,8 @@ pub mod simulation;
 pub mod software_fog_transport;
 pub mod swarm;
 pub mod threejs;
+#[cfg(feature = "neural-outdoors")]
+pub mod weather;
 #[cfg(all(
     feature = "crawler-view",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))

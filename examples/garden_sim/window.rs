@@ -103,6 +103,13 @@ impl GardenHost {
                 d.set_occlusion(d.opts.occlusion);
             }
             Command::Shader => d.opts.shader_mode = d.opts.shader_mode.next(),
+            #[cfg(feature = "neural-outdoors")]
+            Command::Exposure => {
+                if let Some(effect) = &mut d.exposure {
+                    effect.enabled = !effect.enabled;
+                    println!("SCI: {}", if effect.enabled { "on" } else { "off" });
+                }
+            }
             Command::Vsync => {
                 d.opts.vsync = !d.opts.vsync;
                 self.vsync_req = Some(d.opts.vsync);
@@ -132,6 +139,14 @@ impl GardenHost {
             }
             Command::Stage(7) => {
                 d.settings.toggle_stage(vela::lighting::STAGE_GOD_RAYS);
+                #[cfg(feature = "neural-outdoors")]
+                if d.weather
+                    .as_ref()
+                    .is_some_and(crate::weather::Weather::integrates_mist)
+                {
+                    d.opts.replace_shafts =
+                        !d.settings.stage_enabled(vela::lighting::STAGE_GOD_RAYS);
+                }
             }
             Command::Stage(8) => d.settings.hdr.edge_aa = !d.settings.hdr.edge_aa,
             Command::Stage(_) => {}
@@ -160,6 +175,17 @@ impl GardenHost {
                 "r" => {
                     let next = self.demo.pipeline.settings.render_method.next();
                     self.demo.pipeline.settings.render_method = next;
+                }
+                #[cfg(feature = "neural-outdoors")]
+                "n" => {
+                    std::mem::swap(
+                        &mut self.demo.spare_fields,
+                        &mut self.demo.pipeline.renderer.surface,
+                    );
+                    crate::outdoor_fields::swap_ao(
+                        &mut self.demo.settings,
+                        &mut self.demo.spare_ao,
+                    );
                 }
                 "h" => self.demo.opts.hud = !self.demo.opts.hud,
                 "b" => println!("{}", self.demo.status),
@@ -236,7 +262,18 @@ impl WindowHost for GardenHost {
         self.rendered += 1;
         let done = self.demo.opts.frames == Some(self.rendered);
         if self.report.elapsed().as_secs() >= 2 || done {
-            println!("{}", self.demo.status);
+            let [width, height] = tick.size;
+            let [w, h] = if self.demo.opts.shader_mode == crate::shader_bench::ShaderMode::Lighting
+            {
+                self.demo.resolution.extent(tick.size)
+            } else {
+                tick.size
+            };
+            println!(
+                "{} | scene {w}x{h} -> {width}x{height} | P95 {:.2}ms",
+                self.demo.status,
+                self.demo.frames.summary().p95_ms
+            );
             self.report = Instant::now();
         }
         Ok(())
@@ -299,6 +336,39 @@ impl WindowHost for GardenHost {
                 if !event.state.is_pressed() {
                     return Ok(());
                 }
+                #[cfg(feature = "neural-outdoors")]
+                if !event.repeat
+                    && let Some(weather) = &mut self.demo.weather
+                    && weather.key(
+                        event.physical_key,
+                        &mut self.demo.pipeline,
+                        &self.demo.queue,
+                    )
+                {
+                    if matches!(event.physical_key, PhysicalKey::Code(KeyN)) {
+                        crate::outdoor_fields::swap_ao(
+                            &mut self.demo.settings,
+                            &mut self.demo.spare_ao,
+                        );
+                    }
+                    if self.demo.opts.replace_shafts {
+                        self.demo
+                            .settings
+                            .set_stage(vela::lighting::STAGE_GOD_RAYS, !weather.integrates_mist());
+                    }
+                    return Ok(());
+                }
+                #[cfg(feature = "neural-outdoors")]
+                if matches!(event.physical_key, PhysicalKey::Code(KeyL))
+                    && !event.repeat
+                    && self.demo.exposure.is_some()
+                {
+                    return self.apply(Command::Exposure);
+                }
+                if matches!(event.physical_key, PhysicalKey::Code(KeyZ)) && !event.repeat {
+                    self.demo.resolution.enabled = !self.demo.resolution.enabled;
+                    return Ok(());
+                }
                 if matches!(event.physical_key, PhysicalKey::Code(KeyM)) && !event.repeat {
                     self.demo.opts.shader_mode = self.demo.opts.shader_mode.next();
                     return Ok(());
@@ -312,8 +382,16 @@ impl WindowHost for GardenHost {
 }
 
 pub fn run(opts: Options) -> Result<()> {
+    let title = "Vela · Garden · Wildwood | WASD move | Space fly | Click to capture mouse | Esc release | Q/E sun | H HUD";
+    #[cfg(feature = "neural-outdoors")]
+    let title = if opts.weather.source.is_some() {
+        crate::weather::TITLE
+    } else {
+        title
+    };
     let cfg = WindowConfig {
-        title: "Vela · Garden · Wildwood | WASD move | Space fly | Click to capture mouse | Esc release | Q/E sun | H HUD".into(),
+        title: format!("{title} | Z resolution"),
+        maximized: opts.maximized,
         size: [WIDTH, HEIGHT],
         vsync: opts.vsync,
         frames: opts.frames,

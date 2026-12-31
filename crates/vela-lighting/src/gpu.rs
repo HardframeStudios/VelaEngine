@@ -42,6 +42,11 @@ pub struct OpticalShadows {
     pub casters: [[[f32; 4]; 4]; 16],
 }
 
+/// Optional in-frame filter. Read the current contact mask, and publish the result
+/// back to `screen.contact_view` in a separate pass before lighting samples it.
+#[cfg(feature = "contact-filter")]
+pub type ContactFilter = dyn FnMut(&mut w::CommandEncoder, &ScreenTargets) + Send + Sync;
+
 /// Multi-stage GPU renderer implementing Stages 1-6 via additive Cargo features.
 pub struct LitRenderer {
     pub device: w::Device,
@@ -149,6 +154,8 @@ pub struct LitRenderer {
     pub contact_bg: w::BindGroup,
     #[cfg(feature = "contact-shadows")]
     pub contact_pipeline: LazyCompute,
+    #[cfg(feature = "contact-filter")]
+    pub contact_filter: Option<Box<ContactFilter>>,
     #[cfg(feature = "clustered-lights")]
     pub grid_uniform: w::Buffer,
     #[cfg(feature = "clustered-lights")]
@@ -866,6 +873,8 @@ impl LitRenderer {
             contact_bg,
             #[cfg(feature = "contact-shadows")]
             contact_pipeline,
+            #[cfg(feature = "contact-filter")]
+            contact_filter: None,
             #[cfg(feature = "clustered-lights")]
             grid_uniform,
             #[cfg(feature = "clustered-lights")]

@@ -12,6 +12,9 @@
 pub mod assets;
 pub mod bench;
 pub mod metrics;
+#[cfg(feature = "neural-outdoors")]
+#[path = "../shared/outdoor_fields.rs"]
+pub mod outdoor_fields;
 pub mod report;
 pub mod scenes;
 
@@ -49,6 +52,8 @@ pub struct Options {
     pub benchmark: bool,
     pub switch_test: bool,
     pub scenarios: Vec<ScenarioId>,
+    #[cfg(feature = "neural-outdoors")]
+    pub clouds: Option<String>,
     pub method: Option<RenderMethod>,
     pub resolution: [u32; 2],
     pub res_sweep: bool,
@@ -75,6 +80,8 @@ impl Default for Options {
             benchmark: false,
             switch_test: false,
             scenarios: ScenarioId::ALL.to_vec(),
+            #[cfg(feature = "neural-outdoors")]
+            clouds: None,
             method: None,
             resolution: DEFAULT_RES,
             res_sweep: false,
@@ -178,6 +185,8 @@ impl Options {
                     opts.sw_cluster_px = Some(value("--sw-cluster-px")?.parse()?);
                 }
                 "--moving" => opts.moving = true,
+                #[cfg(feature = "neural-outdoors")]
+                "--clouds" => opts.clouds = Some(value("--clouds")?),
                 "--output" => opts.output = Some(value("--output")?),
                 "--json" => opts.json = Some(value("--json")?),
                 "--vsync" => opts.vsync = true,
@@ -186,11 +195,26 @@ impl Options {
             }
         }
         ensure!(opts.frames > 0, "--frames must be positive");
+        #[cfg(feature = "neural-outdoors")]
+        if opts.clouds.is_some() {
+            ensure!(
+                opts.scenarios == [ScenarioId::OverdrawFoliage]
+                    && !opts.switch_test
+                    && matches!(
+                        opts.method.unwrap_or_default().key(),
+                        "vis-prepass" | "hybrid"
+                    ),
+                "--clouds needs --scenario overdraw-foliage and --method vis-prepass or hybrid"
+            );
+            opts.method.get_or_insert(RenderMethod::VisibilityPrepass);
+        }
         Ok(opts)
     }
 }
 
 pub fn print_help() {
+    #[cfg(feature = "neural-outdoors")]
+    println!("--clouds FILE: cached sky for --scenario overdraw-foliage (B toggles it)");
     let keys: Vec<&str> = RenderMethod::all_available()
         .iter()
         .map(|m| m.key())
@@ -245,6 +269,10 @@ pub struct Demo {
     pub format: w::TextureFormat,
     pub size: [u32; 2],
     pub pipe: LightingPipeline,
+    #[cfg(feature = "neural-outdoors")]
+    pub spare_clouds: Option<vela::lighting::gpu_surface::SurfaceState>,
+    #[cfg(feature = "neural-outdoors")]
+    pub clouds_enabled: bool,
     pub hud: Hud,
     pub scenario: BuiltScenario,
     pub scenario_cfg: ScenarioConfig,
@@ -278,6 +306,8 @@ impl Demo {
             .copied()
             .unwrap_or(ScenarioId::OverdrawFoliage);
         let scenario = build_scenario(initial_scenario, scenario_cfg, &mut pipe, &queue)?;
+        #[cfg(feature = "neural-outdoors")]
+        outdoor_fields::install(&mut pipe, &queue, None, opts.clouds.as_deref())?;
         let method = opts.method.unwrap_or_default();
         let render_config = RenderMethodConfig::default();
         pipe.settings.render_method = method;
@@ -295,6 +325,10 @@ impl Demo {
             format,
             size,
             pipe,
+            #[cfg(feature = "neural-outdoors")]
+            spare_clouds: None,
+            #[cfg(feature = "neural-outdoors")]
+            clouds_enabled: opts.clouds.is_some(),
             hud,
             orbit_angle: scenario.orbit.initial_angle,
             scenario,
@@ -329,6 +363,21 @@ impl Demo {
         pipe.settings.render_method = self.method;
         pipe.settings.render_config = self.render_config;
         self.orbit_angle = scenario.orbit.initial_angle;
+        #[cfg(feature = "neural-outdoors")]
+        {
+            // Same device, layout and target format; only the group
+            // references the old renderer's screen textures.
+            if let Some(state) = self.pipe.renderer.surface.take() {
+                self.spare_clouds = Some(state);
+            }
+            if next_id == ScenarioId::OverdrawFoliage
+                && self.clouds_enabled
+                && let Some(mut state) = self.spare_clouds.take()
+            {
+                state.group = None;
+                pipe.renderer.surface = Some(state);
+            }
+        }
         self.scenario = scenario;
         self.pipe = pipe;
         Ok(())
@@ -534,6 +583,11 @@ impl WindowHost for Demo {
             Key::Named(NamedKey::Escape) => events.exit(),
             Key::Named(NamedKey::Space) => self.paused = !self.paused,
             Key::Character("h" | "H") => self.show_hud = !self.show_hud,
+            #[cfg(feature = "neural-outdoors")]
+            Key::Character("b" | "B") if self.scenario.id == ScenarioId::OverdrawFoliage => {
+                std::mem::swap(&mut self.spare_clouds, &mut self.pipe.renderer.surface);
+                self.clouds_enabled = self.pipe.renderer.surface.is_some();
+            }
             Key::Character("m" | "M") => self.set_method(self.method.next()),
             Key::Character("n" | "N") => self.set_method(self.method.prev()),
             Key::Character("s" | "S") => self.switch_scenario(self.scenario.id.next())?,
@@ -600,6 +654,8 @@ pub fn run_headless_single(gpu: GpuCtx<'_>, opts: &Options) -> Result<()> {
     );
     pipe.renderer.temporal_jitter = false;
     let mut built = build_scenario(scenario_id, scenario_cfg, &mut pipe, gpu.queue)?;
+    #[cfg(feature = "neural-outdoors")]
+    outdoor_fields::install(&mut pipe, gpu.queue, None, opts.clouds.as_deref())?;
     pipe.settings.render_method = method;
 
     let (tex, view) = create_offscreen_target(gpu.device, gpu.format, opts.resolution);
@@ -685,6 +741,8 @@ pub fn main() -> Result<()> {
         let bench_cfg = BenchConfig {
             scenarios: opts.scenarios,
             resolutions,
+            #[cfg(feature = "neural-outdoors")]
+            clouds: opts.clouds,
             method_filter: opts.method,
             scenario_cfg: ScenarioConfig {
                 local_lights: opts.lights,

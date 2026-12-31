@@ -1,6 +1,6 @@
 [workspace]
 # The runtime's clock and scheduler live in the dependency-free time core.
-members = ["crates/vela-time", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-ui", "crates/vela-fluid", "crates/vela-sand", "crates/vela-water", "crates/vela-web", "examples/web", "tests/benchmark", "tests/compare", "tests/lint", "tests/web"]
+members = ["crates/vela-time", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-ui", "crates/vela-fluid", "crates/vela-sand", "crates/vela-water", "crates/vela-web", "examples/web", "tests/benchmark", "tests/compare", "tests/lint", "tests/npu", "tests/web"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -114,6 +114,8 @@ asset-light = ["asset", "dag-uv"]
 baked-light = ["asset-light", "advanced-lighting", "vela-lighting/baked-light"]
 # A function of the application that changes a surface of `LightingPipeline` before it is lit.
 surface-shader = ["advanced-lighting", "vela-lighting/surface-shader"]
+# Optional example consumers of portable maps produced by tests/npu/outdoors.py.
+neural-outdoors = ["surface-shader", "glsl", "textured-geometry", "texture-rgba8", "sunset-clouds"]
 virtual-geometry = []
 asset = ["virtual-geometry", "dep:bytemuck", "bytemuck/extern_crate_alloc"]
 asset-compress = ["asset", "dep:miniz_oxide"]
@@ -205,6 +207,7 @@ optics = ["rough-transmission", "dispersion", "iridescence", "volume-scattering"
 showcase = ["texture-rgba8", "textured-geometry", "ibl", "hdr-transparency"]
 gtao = ["hdr", "vela-lighting/gtao"]
 contact-shadows = ["hdr", "vela-lighting/contact-shadows"]
+contact-filter = ["gpu", "contact-shadows", "vela-lighting/contact-filter"]
 clustered-lights = ["hdr", "vela-lighting/clustered-lights"]
 area-lights = ["clustered-lights", "vela-lighting/area-lights"]
 local-shadows = ["gpu", "clustered-lights", "csm", "vela-lighting/local-shadows"]

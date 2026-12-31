@@ -1,0 +1,31 @@
+[package]
+name = "vela-npu"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+description = "Optional accelerator experiments: uv run tests/npu/lab.py --help"
+
+[features]
+staging = ["dep:vela"]
+# Reuse the branch's actual render_methods scenes and image metrics, not a proxy shader.
+render = [
+    "dep:vela", "dep:glam", "vela/lighting", "vela/render-all", "vela/devtools", "vela/virtual-geometry",
+    "vela/aerial-perspective", "vela/mip-blur", "vela/sunset-clouds", "vela/glsl", "advanced-lighting", "texture-rgba8",
+    "vela/morph-targets", "vela/gpu-skinning", "vela/contact-filter",
+]
+advanced-lighting = ["vela/advanced-lighting"]
+texture-rgba8 = ["vela/texture-rgba8"]
+
+[dependencies]
+anyhow = "1"
+bytemuck = "1.25.2"
+glam = { version = "0.34.3", optional = true }
+half = { version = "2.7", features = ["bytemuck"] }
+# Load the host's runtime and EP plugins. No vendor SDK, linker flags or downloaded binaries.
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-22", "load-dynamic", "half"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+vela = { package = "vela-engine", path = "../..", default-features = false, features = ["gpu"], optional = true }
+
+[lints]
+workspace = true

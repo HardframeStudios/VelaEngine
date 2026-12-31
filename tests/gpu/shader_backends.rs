@@ -56,6 +56,12 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
     // Set for whole contracts, see `variant`.
     ("VELA_BAKED", false, None),
     ("VELA_APP_SURFACE", false, None),
+    // Application-defined, never enabled independently of its source.
+    ("VELA_APP_MATERIAL", false, Some("VELA_APP_SURFACE")),
+    ("VELA_APP_SUN", false, Some("VELA_APP_SURFACE")),
+    ("VELA_APP_INDIRECT", false, Some("VELA_APP_SURFACE")),
+    ("VELA_APP_AIR", false, Some("VELA_APP_SURFACE")),
+    ("VELA_APP_CLOUD_LIGHT", false, Some("VELA_APP_SURFACE")),
     ("VELA_COMPUTE_SHADE", false, None),
     ("VELA_TILED_LOCAL_LIGHTS", false, None),
     ("VELA_FAST_OPAQUE", false, None),
@@ -491,9 +497,23 @@ pub fn shader_sets() -> Vec<ShaderSet> {
     ]
 }
 
-/// The resolve with the shortest function of an application.
-pub const APP_SURFACE: &str = "\n#define VELA_APP_SURFACE 1\n#define VELA_APP_SURFACE_SOURCE \
-    Surface app_surface(Surface s, uint id) { return s; }";
+/// Exercise the full application contract, and the minimal one with baked lighting.
+pub const APP_SURFACE: &str = "
+#define VELA_APP_SURFACE 1
+#ifdef ENTRY_vis_resolve_fs
+#define VELA_APP_MATERIAL 1
+#define VELA_APP_SUN 1
+#define VELA_APP_INDIRECT 1
+#define VELA_APP_AIR 1
+#define VELA_APP_CLOUD_LIGHT 1
+#define VELA_APP_SURFACE_SOURCE \
+    Surface app_surface(Surface s, uint id) { return s; } \
+    Surface app_material(Surface s) { s.base.rgb *= 0.8; return s; } \
+    float app_sun(Surface s) { return abs(s.n.y); } \
+    vec3 app_indirect(Surface s, vec3 bent, vec3 hemi) { return hemi * abs(bent.y); } \
+    vec3 app_air(vec3 ray, float dist, vec3 hdr) { return hdr * exp(-dist * 0.01); } \
+    vec2 app_cloud_light(vec2 p, float bias) { return vec2(bias, 1.0); }
+#endif";
 pub const APP_SURFACE_BAKED: &str = "\n#define VELA_BAKED 1\n#define VELA_APP_SURFACE 1\n\
     #define VELA_APP_SURFACE_SOURCE Surface app_surface(Surface s, uint id) { return s; }";
 

@@ -76,17 +76,19 @@ vec3 finish_sky_fast(vec3 ray_dir, vec2 pixel) {
 
 void main() {
     uint slot = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
-    if (slot >= tile_lists[0]) {
-        return;
-    }
-    uint tile_id = tile_lists[4u + slot];
+    // The final dispatch row may be padded. WebGPU cannot prove a count
+    // loaded from storage uniform: every lane must reach the coarse sky
+    // barrier, even in a padding group. Never read a padded tile index.
+    bool valid_tile = slot < tile_lists[0];
+    uint tile_id = 0u;
+    if (valid_tile) { tile_id = tile_lists[4u + slot]; }
     ivec2 tile_origin = ivec2(int(tile_id & 0xFFFFu) * 8, int(tile_id >> 16u) * 8);
     ivec2 px = tile_origin + ivec2(gl_LocalInvocationID.xy);
     ivec2 sz = imageSize(hdr_out);
 
     if (shade_u.opts.y != 0u) {
         uint tid = gl_LocalInvocationIndex;
-        if (tid < 16u) {
+        if (valid_tile && tid < 16u) {
             uint cx = tid & 3u;
             uint cy = tid >> 2u;
             vec2 sample_px = min(
@@ -97,7 +99,7 @@ void main() {
             s_sky[tid] = finish_sky_fast(ray, sample_px);
         }
         barrier();
-        if (px.x < sz.x && px.y < sz.y) {
+        if (valid_tile && px.x < sz.x && px.y < sz.y) {
             vec2 g = clamp((vec2(gl_LocalInvocationID.xy) - vec2(0.5)) * 0.5, vec2(0.0), vec2(3.0));
             uvec2 g0 = min(uvec2(floor(g)), uvec2(2u));
             vec2 f = g - vec2(g0);
@@ -111,7 +113,7 @@ void main() {
         return;
     }
 
-    if (px.x >= sz.x || px.y >= sz.y) {
+    if (!valid_tile || px.x >= sz.x || px.y >= sz.y) {
         return;
     }
     vec2 pixel = vec2(px) + vec2(0.5);

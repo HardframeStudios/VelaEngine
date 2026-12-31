@@ -626,6 +626,9 @@ float instance_roughness(float stored) { return abs(stored) - 2.0 * float(instan
 
 #include "surface_detail.glsl"
 
+#if defined(VELA_APP_SURFACE) && defined(ENTRY_vis_resolve_fs)
+VELA_APP_SURFACE_SOURCE
+#endif
 #include "sky.glsl"
 #include "transmission_shadows.glsl"
 // All lighting of one surface point: sun with cascaded and contact shadows,
@@ -678,6 +681,9 @@ Lighting shade(Surface i, vec4 reflection) {
 #endif
         }
         sun_vis = csm.x;
+#ifdef VELA_APP_SUN
+        sun_vis *= clamp(app_sun(i), 0.0, 1.0);
+#endif
 #ifdef SCREEN_OCCLUSION
         if (!i.blend && (frame.flags.x & STAGE_CONTACT_SHADOWS) != 0u) {
             // Full-resolution contact visibility maps one-to-one to framebuffer
@@ -745,6 +751,9 @@ Lighting shade(Surface i, vec4 reflection) {
         hemi = environment_diffuse(i.environment, indirect_n);
         env_spec = environment_specular(i.environment, refl, rough);
     }
+#endif
+#ifdef VELA_APP_INDIRECT
+    hemi = app_indirect(i, indirect_n, hemi);
 #endif
 #ifdef VELA_BAKED
     env_spec *= baked_reflection(i.baked, hemi);
@@ -826,6 +835,9 @@ vec4 finish_surface(vec3 p, vec3 glow, vec2 pixel, Lighting lit, bool sky) {
         float optical_depth = cam_dist * frame.environment.x;
         hdr = mix(frame.sky.rgb, hdr, exp(-optical_depth * optical_depth));
     }
+#ifdef VELA_APP_AIR
+    hdr = app_air(sky ? p : -v, sky ? 1e20 : cam_dist, hdr);
+#endif
     uint debug_mode = frame.flags.z;
     if (sky) {
         if (debug_mode == DEBUG_FOG_TRANSMITTANCE) {

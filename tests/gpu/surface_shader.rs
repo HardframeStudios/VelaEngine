@@ -89,6 +89,66 @@ fn near(a: Vec3, b: Vec3) -> bool {
 }
 
 #[test]
+fn diffuse_hook_reaches_standard_meshes_and_leaves_direct_light_alone() -> Result<()> {
+    let Some(mut b) = Bench::new()? else {
+        return Ok(());
+    };
+    let shader = SurfaceShader::compile(
+        "#define VELA_APP_INDIRECT 1
+         #define VELA_APP_CLOUD_LIGHT 1
+         Surface app_surface(Surface s, uint id) { return s; }
+         vec2 app_cloud_light(vec2 p, float bias) { return vec2(bias, 1.0); }
+         vec3 app_indirect(Surface s, vec3 bent, vec3 hemi) {
+             return s.p.x < 0.0 ? hemi : vec3(0.0);
+         }",
+    )?;
+    b.environment(Vec3::ONE);
+    b.sun();
+    b.panel(0., &Geometry::plane_geometry(16., 4.)?, PLAIN);
+    let before = b.shot()?;
+    let inputs = inputs(&b.device, &b.queue)?;
+    b.pipe.renderer.set_surface_shader(Some((&shader, inputs)));
+    let [left, right] = b.shot()?;
+    ensure!(near(left, before[0]) && right.cmplt(before[1]).all());
+    b.pipe.settings.debug_view = vela::lighting::DebugView::DirectOnly;
+    let direct = b.shot()?;
+    b.pipe.renderer.set_surface_shader(None);
+    ensure!(direct == b.shot()? && direct[1].min_element() > 0.);
+    Ok(())
+}
+
+#[test]
+fn weather_hooks_change_standard_material_sun_and_final_air_separately() -> Result<()> {
+    let Some(mut b) = Bench::new()? else {
+        return Ok(());
+    };
+    let shader = SurfaceShader::compile(
+        "#define VELA_APP_MATERIAL 1
+         #define VELA_APP_SUN 1
+         #define VELA_APP_AIR 1
+         Surface app_surface(Surface s, uint id) { return s; }
+         Surface app_material(Surface s) { s.base.rgb = s.base.bgr; return s; }
+         float app_sun(Surface s) { return s.p.x < 0.0 ? 1.0 : 0.0; }
+         vec3 app_air(vec3 ray, float depth, vec3 hdr) { return vec3(0.5, 0.25, 0.125); }",
+    )?;
+    b.sun();
+    b.panel(0., &Geometry::plane_geometry(16., 4.)?, PLAIN);
+    let view = b.pipe.settings.debug_view;
+    let before = b.shot()?;
+    let inputs = inputs(&b.device, &b.queue)?;
+    b.pipe.renderer.set_surface_shader(Some((&shader, inputs)));
+    let air = Vec3::new(0.5, 0.25, 0.125);
+    ensure!(b.shot()? == [air, air]);
+    b.pipe.settings.debug_view = vela::lighting::DebugView::DirectOnly;
+    let [left, right] = b.shot()?;
+    ensure!(left.x > left.z && left.z > 0. && right == Vec3::ZERO);
+    b.pipe.renderer.set_surface_shader(None);
+    b.pipe.settings.debug_view = view;
+    ensure!(b.shot()? == before);
+    Ok(())
+}
+
+#[test]
 fn a_function_of_the_application_changes_the_surface() -> Result<()> {
     let Some(mut b) = Bench::new()? else {
         return Ok(());

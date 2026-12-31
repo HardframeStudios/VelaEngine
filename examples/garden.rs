@@ -2,21 +2,40 @@
 //! cargo run --release --example garden -- --headless --benchmark --frames 120 --output /tmp/garden.ppm
 //! Endless woodland. Hold Space to ascend, release to land. P pauses the wind.
 //! Start at the sunset overlook, or pass `--altitude 0` to start on the trail.
+//! `--maximized --render-height 900` caps the 3D view but not the HUD.
+//! Z swaps this cap (720p if unspecified) with native rendering.
 //! Add `--features showcase` for baked skylight and mapped surfaces.
+//! `--features neural-outdoors` adds `--canopy FILE` and `--clouds FILE`
+//! (generated with `uv run tests/npu/outdoors.py`); N toggles the maps.
+//! `uv run tests/npu/pretrained.py --download --live` runs SCI; L toggles it.
+//! `uv run tests/npu/weather.py --show garden` runs world-space weather (N).
+//! Add `--transport` to pre-integrate lighting and mist instead of GPU shafts.
+//! `--replace-gtao` trades screen-space AO for the starting grove's map
+//! or the ambient visibility layers of `weather.py --transport --replace-gtao`;
+//! `--no-gtao` disables the screen-space pass independently of the map.
 #[path = "garden_sim/bedrock.rs"]
 pub mod bedrock;
 #[path = "garden_sim/bench.rs"]
 pub mod bench;
 #[path = "garden_sim/devtools.rs"]
 pub mod devtools;
+#[cfg(feature = "neural-outdoors")]
+#[path = "garden_sim/exposure.rs"]
+pub mod exposure;
 #[path = "shared/feedback.rs"]
 pub mod feedback;
 #[path = "garden_sim/flora.rs"]
 pub mod flora;
+#[path = "garden_sim/headless.rs"]
+pub mod headless;
+pub use headless::{run_headless, run_software};
 #[path = "garden_sim/horizon.rs"]
 pub mod horizon;
 #[path = "garden_sim/hud.rs"]
 pub mod hud;
+#[cfg(feature = "neural-outdoors")]
+#[path = "shared/outdoor_fields.rs"]
+pub mod outdoor_fields;
 #[cfg(any(
     feature = "ibl",
     all(feature = "textured-geometry", feature = "texture-rgba8")
@@ -25,16 +44,21 @@ pub mod hud;
 pub mod outdoors;
 #[path = "garden_sim/report.rs"]
 pub mod report;
+#[path = "garden_sim/resolution.rs"]
+pub mod resolution;
 #[path = "garden_sim/shader_bench.rs"]
 pub mod shader_bench;
 #[path = "garden_sim/trail.rs"]
 pub mod trail;
+#[cfg(feature = "neural-outdoors")]
+#[path = "shared/weather.rs"]
+pub mod weather;
 #[path = "garden_sim/window.rs"]
 pub mod window;
 #[path = "garden_sim/world.rs"]
 pub mod world;
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{
     fmt::Write,
     time::{Duration, Instant},
@@ -55,231 +79,24 @@ pub const WIDTH: u32 = 1280;
 pub const HEIGHT: u32 = 720;
 pub const ATMOSPHERE: u32 = STAGE_GOD_RAYS | STAGE_HEIGHT_FOG;
 
-#[derive(Clone, Debug)]
-pub struct Options {
-    pub scale: usize,
-    pub lights: usize,
-    pub cascades: usize,
-    pub shadow_size: u32,
-    pub warmup: u32,
-    pub clustered: bool,
-    pub show_clusters: bool,
-    pub cluster_triangles: u32,
-    /// Per-frame DAG refinement budget. Zero selects eager upload for A/B runs.
-    pub stream_budget_kb: u64,
-    pub lod_fade: f32,
-    pub stream_cap_mb: u64,
-    pub clustered_shadows: bool,
-    pub receiver_culling: bool,
-    pub shadows: bool,
-    pub edge_aa: bool,
-    pub occlusion: bool,
-    pub retained_table: bool,
-    pub single: bool,
-    pub micro: bool,
-    pub save: bool,
-    pub vsync: bool,
-    pub hud: bool,
-    pub headless: bool,
-    pub benchmark: bool,
-    pub software: bool,
-    pub frozen: bool,
-    pub sun_move: bool,
-    pub camera_move: bool,
-    pub altitude: f32,
-    pub frames: Option<u32>,
-    pub output: Option<String>,
-    pub json: Option<String>,
-    pub compare: Option<String>,
-    pub port: Option<u16>,
-    pub shader_mode: shader_bench::ShaderMode,
-    pub render_method: vela::lighting::RenderMethod,
-    pub hybrid_quality: vela::lighting::HybridQuality,
-    pub msaa_samples: u32,
-}
-
-impl Default for Options {
-    fn default() -> Self {
-        Self {
-            scale: 2,
-            lights: if cfg!(feature = "showcase") { 512 } else { 0 },
-            cascades: 4,
-            shadow_size: 2048,
-            warmup: 30,
-            clustered: true,
-            show_clusters: false,
-            cluster_triangles: vela::clusters::CLUSTER_TRIANGLES,
-            stream_budget_kb: 4096,
-            lod_fade: vela::view::lod::DEFAULT_FADE,
-            stream_cap_mb: 96,
-            clustered_shadows: true,
-            receiver_culling: true,
-            shadows: true,
-            edge_aa: true,
-            occlusion: true,
-            retained_table: true,
-            single: false,
-            micro: false,
-            save: false,
-            vsync: false,
-            hud: true,
-            headless: false,
-            benchmark: false,
-            software: false,
-            frozen: false,
-            sun_move: false,
-            camera_move: false,
-            altitude: 36.,
-            frames: None,
-            output: None,
-            json: None,
-            compare: None,
-            port: None,
-            shader_mode: shader_bench::ShaderMode::Lighting,
-            render_method: vela::lighting::RenderMethod::default(),
-            hybrid_quality: vela::lighting::HybridQuality::default(),
-            msaa_samples: 1,
-        }
-    }
-}
-
-pub fn parse_args() -> Result<Options> {
-    let mut o = Options::default();
-    let mut it = std::env::args().skip(1);
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--scale" => {
-                o.scale = it
-                    .next()
-                    .context("--scale requires 0|1|2")?
-                    .parse::<usize>()?
-                    .min(2)
-            }
-            "--lights" => {
-                o.lights = it
-                    .next()
-                    .context("--lights requires count")?
-                    .parse::<usize>()?
-                    .clamp(0, 4096)
-            }
-            "--cascades" => {
-                o.cascades = it
-                    .next()
-                    .context("--cascades requires 1..4")?
-                    .parse::<usize>()?
-                    .clamp(1, 4)
-            }
-            "--shadow-size" => {
-                o.shadow_size = it
-                    .next()
-                    .context("--shadow-size requires texels")?
-                    .parse::<u32>()?
-                    .clamp(256, 4096)
-            }
-            "--lod-fade" => {
-                o.lod_fade = it.next().context("--lod-fade requires 0..0.5")?.parse()?;
-                anyhow::ensure!(
-                    (0.0..=0.5).contains(&o.lod_fade),
-                    "--lod-fade requires 0..0.5"
-                );
-            }
-            "--stream-budget-kb" => {
-                o.stream_budget_kb = it
-                    .next()
-                    .context("--stream-budget-kb requires KiB")?
-                    .parse()?;
-            }
-            "--stream-cap-mb" => {
-                o.stream_cap_mb = it
-                    .next()
-                    .context("--stream-cap-mb requires MiB")?
-                    .parse::<u64>()?
-                    .max(1);
-            }
-            "--frames" => o.frames = Some(it.next().context("--frames requires count")?.parse()?),
-            "--warmup" => o.warmup = it.next().context("--warmup requires count")?.parse()?,
-            "--cluster" => {
-                o.cluster_triangles = it
-                    .next()
-                    .context("--cluster requires triangle count")?
-                    .parse::<u32>()?
-                    .max(1)
-            }
-            "--output" => o.output = Some(it.next().context("--output requires path")?),
-            "--json" => o.json = Some(it.next().context("--json requires path")?),
-            "--compare" => o.compare = Some(it.next().context("--compare requires path")?),
-            "--port" => o.port = Some(it.next().context("--port requires port")?.parse()?),
-            "--method" => {
-                let raw = it.next().context("--method requires a render method key")?;
-                o.render_method = vela::lighting::RenderMethod::from_key(&raw)
-                    .ok_or_else(|| anyhow::anyhow!("unknown render method `{raw}`"))?;
-            }
-            "--hybrid-quality" => {
-                let raw = it
-                    .next()
-                    .context("--hybrid-quality requires exact|balanced|performance")?;
-                o.hybrid_quality = match raw.to_ascii_lowercase().as_str() {
-                    "exact" => vela::lighting::HybridQuality::Exact,
-                    "balanced" => vela::lighting::HybridQuality::Balanced,
-                    "performance" | "perf" => vela::lighting::HybridQuality::Performance,
-                    _ => anyhow::bail!("unknown --hybrid-quality `{raw}`"),
-                };
-            }
-            "--msaa" => o.msaa_samples = it.next().context("--msaa requires 1 or 4")?.parse()?,
-            "--show-clusters" => o.show_clusters = true,
-            "--clusters" | "--virtual-dag" => o.clustered = true,
-            "--no-clusters" | "--whole" => o.clustered = false,
-            "--clustered-shadows" => o.clustered_shadows = true,
-            "--no-clustered-shadows" => o.clustered_shadows = false,
-            "--no-receiver-culling" => o.receiver_culling = false,
-            "--shadows" => o.shadows = true,
-            "--no-shadows" => o.shadows = false,
-            "--no-aa" => o.edge_aa = false,
-            "--occlusion" => o.occlusion = true,
-            "--no-occlusion" => o.occlusion = false,
-            "--retained-table" => o.retained_table = true,
-            "--no-retained-table" => o.retained_table = false,
-            "--single" => o.single = true,
-            "--save" => o.save = true,
-            "--micro" => {
-                o.micro = true;
-                o.headless = true;
-            }
-            "--headless" => o.headless = true,
-            "--benchmark" => {
-                o.benchmark = true;
-                o.headless = true;
-            }
-            "--software" => o.software = true,
-            "--vsync" => o.vsync = true,
-            "--no-hud" => o.hud = false,
-            "--frozen" => o.frozen = true,
-            "--sun-move" => o.sun_move = true,
-            "--camera-move" => o.camera_move = true,
-            "--altitude" => {
-                o.altitude = it.next().context("--altitude requires metres")?.parse()?;
-                anyhow::ensure!(
-                    (0.0..=36.0).contains(&o.altitude),
-                    "--altitude requires 0..36"
-                );
-            }
-            "--shader-mode" => {
-                let raw = it
-                    .next()
-                    .context("--shader-mode requires lighting|glsl|tsl")?;
-                o.shader_mode = shader_bench::ShaderMode::parse(&raw)?;
-            }
-            other => anyhow::bail!("unknown option: {other}"),
-        }
-    }
-    Ok(o)
-}
+#[path = "garden_sim/options.rs"]
+pub mod options;
+pub use options::{Options, parse_args};
 
 pub struct GardenDemo {
+    #[cfg(feature = "neural-outdoors")]
+    pub weather: Option<weather::Weather>,
+    #[cfg(feature = "neural-outdoors")]
+    pub exposure: Option<exposure::Effect>,
     pub opts: Options,
     pub device: w::Device,
     pub queue: w::Queue,
     pub pipeline: LightingPipeline,
+    pub resolution: resolution::Resolution,
+    #[cfg(feature = "neural-outdoors")]
+    pub spare_fields: Option<vela::lighting::gpu_surface::SurfaceState>,
+    #[cfg(feature = "neural-outdoors")]
+    pub spare_ao: Option<u32>,
     pub extractor: SceneLightingExtractor,
     pub hud: Hud,
     pub world: GardenWorld,
@@ -353,6 +170,8 @@ impl GardenDemo {
         settings.render_method = opts.render_method;
         settings.render_config.hybrid.quality = opts.hybrid_quality;
         settings.render_config.forward_plus.msaa_samples = opts.msaa_samples;
+        let resolution = resolution::Resolution::new(opts.render_height);
+        let [width, height] = resolution.extent([width, height]);
         let mut pipeline =
             LightingPipeline::new(&device, &queue, format, width, height, opts.shadow_size);
         pipeline.reserve_dag_leaves = true;
@@ -392,6 +211,29 @@ impl GardenDemo {
                 roughness: 0.61 + 0.37 * moss,
             }
         })?;
+        #[cfg(feature = "neural-outdoors")]
+        outdoor_fields::install(
+            &mut pipeline,
+            &queue,
+            opts.canopy.as_deref().map(|path| (path, opts.scale as u32)),
+            opts.clouds.as_deref(),
+        )?;
+        let cam_pos = world::START + Vec3::Y * opts.altitude;
+        #[cfg(feature = "neural-outdoors")]
+        let weather =
+            opts.weather
+                .install(&mut pipeline, &queue, opts.scale as u32, cam_pos, world.sun)?;
+        #[cfg(feature = "neural-outdoors")]
+        let spare_ao = opts
+            .ambient
+            .configure(&mut settings, opts.canopy.is_some() || opts.weather.ambient)?;
+        #[cfg(feature = "neural-outdoors")]
+        if opts.replace_shafts {
+            let Some(pass) = weather.as_ref().filter(|w| w.layout.transport) else {
+                anyhow::bail!("--replace-shafts needs live light transport");
+            };
+            settings.set_stage(STAGE_GOD_RAYS, !pass.integrates_mist());
+        }
         let dt_bridge = vela::devtools::LiveBridge::start(
             90,
             opts.port,
@@ -405,18 +247,42 @@ impl GardenDemo {
         view.mesh_fade = Some(horizon::HANDOFF);
         view.table.force_rebuild = !opts.retained_table;
 
+        #[cfg(feature = "neural-outdoors")]
+        let exposure = opts
+            .exposure
+            .as_ref()
+            .map(|source| {
+                exposure::Effect::new(
+                    &device,
+                    &queue,
+                    format,
+                    pipeline.depth_view(),
+                    source,
+                    &opts,
+                )
+            })
+            .transpose()?;
         Ok(Self {
+            #[cfg(feature = "neural-outdoors")]
+            exposure,
+            #[cfg(feature = "neural-outdoors")]
+            weather,
             opts,
             device,
             queue,
             pipeline,
+            resolution,
+            #[cfg(feature = "neural-outdoors")]
+            spare_fields: None,
+            #[cfg(feature = "neural-outdoors")]
+            spare_ao,
             extractor: SceneLightingExtractor::new(),
             hud,
             world,
             view,
             settings,
             frames: FrameTimes::default(),
-            cam_pos: world::START + Vec3::Y * altitude,
+            cam_pos,
             yaw: 0.,
             pitch: world::flight_pitch(altitude),
             paused,
@@ -436,6 +302,40 @@ impl GardenDemo {
     }
 
     pub fn rebuild_world(&mut self, scale: usize, lights: usize) -> Result<()> {
+        #[cfg(feature = "neural-outdoors")]
+        if scale != self.opts.scale && self.weather.take().is_some() {
+            self.opts.weather = weather::Options::default();
+            if self.pipeline.renderer.surface.is_some() {
+                outdoor_fields::swap_ao(&mut self.settings, &mut self.spare_ao);
+            }
+            self.spare_ao = None;
+            if self.opts.replace_shafts {
+                self.settings.set_stage(STAGE_GOD_RAYS, true);
+                self.opts.replace_shafts = false;
+            }
+            self.pipeline.renderer.set_surface_shader(None);
+            println!("Weather cleared: planting preset changed");
+        }
+        #[cfg(feature = "neural-outdoors")]
+        if scale != self.opts.scale && self.opts.canopy.take().is_some() {
+            // A different planting invalidates the original atlas, not the sky.
+            let enabled = self.pipeline.renderer.surface.is_some();
+            if enabled {
+                outdoor_fields::swap_ao(&mut self.settings, &mut self.spare_ao);
+            }
+            self.spare_ao = None;
+            self.spare_fields = None;
+            self.pipeline.renderer.set_surface_shader(None);
+            outdoor_fields::install(
+                &mut self.pipeline,
+                &self.queue,
+                None,
+                self.opts.clouds.as_deref(),
+            )?;
+            if !enabled {
+                self.spare_fields = self.pipeline.renderer.surface.take();
+            }
+        }
         self.opts.scale = scale.min(PRESETS.len() - 1);
         self.opts.lights = lights.clamp(0, 4096);
         self.world = build_world_with(
@@ -627,6 +527,18 @@ impl GardenDemo {
         let sun_radius = DirectionalLight::primary_from_scene(&self.world.scene)
             .map_or(self.world.sun.source_radius, |(_, d)| d.source_radius);
         self.world.sun = vela::lighting::sun_from_light(scene_light, sun_radius);
+        #[cfg(feature = "neural-outdoors")]
+        if let Some(weather) = &mut self.weather {
+            if self.opts.benchmark && self.time.frame == u64::from(self.opts.warmup) + 1 {
+                weather.stats = weather::Stats::default();
+            }
+            let elapsed = if self.opts.benchmark && !self.opts.frozen {
+                wall.as_secs_f64()
+            } else {
+                f64::from(dt)
+            };
+            weather.advance(&self.queue, self.cam_pos, self.world.sun, elapsed)?;
+        }
         if self.opts.shader_mode != shader_bench::ShaderMode::Lighting {
             let extract_ms =
                 shader_bench::draw_shader_mode(self, target, width, height, cpu_start)?;
@@ -651,6 +563,8 @@ impl GardenDemo {
             world::SUN_AZIMUTH - self.world.sun_azimuth,
             1.,
         );
+        let display = [width, height];
+        let scene @ [width, height] = self.resolution.extent(display);
         self.view.gpu_clusters = self.pipeline.supports_gpu_cull();
         self.view.skip_cpu_instances = true;
         self.view.cluster_group =
@@ -681,18 +595,54 @@ impl GardenDemo {
         let extract_ms = cpu_start.elapsed().as_secs_f64() * 1000.0;
 
         let mut encoder = self.device.create_command_encoder(&Default::default());
+        let resolve = self.resolution.prepare(
+            &self.device,
+            self.pipeline.renderer.surface_format,
+            display,
+            scene,
+        )?;
+        let resolved = resolve.map_or(target, |pass| &pass.color);
+        let scene_target = resolved;
+        #[cfg(feature = "neural-outdoors")]
+        let scene_target = match self.exposure.as_mut().filter(|effect| effect.enabled) {
+            Some(effect) => effect.prepare(&self.device, &self.pipeline),
+            None => scene_target,
+        };
+        // Include both SCI and spatial resolve in GPU timing, in that order.
+        if let Some(timers) = &mut self.pipeline.renderer.timers {
+            timers.defer_finish = scene_target != target;
+        }
         self.pipeline.encode(
             &mut encoder,
-            target,
+            scene_target,
             &mut self.extractor,
             self.world.scene.background,
         );
+        #[cfg(feature = "neural-outdoors")]
+        if let Some(effect) = self.exposure.as_mut().filter(|effect| effect.enabled) {
+            effect.apply(
+                &self.device,
+                &self.queue,
+                &mut encoder,
+                resolved,
+                &mut self.pipeline,
+            )?;
+        }
+        if let Some(pass) = resolve {
+            pass.draw(&mut encoder, target, &mut self.pipeline);
+        }
+        if let Some(timers) = &mut self.pipeline.renderer.timers
+            && timers.defer_finish
+        {
+            timers.defer_finish = false;
+            timers.finish(&mut encoder);
+        }
 
         let summary = self.frames.summary();
         if self.opts.hud {
             self.build_hud(
-                width,
-                height,
+                display[0],
+                display[1],
                 hud::Readout {
                     summary,
                     cpu_ms: extract_ms,
@@ -759,6 +709,11 @@ impl GardenDemo {
         let mut status = std::mem::take(&mut self.status);
         status.push_str(" | ");
         self.geometry_status(&mut status);
+        #[cfg(feature = "neural-outdoors")]
+        if let Some(weather) = &self.weather {
+            status.push_str(" | ");
+            status.push_str(weather.readout());
+        }
         self.status = status;
     }
 
@@ -819,86 +774,46 @@ pub fn fmt_ms(v: Option<f64>) -> String {
     }
 }
 
-pub fn run_headless(opts: Options) -> Result<()> {
-    let instance = w::Instance::new(vela::gpu::instance_descriptor());
-    let adapter = pollster::block_on(instance.request_adapter(&w::RequestAdapterOptions {
-        power_preference: w::PowerPreference::HighPerformance,
-        ..Default::default()
-    }))?;
-    let info = adapter.get_info();
-    let format = w::TextureFormat::Rgba8UnormSrgb;
-    let color = {
-        let mut demo = GardenDemo::new(opts.clone(), &adapter, format, WIDTH, HEIGHT)?;
-        let tex = demo.device.create_texture(&w::TextureDescriptor {
-            label: Some("vela garden offscreen"),
-            size: w::Extent3d {
-                width: WIDTH,
-                height: HEIGHT,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: w::TextureDimension::D2,
-            format,
-            usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC,
-            view_formats: &[],
-        });
-        let view = tex.create_view(&Default::default());
-        let frames = opts.frames.unwrap_or(60).max(8);
-
-        if opts.benchmark || opts.micro {
-            bench::run(&mut demo, &info, &view)?;
-        } else {
-            for _ in 0..frames {
-                demo.draw(&view, WIDTH, HEIGHT)?;
-                let _ = demo.device.poll(w::PollType::Poll);
-            }
-            println!("{}", demo.status);
-        }
-
-        if let Some(path) = &opts.output {
-            demo.draw(&view, WIDTH, HEIGHT)?;
-            vela::devtools::readback::save_image(&demo.device, &demo.queue, &tex, path)?;
-        }
-        tex
-    };
-    drop(color);
-    Ok(())
-}
-
-pub fn run_software(opts: Options) -> Result<()> {
-    let mut world = build_world_with(0, opts.lights.min(256), None)?;
-    let mut canvas = Canvas::new(640, 360)?;
-    canvas.list.mesh_fade = Some(horizon::HANDOFF);
-    let tr = world.scene.transform_mut(world.camera)?;
-    tr.position = world::START + Vec3::Y * opts.altitude;
-    let (s, c) = world::flight_pitch(opts.altitude).sin_cos();
-    tr.look_at(tr.position + Vec3::new(0., s, -c), Vec3::Y);
-    let mut settings = LightingSettings {
-        stages: STAGE_HDR | STAGE_HEIGHT_FOG,
-        fog: horizon::atmosphere(),
-        ..Default::default()
-    };
-    let mut scratch = vela::simd_volumetric::SoftwareVolumetricScratch::new();
-    settings.hdr.mip_blur = Some(horizon::BLUR);
-    canvas.render_volumetric(
-        &mut world.scene,
-        world.camera,
-        &settings,
-        None,
-        &mut scratch,
-    )?;
-    let path = opts.output.as_deref().unwrap_or("garden_cpu.ppm");
-    canvas.write_ppm(std::fs::File::create(path)?)?;
-    println!(
-        "wrote {path} ({} visible meshes)",
-        canvas.list.instances().len()
-    );
-    Ok(())
-}
-
 fn main() -> Result<()> {
     let opts = parse_args()?;
+    #[cfg(feature = "neural-outdoors")]
+    {
+        if opts.exposure.is_some() {
+            anyhow::ensure!(
+                !opts.software && opts.shader_mode == shader_bench::ShaderMode::Lighting,
+                "SCI requires the lighting renderer on GPU"
+            );
+            anyhow::ensure!(
+                !opts.benchmark || opts.single,
+                "SCI benchmarks require --single"
+            );
+        }
+        if let Some(path) = &opts.dump_crowns {
+            return world::dump_crowns(path, opts.scale);
+        }
+        if let Some(path) = &opts.dump_occluders {
+            return world::dump_occluders(path, opts.scale);
+        }
+        if let Some(path) = &opts.dump_heights {
+            return weather::dump_heights(path, 512, 128., world::height);
+        }
+        anyhow::ensure!(
+            opts.weather.source.is_none() || !opts.benchmark || opts.single,
+            "weather benchmarks require --single"
+        );
+        opts.weather.validate(
+            opts.render_method,
+            opts.software
+                || opts.canopy.is_some()
+                || opts.clouds.is_some()
+                || opts.shader_mode != shader_bench::ShaderMode::Lighting,
+        )?;
+        anyhow::ensure!(
+            (opts.canopy.is_none() && opts.clouds.is_none())
+                || (!opts.software && matches!(opts.render_method.key(), "vis-prepass" | "hybrid")),
+            "outdoor fields require --method vis-prepass or hybrid on GPU"
+        );
+    }
     if opts.software {
         return run_software(opts);
     }

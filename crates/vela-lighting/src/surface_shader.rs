@@ -21,6 +21,18 @@
 //! helper of `common.glsl` can be used. There are no texture coordinates and no derivatives
 //! of the surface: neighbouring pixels may show another one.
 //!
+//! Optional defines in that same source affect the entire resolve, not just `App`:
+//! `VELA_APP_MATERIAL` applies `Surface app_material(Surface s)` to every resolved
+//! surface after `app_surface`. `VELA_APP_SUN` multiplies cascade visibility by
+//! `float app_sun(Surface s)` clamped to [0,1]; it cannot undo an existing shadow.
+//! `VELA_APP_AIR` applies `vec3 app_air(vec3 ray, float distance, vec3 hdr)` once
+//! after view fog, including the sky (distance 1e20), not to secondary hits.
+//! `VELA_APP_INDIRECT` calls `vec3 app_indirect(Surface s, vec3 bent, vec3 hemi)`
+//! on diffuse environment light before occlusion and baked sky replacement.
+//! With `sunset-clouds`, `VELA_APP_CLOUD_LIGHT` calls `vec2 app_cloud_light(vec2 p, float bias)`
+//! on the moving deck instead of procedural noise. Return density including the coverage
+//! bias and light in 0..1. The solar disk, horizon, atmosphere and exposure remain live.
+//!
 //! It changes the colour of a pixel and nothing before that: shadows, ambient occlusion and
 //! the depth are those of the mesh. Frames without the HDR stage and transparent surfaces do
 //! not call it.

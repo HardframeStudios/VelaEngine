@@ -237,6 +237,8 @@ pub struct BenchConfig {
     pub scenarios: Vec<ScenarioId>,
     pub resolutions: Vec<[u32; 2]>,
     pub method_filter: Option<RenderMethod>,
+    #[cfg(feature = "neural-outdoors")]
+    pub clouds: Option<String>,
     pub scenario_cfg: ScenarioConfig,
     pub warmup: u32,
     pub frames: u32,
@@ -504,6 +506,8 @@ pub fn run_suite(adapter: &w::Adapter, gpu: GpuCtx<'_>, cfg: &BenchConfig) -> Re
             LightingPipeline::new(gpu.device, gpu.queue, gpu.format, init[0], init[1], 2048);
         pipe.renderer.temporal_jitter = false;
         let mut built = build_scenario(scenario_id, cfg.scenario_cfg, &mut pipe, gpu.queue)?;
+        #[cfg(feature = "neural-outdoors")]
+        crate::outdoor_fields::install(&mut pipe, gpu.queue, None, cfg.clouds.as_deref())?;
 
         for &res in &cfg.resolutions {
             let slice = run_slice(

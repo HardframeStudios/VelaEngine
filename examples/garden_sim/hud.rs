@@ -46,6 +46,9 @@ pub enum Command {
     Occlusion,
     /// M: lighting, GLSL or TSL woodland shader.
     Shader,
+    /// L: bypass the SCI low-light pass.
+    #[cfg(feature = "neural-outdoors")]
+    Exposure,
     /// V: present mode.
     Vsync,
     /// I: detailed telemetry.
@@ -249,6 +252,10 @@ impl GardenDemo {
         let [fps, present, ms, gpu, vis, shader] = &mut o.telemetry;
         write!(fps, "{:>4.0}", sum.fps)?;
         chrome::fmt_upper(present, &self.present_label);
+        let height = self.pipeline.renderer.screen.height;
+        if readout.shader.is_none() && height < l.screen[1] as u32 {
+            write!(present, " {height}P")?;
+        }
         write!(ms, "MS  {:5.2}  P95 {:5.2}", sum.mean_ms, sum.p95_ms)?;
         gpu.push_str("GPU ");
         chrome::fmt_millis(gpu, readout.gpu_ms)?;
@@ -260,12 +267,16 @@ impl GardenDemo {
             st.considered,
             self.world.crown_levels(&self.view)
         )?;
-        let shown = if let Some((us, bytes)) = readout.shader {
+        if let Some((us, bytes)) = readout.shader {
             write!(shader, "CMPL {us:.0} US  WGSL {bytes} B")?;
-            6
-        } else {
-            5
-        };
+        }
+        #[cfg(feature = "neural-outdoors")]
+        if shader.is_empty()
+            && let Some(weather) = &self.weather
+        {
+            shader.push_str(weather.readout());
+        }
+        let shown = if shader.is_empty() { 5 } else { 6 };
         let cells = spark::<Command, 120>(
             &self.frames,
             Spark {
@@ -479,6 +490,21 @@ impl GardenDemo {
         let [f0, f1] = hint("SPC", "FLY");
         let [q0, q1] = hint("Q/E", "SUN");
         let [h0, h1] = hint("H", "HUD");
+        let shader = tab(&o.shader_tab, Command::Shader);
+        #[cfg(feature = "neural-outdoors")]
+        let shader = match &self.exposure {
+            Some(effect) if self.opts.shader_mode == ShaderMode::Lighting => tab(
+                match (effect.mode(), effect.enabled) {
+                    ("lut", true) => "L LUT ON",
+                    ("lut", false) => "L LUT OFF",
+                    (_, true) => "L SCI ON",
+                    (_, false) => "L SCI OFF",
+                },
+                Command::Exposure,
+            )
+            .color(chrome::lit(effect.enabled)),
+            _ => shader,
+        };
         let main = [
             tab(if self.paused { "RESUME" } else { "PAUSE" }, Command::Pause).color(
                 if self.paused {
@@ -495,7 +521,7 @@ impl GardenDemo {
             )),
             tab("HI-Z", Command::Occlusion)
                 .color(chrome::lit(self.pipeline.renderer.occlusion.is_some())),
-            tab(&o.shader_tab, Command::Shader),
+            shader,
             tab("VSYNC", Command::Vsync).color(chrome::lit(self.opts.vsync)),
             tab("STATS", Command::Stats).color(chrome::lit(self.detailed_hud)),
             space(6. * k, 1.),
@@ -510,8 +536,16 @@ impl GardenDemo {
         ];
         let toggles: [Element<'_, Command>; 7] = std::array::from_fn(|i| {
             let (stage, label) = STAGES[i];
-            tab(label, Command::Stage(i as u8 + 1))
-                .color(chrome::lit(self.settings.stage_enabled(stage)))
+            let enabled = self.settings.stage_enabled(stage);
+            #[cfg(feature = "neural-outdoors")]
+            if stage == STAGE_GTAO
+                && !enabled
+                && self.opts.weather.ambient
+                && self.pipeline.renderer.surface.is_some()
+            {
+                return tab("4 WX AO", Command::Stage(4)).color(chrome::LIT);
+            }
+            tab(label, Command::Stage(i as u8 + 1)).color(chrome::lit(enabled))
         });
         let [t0, t1, t2, t3, t4, t5, t6] = toggles;
         let [l0, l1] = hint("[ ]", "LIGHTS");

@@ -336,6 +336,14 @@ impl WindowHost for GardenHost {
                 if !event.state.is_pressed() {
                     return Ok(());
                 }
+                #[cfg(feature = "neural-lighting")]
+                if !event.repeat
+                    && event.physical_key == PhysicalKey::Code(KeyN)
+                    && let Some(pass) = &mut self.demo.pipeline.neural
+                {
+                    pass.paused = !pass.paused;
+                    return Ok(());
+                }
                 #[cfg(feature = "neural-outdoors")]
                 if !event.repeat
                     && let Some(weather) = &mut self.demo.weather

@@ -24,6 +24,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 | DAG UVs + blend + TAA | `devtools,lighting,showcase,taa` |
 | Lean height fog / decals / HDR liquid / QOA / physics serde | `height-fog` (`STAGE_HEIGHT_FOG`, no `VELA_AERIAL`/froxels) · `decals` · `hdr-liquid` · `audio-qoa` · `physics-serde` |
 | Analytic haze + sky + blur | `devtools,aerial-perspective,sunset-clouds,mip-blur` |
+| ONNX models / optional NPU volumetrics | `onnx` (`vela::onnx`, native inference, no GPU dependency) / `neural-lighting` (`onnx,gpu,clustered-lights,volumetric-fog`) |
 | 3D liquid + sprites | `pelagia` (`devtools,glsl,spatial,droplet,gpu-liquid,aetherloom,particle-sprites`) |
 | Static sand, pouring and avalanches | `sand` (`vela-sand`, CPU) / `gpu-sand` (`sand,gpu`, in default; `vela::gpu::sand`) |
 | CPU muscle chains / HDR crawlers / interactive view | `crawlers` (`spatial`) / `gpu-crawlers` (`crawlers,hdr,gpu`) / `crawler-view` (`crawlers,devtools,preview`); `preview` = `desktop + anyhow` |

@@ -17,6 +17,7 @@ advanced-lighting = ["vela/advanced-lighting"]
 texture-rgba8 = ["vela/texture-rgba8"]
 
 [dependencies]
+vela-onnx = { path = "../../crates/vela-onnx", features = ["serde"] }
 anyhow = "1"
 bytemuck = "1.25.2"
 glam = { version = "0.34.3", optional = true }

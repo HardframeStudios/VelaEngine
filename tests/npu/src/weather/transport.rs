@@ -77,7 +77,7 @@ impl Transport {
                     && *output == shape(4 * DEPTHS),
                 "expected FP16 fog transport for this weather resolution"
             );
-            Some(Model::new::<f16>(session, input, output)?)
+            Some(Model::new::<f16>(session)?)
         } else {
             None
         };
@@ -120,7 +120,7 @@ impl Transport {
             .map(|i| f16::from_f32(smooth((i as f32 + 0.5) / (side as f32 * 0.095))))
             .collect();
         Ok(Self {
-            model: Model::new::<f16>(session, input, output)?,
+            model: Model::new::<f16>(session)?,
             fog,
             previous: Default::default(),
             input: vec![f16::ZERO; channels * side * side / DEPTHS],

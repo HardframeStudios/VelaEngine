@@ -22,9 +22,8 @@ use anyhow::{Context, Result, ensure};
 use bytemuck::{Pod, cast_slice, cast_slice_mut};
 use half::f16;
 use ort::{
-    memory::Allocator,
-    session::{HasSelectedOutputs, OutputSelector, RunOptions, Session, SessionOutputs},
-    value::{Outlet, PrimitiveTensorElementType, Shape, Tensor, TensorElementType, TensorRef},
+    session::Session,
+    value::{PrimitiveTensorElementType, Shape, TensorElementType},
 };
 use provider::{Endpoint, Selection};
 use serde::Deserialize;
@@ -38,6 +37,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+pub use vela_onnx::{Fixed as Model, tensor};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -134,14 +134,14 @@ pub fn main() -> Result<ExitCode> {
     };
     let load_ms = start.elapsed().as_secs_f64() * 1e3;
     let (input, element) = tensor(session.inputs())?;
-    let (output, out_element) = tensor(session.outputs())?;
+    let (_, out_element) = tensor(session.outputs())?;
     ensure!(element == out_element, "input/output precision mismatch");
     if stream {
         ensure!(
             element == TensorElementType::Float16,
             "stream requires FP16"
         );
-        let model = Model::new::<f16>(session, input, output)?;
+        let model = Model::new::<f16>(session)?;
         if mode == Some("--weather-stream") {
             weather::stream(model, &case, &env)?;
         } else {
@@ -155,15 +155,15 @@ pub fn main() -> Result<ExitCode> {
             element == TensorElementType::Float16,
             "expected FP16 projection"
         );
-        let model = Model::new::<f16>(session, input, output)?;
+        let model = Model::new::<f16>(session)?;
         let mut report = config.measure(&case, model)?;
         report["load_ms"] = json!(load_ms);
         println!("{report}");
         return Ok(ExitCode::SUCCESS);
     }
     let mut report = match element {
-        TensorElementType::Float16 => case.measure::<f16>(session, input, output)?,
-        TensorElementType::Float32 => case.measure::<f32>(session, input, output)?,
+        TensorElementType::Float16 => case.measure::<f16>(session, input)?,
+        TensorElementType::Float32 => case.measure::<f32>(session, input)?,
         _ => anyhow::bail!("expected FP16 or FP32 I/O, got {element:?}"),
     };
     report["load_ms"] = json!(load_ms);
@@ -171,60 +171,11 @@ pub fn main() -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub fn tensor(outlets: &[Outlet]) -> Result<(Shape, TensorElementType)> {
-    let [outlet] = outlets else {
-        anyhow::bail!("expected one input and one output");
-    };
-    let dtype = outlet.dtype();
-    let shape = dtype.tensor_shape().context("expected tensor")?;
-    ensure!(
-        shape.iter().all(|&n| n > 0),
-        "expected static shape, got {shape:?}"
-    );
-    Ok((
-        shape.clone(),
-        dtype.tensor_type().context("missing element type")?,
-    ))
-}
-
-pub struct Model {
-    pub session: Session,
-    pub shape: Shape,
-    pub run: RunOptions<HasSelectedOutputs>,
-}
-
-impl Model {
-    pub fn new<T: PrimitiveTensorElementType + Pod + std::fmt::Debug>(
-        session: Session,
-        shape: Shape,
-        output: Shape,
-    ) -> Result<Self> {
-        let preallocated = Tensor::<T>::new(&Allocator::default(), output)?;
-        let selector =
-            OutputSelector::default().preallocate(session.outputs()[0].name(), preallocated);
-        Ok(Self {
-            session,
-            shape,
-            run: RunOptions::new()?.with_outputs(selector),
-        })
-    }
-
-    pub fn predict<T: PrimitiveTensorElementType + Pod + std::fmt::Debug>(
-        &mut self,
-        input: &[T],
-    ) -> ort::Result<SessionOutputs<'_>> {
-        let tensor = TensorRef::from_array_view((&*self.shape, input))?;
-        self.session
-            .run_with_options(ort::inputs![tensor], &self.run)
-    }
-}
-
 impl Case {
     pub fn measure<T: PrimitiveTensorElementType + Pod + std::fmt::Debug>(
         &self,
         session: Session,
         shape: Shape,
-        output: Shape,
     ) -> Result<Value> {
         let mut input = vec![T::zeroed(); shape.num_elements()];
         let mut file = fs::File::open(&self.input)?;
@@ -233,7 +184,7 @@ impl Case {
             "wrong input byte count"
         );
         file.read_exact(cast_slice_mut(&mut input))?;
-        let mut model = Model::new::<T>(session, shape, output)?;
+        let mut model = Model::new::<T>(session)?;
         let first = Instant::now();
         model.predict(&input)?;
         let cold_ms = first.elapsed().as_secs_f64() * 1e3;

@@ -6,7 +6,7 @@ Features (`hdr` required except `mesh-fade`): `height-fog`, `volumetric-fog`, `a
 
 - `STAGE_ALL` excludes fog & SSR (`settings.set_stage(bit, true)` + nonzero density required). `STAGE_HEIGHT_FOG` alone does not scatter local lights (enable `STAGE_FROXEL_FOG` and/or `STAGE_GOD_RAYS`).
 - Froxel HG `g` clamps `[-0.85, 0.85]` — high `+g` suppresses backscatter on camera-aligned flashlights; shrink `froxel_fog.max_distance` indoors and lower `history_weight` to cut trails. `gtao.max_screen_fraction` is a **viewport-width fraction**, not meters.
-- With `local-shadows`, both froxel fog and god rays sample `local_shadow_array` for local spot/point shadow shafts (no per-light volumetric gain knob).
+- With `local-shadows`, native GPU froxels and god rays sample `local_shadow_array` for local spot/point shadow shafts (no per-light volumetric gain knob). Optional [ONNX volumetrics](lighting.md#volumetric-onnx) replace froxel scatter and integration only, without reading back shadow maps.
 
 ## Config Structs & Defaults (`pipe.settings.*`)
 

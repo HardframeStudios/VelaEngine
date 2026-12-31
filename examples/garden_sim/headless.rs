@@ -35,6 +35,8 @@ pub fn run_headless(opts: Options) -> Result<()> {
                 let _ = demo.device.poll(w::PollType::Poll);
             }
             println!("{}", demo.status);
+            #[cfg(feature = "neural-lighting")]
+            neural_lighting::report(&demo.pipeline, opts.neural_lighting.as_ref())?;
         }
 
         #[cfg(feature = "neural-outdoors")]

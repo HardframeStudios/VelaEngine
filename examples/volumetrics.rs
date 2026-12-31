@@ -4,6 +4,8 @@
 //!   cargo run --release --example volumetrics -- --headless --software --output /tmp/volumetrics_sw.ppm
 //!   cargo run --release --example volumetrics -- --headless --benchmark --save
 //!
+//!   cargo run --release --features neural-lighting --example volumetrics -- --neural-lighting auto
+//!   cargo run --release --features neural-lighting --example volumetrics -- --neural-lighting npu --lamps-only
 //!   cargo run --release --example volumetrics -- --post taa
 //!   cargo run --release --features motion-vectors --example volumetrics -- --post vectors
 //!   cargo run --release --features temporal-upscaling --example volumetrics -- --post upscale
@@ -13,6 +15,7 @@
 //!   cargo run --release --example volumetrics -- --headless --benchmark --post bodycam --save
 //!
 //! Controls: 1-6 switch presets | [ / ] Mie droplet diameter (um) | V cycle DebugView | O cycle Post | P pause | WASD move
+//! N toggles the loaded ONNX volume against native GPU fog on the same scene.
 
 //! Add `--features showcase` for baked skylight and mapped surfaces.
 #[path = "volumetrics_sim/bench.rs"]
@@ -23,6 +26,9 @@ pub mod devtools;
 pub mod feedback;
 #[path = "volumetrics_sim/hud.rs"]
 pub mod hud;
+#[cfg(feature = "neural-lighting")]
+#[path = "shared/neural_lighting.rs"]
+pub mod neural_lighting;
 #[cfg(any(
     feature = "ibl",
     all(feature = "textured-geometry", feature = "texture-rgba8")
@@ -215,6 +221,9 @@ pub struct Options {
     pub output: Option<String>,
     pub port: Option<u16>,
     pub post: PostMode,
+    pub lamps_only: bool,
+    #[cfg(feature = "neural-lighting")]
+    pub neural_lighting: Option<vela::onnx::Target>,
 }
 
 impl Default for Options {
@@ -232,7 +241,54 @@ impl Default for Options {
             output: None,
             port: None,
             post: PostMode::Off,
+            lamps_only: false,
+            #[cfg(feature = "neural-lighting")]
+            neural_lighting: None,
         }
+    }
+}
+
+impl Options {
+    pub fn configure(
+        &self,
+        pipeline: &mut LightingPipeline,
+        world: &mut VolumetricWorld,
+    ) -> Result<()> {
+        apply_preset(&mut pipeline.settings, self.preset, self.droplet_um);
+        self.post.apply(pipeline);
+        if self.lamps_only {
+            let scene = &mut world.scene;
+            scene.set_visible(world.sun, false)?;
+            if let Some(hemi) = scene.get_object_by_name("hemi") {
+                scene.set_visible(hemi, false)?;
+            }
+            scene.background = Vec3::new(0.002, 0.005, 0.014);
+            pipeline.settings.fog.inscatter_color = Vec3::ZERO;
+            pipeline.settings.fog.sun_angular_radius = 0.;
+            for (i, &node) in world.mist_nodes.iter().enumerate() {
+                let fog = if i % 2 == 0 {
+                    LocalFogVolume::steam(0.22)
+                } else {
+                    LocalFogVolume::smoke(0.34)
+                };
+                scene.insert(node, fog)?;
+            }
+            for &id in &world.lantern_nodes {
+                if let Some(lamp) = scene.get_mut::<PointLight>(id) {
+                    lamp.intensity = 90.;
+                }
+            }
+            if let Some(spot) = scene.get_object_by_name("sanctuary_spot")
+                && let Some(light) = scene.get_mut::<SpotLight>(spot)
+            {
+                light.intensity = 360.;
+            }
+        }
+        #[cfg(feature = "neural-lighting")]
+        if let Some(target) = &self.neural_lighting {
+            neural_lighting::install(pipeline, target)?;
+        }
+        Ok(())
     }
 }
 
@@ -243,6 +299,17 @@ pub fn parse_args() -> Result<Options> {
         match arg.as_str() {
             "--headless" => opts.headless = true,
             "--software" => opts.software = true,
+            "--lamps-only" => opts.lamps_only = true,
+            #[cfg(feature = "neural-lighting")]
+            "--neural-lighting" => {
+                opts.neural_lighting = Some(
+                    it.next()
+                        .context("--neural-lighting needs auto|npu|cpu|gpu")?
+                        .parse()?,
+                );
+            }
+            #[cfg(not(feature = "neural-lighting"))]
+            "--neural-lighting" => anyhow::bail!("build with --features neural-lighting"),
             "--benchmark" => {
                 opts.benchmark = true;
                 opts.headless = true;
@@ -301,6 +368,21 @@ pub fn parse_args() -> Result<Options> {
         }
     }
     anyhow::ensure!(opts.frames > 0, "--frames must be positive");
+    #[cfg(feature = "neural-lighting")]
+    if opts.neural_lighting.is_some() {
+        anyhow::ensure!(
+            opts.preset >= 4,
+            "neural lighting needs froxel preset 5 or 6"
+        );
+        anyhow::ensure!(
+            !opts.software && !opts.benchmark,
+            "use the window or --headless for neural lighting"
+        );
+    }
+    anyhow::ensure!(
+        !opts.lamps_only || (!opts.software && !opts.benchmark),
+        "--lamps-only needs the window or --headless"
+    );
     Ok(opts)
 }
 
@@ -420,7 +502,9 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
         feature = "ibl",
         all(feature = "textured-geometry", feature = "texture-rgba8")
     ))]
-    sanctuary_lighting(&mut pipeline, &queue)?;
+    if !opts.lamps_only {
+        sanctuary_lighting(&mut pipeline, &queue)?;
+    }
     pipeline.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));
 
     if opts.benchmark {
@@ -443,10 +527,15 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
         });
     }
 
-    apply_preset(&mut pipeline.settings, opts.preset, opts.droplet_um);
-    opts.post.apply(&mut pipeline);
+    opts.configure(&mut pipeline, &mut world)?;
     let frames = opts.frames.max(1);
-    for _ in 0..frames {
+    let mut samples = 0_u32;
+    let mut total_gpu = 0.;
+    let mut total_froxel = 0.;
+    let mut total_wall = 0.;
+    let mut last_seq = 0;
+    for i in 0..frames {
+        let start = Instant::now();
         step_world(&mut world, 1.0 / 60.0);
         if opts.post != PostMode::Off {
             step_post_camera(&mut world, 0., 0.);
@@ -454,8 +543,29 @@ fn run_headless_gpu(opts: &Options) -> Result<()> {
         }
         pipeline.render(&queue, &mut world.scene, world.camera, &target_view)?;
         device.poll(w::PollType::wait_indefinitely())?;
-        let _ = pipeline.renderer.poll_timings();
+        let tm = pipeline.renderer.poll_timings();
+        if i >= opts.warmup
+            && tm.sample_seq != last_seq
+            && let Some(ms) = tm.total_ms()
+        {
+            samples += 1;
+            total_gpu += ms;
+            total_froxel += tm.froxel_fog_ms.unwrap_or_default();
+            total_wall += start.elapsed().as_secs_f64() * 1000.;
+        }
+        last_seq = tm.sample_seq;
     }
+    if samples > 0 {
+        let n = f64::from(samples);
+        println!(
+            "Mean ({samples} samples): gpu={:.3}ms froxel={:.3}ms wall={:.3}ms",
+            total_gpu / n,
+            total_froxel / n,
+            total_wall / n
+        );
+    }
+    #[cfg(feature = "neural-lighting")]
+    neural_lighting::report(&pipeline, opts.neural_lighting.as_ref())?;
     let tm = pipeline.renderer.poll_timings();
     println!(
         "Headless GPU ({}) — {} | Post {} | god_rays={:.2}ms froxel={:.2}ms lighting={:.2}ms lighting_chain={:.2}ms",
@@ -495,6 +605,7 @@ struct VolumetricsHost {
     droplet_um: f32,
     post: PostMode,
     paused: bool,
+    lamps_only: bool,
     frames: FrameTimes<120>,
     time: Time,
     dt_bridge: vela::devtools::LiveBridge,
@@ -534,6 +645,10 @@ impl VolumetricsHost {
                 self.preset_idx,
                 self.droplet_um,
             );
+            if self.lamps_only {
+                self.pipeline.settings.fog.inscatter_color = Vec3::ZERO;
+                self.pipeline.settings.fog.sun_angular_radius = 0.;
+            }
             self.pipeline.settings.debug_view = dv;
             self.post.apply(&mut self.pipeline);
         }
@@ -599,6 +714,8 @@ impl vela::preview::WindowHost for VolumetricsHost {
         if show_hud {
             let frame = hud::Frame {
                 frames: &self.frames,
+                #[cfg(feature = "neural-lighting")]
+                neural: self.pipeline.neural.as_deref(),
                 summary,
                 cpu_ms,
                 timings: tm,
@@ -671,6 +788,13 @@ impl vela::preview::WindowHost for VolumetricsHost {
             && event.state == ElementState::Pressed
             && let PhysicalKey::Code(code) = event.physical_key
         {
+            #[cfg(feature = "neural-lighting")]
+            if !event.repeat
+                && code == KeyCode::KeyN
+                && let Some(pass) = &mut self.pipeline.neural
+            {
+                pass.paused = !pass.paused;
+            }
             match code {
                 KeyCode::Escape => event_loop.exit(),
                 KeyCode::KeyW => self.cam_pos.z -= 2.0,
@@ -726,10 +850,12 @@ fn main() -> Result<()> {
             feature = "ibl",
             all(feature = "textured-geometry", feature = "texture-rgba8")
         ))]
-        sanctuary_lighting(&mut pipeline, &queue)?;
+        if !opts.lamps_only {
+            sanctuary_lighting(&mut pipeline, &queue)?;
+        }
         pipeline.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device));
-        apply_preset(&mut pipeline.settings, preset_idx, droplet_um);
-        post.apply(&mut pipeline);
+        let mut world = build_world()?;
+        opts.configure(&mut pipeline, &mut world)?;
         let mut hud = Hud::new(&device, format);
         hud.glyphs.reserve(1536);
         Ok(VolumetricsHost {
@@ -737,7 +863,8 @@ fn main() -> Result<()> {
             queue,
             pipeline,
             hud,
-            world: build_world()?,
+            world,
+            lamps_only: opts.lamps_only,
             preset_idx,
             droplet_um,
             post,

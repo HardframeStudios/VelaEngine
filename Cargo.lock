@@ -2690,6 +2690,7 @@ dependencies = [
  "vela-fluid",
  "vela-lighting",
  "vela-navigation",
+ "vela-onnx",
  "vela-optics",
  "vela-particles",
  "vela-physics",
@@ -2754,6 +2755,18 @@ dependencies = [
  "serde",
  "serde_json",
  "vela-engine",
+ "vela-onnx",
+]
+
+[[package]]
+name = "vela-onnx"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "half",
+ "ort",
+ "serde",
+ "vela-time",
 ]
 
 [[package]]

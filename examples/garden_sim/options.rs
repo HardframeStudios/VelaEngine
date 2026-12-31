@@ -5,6 +5,8 @@ use anyhow::Context;
 #[derive(Clone, Debug)]
 pub struct Options {
     pub scale: usize,
+    #[cfg(feature = "neural-lighting")]
+    pub neural_lighting: Option<vela::onnx::Target>,
     #[cfg(feature = "neural-outdoors")]
     pub weather: weather::Options,
     /// Trade the dynamic CSM shaft pass for the transport graph's canopy proxy.
@@ -70,6 +72,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             scale: 2,
+            #[cfg(feature = "neural-lighting")]
+            neural_lighting: None,
             #[cfg(feature = "neural-outdoors")]
             canopy: None,
             #[cfg(feature = "neural-outdoors")]
@@ -136,6 +140,16 @@ pub fn parse_args() -> Result<Options> {
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         match arg.as_str() {
+            #[cfg(feature = "neural-lighting")]
+            "--neural-lighting" => {
+                o.neural_lighting = Some(
+                    it.next()
+                        .context("--neural-lighting needs auto|npu|cpu|gpu")?
+                        .parse()?,
+                );
+            }
+            #[cfg(not(feature = "neural-lighting"))]
+            "--neural-lighting" => anyhow::bail!("build with --features neural-lighting"),
             #[cfg(feature = "neural-outdoors")]
             "--canopy" => o.canopy = Some(it.next().context("--canopy requires a field")?),
             #[cfg(feature = "neural-outdoors")]
@@ -316,6 +330,22 @@ pub fn parse_args() -> Result<Options> {
     {
         o.weather.ambient =
             o.weather.source.is_some() && o.ambient == outdoor_fields::Ambient::Replace;
+    }
+    #[cfg(feature = "neural-lighting")]
+    if o.neural_lighting.is_some() {
+        anyhow::ensure!(
+            !o.software
+                && !o.benchmark
+                && !o.micro
+                && o.shader_mode == shader_bench::ShaderMode::Lighting
+                && o.render_method.uses_hdr_pipeline(),
+            "use the HDR lighting window or --headless for neural lighting"
+        );
+        #[cfg(feature = "neural-outdoors")]
+        anyhow::ensure!(
+            o.weather.source.is_none(),
+            "choose built-in --neural-lighting or the outdoor --weather experiment"
+        );
     }
     anyhow::ensure!(
         !(o.maximized && (o.headless || o.software)),

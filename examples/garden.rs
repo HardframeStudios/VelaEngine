@@ -8,6 +8,8 @@
 //! `--features neural-outdoors` adds `--canopy FILE` and `--clouds FILE`
 //! (generated with `uv run tests/npu/outdoors.py`); N toggles the maps.
 //! `uv run tests/npu/pretrained.py --download --live` runs SCI; L toggles it.
+//! `cargo run --release --features neural-lighting --example garden -- --neural-lighting auto`
+//! runs built-in volumetric lighting from the scene (N toggles native/ONNX).
 //! `uv run tests/npu/weather.py --show garden` runs world-space weather (N).
 //! Add `--transport` to pre-integrate lighting and mist instead of GPU shafts.
 //! `--replace-gtao` trades screen-space AO for the starting grove's map
@@ -33,6 +35,9 @@ pub use headless::{run_headless, run_software};
 pub mod horizon;
 #[path = "garden_sim/hud.rs"]
 pub mod hud;
+#[cfg(feature = "neural-lighting")]
+#[path = "shared/neural_lighting.rs"]
+pub mod neural_lighting;
 #[cfg(feature = "neural-outdoors")]
 #[path = "shared/outdoor_fields.rs"]
 pub mod outdoor_fields;
@@ -233,6 +238,13 @@ impl GardenDemo {
                 anyhow::bail!("--replace-shafts needs live light transport");
             };
             settings.set_stage(STAGE_GOD_RAYS, !pass.integrates_mist());
+        }
+        #[cfg(feature = "neural-lighting")]
+        if let Some(target) = &opts.neural_lighting {
+            // Garden drives extract/prepare manually with its own settings copy.
+            pipeline.settings = settings;
+            neural_lighting::install(&mut pipeline, target)?;
+            settings = pipeline.settings;
         }
         let dt_bridge = vela::devtools::LiveBridge::start(
             90,

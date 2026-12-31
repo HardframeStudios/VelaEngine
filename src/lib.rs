@@ -26,6 +26,8 @@ pub use vela_animation as animation;
 pub use vela_fluid as fluid;
 #[cfg(feature = "navigation")]
 pub use vela_navigation as navigation;
+#[cfg(feature = "onnx")]
+pub use vela_onnx as onnx;
 #[cfg(feature = "transmission")]
 pub use vela_optics as optics;
 #[cfg(any(feature = "particles", feature = "gpu-particles"))]

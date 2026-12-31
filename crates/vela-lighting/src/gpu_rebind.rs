@@ -1,6 +1,41 @@
 use super::*;
 
 impl LitRenderer {
+    /// Supply a complete RGBA16F 3D volume (premultiplied scatter RGB, transmission A)
+    /// at the far edges of `settings.froxel_fog` slices. Set before `upload_frame`.
+    /// Keep the composite and far handoff, but skip GPU scatter and integration.
+    #[cfg(feature = "external-froxels")]
+    pub fn set_external_froxels(&mut self, view: Option<w::TextureView>) {
+        if self.volumetric.external_froxels != view {
+            self.volumetric.external_froxels = view;
+            self.volumetric.external_dirty = true;
+            self.volumetric.history_valid = false;
+        }
+    }
+
+    pub fn volume_compute_mask(&self, stages: u32) -> u32 {
+        #[cfg(feature = "external-froxels")]
+        if self.volumetric.external_froxels.is_some() {
+            return stages & !crate::STAGE_FROXEL_FOG;
+        }
+        stages
+    }
+
+    pub fn froxel_dimensions(&self, inputs: &FrameInputs<'_>) -> [u32; 4] {
+        let grid = inputs.settings.froxel_fog;
+        #[cfg(feature = "external-froxels")]
+        if let Some(view) = &self.volumetric.external_froxels {
+            let size = view.texture().size();
+            return [
+                size.width,
+                size.height,
+                size.depth_or_array_layers,
+                grid.tile_pixel_shift,
+            ];
+        }
+        grid.grid_dims(inputs.width, inputs.height)
+    }
+
     /// Bind a custom 2D texture array of spotlight cookie/gobo projection maps
     /// (indexed by 0-based `SpotLight::cookie_map`). Pass `None` to restore the white fallback.
     #[cfg(feature = "spot-cookies")]
@@ -412,7 +447,12 @@ impl LitRenderer {
             }
         }
 
-        let vol_mask = inputs.settings.stages & LightingSettings::compiled_stage_mask();
+        #[cfg(feature = "external-froxels")]
+        {
+            dirty |= std::mem::take(&mut self.volumetric.external_dirty);
+        }
+        let vol_mask = self
+            .volume_compute_mask(inputs.settings.stages & LightingSettings::compiled_stage_mask());
         let shared_pyr = self.occlusion.is_some();
         if let Some(occ) = &mut self.occlusion {
             let ext = [w, h];

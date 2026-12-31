@@ -1,6 +1,6 @@
 [workspace]
 # The runtime's clock and scheduler live in the dependency-free time core.
-members = ["crates/vela-time", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-ui", "crates/vela-fluid", "crates/vela-sand", "crates/vela-water", "crates/vela-web", "examples/web", "tests/benchmark", "tests/compare", "tests/lint", "tests/npu", "tests/web"]
+members = ["crates/vela-time", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-onnx", "crates/vela-ui", "crates/vela-fluid", "crates/vela-sand", "crates/vela-water", "crates/vela-web", "examples/web", "tests/benchmark", "tests/compare", "tests/lint", "tests/npu", "tests/web"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -102,6 +102,8 @@ gamepad = ["input", "dep:gilrs"]
 events = []
 prefab = []
 navigation = ["dep:vela-navigation", "vela-navigation/simd"]
+onnx = ["dep:vela-onnx"]
+neural-lighting = ["onnx", "gpu", "clustered-lights", "volumetric-fog", "vela-lighting/external-froxels"]
 ui = ["dep:vela-ui", "vela-ui/simd"]
 ui-kit = ["ui", "vela-ui/kit"]
 ui-charts = ["ui-kit", "vela-ui/charts"]
@@ -236,6 +238,7 @@ vela-shader = { path = "crates/vela-shader", version = "0.1.7", optional = true,
 vela-time = { path = "crates/vela-time", version = "0.1.2", default-features = false }
 vela-audio = { path = "crates/vela-audio", version = "0.1.7", optional = true, default-features = false }
 vela-navigation = { path = "crates/vela-navigation", version = "0.1.1", optional = true, default-features = false }
+vela-onnx = { path = "crates/vela-onnx", version = "0.1.0", optional = true }
 vela-ui = { path = "crates/vela-ui", version = "0.1.3", optional = true, default-features = false }
 vela-particles = { path = "crates/vela-particles", version = "0.1.5", optional = true, default-features = false }
 vela-sand = { path = "crates/vela-sand", version = "0.1.0", optional = true, default-features = false }

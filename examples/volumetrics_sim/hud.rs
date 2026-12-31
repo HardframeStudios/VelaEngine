@@ -52,7 +52,7 @@ pub struct Overlay {
     pub actions: Actions<Pointer>,
     pub dock: Ui<Command>,
     pub panels: Ui<Command>,
-    pub slots: [String; 14],
+    pub slots: [String; 15],
     pub passes: [String; 8],
     /// Latest dock click, applied by the app before the next frame advances.
     pub command: Option<Command>,
@@ -89,6 +89,8 @@ impl Overlay {
 /// Borrowed state the overlay reads each frame.
 pub struct Frame<'a> {
     pub frames: &'a FrameTimes<120>,
+    #[cfg(feature = "neural-lighting")]
+    pub neural: Option<&'a vela::lighting::neural::Lighting>,
     pub summary: vela::diagnostics::Summary,
     pub cpu_ms: f64,
     pub timings: PassTimings,
@@ -138,7 +140,19 @@ impl Overlay {
             motion,
             screen,
             timing,
+            title,
         ] = &mut self.slots;
+        #[cfg(feature = "neural-lighting")]
+        if let Some(pass) = f.neural {
+            if f.preset < 4 {
+                title.push_str("ONNX / USE PRESET 5 OR 6");
+            } else {
+                crate::neural_lighting::readout(title, pass)?;
+            }
+        }
+        if title.is_empty() {
+            title.push_str("TEMPLE CANYON / VOLUMETRICS");
+        }
         let idx = f.preset.min(PRESET_COUNT - 1);
         write!(preset_id, "{} / {PRESET_COUNT}", idx + 1)?;
         let short = PRESETS[idx]
@@ -206,7 +220,7 @@ impl Overlay {
         );
         let survey = [
             row(&header).gap(12. * k),
-            chrome::label("TEMPLE CANYON / VOLUMETRICS", k),
+            chrome::label(title, k),
             chrome::divider(240. * k, px),
             row(&row_preset),
             chrome::value(preset_name, k),

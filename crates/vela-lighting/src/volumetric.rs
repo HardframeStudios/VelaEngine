@@ -2,6 +2,7 @@
 //! Jendersie & d'Eon (SIGGRAPH 2023) Mie (`HG + Draine`) phase parameterization,
 //! spatial weather modifiers, and Local Fog Volume definitions.
 
+pub mod media;
 use glam::{Affine3A, Vec3, Vec4};
 use std::f32::consts::{FRAC_1_PI, PI};
 
@@ -535,38 +536,6 @@ impl Default for LocalFogVolume {
             start_distance: 0.0,
             priority: 0,
             voxelize_into_froxels: true,
-        }
-    }
-}
-
-impl LocalFogVolume {
-    pub fn sphere_quadratic(radial_density: f32, albedo: Vec3) -> Self {
-        Self {
-            shape: LocalFogShape::SphereQuadratic,
-            radial_density,
-            albedo,
-            ..Self::default()
-        }
-    }
-
-    pub fn sphere_gaussian(radial_density: f32, albedo: Vec3) -> Self {
-        Self {
-            shape: LocalFogShape::SphereGaussian,
-            radial_density,
-            albedo,
-            ..Self::default()
-        }
-    }
-
-    pub fn box_height(height_density: f32, height_falloff: f32, albedo: Vec3) -> Self {
-        Self {
-            shape: LocalFogShape::OrientedBox,
-            radial_density: 0.0,
-            height_density,
-            height_falloff,
-            height_offset: -1.0,
-            albedo,
-            ..Self::default()
         }
     }
 }

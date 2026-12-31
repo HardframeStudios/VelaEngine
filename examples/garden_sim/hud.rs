@@ -276,6 +276,12 @@ impl GardenDemo {
         {
             shader.push_str(weather.readout());
         }
+        #[cfg(feature = "neural-lighting")]
+        if shader.is_empty()
+            && let Some(pass) = &self.pipeline.neural
+        {
+            crate::neural_lighting::readout(shader, pass)?;
+        }
         let shown = if shader.is_empty() { 5 } else { 6 };
         let cells = spark::<Command, 120>(
             &self.frames,

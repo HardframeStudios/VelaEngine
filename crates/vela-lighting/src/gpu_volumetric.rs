@@ -192,6 +192,10 @@ pub struct VolumetricGpuState {
     pub scatter_views: Option<[w::TextureView; 2]>,
     pub integrated_tex: Option<w::Texture>,
     pub integrated_view: Option<w::TextureView>,
+    #[cfg(feature = "external-froxels")]
+    pub external_froxels: Option<w::TextureView>,
+    #[cfg(feature = "external-froxels")]
+    pub external_dirty: bool,
     pub froxel_alloc: [u32; 3],
     pub froxel_active_dims: [u32; 4],
     pub ping: usize,
@@ -348,6 +352,10 @@ impl VolumetricGpuState {
             scatter_views: None,
             integrated_tex: None,
             integrated_view: None,
+            #[cfg(feature = "external-froxels")]
+            external_froxels: None,
+            #[cfg(feature = "external-froxels")]
+            external_dirty: false,
             froxel_alloc: [1, 1, 1],
             froxel_active_dims: [1, 1, 1, 4],
             ping: 0,
@@ -374,6 +382,10 @@ impl VolumetricGpuState {
     }
 
     pub fn froxel_lut_view(&self) -> &w::TextureView {
+        #[cfg(feature = "external-froxels")]
+        if let Some(view) = &self.external_froxels {
+            return view;
+        }
         self.integrated_view.as_ref().unwrap_or(&self.dummy_3d_view)
     }
 
@@ -677,7 +689,7 @@ impl LitRenderer {
         let s = &inputs.settings;
         let cam = &inputs.camera;
         let history_projection = self.volumetric.history_projection.take();
-        let froxel_dims = s.froxel_fog.grid_dims(inputs.width, inputs.height);
+        let froxel_dims = self.froxel_dimensions(inputs);
         self.volumetric.froxel_active_dims = froxel_dims;
 
         if !inputs.fog_volumes.is_empty() {
@@ -710,10 +722,7 @@ impl LitRenderer {
             clear_linear: inputs.clear_color,
             viewport: [inputs.width.max(1), inputs.height.max(1)],
             froxel_dims,
-            froxel_alloc: [
-                self.volumetric.froxel_alloc[0].max(1),
-                self.volumetric.froxel_alloc[1].max(1),
-            ],
+            froxel_alloc: [froxel_dims[0], froxel_dims[1]],
             lfv_dims: self.volumetric.last_lfv_tiles_dims,
             active_vol_mask: vol_mask,
             frame_index: self.frame_index,
@@ -796,7 +805,7 @@ impl LitRenderer {
             queue.write_buffer(&self.volumetric.god_ray_ubo, 0, bytemuck::bytes_of(&gr_u));
         }
 
-        if (vol_mask & STAGE_FROXEL_FOG) != 0 {
+        if self.volume_compute_mask(vol_mask) & STAGE_FROXEL_FOG != 0 {
             let jitter = froxel_jitter(self.frame_index);
             let pyramid = self
                 .occlusion
@@ -902,7 +911,8 @@ impl LitRenderer {
     /// Zero-cost no-op when `STAGE_GOD_RAYS | STAGE_FROXEL_FOG` are disabled.
     #[cfg(feature = "volumetric-fog")]
     pub fn encode_volumetrics(&mut self, encoder: &mut w::CommandEncoder) {
-        let vol_mask = self.active_stages & (STAGE_GOD_RAYS | STAGE_FROXEL_FOG);
+        let vol_mask =
+            self.volume_compute_mask(self.active_stages) & (STAGE_GOD_RAYS | STAGE_FROXEL_FOG);
         if vol_mask == 0 {
             return;
         }

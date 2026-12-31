@@ -6,6 +6,7 @@ Features: `vela::lights` (base); `lighting` (`csm, shadow-cache, hdr, gtao, cont
 
 - [Invariants & Formulas](#invariants--formulas)
 - [Structs & Reference Scene](#structs--reference-scene)
+- [Volumetric ONNX](#volumetric-onnx)
 - [Baked Light (`baked-light`)](#baked-light-baked-light)
 - [Offscreen Linear-HDR Camera (PiP Scopes / Monitors)](#offscreen-linear-hdr-camera-pip-scopes--monitors)
 - [Surface Shader (`surface-shader`)](#surface-shader-surface-shader)
@@ -55,6 +56,27 @@ let t = &pipe.extractor.telemetry; // visible_local_lights, active_cascades, loc
 - **Diagnose:** `pipe.settings.debug_view = DebugView::{Lit, Cascades, CacheStatus, DirectOnly, IndirectOnly, Gtao, BentNormals, ContactShadows, LightClusters, GeometryClusters, FogTransmittance, VolumetricInscatter, LocalFogTiles}`. Return to `Lit` before tuning post-processing.
 - `contact-filter` (opt-in): `pipe.renderer.contact_filter = Some(Box::new(|encoder, screen| { /* ... */ }))` (`FnMut + Send + Sync`). Runs after active contact shadows, before lighting. Sample `screen.contact_view` (RGBA8 visibility, 1 = lit), then write it in a separate pass; rebind on `screen.generation` changes.
 - **ScreenViews & reverse-Z sampler:** `pipe.screen_views()` exposes `{ depth_view, vis_view, surface_view, hdr_view, hdr_pyramid_view, hdr_blur_view, hdr_mip_count, width, height, generation, hdr_generation }` (key custom bind groups on `generation`/`hdr_generation`). Use `vela::lighting::gpu::reverse_z_shadow_sampler(&device)` (`CompareFunction::GreaterEqual`) for custom reverse-Z shadow sampling.
+
+## Volumetric ONNX
+
+`neural-lighting`: call once at level load; use ordinary `pipe.render` thereafter. No scene training or external model files.
+
+```rust
+use vela::prelude::*;
+let status = pipe.enable_neural_lighting(Default::default())?;
+scene.add("plume").at(0., 2., -6.).scale(Vec3::new(2., 4., 2.))
+    .with(LocalFogVolume::steam(0.2));
+scene.add("lamp").at(1., 2., -6.).with(PointLight::new(Vec3::ONE, 40., 12.));
+```
+
+- `vela::lighting::NeuralStatus::{Ready(Endpoint), Fallback(String)}`. `Auto` requires an NPU endpoint or keeps native GPU fog (including web). Package ONNX Runtime or set `ORT_DYLIB_PATH`. For a required endpoint set `NeuralLighting { target: vela::onnx::Target::Npu, ..Default::default() }`; load errors propagate. Check `pipe.neural.as_deref()` → `status`, `stats` for worker errors and applied frames.
+- Enables height, local and froxel stages; requires an HDR render method. Uses the primary directional light, summed hemispheres, clustered points/spots/rectangles, `WeatherZone`, height layers and voxelized `LocalFogVolume`s. `smoke(density)` and `steam(density)` are Gaussian presets; peak extinction in inverse world units. Animate the node transform.
+- `NeuralLighting::default().with_field(|s| Medium { density: ..., ..Default::default() })` adds a procedural `vela::lighting::neural::Medium` at each world-space `Sample { position, ray, time }`; `time` is elapsed since load. Callback runs off-thread; `illumination` adds linear RGB even without extra density. `sun_visibility` multiplies directional lighting (0–1).
+- `update_hz` defaults to 30 (0 uncapped). GPU scatter/integrate resume on cuts, stale results, worker failure or `pass.paused = true`. `pass.stats.using_onnx` reports the last frame; `pipe.disable_neural_lighting()` unloads the pass and restores added stage bits. Custom fields exist only on the ONNX path. No shadow-map readback: surface shadows and GPU god rays remain, but near-volume shadowing and multiple scattering are approximate.
+- `cargo run --release --features neural-lighting --example volumetrics -- --neural-lighting auto --lamps-only` (omit `--lamps-only` for daylight). Toggle **N** for native/ONNX comparison; the HUD shows the active path and inference time, not hardware utilization.
+- `cargo run --release --features neural-lighting --example garden -- --neural-lighting auto --altitude 0` uses this same graph instead of the scene-trained weather experiment. For manual `extract` / `prepare`, pass the updated `pipe.settings` to both, as Garden does. The regular Garden command remains unchanged.
+- `NeuralLighting.model: Option<Arc<[u8]>>`: FP16 NCHW `[1,18*D,H,W]` → `[1,4*D,H,W]`, `16 ≤ D ≤ 128`, ≤2,097,152 cells. Built-in analytic graph: `80×45×64`. Each field spans D near-to-far logarithmic depth planes.
+- Input fields: cell optical depth; albedo RGB; emission per optical depth RGB; ambient RGB; local light RGB × phase; mean optical depth to lamps; directional RGB × phase × visibility; directional optical depth. Output: cumulative premultiplied in-scatter RGB and transmission (not opacity) at each slice's far edge.
 
 ## Baked Light (`baked-light`)
 

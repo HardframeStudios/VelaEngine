@@ -2,6 +2,22 @@
 
 Feature `gameplay` = `character + input + events + prefab + navigation + ui` (implies `spatial`); add `gamepad`/`replay` as needed.
 
+## Native ONNX (`onnx`, independent of `gameplay`)
+
+```rust
+use vela::onnx::Model;
+let mut ai = Model::load("enemy.onnx")?.worker::<f32>()?; // once during loading
+// Each tick, consume the previous result before submitting again.
+if let Some(result) = ai.poll()? { apply(result.tick, &result.output); }
+ai.try_submit(tick, |input| input.copy_from_slice(&observations))?;
+```
+
+- Bundle a trusted ONNX Runtime with device discovery (1.23+) next to the executable (`onnxruntime.dll`, `libonnxruntime.dylib`, `libonnxruntime.so`), set `ORT_DYLIB_PATH`, or call `vela::onnx::Runtime::open(path)?` first. One library per process. Register vendor plugins via `runtime.env.register_ep_library(name, path)?` before `runtime.devices()?`. No automatic downloads.
+- `Model::load(path)` / `Model::from_bytes(bytes)` try NPU then CPU, never request GPU. Inspect `.endpoint` and `.fallback`. For strict selection use `runtime.load(path, Target::Npu)` or `runtime.from_bytes(bytes, Target::Exact(endpoint))`; also `Cpu` and `Gpu`. A provider can internally schedule CPU work; endpoint selection alone does not prove NPU execution.
+- `.worker::<T>()` requires one fixed, positive input and output shape of type `T` (`vela::onnx::half::f16` for FP16); inspect `.input_shape` and `.output_shape`. `try_submit(u64, fill)?` skips `fill` and returns `false` while busy. `poll()?` borrows the completed prediction once. `wait()` blocks; keep it out of the frame loop. For arbitrary tensors use `model.session` and `vela::onnx::ort` directly.
+
+## Gameplay systems
+
 ```rust
 use vela::prelude::*;
 use vela::events::{Events, GameplayEvent, Sensor};

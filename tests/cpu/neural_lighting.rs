@@ -1,0 +1,233 @@
+use anyhow::Result;
+use std::time::Duration;
+use vela::{
+    lighting::{
+        CameraSliceInput, FogSettings, FroxelFogConfig, GpuLocalLight, LocalFogVolume, LocalLight,
+        NeuralLighting, STAGE_HEIGHT_FOG, SunLight,
+        glam::{Affine3A, Vec3},
+        neural::{
+            Medium, Sample,
+            field::{Frame, Grid, Sampler, incident},
+            transport::MODEL,
+        },
+        simd_fog_cull::ExtractedFogVolume,
+    },
+    onnx::{CPU_PROVIDER, Endpoint, Runtime, Target, half::f16},
+    prelude::Camera,
+};
+
+pub fn frame(grid: Grid) -> Result<Frame> {
+    Ok(Frame {
+        scene: None,
+        camera: CameraSliceInput::from_matrices(
+            Affine3A::IDENTITY,
+            Camera::perspective(60., 0.1, 100.).projection_matrix(1.)?,
+            Vec3::ZERO,
+            0.1,
+            100.,
+            false,
+        ),
+        fog: FogSettings {
+            inscatter_color: Vec3::ZERO,
+            sun_inscatter_start: 0.,
+            ..Default::default()
+        },
+        grid: grid.resample(FroxelFogConfig {
+            max_distance: 32.,
+            ..Default::default()
+        }),
+        sun: SunLight {
+            direction: Vec3::Y,
+            radiance: Vec3::ZERO,
+            sky: Vec3::ZERO,
+            ground: Vec3::ZERO,
+            source_radius: 0.,
+        },
+        lights: 0,
+        volumes: 0,
+        time: Duration::ZERO,
+        stages: STAGE_HEIGHT_FOG,
+    })
+}
+
+#[test]
+fn arbitrary_grids_validate_the_tensor_contract_and_camera_history() -> Result<()> {
+    let grid = Grid::from_shapes(&[1, 288, 5, 9], &[1, 64, 5, 9])?;
+    assert_eq!(grid.cells(), 720);
+    for bad in [
+        &[1, 288, 9, 5],
+        &[1, 287, 5, 9],
+        &[1, 288, 0, 9],
+        &[1, 288, i64::MAX, 9],
+    ] {
+        assert!(Grid::from_shapes(bad, &[1, 64, 5, 9]).is_err());
+    }
+    let old = frame(grid)?;
+    let options = NeuralLighting::default();
+    assert!(old.accepts(&old, &options));
+    let mut new = old;
+    new.camera.eye.z += options.max_translation + 1.;
+    assert!(!new.accepts(&old, &options));
+    new = old;
+    new.camera.forward = Vec3::X;
+    assert!(!new.accepts(&old, &options));
+    new = old;
+    new.lights += 1;
+    assert!(!new.accepts(&old, &options));
+    new = old;
+    new.sun.radiance = Vec3::ONE;
+    assert!(!new.accepts(&old, &options));
+    new = old;
+    new.time = options.max_age + Duration::from_millis(1);
+    assert!(!new.accepts(&old, &options));
+    Ok(())
+}
+
+#[test]
+fn point_spot_and_one_sided_rect_do_not_require_a_sun() {
+    let sample = Sample {
+        position: Vec3::ZERO,
+        ray: Vec3::NEG_Z,
+        time: Duration::ZERO,
+    };
+    let p = Vec3::Y * 2.;
+    let point = LocalLight::point(Vec3::X, 4.).pack_gpu(p, Vec3::Y, Affine3A::IDENTITY);
+    let spot = |dir| LocalLight::spot(Vec3::Y, 4., 0.2, 0.3).pack_gpu(p, dir, Affine3A::IDENTITY);
+    let rect = |dir| GpuLocalLight::pack_rect_area(p, dir, Vec3::X, Vec3::Z, 1., 1., 4.);
+    let (rgb, path) = incident(
+        &[point, spot(Vec3::NEG_Y), rect(Vec3::NEG_Y)],
+        sample,
+        1.,
+        0.,
+    );
+    assert!(rgb.min_element() > 0. && (path - 2.).abs() < 1e-5);
+    assert_eq!(
+        incident(&[spot(Vec3::X), rect(Vec3::Y)], sample, 1., 0.).0,
+        Vec3::ZERO
+    );
+    let far = Sample {
+        position: Vec3::Y * 8.,
+        ..sample
+    };
+    assert_eq!(incident(&[point], far, 1., 0.).0, Vec3::ZERO);
+}
+
+#[test]
+fn moving_media_and_procedural_light_use_world_space() -> Result<()> {
+    let grid = Grid {
+        width: 3,
+        height: 3,
+        depth: 16,
+    };
+    let mut frame = frame(grid)?;
+    let n = grid.cells();
+    let mut sampler = Sampler::new(grid);
+    let options = NeuralLighting::default();
+    let plume = |volume, scale| {
+        ExtractedFogVolume::from_transform(
+            volume,
+            Affine3A::from_scale_rotation_translation(
+                scale,
+                glam::Quat::IDENTITY,
+                Vec3::new(0., 0., -4.),
+            ),
+            Vec3::ZERO,
+            0,
+        )
+    };
+    let smoke = plume(LocalFogVolume::smoke(0.5), Vec3::splat(3.));
+    let steam = plume(LocalFogVolume::steam(0.5), Vec3::splat(3.));
+    sampler.fill(&frame, &[], &[smoke], &options);
+    let densest = sampler.input[..n]
+        .iter()
+        .enumerate()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or(0, |(i, _)| i);
+    assert!(sampler.input[densest] > f16::ZERO);
+    let dark = sampler.input[n + densest];
+    sampler.fill(&frame, &[], &[steam], &options);
+    assert!(sampler.input[n + densest] > dark);
+    let collapsed = plume(LocalFogVolume::steam(0.5), Vec3::ZERO);
+    let analytic = ExtractedFogVolume {
+        volume: LocalFogVolume {
+            voxelize_into_froxels: false,
+            ..steam.volume
+        },
+        ..steam
+    };
+    sampler.fill(&frame, &[], &[collapsed, analytic], &options);
+    assert!(sampler.input.iter().all(|v| *v == f16::ZERO));
+    frame.camera.orthographic = true;
+    frame.camera.projection = Camera::orthographic(6., 0.1, 100.).projection_matrix(1.)?;
+    frame.sun.radiance = Vec3::ONE;
+    let field = options.with_field(|s| Medium {
+        density: if s.position.x > 0. { 0.04 } else { 0. },
+        illumination: Vec3::X,
+        emission: Vec3::Y,
+        sun_visibility: 0.,
+        ..Default::default()
+    });
+    sampler.fill(&frame, &[], &[], &field);
+    assert_eq!(sampler.input[0], f16::ZERO);
+    assert!(sampler.input[2] > f16::ZERO);
+    assert_eq!(sampler.input[7 * n + 2], f16::ONE);
+    assert_eq!(sampler.input[5 * n + 2], f16::ONE);
+    assert_eq!(sampler.input[14 * n + 2], f16::ZERO);
+    frame.fog.layers[0].density = 0.1;
+    sampler.fill(&frame, &[], &[], &NeuralLighting::default());
+    assert!(sampler.input[14 * n] > f16::ZERO);
+    frame.stages = 0;
+    sampler.fill(&frame, &[], &[], &NeuralLighting::default());
+    assert!(sampler.input.iter().all(|v| *v == f16::ZERO));
+    Ok(())
+}
+
+#[test]
+fn embedded_graph_integrates_every_prefix_and_rejects_wrong_devices() -> Result<()> {
+    if std::env::var_os("ORT_DYLIB_PATH").is_none() {
+        eprintln!("set ORT_DYLIB_PATH to exercise the native ONNX Runtime");
+        return Ok(());
+    }
+    let rt = Runtime::shared()?;
+    let absent = Endpoint {
+        kind: "NPU".into(),
+        provider: "NonexistentEP".into(),
+        vendor: String::new(),
+        id: 0,
+    };
+    assert!(rt.from_bytes(MODEL, Target::Exact(absent)).is_err());
+    assert!(rt.from_bytes(MODEL, Target::Cpu)?.fixed::<f32>().is_err());
+    let mut worker = rt.from_bytes(MODEL, Target::Cpu)?.worker::<f16>()?;
+    assert_eq!(worker.endpoint.provider, CPU_PROVIDER);
+    let grid = Grid::from_shapes(&worker.input_shape, &worker.output_shape)?;
+    let n = grid.cells();
+    assert!(worker.try_submit(5, |input| {
+        input[..n].fill(f16::from_f32(0.025));
+        input[n..4 * n].fill(f16::ONE);
+        input[4 * n..5 * n].fill(f16::from_f32(0.5));
+        input[11 * n..12 * n].fill(f16::ONE);
+        input[13 * n..14 * n].fill(f16::from_f32(0.4));
+        input[16 * n..17 * n].fill(f16::ONE);
+        input[17 * n..].fill(f16::from_f32(1.2));
+    })?);
+    let result = worker.wait()?;
+    assert_eq!(result.tick, 5);
+    for z in 0..grid.depth {
+        let i = z * grid.width * grid.height;
+        let t = (-0.025 * (z + 1) as f32).exp();
+        let reference = [
+            0.5 * (1. - t),
+            (-0.4f32).exp() * (1. - t),
+            (-1.2f32).exp() * (1. - t),
+            t,
+        ];
+        for (channel, expected) in reference.into_iter().enumerate() {
+            let got = result.output[i + channel * n].to_f32();
+            assert!(
+                (got - expected).abs() < 0.004,
+                "slice {z}, channel {channel}: {got} vs {expected}"
+            );
+        }
+    }
+    Ok(())
+}

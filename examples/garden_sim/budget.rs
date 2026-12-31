@@ -6,6 +6,8 @@ pub struct Budget {
     pub config: DynamicResolution,
     pub controller: ResolutionController,
     pub last_sample: Option<u64>,
+    /// Start timed windows at the scene floor and grow with measured headroom.
+    pub timed_window: bool,
 }
 
 impl Default for Budget {
@@ -18,20 +20,46 @@ impl Default for Budget {
             },
             controller: ResolutionController::default(),
             last_sample: None,
+            timed_window: false,
         }
     }
 }
 
 impl Budget {
     pub fn extent(&self, display: [u32; 2]) -> [u32; 2] {
-        scaled_extent(display, self.controller.scale)
+        let scale = self.controller.scale;
+        if let Some((size, config)) = self.controller.view
+            && size == display
+            && config.min_scale < 0.5
+        {
+            // The controller operates over [0.5, 1]. On high-DPI screens map that
+            // interval to [scene floor, native] instead of pinning a 4K view at 1080p.
+            let floor = config.min_scale;
+            let actual = floor + (1. - floor) * (2. * scale - 1.);
+            return display.map(|axis| ((axis as f32 * actual).round() as u32).max(1));
+        }
+        scaled_extent(display, scale)
+    }
+
+    pub fn resize(&mut self, display: [u32; 2], min_height: u32) -> DynamicResolution {
+        let mut config = self.config;
+        let floor = min_height as f32 / display[1].max(1) as f32;
+        config.min_scale = if self.timed_window {
+            floor
+        } else {
+            config.min_scale.max(floor)
+        };
+        if self.timed_window && self.controller.view.is_none_or(|(size, _)| size != display) {
+            // Avoid allocating multiple high-DPI targets while stepping down from native.
+            self.controller.update(display, config, None);
+            self.controller.scale = config.clamp(config.min_scale);
+            self.controller.reset_stats();
+        }
+        config
     }
 
     pub fn update(&mut self, display: [u32; 2], min_height: u32, gpu: &PassTimings) {
-        let mut config = self.config;
-        config.min_scale = config
-            .min_scale
-            .max(min_height as f32 / display[1].max(1) as f32);
+        let config = self.resize(display, min_height);
         // Readback can repeat, or refer to a frame from before a resize. Don't
         // mistake those samples or the allocation itself for steady GPU cost.
         let fresh = self.last_sample.replace(gpu.sample_seq) != Some(gpu.sample_seq);

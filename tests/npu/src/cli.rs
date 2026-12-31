@@ -115,6 +115,7 @@ pub struct Weather {
 pub struct Demo {
     #[arg(long, default_value = "hybrid", value_parser = ["hybrid", "vis-prepass"])]
     pub method: String,
+    /// Garden: auto (interactive default), native, or a pixel height. River defaults to native.
     #[arg(long)]
     pub render_height: Option<String>,
     #[arg(long)]
@@ -136,15 +137,18 @@ pub fn pair(text: &str) -> Result<(String, String), String> {
 }
 
 impl Demo {
+    pub fn gpu_window(&self) -> bool {
+        !self
+            .extra
+            .iter()
+            .any(|v| v == "--headless" || v == "--benchmark" || v == "--micro" || v == "--software")
+    }
+
     pub fn show(&self, mut cmd: Command, river: bool) -> Result<()> {
         if self.prepare_only {
             return Ok(());
         }
-        let headless = self
-            .extra
-            .iter()
-            .any(|v| v == "--headless" || v == "--benchmark");
-        if (river || self.maximized) && !headless {
+        if (river || self.maximized) && self.gpu_window() {
             cmd.arg("--maximized");
         }
         if let Some(height) = &self.render_height {
@@ -203,6 +207,12 @@ impl Weather {
         let mut demo = scene.demo()?;
         if river {
             demo.args(["--position", "-1", "-36"]);
+        } else if !terrain
+            && self.demo.gpu_window()
+            && self.demo.render_height.is_none()
+            && !self.demo.extra.iter().any(|v| v == "--shader-mode")
+        {
+            demo.args(["--render-height", "auto"]);
         }
         let input = scene.weather(&assets, side)?;
         let mut case = lab.case(assets.join(format!("{name}.onnx")), input);

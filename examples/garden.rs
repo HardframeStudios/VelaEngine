@@ -179,7 +179,11 @@ impl GardenDemo {
         settings.render_method = opts.render_method;
         settings.render_config.hybrid.quality = opts.hybrid_quality;
         settings.render_config.forward_plus.msaa_samples = opts.msaa_samples;
-        let resolution = resolution::Resolution::new(opts.render_height.unwrap_or_default());
+        let mut resolution = resolution::Resolution::new(opts.render_height.unwrap_or_default());
+        if let Some(budget) = &mut resolution.budget {
+            budget.timed_window = device.features().contains(w::Features::TIMESTAMP_QUERY);
+            budget.resize([width, height], HEIGHT);
+        }
         let [width, height] = resolution.extent([width, height]);
         let mut pipeline =
             LightingPipeline::new(&device, &queue, format, width, height, opts.shadow_size);

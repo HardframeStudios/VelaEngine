@@ -237,7 +237,7 @@ vec4 sample_froxel_volume(vec2 screen_uv, float view_depth) {
     vec2 lo = 0.5 * fog_u.froxel_uv_clamp.zw;
     vec2 grid_uv = screen_uv * (hi + lo);
     vec4 value = vec4(0.0);
-    if (fog_u.vol_flags.z == 0u) {
+    if ((fog_u.vol_flags.z & 1u) == 0u) {
         value = textureLod(sampler3D(froxel_lut, linear_sampler), vec3(clamp(grid_uv, lo, hi), w), 0.0);
     } else {
         for (int j = -1; j <= 1; j += 2) {
@@ -288,10 +288,10 @@ vec4 evaluate_volumetric_stack(
     vec3 ray_dir = direction;
     float ray_dist = distance_in;
     vec3 eye = frame.eye.xyz;
+    vec3 offset = vec3(0.0);
     if (fog_u.camera_depth.z > 0.5) {
         vec2 ndc = screen_uv * vec2(2.0, -2.0) + vec2(-1.0, 1.0);
         vec4 far_point = frame.inv_clip_rel * vec4(ndc, 0.0, 1.0);
-        vec3 offset;
         ray_dir = volume_ray(far_point.xyz / far_point.w, frame.view_z_row.xyz, true, offset);
         eye += offset;
     }
@@ -385,7 +385,21 @@ vec4 evaluate_volumetric_stack(
         }
     }
     if ((vmask & STAGE_FROXEL_FOG) != 0u) {
-        vec4 fx = sample_froxel_volume(screen_uv, min(axial_depth, fog_u.sun_phase_b.z));
+        vec2 volume_uv = screen_uv;
+        float volume_depth = min(axial_depth, fog_u.sun_phase_b.z);
+#ifdef VELA_EXTERNAL_FROXELS
+        if ((fog_u.vol_flags.z & 2u) != 0u) {
+            // The asynchronous volume was integrated from a different pose.
+            // Reproject the end of the near segment, not the sky beyond it.
+            vec3 point = offset + ray_dir * min(ray_dist, handoff);
+            vec4 p = fog_u.froxel_from_eye * vec4(point, 1.0);
+            if (p.w > 1e-5 && p.z > 0.0) {
+                volume_uv = vec2(0.5) + vec2(0.5, -0.5) * (p.xy / p.w);
+                volume_depth = min(p.z, fog_u.sun_phase_b.z);
+            }
+        }
+#endif
+        vec4 fx = sample_froxel_volume(volume_uv, volume_depth);
         acc_inscatter = fx.rgb + acc_inscatter * fx.a;
         acc_trans *= fx.a;
     }

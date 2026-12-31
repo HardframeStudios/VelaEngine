@@ -141,6 +141,11 @@ pub const LIGHTING_SWITCHES: &[Switch] = &[
         cfg!(feature = "volumetric-fog"),
         Some("VELA_FOG"),
     ),
+    (
+        "VELA_EXTERNAL_FROXELS",
+        cfg!(feature = "neural-lighting"),
+        Some("VELA_VOLUMES"),
+    ),
 ];
 
 /// Switches of `crates/vela-post/build.rs`.

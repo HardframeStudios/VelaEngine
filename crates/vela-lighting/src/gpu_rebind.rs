@@ -1,16 +1,50 @@
 use super::*;
 
+impl VolumetricGpuState {
+    pub fn froxel_lut_view(&self) -> &w::TextureView {
+        #[cfg(feature = "external-froxels")]
+        if let Some(view) = &self.external_froxels {
+            return view;
+        }
+        self.integrated_view.as_ref().unwrap_or(&self.dummy_3d_view)
+    }
+
+    pub fn god_rays_view(&self) -> &w::TextureView {
+        self.god_rays_view.as_ref().unwrap_or(&self.dummy_2d_view)
+    }
+
+    pub fn half_depth_view(&self) -> &w::TextureView {
+        self.vol_pyramid
+            .levels
+            .first()
+            .unwrap_or(&self.dummy_r32_view)
+    }
+}
+
 impl LitRenderer {
     /// Supply a complete RGBA16F 3D volume (premultiplied scatter RGB, transmission A)
     /// at the far edges of `settings.froxel_fog` slices. Set before `upload_frame`.
     /// Keep the composite and far handoff, but skip GPU scatter and integration.
     #[cfg(feature = "external-froxels")]
     pub fn set_external_froxels(&mut self, view: Option<w::TextureView>) {
+        self.volumetric.external_camera = None;
         if self.volumetric.external_froxels != view {
             self.volumetric.external_froxels = view;
             self.volumetric.external_dirty = true;
             self.volumetric.history_valid = false;
         }
+    }
+
+    /// Sample a volume produced asynchronously from `camera`. Updating only
+    /// the pose does not rebuild bind groups or allocate another texture.
+    #[cfg(feature = "external-froxels")]
+    pub fn set_external_froxels_from(
+        &mut self,
+        view: w::TextureView,
+        camera: crate::CameraSliceInput,
+    ) {
+        self.set_external_froxels(Some(view));
+        self.volumetric.external_camera = Some(camera);
     }
 
     pub fn volume_compute_mask(&self, stages: u32) -> u32 {

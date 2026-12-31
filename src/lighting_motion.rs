@@ -5,7 +5,7 @@ use crate::{
     scene::{Object, Scene},
     view::{Instance, InstanceTable},
 };
-use glam::{Affine3A, DAffine3, DMat4, DVec3, Mat4, Vec3};
+use glam::{Affine3A, DAffine3, DMat4, DVec3, Mat4};
 use std::collections::HashMap;
 
 pub type Rows = [[f32; 4]; 3];
@@ -169,7 +169,7 @@ impl MotionHistory {
             .reserve(list.cloud_instances().len().min(64));
         let world = |pose: crate::cloud::CloudInstance| {
             Affine3A::from_scale_rotation_translation(
-                Vec3::new(pose.abs_scale(), pose.abs_scale(), pose.scale()),
+                glam::Vec3::new(pose.abs_scale(), pose.abs_scale(), pose.scale()),
                 pose.quat(),
                 pose.position(),
             )

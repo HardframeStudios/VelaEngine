@@ -2,8 +2,11 @@
 //! cargo run --release --example garden -- --headless --benchmark --frames 120 --output /tmp/garden.ppm
 //! Endless woodland. Hold Space to ascend, release to land. P pauses the wind.
 //! Start at the sunset overlook, or pass `--altitude 0` to start on the trail.
+//! `--position -1 -36 --altitude 0` starts by the stream. For the animated
+//! weather and light transport preset run `uv run tests/npu/weather.py --show river`.
 //! `--maximized --render-height 900` caps the 3D view but not the HUD.
-//! Z swaps this cap (720p if unspecified) with native rendering.
+//! `--render-height auto` follows GPU timings (default for neural lighting windows).
+//! `--render-height native` fixes full resolution. Z toggles the cap/auto vs native.
 //! Add `--features showcase` for baked skylight and mapped surfaces.
 //! `--features neural-outdoors` adds `--canopy FILE` and `--clouds FILE`
 //! (generated with `uv run tests/npu/outdoors.py`); N toggles the maps.
@@ -19,6 +22,8 @@
 pub mod bedrock;
 #[path = "garden_sim/bench.rs"]
 pub mod bench;
+#[path = "garden_sim/budget.rs"]
+pub mod budget;
 #[path = "garden_sim/devtools.rs"]
 pub mod devtools;
 #[cfg(feature = "neural-outdoors")]
@@ -175,7 +180,7 @@ impl GardenDemo {
         settings.render_method = opts.render_method;
         settings.render_config.hybrid.quality = opts.hybrid_quality;
         settings.render_config.forward_plus.msaa_samples = opts.msaa_samples;
-        let resolution = resolution::Resolution::new(opts.render_height);
+        let resolution = resolution::Resolution::new(opts.render_height.unwrap_or_default());
         let [width, height] = resolution.extent([width, height]);
         let mut pipeline =
             LightingPipeline::new(&device, &queue, format, width, height, opts.shadow_size);
@@ -223,7 +228,7 @@ impl GardenDemo {
             opts.canopy.as_deref().map(|path| (path, opts.scale as u32)),
             opts.clouds.as_deref(),
         )?;
-        let cam_pos = world::START + Vec3::Y * opts.altitude;
+        let cam_pos = opts.start + Vec3::Y * opts.altitude;
         #[cfg(feature = "neural-outdoors")]
         let weather =
             opts.weather
@@ -576,6 +581,11 @@ impl GardenDemo {
             1.,
         );
         let display = [width, height];
+        if self.resolution.enabled
+            && let Some(budget) = &mut self.resolution.budget
+        {
+            budget.update(display, HEIGHT, &self.extractor.telemetry.timings);
+        }
         let scene @ [width, height] = self.resolution.extent(display);
         self.view.gpu_clusters = self.pipeline.supports_gpu_cull();
         self.view.skip_cpu_instances = true;

@@ -34,7 +34,13 @@ pub fn vis_classify_contract() -> ShaderContract {
             StorageFormat::Rgba16Float,
             StorageTextureAccess::WriteOnly,
         )
-        .uniform(0, 10, "fog_u", StageMask::COMPUTE, Some(256))
+        .uniform(
+            0,
+            10,
+            "fog_u",
+            StageMask::COMPUTE,
+            Some(crate::LitGroup0Flags::compiled().fog_uniform_size()),
+        )
         .storage_ro(1, 0, "instances", StageMask::COMPUTE, Some(80))
         .compute_entry("vis_reset_cs", [1, 1, 1])
         .compute_entry("vis_classify_cs", [8, 8, 1])

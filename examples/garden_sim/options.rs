@@ -48,7 +48,7 @@ pub struct Options {
     pub save: bool,
     pub vsync: bool,
     pub maximized: bool,
-    pub render_height: Option<std::num::NonZeroU32>,
+    pub render_height: Option<resolution::RenderHeight>,
     pub hud: bool,
     pub headless: bool,
     pub benchmark: bool,
@@ -56,6 +56,7 @@ pub struct Options {
     pub frozen: bool,
     pub sun_move: bool,
     pub camera_move: bool,
+    pub start: Vec3,
     pub altitude: f32,
     pub frames: Option<u32>,
     pub output: Option<String>,
@@ -121,6 +122,7 @@ impl Default for Options {
             frozen: false,
             sun_move: false,
             camera_move: false,
+            start: world::START,
             altitude: 36.,
             frames: None,
             output: None,
@@ -300,16 +302,29 @@ pub fn parse_args() -> Result<Options> {
             "--render-height" => {
                 let raw = it
                     .next()
-                    .context("--render-height requires a pixel height")?;
-                o.render_height = Some(
-                    raw.parse()
-                        .context("--render-height requires a positive integer")?,
-                );
+                    .context("--render-height needs native, auto or a height")?;
+                o.render_height = Some(match raw.as_str() {
+                    "native" => resolution::RenderHeight::Native,
+                    "auto" => resolution::RenderHeight::Auto,
+                    _ => resolution::RenderHeight::Limit(
+                        raw.parse()
+                            .context("--render-height needs native, auto or a positive integer")?,
+                    ),
+                });
             }
             "--no-hud" => o.hud = false,
             "--frozen" => o.frozen = true,
             "--sun-move" => o.sun_move = true,
             "--camera-move" => o.camera_move = true,
+            "--position" => {
+                let x: f32 = it.next().context("--position needs X Z")?.parse()?;
+                let z: f32 = it.next().context("--position needs X Z")?.parse()?;
+                anyhow::ensure!(
+                    x.abs() <= world::HORIZON && z.abs() <= world::HORIZON,
+                    "--position needs finite X Z within the horizon"
+                );
+                o.start = Vec3::new(x, world::height(x, z) + world::START.y, z);
+            }
             "--altitude" => {
                 o.altitude = it.next().context("--altitude requires metres")?.parse()?;
                 anyhow::ensure!(
@@ -333,6 +348,10 @@ pub fn parse_args() -> Result<Options> {
     }
     #[cfg(feature = "neural-lighting")]
     if o.neural_lighting.is_some() {
+        if !o.headless {
+            o.render_height
+                .get_or_insert(resolution::RenderHeight::Auto);
+        }
         anyhow::ensure!(
             !o.software
                 && !o.benchmark
@@ -350,6 +369,10 @@ pub fn parse_args() -> Result<Options> {
     anyhow::ensure!(
         !(o.maximized && (o.headless || o.software)),
         "--maximized needs a GPU window"
+    );
+    anyhow::ensure!(
+        !o.headless || !matches!(o.render_height, Some(resolution::RenderHeight::Auto)),
+        "--render-height auto needs a GPU window"
     );
     anyhow::ensure!(
         o.render_height.is_none()

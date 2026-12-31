@@ -59,7 +59,7 @@ pub fn run_software(opts: Options) -> Result<()> {
     let mut canvas = Canvas::new(640, 360)?;
     canvas.list.mesh_fade = Some(horizon::HANDOFF);
     let tr = world.scene.transform_mut(world.camera)?;
-    tr.position = world::START + Vec3::Y * opts.altitude;
+    tr.position = opts.start + Vec3::Y * opts.altitude;
     let (s, c) = world::flight_pitch(opts.altitude).sin_cos();
     tr.look_at(tr.position + Vec3::new(0., s, -c), Vec3::Y);
     let mut settings = LightingSettings {

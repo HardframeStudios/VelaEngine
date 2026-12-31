@@ -6,7 +6,7 @@ use crate::volumetric::{FogSettings, FroxelFogConfig, GodRayConfig, PrecomputedP
 use glam::{Mat4, Vec3, Vec4};
 use wgpu as w;
 
-/// Shared 256-byte std140 medium parameters for `forward_lit.glsl`, `god_rays.glsl`
+/// Shared std140 medium parameters for `forward_lit.glsl`, `god_rays.glsl`
 /// and `froxel_scatter.glsl`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, bytemuck::Pod, bytemuck::Zeroable)]
@@ -37,15 +37,20 @@ pub struct GpuFogUniform {
     pub froxel_dims: [u32; 4],
     /// `(tiles_x, tiles_y, lfv_tile_shift, lfv_count)`.
     pub lfv_dims: [u32; 4],
-    /// `(active_vol_mask, phase_mode, tricubic_flag, frame_index)`.
+    /// `(active_vol_mask, phase_mode, filter_flags, frame_index)`. Filter bits: tricubic, reproject.
     pub vol_flags: [u32; 4],
     /// `(god_ray_intensity, depth_sigma, half_w, half_h)`.
     pub god_ray_params: [f32; 4],
     /// `(camera_near, camera_far, is_ortho_f32, standalone_shaft_extinction)` for JBU.
     pub camera_depth: [f32; 4],
+    /// Maps current eye-relative positions to the volume camera's (clip XY, axial depth, clip W).
+    #[cfg(feature = "external-froxels")]
+    pub froxel_from_eye: [[f32; 4]; 4],
 }
 
-const _: () = assert!(size_of::<GpuFogUniform>() == 256);
+const _: () = assert!(
+    size_of::<GpuFogUniform>() as u64 == crate::LitGroup0Flags::compiled().fog_uniform_size()
+);
 
 /// 112-byte (`7 * vec4`) std430 Local Fog Volume payload with lossless float/uint fields.
 #[repr(C)]
@@ -266,7 +271,31 @@ impl GpuFogUniform {
                 if inp.orthographic { 1.0 } else { 0.0 },
                 inp.god_rays.extinction.max(0.0),
             ],
+            #[cfg(feature = "external-froxels")]
+            froxel_from_eye: [[0.; 4]; 4],
         }
+    }
+
+    /// Reproject a delayed volume without subtracting two large world-space
+    /// clip translations. Depth is linear in both perspective and parallel views.
+    #[cfg(feature = "external-froxels")]
+    pub fn with_volume_camera(
+        mut self,
+        source: Option<&crate::CameraSliceInput>,
+        now: &crate::CameraSliceInput,
+    ) -> Self {
+        let Some(old) = source else { return self };
+        if old.view == now.view && old.projection == now.projection && old.eye == now.eye {
+            return self;
+        }
+        let delta = now.eye - old.eye;
+        let mut view = old.view;
+        view.translation = view.transform_vector3(delta).into();
+        let mut rows = (old.projection * Mat4::from(view)).transpose();
+        rows.z_axis = old.forward.extend(old.forward.dot(delta));
+        self.froxel_from_eye = rows.transpose().to_cols_array_2d();
+        self.vol_flags[2] |= 2;
+        self
     }
 }
 

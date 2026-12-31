@@ -8,22 +8,40 @@ use vela::{
     vela_shader::{ShaderContract, StageMask, compile_glsl_str},
 };
 
+#[derive(Clone, Copy, Debug, Default)]
+pub enum RenderHeight {
+    #[default]
+    Native,
+    Auto,
+    Limit(NonZeroU32),
+}
+
 pub struct Resolution {
     pub limit: u32,
+    pub budget: Option<super::budget::Budget>,
     pub enabled: bool,
     pub resolve: Option<Resolve>,
 }
 
 impl Resolution {
-    pub fn new(height: Option<NonZeroU32>) -> Self {
+    pub fn new(height: RenderHeight) -> Self {
         Self {
-            limit: height.map_or(super::HEIGHT, NonZeroU32::get),
-            enabled: height.is_some(),
+            limit: match height {
+                RenderHeight::Limit(limit) => limit.get(),
+                _ => super::HEIGHT,
+            },
+            budget: matches!(height, RenderHeight::Auto).then(super::budget::Budget::default),
+            enabled: !matches!(height, RenderHeight::Native),
             resolve: None,
         }
     }
 
     pub fn extent(&self, [width, height]: [u32; 2]) -> [u32; 2] {
+        if self.enabled
+            && let Some(budget) = &self.budget
+        {
+            return budget.extent([width, height]);
+        }
         if !self.enabled || height <= self.limit {
             return [width, height];
         }

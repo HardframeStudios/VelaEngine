@@ -1,14 +1,18 @@
+#[path = "../../examples/garden_sim/budget.rs"]
+pub mod budget;
+
 use anyhow::Result;
 use std::time::Duration;
 use vela::{
     lighting::{
         CameraSliceInput, FogSettings, FroxelFogConfig, GpuLocalLight, LocalFogVolume, LocalLight,
-        NeuralLighting, STAGE_HEIGHT_FOG, SunLight,
-        glam::{Affine3A, Vec3},
+        NeuralLighting, PassTimings, STAGE_HEIGHT_FOG, SunLight,
+        glam::{Affine3A, Mat4, Vec3},
+        gpu::GpuFogUniform,
         neural::{
             Medium, Sample,
             field::{Frame, Grid, Sampler, incident},
-            transport::MODEL,
+            transport::{MODEL, Recovery},
         },
         simd_fog_cull::ExtractedFogVolume,
     },
@@ -73,14 +77,155 @@ fn arbitrary_grids_validate_the_tensor_contract_and_camera_history() -> Result<(
     assert!(!new.accepts(&old, &options));
     new = old;
     new.lights += 1;
+    assert!(new.accepts(&old, &options));
+    new.volumes += 1;
+    assert!(new.accepts(&old, &options));
+    assert!(old.accepts(&new, &options));
+    new.scene = std::num::NonZeroU32::new(1);
+    assert!(!new.accepts(&old, &options));
+    new = old;
+    new.stages = 0;
+    assert!(!new.accepts(&old, &options));
+    new = old;
+    new.grid.max_distance *= 2.;
+    assert!(!new.accepts(&old, &options));
+    new = old;
+    new.camera.projection.x_axis.x *= 2.;
+    assert!(!new.accepts(&old, &options));
+    new = old;
+    new.camera.orthographic = true;
     assert!(!new.accepts(&old, &options));
     new = old;
     new.sun.radiance = Vec3::ONE;
     assert!(!new.accepts(&old, &options));
     new = old;
+    new.time = options.max_age;
+    assert!(new.accepts(&old, &options));
+    assert!(!old.accepts(&new, &options));
     new.time = options.max_age + Duration::from_millis(1);
     assert!(!new.accepts(&old, &options));
     Ok(())
+}
+
+#[test]
+fn fast_pan_stays_native_until_the_camera_slows_or_stops() -> Result<()> {
+    let mut view = frame(Grid::from_shapes(&[1, 288, 5, 9], &[1, 64, 5, 9])?)?;
+    let options = NeuralLighting::default();
+    let worker = Duration::from_millis(12);
+    let mut gate = Recovery::new(&view);
+    for i in 1..=120 {
+        view.time = Duration::from_millis(i * 16);
+        view.camera.forward =
+            Mat4::from_rotation_y((i as f32 * 3.).to_radians()).transform_vector3(Vec3::NEG_Z);
+        assert!(!gate.ready(&view, &options, worker));
+    }
+    view.time += Duration::from_millis(16);
+    assert!(gate.ready(&view, &options, worker));
+
+    let mut gate = Recovery::new(&view);
+    view.camera.eye.x += 0.1;
+    view.time += Duration::from_millis(30);
+    assert!(!gate.ready(&view, &options, worker));
+    view.time += Duration::from_millis(50);
+    assert!(gate.ready(&view, &options, worker));
+    // A slower worker needs a longer stable interval even with uncapped submissions.
+    let uncapped = NeuralLighting {
+        update_hz: 0,
+        ..options
+    };
+    assert!(!gate.ready(&view, &uncapped, Duration::from_millis(55)));
+    view.time += Duration::from_millis(30);
+    assert!(gate.ready(&view, &uncapped, Duration::from_millis(55)));
+    Ok(())
+}
+
+#[test]
+fn delayed_volume_tracks_the_same_world_point_in_both_projections() -> Result<()> {
+    let eye = Vec3::new(11., 4., -5.);
+    let now_eye = eye + Vec3::new(0.3, -0.15, 0.1);
+    let point = Vec3::new(12., 5., -12.);
+    for (camera, ortho) in [
+        (Camera::perspective(60., 0.1, 100.), false),
+        (Camera::orthographic(8., 0.1, 100.), true),
+    ] {
+        let projection = camera.projection_matrix(1.7)?;
+        let old = CameraSliceInput::from_matrices(
+            Affine3A::from_rotation_y(-0.18) * Affine3A::from_translation(-eye),
+            projection,
+            eye,
+            0.1,
+            100.,
+            ortho,
+        );
+        let now = CameraSliceInput::from_matrices(
+            Affine3A::from_rotation_y(-0.07) * Affine3A::from_translation(-now_eye),
+            projection,
+            now_eye,
+            0.1,
+            100.,
+            ortho,
+        );
+        let fog = GpuFogUniform {
+            vol_flags: [0, 0, 1, 0],
+            ..Default::default()
+        };
+        assert_eq!(fog.with_volume_camera(None, &now).vol_flags[2], 1);
+        assert_eq!(fog.with_volume_camera(Some(&now), &now).vol_flags[2], 1);
+        let packed = fog.with_volume_camera(Some(&old), &now);
+        assert_eq!(packed.vol_flags[2], 3);
+        let projected =
+            Mat4::from_cols_array_2d(&packed.froxel_from_eye) * (point - now_eye).extend(1.);
+        let mut expected = projection * Mat4::from(old.view) * point.extend(1.);
+        expected.z = (point - eye).dot(old.forward);
+        assert!(
+            projected.abs_diff_eq(expected, 1e-5),
+            "{projected} != {expected}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn garden_budget_only_counts_fresh_samples_from_the_active_resolution() {
+    let mut budget = budget::Budget::default();
+    let display = [2940, 1674];
+    let mut timing = PassTimings {
+        active_ms: Some(40.),
+        extent: display,
+        ..Default::default()
+    };
+    for _ in 0..30 {
+        budget.update(display, 720, &timing);
+    }
+    assert_eq!(budget.extent(display), display);
+    for i in 1..=16 {
+        timing.sample_seq = i;
+        timing.reallocated = true;
+        budget.update(display, 720, &timing);
+    }
+    assert_eq!(budget.extent(display), display);
+    timing.reallocated = false;
+    for i in 17..=60 {
+        timing.sample_seq = i;
+        budget.update(display, 720, &timing);
+    }
+    // After one change all remaining samples belong to the old extent.
+    assert_eq!(budget.controller.resize_count, 1);
+    for i in 61..=100 {
+        timing.sample_seq = i;
+        timing.extent = budget.extent(display);
+        budget.update(display, 720, &timing);
+    }
+    assert_eq!(budget.extent(display), [1470, 837]);
+    let small = [1280, 720];
+    timing.extent = small;
+    for i in 101..=140 {
+        timing.sample_seq = i;
+        budget.update(small, 720, &timing);
+    }
+    assert_eq!(budget.extent(small), small);
+    budget.update(display, 720, &PassTimings::default());
+    assert_eq!(budget.extent(display), display);
 }
 
 #[test]

@@ -3,7 +3,8 @@ use anyhow::Result;
 use vela::{
     gpu::wgpu as w,
     lighting::{
-        DebugView, LightingPipeline, NeuralLighting, NeuralStatus, STAGE_FROXEL_FOG, STAGE_HDR,
+        CameraSliceInput, DebugView, LightingPipeline, NeuralLighting, NeuralStatus,
+        STAGE_FROXEL_FOG, STAGE_HDR, glam::Affine3A,
     },
     onnx::{Target, half::f16},
     prelude::*,
@@ -91,6 +92,46 @@ fn external_volume_replaces_dispatch_then_restores_the_native_pass() -> Result<(
         external[center] < stock[center] / 2,
         "external texture not composited"
     );
+    // A stationary wall seen from a camera to the left lies in the brighter
+    // right column of an older volume, not in the current centre column.
+    let gradient: [[f16; 4]; 3 * 5 * 64] =
+        std::array::from_fn(|i| [f16::from_f32([0.1, 0.5, 0.9][i % 3]); 4]);
+    queue.write_texture(
+        texture.as_image_copy(),
+        bytemuck::cast_slice(&gradient),
+        w::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(24),
+            rows_per_image: Some(5),
+        },
+        texture.size(),
+    );
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    let direct = support::read_pixels(&device, &queue, &target)?;
+    let eye = Vec3::new(-4., 0., 0.);
+    let source = CameraSliceInput::from_matrices(
+        Affine3A::from_translation(-eye),
+        Camera::perspective(70., 0.1, 200.).projection_matrix(1.)?,
+        eye,
+        0.1,
+        200.,
+        false,
+    );
+    pipe.renderer
+        .set_external_froxels_from(texture.create_view(&Default::default()), source);
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    let shifted = support::read_pixels(&device, &queue, &target)?;
+    assert!(
+        shifted[center] > direct[center].saturating_add(15),
+        "shifted {} vs direct {}",
+        shifted[center],
+        direct[center]
+    );
+    pipe.renderer
+        .set_external_froxels(Some(texture.create_view(&Default::default())));
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    let unshifted = support::read_pixels(&device, &queue, &target)?;
+    assert_eq!(unshifted[center], direct[center]);
     pipe.renderer.set_external_froxels(None);
     pipe.render(&queue, &mut scene, cam, &view)?;
     let restored = support::read_pixels(&device, &queue, &target)?;
@@ -111,6 +152,10 @@ fn external_volume_replaces_dispatch_then_restores_the_native_pass() -> Result<(
                 anyhow::bail!("missing ONNX pass");
             };
             assert_eq!(pass.stats.submissions, submitted);
+            assert_eq!(
+                pass.transport.as_ref().is_some_and(|t| t.pending.is_some()),
+                !paused
+            );
             assert!(matches!(pass.status, NeuralStatus::Ready(_)));
             assert!(!pass.stats.using_onnx);
             assert!(pipe.renderer.volumetric.history_valid);

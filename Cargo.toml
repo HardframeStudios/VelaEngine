@@ -260,6 +260,8 @@ miniz_oxide = { version = "0.9", optional = true, default-features = false, feat
 
 [dev-dependencies]
 anyhow = "1"
+# Garden uses the GPU budget controller with its own spatial resolve, without TAA.
+vela-post = { path = "crates/vela-post", version = "0.1.8", default-features = false, features = ["resolution-budget"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 winapi-util = "0.1"

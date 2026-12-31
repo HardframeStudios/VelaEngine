@@ -214,6 +214,7 @@ pub struct Options {
     pub warmup: u32,
     pub frames: u32,
     pub headless: bool,
+    pub maximized: bool,
     pub software: bool,
     pub benchmark: bool,
     pub save: bool,
@@ -234,6 +235,7 @@ impl Default for Options {
             warmup: 16,
             frames: 60,
             headless: false,
+            maximized: false,
             software: false,
             benchmark: false,
             save: false,
@@ -298,6 +300,7 @@ pub fn parse_args() -> Result<Options> {
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--headless" => opts.headless = true,
+            "--maximized" => opts.maximized = true,
             "--software" => opts.software = true,
             "--lamps-only" => opts.lamps_only = true,
             #[cfg(feature = "neural-lighting")]
@@ -368,6 +371,10 @@ pub fn parse_args() -> Result<Options> {
         }
     }
     anyhow::ensure!(opts.frames > 0, "--frames must be positive");
+    anyhow::ensure!(
+        !opts.maximized || !(opts.headless || opts.software),
+        "--maximized needs a GPU window"
+    );
     #[cfg(feature = "neural-lighting")]
     if opts.neural_lighting.is_some() {
         anyhow::ensure!(
@@ -676,6 +683,11 @@ impl vela::preview::WindowHost for VolumetricsHost {
         if !self.paused || step_once {
             step_world(&mut self.world, dt);
         }
+        // Keyboard repeat used to jump two metres in a single frame, enough
+        // to invalidate the volume. Integrate held controls at display rate.
+        let actions = &self.overlay.actions;
+        self.cam_pos.z += actions.state(hud::Pointer::Dolly).value * dt * 8.;
+        self.yaw += actions.state(hud::Pointer::Turn).value * dt * 1.65;
         let look = self.cam_pos + Vec3::new(-self.yaw.sin(), -0.04, -self.yaw.cos()) * 20.0;
         if let Ok(xf) = self.world.scene.transform_mut(self.world.camera) {
             xf.position = self.cam_pos;
@@ -797,10 +809,6 @@ impl vela::preview::WindowHost for VolumetricsHost {
             }
             match code {
                 KeyCode::Escape => event_loop.exit(),
-                KeyCode::KeyW => self.cam_pos.z -= 2.0,
-                KeyCode::KeyS => self.cam_pos.z += 2.0,
-                KeyCode::KeyA => self.yaw += 0.1,
-                KeyCode::KeyD => self.yaw -= 0.1,
                 KeyCode::BracketLeft => self.apply(hud::Command::Droplet(-1)),
                 KeyCode::BracketRight => self.apply(hud::Command::Droplet(1)),
                 _ if event.repeat => {}
@@ -841,6 +849,7 @@ fn main() -> Result<()> {
         size: [WIDTH, HEIGHT],
         vsync: false,
         frames: None,
+        maximized: opts.maximized,
         ..Default::default()
     };
     vela::preview::run_window_with(cfg, move |adapter, format, size| {

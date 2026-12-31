@@ -6,12 +6,12 @@ use glam::{Mat3, Mat4, Vec2, Vec3};
 
 pub mod color;
 
-#[cfg(feature = "dynamic-resolution")]
+#[cfg(feature = "resolution-budget")]
 pub mod resolution;
-#[cfg(feature = "dynamic-resolution")]
+#[cfg(feature = "resolution-budget")]
 pub use resolution::*;
 
-#[cfg(feature = "temporal-upscaling")]
+#[cfg(any(feature = "temporal-upscaling", feature = "resolution-budget"))]
 pub fn scaled_extent(display: [u32; 2], scale: f32) -> [u32; 2] {
     let scale = if scale.is_finite() {
         scale.clamp(0.5, 1.)

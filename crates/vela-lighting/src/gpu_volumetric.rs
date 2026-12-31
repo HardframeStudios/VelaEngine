@@ -195,6 +195,8 @@ pub struct VolumetricGpuState {
     #[cfg(feature = "external-froxels")]
     pub external_froxels: Option<w::TextureView>,
     #[cfg(feature = "external-froxels")]
+    pub external_camera: Option<crate::CameraSliceInput>,
+    #[cfg(feature = "external-froxels")]
     pub external_dirty: bool,
     pub froxel_alloc: [u32; 3],
     pub froxel_active_dims: [u32; 4],
@@ -355,6 +357,8 @@ impl VolumetricGpuState {
             #[cfg(feature = "external-froxels")]
             external_froxels: None,
             #[cfg(feature = "external-froxels")]
+            external_camera: None,
+            #[cfg(feature = "external-froxels")]
             external_dirty: false,
             froxel_alloc: [1, 1, 1],
             froxel_active_dims: [1, 1, 1, 4],
@@ -379,25 +383,6 @@ impl VolumetricGpuState {
             last_lfv_count: 0,
             last_lfv_tiles_dims: [1, 1, 5, 0],
         }
-    }
-
-    pub fn froxel_lut_view(&self) -> &w::TextureView {
-        #[cfg(feature = "external-froxels")]
-        if let Some(view) = &self.external_froxels {
-            return view;
-        }
-        self.integrated_view.as_ref().unwrap_or(&self.dummy_3d_view)
-    }
-
-    pub fn god_rays_view(&self) -> &w::TextureView {
-        self.god_rays_view.as_ref().unwrap_or(&self.dummy_2d_view)
-    }
-
-    pub fn half_depth_view(&self) -> &w::TextureView {
-        self.vol_pyramid
-            .levels
-            .first()
-            .unwrap_or(&self.dummy_r32_view)
     }
 
     /// Ensure volumetric buffers/textures cover current frame dimensions (dynamic-resolution safe).
@@ -730,6 +715,8 @@ impl LitRenderer {
             camera_far: cam.far,
             orthographic: cam.orthographic,
         });
+        #[cfg(feature = "external-froxels")]
+        let fog_u = fog_u.with_volume_camera(self.volumetric.external_camera.as_ref(), cam);
         queue.write_buffer(&self.volumetric.fog_ubo, 0, bytemuck::bytes_of(&fog_u));
 
         let phase = PrecomputedPhase::from_model(s.fog.phase);

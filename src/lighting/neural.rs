@@ -75,13 +75,22 @@ impl Default for NeuralLighting {
             field: None,
             update_hz: 30,
             max_age: Duration::from_millis(150),
-            max_translation: 1.0,
-            max_rotation_radians: 6_f32.to_radians(),
+            // Allow a moving camera to cross one 30 Hz interval plus worker
+            // latency. Reprojection handles the drift; larger cuts start fresh.
+            max_translation: 1.75,
+            max_rotation_radians: 10_f32.to_radians(),
         }
     }
 }
 
 impl NeuralLighting {
+    /// Minimum time between requests while the current volume is usable.
+    pub fn update_interval(&self) -> Duration {
+        Duration::from_secs(1)
+            .checked_div(self.update_hz)
+            .unwrap_or_default()
+    }
+
     pub fn with_field(mut self, field: impl Fn(Sample) -> Medium + Send + Sync + 'static) -> Self {
         self.field = Some(Arc::new(field));
         self

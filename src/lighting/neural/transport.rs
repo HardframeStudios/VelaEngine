@@ -7,8 +7,8 @@ use super::{
 use crate::lighting::{LightingPipeline, SceneLightingExtractor};
 use std::time::Duration;
 use vela_lighting::{
-    GpuLocalLight, STAGE_CLUSTERED_LIGHTS, STAGE_FROXEL_FOG, STAGE_HDR, STAGE_LOCAL_FOG,
-    STAGE_VOLUMETRICS,
+    CameraSliceInput, GpuLocalLight, STAGE_CLUSTERED_LIGHTS, STAGE_FROXEL_FOG, STAGE_HDR,
+    STAGE_LOCAL_FOG, STAGE_VOLUMETRICS,
     gpu::FrameInputs,
     simd_fog_cull::{ExtractedFogVolume, MAX_LOCAL_FOG_VOLUMES},
 };
@@ -86,14 +86,49 @@ impl Job {
     }
 }
 
+/// After outrunning a volume, stay on the native path until a new one can
+/// survive a whole update cycle. Otherwise fast pans flash at the worker rate.
+pub struct Recovery {
+    pub camera: CameraSliceInput,
+    pub since: Duration,
+}
+
+impl Recovery {
+    pub fn new(frame: &Frame) -> Self {
+        Self {
+            camera: frame.camera,
+            since: frame.time,
+        }
+    }
+
+    pub fn ready(&mut self, frame: &Frame, options: &NeuralLighting, worker: Duration) -> bool {
+        if !frame.within_motion(&self.camera, options) {
+            *self = Self::new(frame);
+            return false;
+        }
+        // A cut straight to a resting camera needs no additional delay.
+        if self.camera.eye == frame.camera.eye
+            && self.camera.forward == frame.camera.forward
+            && self.camera.up == frame.camera.up
+        {
+            return true;
+        }
+        // One period to request the next snapshot and one to deliver it.
+        let horizon = options.update_interval().max(worker).saturating_mul(2);
+        frame.time.saturating_sub(self.since) >= horizon.min(options.max_age)
+    }
+}
+
 pub struct Transport {
     pub grid: Grid,
     pub options: NeuralLighting,
     pub worker: Worker<Box<Job>>,
     pub view: w::TextureView,
     pub start: Instant,
-    pub last_submit: Option<Duration>,
+    /// Only this snapshot may be published when the single worker returns.
+    pub pending: Option<Frame>,
     pub current: Option<Frame>,
+    pub recovery: Option<Recovery>,
 }
 
 impl Transport {
@@ -146,8 +181,9 @@ impl Transport {
                 worker,
                 view,
                 start: Instant::now(),
-                last_submit: None,
+                pending: None,
                 current: None,
+                recovery: None,
             },
         ))
     }
@@ -159,7 +195,7 @@ impl Transport {
         extracted: &SceneLightingExtractor,
         stats: &mut Stats,
         paused: bool,
-    ) -> Result<bool> {
+    ) -> Result<Option<CameraSliceInput>> {
         let settings = &inputs.settings;
         let enabled = !paused
             && settings.stage_enabled(STAGE_FROXEL_FOG | STAGE_HDR)
@@ -187,15 +223,27 @@ impl Transport {
             lights: lights.len(),
             volumes: volumes.len(),
         };
-        stats.lights = lights.len();
-        stats.volumes = volumes.len();
+        stats.lights = frame.lights;
+        stats.volumes = frame.volumes;
+        if !enabled
+            || self
+                .recovery
+                .as_mut()
+                .is_some_and(|probe| probe.ready(&frame, &self.options, stats.last_worker))
+        {
+            self.recovery = None;
+        }
+        let active = enabled && self.recovery.is_none();
+        let was_visible = self.current.is_some();
+        // Invalidate in-flight work on the cut itself, even if the camera
+        // returns (or the pass resumes) before the worker finishes.
+        let valid = |old: &Frame| active && frame.accepts(old, &self.options);
+        self.pending = self.pending.filter(valid);
+        self.current = self.current.filter(valid);
         if let Some(job) = self.worker.poll()? {
             stats.last_worker = job.elapsed;
             stats.last_inference = job.inference;
-            if enabled
-                && let Some(old) = job.frame
-                && frame.accepts(&old, &self.options)
-            {
+            if let Some(old) = self.pending.take() {
                 let texture = self.view.texture();
                 queue.write_texture(
                     texture.as_image_copy(),
@@ -213,23 +261,17 @@ impl Transport {
                 stats.rejected += 1;
             }
         }
-        if !enabled {
-            self.current = None;
-            self.last_submit = None;
-            return Ok(false);
+        if active && was_visible && self.current.is_none() {
+            // Allow one speculative request immediately after a cut. If the
+            // turn continues, the gate above discards it before publication.
+            self.recovery = Some(Recovery::new(&frame));
         }
-        if self
-            .current
-            .is_some_and(|old| !frame.accepts(&old, &self.options))
-        {
-            self.current = None;
-        }
-        let due = self.current.is_none()
-            || self.options.update_hz == 0
-            || self.last_submit.is_none_or(|last| {
-                frame.time.saturating_sub(last) >= Duration::from_secs(1) / self.options.update_hz
-            });
-        if due
+        let due = self.current.is_none_or(|last| {
+            frame.time.saturating_sub(last.time) >= self.options.update_interval()
+        });
+        if active
+            && self.pending.is_none()
+            && due
             && self.worker.try_submit(|job| {
                 job.frame = Some(frame);
                 job.lights.clear();
@@ -238,14 +280,13 @@ impl Transport {
                 job.volumes.extend_from_slice(volumes);
             })?
         {
-            self.last_submit = Some(frame.time);
+            self.pending = Some(frame);
             stats.submissions += 1;
         }
-        if self.current.is_some() {
-            inputs.settings.froxel_fog = frame.grid;
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(self.current.map(|source| {
+            inputs.settings.froxel_fog = source.grid;
+            source.camera
+        }))
     }
 }
 
@@ -284,8 +325,7 @@ impl LightingPipeline {
             &mut lighting.stats,
             lighting.paused,
         ) {
-            Ok(true) => Some(pass.view.clone()),
-            Ok(false) => None,
+            Ok(camera) => camera.map(|source| (pass.view.clone(), source)),
             Err(error) => {
                 lighting.status = NeuralStatus::Fallback(format!("{error:#}"));
                 lighting.transport = None;
@@ -293,12 +333,13 @@ impl LightingPipeline {
             }
         };
         lighting.stats.using_onnx = ready.is_some();
-        if lighting.stats.using_onnx {
+        if let Some((view, source)) = ready {
+            self.renderer.set_external_froxels_from(view, source);
             lighting.stats.accelerated_frames += 1;
         } else {
+            self.renderer.set_external_froxels(None);
             lighting.stats.native_frames += 1;
         }
-        self.renderer.set_external_froxels(ready);
         inputs
     }
 }

@@ -33,6 +33,8 @@ pub enum Pointer {
     Previous,
     Next,
     Accept,
+    Dolly,
+    Turn,
 }
 
 /// Volumetric commands shared by keyboard shortcuts and dock buttons.
@@ -65,7 +67,11 @@ impl Default for Overlay {
             .bind(Pointer::Click, MouseButton::Left)
             .bind(Pointer::Previous, KeyCode::PageUp)
             .bind(Pointer::Next, KeyCode::PageDown)
-            .bind(Pointer::Accept, KeyCode::Enter);
+            .bind(Pointer::Accept, KeyCode::Enter)
+            .axis(Pointer::Dolly, KeyCode::KeyW, -1., 0.)
+            .bind(Pointer::Dolly, KeyCode::KeyS)
+            .bind(Pointer::Turn, KeyCode::KeyA)
+            .axis(Pointer::Turn, KeyCode::KeyD, -1., 0.);
         Self {
             actions,
             feedback: Default::default(),

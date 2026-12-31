@@ -201,7 +201,7 @@ pub fn apply_mesh_edits(scene: &mut Scene, targets: &[Object], tick: u32) {
 
 pub fn reset_pose(demo: &mut GardenDemo) {
     demo.time.frame = 0;
-    demo.cam_pos = super::world::START + Vec3::Y * demo.altitude;
+    demo.cam_pos = demo.opts.start + Vec3::Y * demo.altitude;
     demo.yaw = 0.;
     demo.pitch = super::world::flight_pitch(demo.altitude);
     demo.world.time = 0.0;

@@ -4,6 +4,8 @@
 # ///
 """Weather lab: world fields, optionally followed by view-dependent light transport without GPU readback.
 
+  uv run tests/npu/weather.py --show river
+  uv run tests/npu/weather.py --show river --render-height 900 --target npu
   uv run tests/npu/weather.py --show garden --quality high --hz 24
   uv run tests/npu/weather.py --transport --replace-shafts --replace-gtao --target npu --show garden --quality high --hz 24 --maximized --render-height 900
   uv run tests/npu/weather.py --transport --replace-shafts --scene garden --camera-move --rounds 4 --hz 24
@@ -12,6 +14,8 @@
   uv run tests/npu/weather.py --target npu --quality high --capture --rounds 3 --hz 6 12 24 60 --compare-gpu
   uv run tests/npu/weather.py --trace-ane --scene garden --quality high --hz 30
 
+River opens Garden at water level with animated high-quality mist, light
+transport and ambient visibility, maximized at native resolution by default.
 N compares stock. J light, K wet ground, U snow/moss, F valley fog, Y leaf shade.
 Garden: Z compares the 3D cap with native. 4 restores screen-space GTAO
 when using --replace-gtao (world-space visibility, not dynamic contact AO).
@@ -44,7 +48,7 @@ EFFECTS = ("light", "water", "cover", "fog", "shade")
 def arguments():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--scene", choices=SCENES, nargs="+", default=SCENES)
-    p.add_argument("--quality", choices=model.PROFILES, default="balanced")
+    p.add_argument("--quality", choices=model.PROFILES)
     p.add_argument("--transport", action="store_true", help="live incident lighting and integrated mist")
     p.add_argument("--replace-shafts", action="store_true", help="use transport instead of Garden's CSM rays")
     p.add_argument("--replace-gtao", action="store_true", help="use transport's ambient visibility in Garden")
@@ -57,7 +61,7 @@ def arguments():
     )
     p.add_argument("--method", choices=["hybrid", "vis-prepass"], default="hybrid")
     p.add_argument("--scale", type=int, choices=range(3), default=2)
-    p.add_argument("--hz", nargs="+", type=lab.positive, default=[12])
+    p.add_argument("--hz", nargs="+", type=lab.positive)
     p.add_argument(
         "--field-hz", type=lab.positive, help="refresh weather more slowly than live lighting and mist"
     )
@@ -68,7 +72,7 @@ def arguments():
     p.add_argument("--runtime", type=Path)
     p.add_argument("--samples", type=lab.positive, default=12)
     p.add_argument("--threads", type=lab.positive, default=1)
-    p.add_argument("--show", choices=SCENES, help="run the interactive demo for this scene")
+    p.add_argument("--show", choices=(*SCENES, "river"), help="run the interactive demo or river preset")
     p.add_argument("--maximized", action="store_true", help="maximize the Garden window")
     p.add_argument("--render-height", type=lab.positive, help="Garden 3D height cap, Z for native")
     p.add_argument("--baked", action="store_true", help="use the portable cache for --show")
@@ -77,6 +81,12 @@ def arguments():
     p.add_argument("--capture", action="store_true", help="compare at a fixed pose and isolate each effect")
     p.add_argument("--no-build", action="store_true")
     args = p.parse_args()
+    args.river = args.show == "river"
+    if args.river:
+        args.show = "garden"
+        args.transport = args.replace_shafts = args.replace_gtao = args.maximized = True
+    args.quality = args.quality or ("high" if args.river else "balanced")
+    args.hz = args.hz or ([24] if args.river else [12])
     if args.transport and args.baked:
         p.error("--transport needs a live camera, not --baked")
     if max(args.hz) > 120:
@@ -238,6 +248,8 @@ def demo(args, scene, *, replay=False):
     if scene == "garden":
         if replay and args.camera_move:
             common.append("--camera-move")
+        elif args.river:
+            common.extend(["--position", "-1", "-36"])
         if replay and args.sun_move:
             common.append("--sun-move")
         return [*common, "--lights", "0", "--altitude", "0", "--scale", str(args.scale)]

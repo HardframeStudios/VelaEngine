@@ -78,19 +78,30 @@ pub struct Frame {
 }
 
 impl Frame {
+    /// A volume belongs to a view and a depth distribution. The lengths of
+    /// the *culled* light and medium lists change at frustum edges, even for
+    /// an otherwise stationary view. Refresh those inputs at the next tick
+    /// instead of flashing to the differently shaded native volume.
     pub fn accepts(&self, previous: &Self, options: &NeuralLighting) -> bool {
-        let (now, old) = (&self.camera, &previous.camera);
-        let min_dot = options.max_rotation_radians.cos();
-        self.time.saturating_sub(previous.time) <= options.max_age
+        self.time
+            .checked_sub(previous.time)
+            .is_some_and(|age| age <= options.max_age)
             && self.scene == previous.scene
             && self.stages == previous.stages
-            && self.lights == previous.lights
-            && self.volumes == previous.volumes
             && (self.sun.radiance == Vec3::ZERO) == (previous.sun.radiance == Vec3::ZERO)
             && self.grid.z_params() == previous.grid.z_params()
-            && now.orthographic == old.orthographic
-            && now.projection.abs_diff_eq(old.projection, 0.01)
-            && now.eye.distance_squared(old.eye) <= options.max_translation.powi(2)
+            && self.camera.orthographic == previous.camera.orthographic
+            && self
+                .camera
+                .projection
+                .abs_diff_eq(previous.camera.projection, 0.01)
+            && self.within_motion(&previous.camera, options)
+    }
+
+    pub fn within_motion(&self, old: &CameraSliceInput, options: &NeuralLighting) -> bool {
+        let now = &self.camera;
+        let min_dot = options.max_rotation_radians.cos();
+        now.eye.distance_squared(old.eye) <= options.max_translation.powi(2)
             && now.forward.dot(old.forward) >= min_dot
             && now.up.dot(old.up) >= min_dot
     }

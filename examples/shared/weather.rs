@@ -210,11 +210,11 @@ impl Options {
         let layout = initial.layout;
         ensure!(
             self.field_hz.is_none() || layout.split,
-            "--weather-field-hz needs a request generated with weather.py --transport --field-hz"
+            "--weather-field-hz needs a split request (`cargo npu garden --transport --field-hz N`)"
         );
         ensure!(
             !self.ambient || layout.ambient,
-            "--replace-gtao needs Garden transport generated with weather.py --transport --replace-gtao"
+            "--replace-gtao needs ambient transport (`cargo npu garden --transport --replace-gtao`)"
         );
         let source = include_str!("weather/weather.glsl");
         let resolve = if layout.transport {

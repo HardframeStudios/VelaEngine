@@ -3,20 +3,19 @@
 //! Endless woodland. Hold Space to ascend, release to land. P pauses the wind.
 //! Start at the sunset overlook, or pass `--altitude 0` to start on the trail.
 //! `--position -1 -36 --altitude 0` starts by the stream. For the animated
-//! weather and light transport preset run `uv run tests/npu/weather.py --show river`.
+//! weather and light transport preset run `cargo river` or `cargo river --target npu`.
 //! `--maximized --render-height 900` caps the 3D view but not the HUD.
 //! `--render-height auto` follows GPU timings (default for neural lighting windows).
 //! `--render-height native` fixes full resolution. Z toggles the cap/auto vs native.
 //! Add `--features showcase` for baked skylight and mapped surfaces.
-//! `--features neural-outdoors` adds `--canopy FILE` and `--clouds FILE`
-//! (generated with `uv run tests/npu/outdoors.py`); N toggles the maps.
-//! `uv run tests/npu/pretrained.py --download --live` runs SCI; L toggles it.
+//! `--features neural-outdoors` adds `--canopy FILE` and `--clouds FILE` (N).
+//! `cargo npu sci --model MODEL.onnx` runs a supplied FP16 SCI graph (L).
 //! `cargo run --release --features neural-lighting --example garden -- --neural-lighting auto`
 //! runs built-in volumetric lighting from the scene (N toggles native/ONNX).
-//! `uv run tests/npu/weather.py --show garden` runs world-space weather (N).
+//! `cargo npu garden` runs world-space weather (N).
 //! Add `--transport` to pre-integrate lighting and mist instead of GPU shafts.
 //! `--replace-gtao` trades screen-space AO for the starting grove's map
-//! or the ambient visibility layers of `weather.py --transport --replace-gtao`;
+//! or the ambient visibility layers of `cargo npu garden --transport --replace-gtao`;
 //! `--no-gtao` disables the screen-space pass independently of the map.
 #[path = "garden_sim/bedrock.rs"]
 pub mod bedrock;

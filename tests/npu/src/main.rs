@@ -1,9 +1,10 @@
-//! Native measurement process for `uv run tests/npu/lab.py`. One JSON request per
+//! Cargo launcher and native measurement process. One JSON request per
 //! process so the runtime library, compiled model and device options cannot leak
 //! between cases. Use the request file directly to repeat a case under a profiler.
 #[cfg(feature = "render")]
 #[path = "../../../examples/render_methods/assets.rs"]
 pub mod assets;
+pub mod cli;
 #[cfg(feature = "render")]
 #[path = "../../../examples/render_methods/metrics.rs"]
 pub mod metrics;
@@ -26,7 +27,7 @@ use ort::{
     value::{PrimitiveTensorElementType, Shape, TensorElementType},
 };
 use provider::{Endpoint, Selection};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     env, fs,
@@ -50,7 +51,7 @@ pub struct Request {
     pub render: Option<render::Config>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Case {
     pub model: PathBuf,
@@ -73,9 +74,10 @@ pub struct Case {
 
 pub fn main() -> Result<ExitCode> {
     let mut args = env::args_os().skip(1);
-    let path = args.next().map(PathBuf::from).context(
-        "usage: vela-npu request.json [runtime-library] (see uv run tests/npu/lab.py --help)",
-    )?;
+    let Some(path) = args.next().map(PathBuf::from).filter(|p| p.is_file()) else {
+        cli::run()?;
+        return Ok(ExitCode::SUCCESS);
+    };
     let request: Request = serde_json::from_slice(&fs::read(&path)?)?;
     let directory = path.parent().context("request path has no parent")?;
     let option = args.next();

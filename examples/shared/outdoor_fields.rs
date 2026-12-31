@@ -1,4 +1,4 @@
-//! Renderer side of tests/npu/outdoors.py. No runtime or native inference
+//! Renderer side of outdoor fields. No runtime or native inference
 //! dependency: a baked RGBA8 field works even without its original provider.
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -29,16 +29,17 @@ impl Worker {
             .parent()
             .and_then(|dir| dir.parent())
             .context("missing target directory")?;
-        let worker = release.join(format!("vela-npu{}", std::env::consts::EXE_SUFFIX));
+        let worker = std::env::var_os("VELA_NPU_WORKER").map_or_else(
+            || release.join(format!("vela-npu{}", std::env::consts::EXE_SUFFIX)),
+            std::path::PathBuf::from,
+        );
         Ok(Self(
             Command::new(worker)
                 .args([request, mode])
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .spawn()
-                .context(
-                    "build vela-npu --release or run the corresponding tests/npu script first",
-                )?,
+                .context("run `cargo npu --help` or build `cargo build --release -p vela-npu`")?,
         ))
     }
 }
@@ -107,7 +108,7 @@ pub fn read(path: &str, tag: &[u8; 4], preset: u32, bytes: &mut [u8]) -> Result<
         header[..4] == *tag
             && header[4..] == preset.to_le_bytes()
             && file.metadata()?.len() == 8 + bytes.len() as u64,
-        "{path}: wrong field, version, size or preset; regenerate with tests/npu/outdoors.py"
+        "{path}: wrong field, version, size or planting preset"
     );
     file.read_exact(bytes)?;
     Ok(())

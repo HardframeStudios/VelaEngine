@@ -3,7 +3,7 @@ name = "vela-npu"
 version = "0.0.0"
 edition.workspace = true
 publish = false
-description = "Optional accelerator experiments: uv run tests/npu/lab.py --help"
+description = "Native accelerator experiments: cargo npu --help"
 
 [features]
 staging = ["dep:vela"]
@@ -20,12 +20,16 @@ texture-rgba8 = ["vela/texture-rgba8"]
 vela-onnx = { path = "../../crates/vela-onnx", features = ["serde"] }
 anyhow = "1"
 bytemuck = "1.25.2"
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+flate2 = "1"
 glam = { version = "0.34.3", optional = true }
 half = { version = "2.7", features = ["bytemuck"] }
-# Load the host's runtime and EP plugins. No vendor SDK, linker flags or downloaded binaries.
+# Dynamic loading only: no vendor SDK, linker flags or build-time downloads.
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-22", "load-dynamic", "half"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
 vela = { package = "vela-engine", path = "../..", default-features = false, features = ["gpu"], optional = true }
 
 [lints]

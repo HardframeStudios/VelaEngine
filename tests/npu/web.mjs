@@ -1,4 +1,4 @@
-// Optional replay of a lab.py CPU case on the same ONNX graph and input:
+// Optional browser replay of a `cargo npu REQUEST.json` CPU case:
 // npm install --prefix target/npu/web --ignore-scripts onnxruntime-web@1.31.1 playwright-core
 // CHROME=/path/to/chrome node tests/npu/web.mjs target/npu/sweep/mlp-64x4096-fp16-cpu.json
 // Also accepts {shadows,morph,lights}-fp16-cpu.json: the real step-1
@@ -11,7 +11,7 @@ import { createRequire } from 'node:module';
 import { basename, dirname, extname, join, resolve } from 'node:path';
 
 const args = process.argv.slice(2);
-if (!args[0]) throw new Error('Pass a *-cpu.json request from lab.py');
+if (!args[0]) throw new Error('Pass a native ORT CPU request JSON');
 const { case: test } = JSON.parse(readFileSync(args[0], 'utf8'));
 if (!test || test.selection.endpoint) throw new Error('Expected a native ORT CPU reference');
 const root = resolve('target/npu/web');

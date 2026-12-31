@@ -21,7 +21,7 @@ edition.workspace = true
 description = "Vector Engine for Live Agents — a scene and simulation core with native rendering hooks"
 license-file.workspace = true
 repository.workspace = true
-include = ["build.rs", "src/**", "examples/**", "tests/**", "!**/AGENTS.md", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
+include = ["build.rs", "src/**", "examples/**", "tests/**", "!tests/npu/assets/**", "!**/AGENTS.md", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
 
 [lib]
 name = "vela"
@@ -116,7 +116,7 @@ asset-light = ["asset", "dag-uv"]
 baked-light = ["asset-light", "advanced-lighting", "vela-lighting/baked-light"]
 # A function of the application that changes a surface of `LightingPipeline` before it is lit.
 surface-shader = ["advanced-lighting", "vela-lighting/surface-shader"]
-# Optional example consumers of portable maps produced by tests/npu/outdoors.py.
+# Optional example consumers of portable maps and live `cargo npu` weather.
 neural-outdoors = ["surface-shader", "glsl", "textured-geometry", "texture-rgba8", "sunset-clouds"]
 virtual-geometry = []
 asset = ["virtual-geometry", "dep:bytemuck", "bytemuck/extern_crate_alloc"]

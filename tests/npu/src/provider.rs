@@ -1,11 +1,11 @@
 //! Lab-only profiling controls around the same device binding games use.
 use anyhow::{Context, Result};
 use ort::{environment::Environment, session::Session};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 pub use vela_onnx::Endpoint;
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Selection {
     /// None is the ORT CPU reference. A requested endpoint must actually exist.
@@ -28,7 +28,10 @@ impl Selection {
             &cpu
         };
         let mut options = Vec::with_capacity(self.options.len() + 1);
-        if endpoint.provider == "CoreMLExecutionProvider" {
+        if endpoint.provider == "CoreMLExecutionProvider"
+            && std::env::var_os("VELA_NPU_PROFILE").is_some()
+        {
+            eprintln!("Vela Core ML graph: {}", path.display());
             options.push(("ProfileComputePlan".into(), "1".into()));
         }
         options.extend_from_slice(&self.options);

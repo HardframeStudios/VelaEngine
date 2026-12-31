@@ -8,7 +8,7 @@
 //! Add `--features showcase` for baked skylight and mapped surfaces.
 //! `--features neural-outdoors` adds `--alpine FILE` (N toggles it); use
 //! `--replace-gtao` to trade screen-space AO for cached terrain visibility.
-//! `uv run tests/npu/weather.py --show terrain` runs world-space weather (N).
+//! `cargo npu terrain` runs world-space weather (N).
 //! Add `--transport` to compute surface lighting and integrated valley mist.
 #[cfg(feature = "neural-outdoors")]
 #[path = "terrain_sim/alpine.rs"]

@@ -11,6 +11,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use probe::{Lab, Mode};
+use runtime::Download;
 use scene::{ASSETS, Scene};
 use serde_json::json;
 use std::{
@@ -25,7 +26,7 @@ use vela_onnx::{Runtime, Target};
 #[derive(Parser)]
 #[command(
     name = "cargo npu",
-    about = "Vela ONNX experiments. First launch fetches a pinned native runtime unless supplied.",
+    about = "Vela ONNX experiments. Inference can fetch a pinned native runtime when needed.",
     after_help = "Use cargo river for the animated river preset. Pass extra example flags after --.\nReplay a trusted request with cargo npu REQUEST.json [RUNTIME]."
 )]
 pub struct Cli {
@@ -83,27 +84,59 @@ pub enum Quality {
     High,
 }
 
-impl Scene {
-    pub fn weather_case(&self, lab: &Lab, quality: Quality) -> Result<(Case, Layout)> {
+/// Check the selected graphs and their inputs before provisioning a runtime.
+pub struct WeatherAssets {
+    pub layout: Layout,
+    pub noise: PathBuf,
+    pub model: PathBuf,
+    pub transport: Option<PathBuf>,
+    pub fog_transport: Option<PathBuf>,
+}
+
+pub fn input_file(path: PathBuf) -> Result<PathBuf> {
+    let info = path
+        .metadata()
+        .with_context(|| format!("opening {}", path.display()))?;
+    ensure!(
+        info.is_file() && info.len() > 0,
+        "missing or empty input: {}",
+        path.display()
+    );
+    Ok(path)
+}
+
+impl WeatherAssets {
+    pub fn new(quality: Quality, preset: u32) -> Result<Self> {
         let (folder, side) = match quality {
             Quality::High => ("high", 512),
             Quality::Balanced => ("balanced", 256),
         };
         let assets = Path::new(ASSETS).join(folder);
-        let input = self.weather(&assets, side)?;
-        let mut case = lab.case(
-            assets.join(format!("{}.onnx", Self::name(self.preset))),
-            input,
-        );
-        case.weather_preset = Some(self.preset);
-        Ok((case, Layout::new(self.preset, side as u32)?))
+        Ok(Self {
+            layout: Layout::new(preset, side)?,
+            noise: input_file(assets.join("weather.f16.gz"))?,
+            model: input_file(assets.join(format!("{}.onnx", Scene::name(preset))))?,
+            transport: None,
+            fog_transport: None,
+        })
+    }
+
+    pub fn case(self, scene: &Scene, lab: &Lab) -> Result<Case> {
+        let input = scene.weather(&self.noise, self.layout.side as usize)?;
+        let mut case = lab.case(self.model, input);
+        case.weather_preset = Some(self.layout.preset);
+        case.transport = self.transport;
+        case.fog_transport = self.fog_transport;
+        Ok(case)
     }
 }
 
 /// Prepare a live balanced field from the running example, without building a
 /// second binary. Keep the temporary inputs until the worker reads its first frame.
 pub fn example_weather<T>(preset: u32, open: impl FnOnce(&str) -> Result<T>) -> Result<T> {
-    let runtime = runtime::example()?;
+    let assets = WeatherAssets::new(Quality::Balanced, preset)?;
+    let layout = assets.layout;
+    let runtime = runtime::example(&Target::Npu)?;
     let selections = probe::candidates(runtime.devices()?, Target::Npu, None, Vec::new())?;
     let temp = tempfile::Builder::new().prefix("vela-weather-").tempdir()?;
     let lab = Lab {
@@ -118,7 +151,7 @@ pub fn example_weather<T>(preset: u32, open: impl FnOnce(&str) -> Result<T>) -> 
         preset,
         directory: lab.directory.clone(),
     };
-    let (mut case, layout) = scene.weather_case(&lab, Quality::Balanced)?;
+    let mut case = assets.case(&scene, &lab)?;
     let sample = lab.select(Scene::name(preset), &mut case, Mode::Weather(layout))?;
     open(sample.request.to_str().context("non-UTF-8 request path")?)
 }
@@ -204,7 +237,7 @@ impl Demo {
 }
 
 impl Weather {
-    pub fn validate(&self, river: bool, terrain: bool) -> Result<()> {
+    pub fn assets(&self, river: bool, terrain: bool) -> Result<WeatherAssets> {
         let transport = river || self.transport;
         let hz = self.hz.unwrap_or(if river { 24 } else { 12 });
         ensure!(
@@ -227,18 +260,39 @@ impl Weather {
             !terrain || !(self.demo.maximized || self.demo.render_height.is_some()),
             "--maximized and --render-height require Garden"
         );
-        Ok(())
-    }
-
-    pub fn launch(&self, lab: &Lab, river: bool, terrain: bool) -> Result<()> {
         let preset = if terrain { TERRAIN } else { self.scale };
         let quality = self.quality.unwrap_or(if river {
             Quality::High
         } else {
             Quality::Balanced
         });
-        let scene = Scene::build(preset, &lab.directory)?;
-        let name = Scene::name(preset);
+        let mut assets = WeatherAssets::new(quality, preset)?;
+        if transport {
+            let name = Scene::name(preset);
+            let ambient = river || self.replace_gtao;
+            let variant = if ambient { "ambient" } else { "transport" };
+            assets.layout = assets
+                .layout
+                .with_transport(ambient, self.field_hz.is_some())?;
+            assets.transport = Some(input_file(
+                assets
+                    .model
+                    .with_file_name(format!("{name}-{variant}.onnx")),
+            )?);
+            if assets.layout.split {
+                assets.fog_transport = Some(input_file(
+                    assets.model.with_file_name(format!("{name}-fog.onnx")),
+                )?);
+            }
+        }
+        Ok(assets)
+    }
+
+    pub fn launch(&self, lab: &Lab, assets: WeatherAssets, river: bool) -> Result<()> {
+        let layout = assets.layout;
+        let terrain = layout.preset == TERRAIN;
+        let scene = Scene::build(layout.preset, &lab.directory)?;
+        let name = Scene::name(layout.preset);
         let mut demo = scene.demo()?;
         if river {
             demo.args(["--position", "-1", "-36"]);
@@ -249,21 +303,15 @@ impl Weather {
         {
             demo.args(["--render-height", "auto"]);
         }
-        let (mut case, mut layout) = scene.weather_case(lab, quality)?;
-        if river || self.transport {
-            let assets = case.model.parent().context("missing model directory")?;
-            let ambient = river || self.replace_gtao;
-            let variant = if ambient { "ambient" } else { "transport" };
-            case.transport = Some(assets.join(format!("{name}-{variant}.onnx")));
-            layout = layout.with_transport(ambient, self.field_hz.is_some())?;
+        let mut case = assets.case(&scene, lab)?;
+        if layout.transport {
             if let Some(hz) = self.field_hz {
-                case.fog_transport = Some(assets.join(format!("{name}-fog.onnx")));
                 demo.arg("--weather-field-hz").arg(hz.to_string());
             }
             if river || self.replace_shafts {
                 demo.arg("--replace-shafts");
             }
-            if ambient {
+            if layout.ambient {
                 demo.arg("--replace-gtao");
             }
         }
@@ -288,12 +336,25 @@ impl Weather {
 }
 
 pub fn run() -> Result<()> {
-    let cli = Cli::parse();
+    let mut cli = Cli::parse();
+    let devices_only = matches!(cli.job, Job::Devices);
     let river = matches!(cli.job, Job::River(_));
     let terrain = matches!(cli.job, Job::Terrain(_));
-    if let Job::River(w) | Job::Garden(w) | Job::Terrain(w) = &cli.job {
-        w.validate(river, terrain)?;
-    }
+    let weather = match &mut cli.job {
+        Job::River(w) | Job::Garden(w) | Job::Terrain(w) => {
+            let assets = w.assets(river, terrain)?;
+            Some((w, assets))
+        }
+        Job::Sci { model, .. } => {
+            *model = input_file(
+                model
+                    .canonicalize()
+                    .with_context(|| format!("opening {}", model.display()))?,
+            )?;
+            None
+        }
+        Job::Devices => None,
+    };
     ensure!(cli.threads > 0, "threads must be positive");
     let exe = env::current_exe()?;
     let cache = exe
@@ -301,15 +362,30 @@ pub fn run() -> Result<()> {
         .and_then(Path::parent)
         .context("no Cargo target directory")?
         .join("npu");
-    let runtime = Runtime::open(runtime::resolve(cli.runtime, &cache, cli.offline)?)?;
     let mut plugins = Vec::with_capacity(cli.plugin.len());
     for (key, value) in cli.plugin {
-        let path = fs::canonicalize(value)?;
-        runtime.env.register_ep_library(&key, &path)?;
-        plugins.push((key, path));
+        plugins.push((key, input_file(fs::canonicalize(value)?)?));
+    }
+    let download = if cli.offline || devices_only {
+        Download::LocalOnly
+    } else if !plugins.is_empty() || matches!(cli.target, Target::Auto | Target::Cpu) {
+        // Unlike the interactive examples, the launcher allows CPU fallback.
+        Download::Inference
+    } else if cli
+        .ep
+        .as_deref()
+        .is_none_or(|ep| ep == "CoreMLExecutionProvider")
+    {
+        Download::for_target(&cli.target)
+    } else {
+        Download::LocalOnly
+    };
+    let runtime = Runtime::open(runtime::resolve(cli.runtime, &cache, download)?)?;
+    for (key, path) in &plugins {
+        runtime.env.register_ep_library(key, path)?;
     }
     let devices = runtime.devices()?;
-    if matches!(cli.job, Job::Devices) {
+    if devices_only {
         println!(
             "{}",
             serde_json::to_string_pretty(
@@ -334,16 +410,16 @@ pub fn run() -> Result<()> {
         threads: cli.threads,
         selections: probe::candidates(devices, cli.target, cli.ep.as_deref(), cli.option)?,
     };
-    match cli.job {
-        Job::Devices => Ok(()),
-        Job::River(w) | Job::Garden(w) | Job::Terrain(w) => w.launch(&lab, river, terrain),
-        Job::Sci { model, sync, demo } => {
-            let mut case = lab.case(model.canonicalize()?, PathBuf::new());
-            let result = lab.select("sci", &mut case, Mode::Sci)?;
-            let mut cmd = Scene::build(2, &lab.directory)?.demo()?;
-            cmd.arg(if sync { "--sci-sync" } else { "--sci" })
-                .arg(result.request);
-            demo.show(cmd, false)
-        }
+    if let Some((w, assets)) = weather {
+        return w.launch(&lab, assets, river);
     }
+    if let Job::Sci { model, sync, demo } = cli.job {
+        let mut case = lab.case(model, PathBuf::new());
+        let result = lab.select("sci", &mut case, Mode::Sci)?;
+        let mut cmd = Scene::build(2, &lab.directory)?.demo()?;
+        cmd.arg(if sync { "--sci-sync" } else { "--sci" })
+            .arg(result.request);
+        return demo.show(cmd, false);
+    }
+    Ok(())
 }

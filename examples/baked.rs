@@ -1,5 +1,5 @@
-//! cargo run --release --example baked --features asset,showcase,texture-bc5,texture-bc6h,texture-bc7 -- model.vela preview.png
-//! Add `resource-streaming` and optionally pass `UPLOAD_BYTES TEXTURE_BYTES`
+//! cargo run --release --example baked -- model.vela preview.png
+//! Optionally pass `UPLOAD_BYTES TEXTURE_BYTES`
 //! after the output path to preview progressive uploads under pressure.
 //! Read, upload, draw, and save a DevTools capture. A standalone texture or
 //! environment is previewed on a sphere instead of requiring a second file.

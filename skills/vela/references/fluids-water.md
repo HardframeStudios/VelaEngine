@@ -1,6 +1,6 @@
 # Fluids, 3D SPH `Liquid`, Spatial Hash & Water
 
-Features: `fluid` (2D MAC `Fluid`), `liquid` (3D PBD/SPH `Liquid`), `gpu-liquid` (`LiquidPass`), `liquid-surface` (`LiquidSurface`), `water` (`Water`), `ripples` (`Ripples`), `droplet` (`Droplet`), `gpu-water` (`WaterPatch`), `hdr-water` (`HdrWaterPass`), `hdr-liquid` (`HdrLiquidResolve`). Bundle: `pelagia`.
+Features: `fluid` (2D MAC `Fluid`), `liquid` (3D PBD/SPH `Liquid`), `gpu-liquid` (`LiquidPass`), `liquid-surface` (`LiquidSurface`), `water` (`Water`), `ripples` (`Ripples`), `droplet` (`Droplet`), `gpu-water` (`WaterPatch`), `hdr-water` (`HdrWaterPass`), `hdr-liquid` (`HdrLiquidResolve`). Demo: `cargo run --release --example pelagia`.
 
 ## Formulas & Invariants
 

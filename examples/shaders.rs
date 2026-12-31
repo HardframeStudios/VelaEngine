@@ -1,8 +1,7 @@
 //! cargo run --release --example shaders
-//! cargo run --release --features texture-rgba8 --example shaders -- --mode textures
-//! cargo run --release --features pbr --example shaders -- --mode pbr
-//! cargo run --release --features ibl,textured-geometry,hdr-transparency --example shaders -- --mode pbr
-//! cargo run --release --features texture-bc7,ktx2 --example shaders -- --ktx2 map.ktx2
+//! cargo run --release --example shaders -- --mode textures
+//! cargo run --release --example shaders -- --mode pbr
+//! cargo run --release --example shaders -- --ktx2 map.ktx2
 //! Interactive visual parity showcase & benchmark comparing GLSL `#version 450` against
 //! Three.js-style TSL `NodeMaterial` through Vela's common `scene_contract()` -> WGSL -> `wgpu`.
 
@@ -171,7 +170,7 @@ pub fn parse_args() -> Result<Options> {
             }
             "--help" | "-h" => {
                 println!(
-                    "Usage: shaders [--mode split|glsl|tsl|diff|textures|pbr] [--ktx2 FILE] [--headless] [--benchmark] [--save] [--frames N] [--output FILE.ppm] [--no-hud] [--vsync] [--frozen] [--port P]\nDrag to orbit, scroll to zoom, R to reset. Click modes or press 1-5. Space pauses, H hides the HUD.\nGenerated maps use texture-rgba8 (default); add --features pbr for standard materials or e.g. --features texture-bc7,ktx2 for files."
+                    "Usage: shaders [--mode split|glsl|tsl|diff|textures|pbr] [--ktx2 FILE] [--headless] [--benchmark] [--save] [--frames N] [--output FILE.ppm] [--no-hud] [--vsync] [--frozen] [--port P]\nDrag to orbit, scroll to zoom, R to reset. Click modes or press 1-5. Space pauses, H hides the HUD.\nGenerated maps use texture-rgba8. Use --mode pbr for standard materials or --ktx2 FILE for a texture file."
                 );
                 std::process::exit(0);
             }

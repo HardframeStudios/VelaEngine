@@ -6,8 +6,9 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 
 ## Default-Feature Caveats
 
-- **Pulled by `default` (may surprise lean apps):** `npu`, `render-hybrid`, `neural-outdoors` (includes `surface-shader`, `advanced-lighting`, `pbr`), `example-sound` (`audio-voices, audio-output` → `cpal`), `pelagia` (`devtools, glsl, spatial, droplet, gpu-liquid, aetherloom, particle-sprites`), `gpu-sand`, `clouds`, `virtual-geometry`. Use `default-features = false` unless you want them.
-- **OFF in `default` (must opt in):** `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `texture-render-target`, `ibl`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `hdr-transparency`, `parallax`, `baked-light`, `decals`, `hdr-water`, `hdr-liquid`, `gpu-crawlers`, `asset`, `asset-compress`, `asset-scene`, `asset-light`, `animation`, `time`, `replay`, `texture-buckets`, `texture-buckets-4`, `profile-bc`, `hud-images`, `ui-editor`.
+- **Engine:** `default` includes `devtools`, `lighting`, `gpu-sand`, `clouds` and `virtual-geometry`. Use `default-features = false` for lean apps.
+- **Desktop examples:** `vela-examples` in `examples/Cargo.toml` enables all demo targets, render methods and NPU support by default. From the workspace root use `cargo run --release --example garden`. For reduced builds select `-p vela-examples --no-default-features --features ...` including the target's `required-features`. Example presets are not engine features.
+- **OFF in engine `default` (must opt in):** `npu`, `render-*`, `advanced-lighting`, `surface-shader`, `textured-geometry`, `pbr`, `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `texture-render-target`, `ibl`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `hdr-transparency`, `parallax`, `baked-light`, `decals`, `hdr-water`, `hdr-liquid`, `gpu-crawlers`, `asset`, `asset-compress`, `asset-scene`, `asset-light`, `animation`, `time`, `replay`, `texture-buckets`, `texture-buckets-4`, `profile-bc`, `hud-images`, `ui-editor`.
 
 ## Recipes (`default-features = false`)
 
@@ -21,18 +22,18 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 | Textured lit + IBL + post | `devtools,lighting,advanced-lighting,texture-rgba8,ibl,post` |
 | Baked V4/V6 glTF scene (BC) | `devtools,asset-scene,texture-buckets,lighting,advanced-lighting,profile-bc,ibl,post` (+ `baked-light` for V6 lightmaps) |
 | Per-mesh opaque shader function | `devtools,lighting,surface-shader` |
-| DAG UVs + blend + TAA | `devtools,lighting,showcase,taa` |
+| DAG UVs + blend + TAA | `devtools,lighting,texture-rgba8,textured-geometry,ibl,hdr-transparency,taa` |
 | Lean height fog / decals / HDR liquid / QOA / physics serde | `height-fog` (`STAGE_HEIGHT_FOG`, no `VELA_AERIAL`/froxels) · `decals` · `hdr-liquid` · `audio-qoa` · `physics-serde` |
 | Analytic haze + sky + blur | `devtools,aerial-perspective,sunset-clouds,mip-blur` |
 | ONNX models / NPU acceleration | `onnx` (`vela::onnx`, native inference, no GPU dependency) / `npu` (`onnx,gpu,clustered-lights,volumetric-fog`; runtime loaded on demand) |
-| 3D liquid + sprites | `pelagia` (`devtools,glsl,spatial,droplet,gpu-liquid,aetherloom,particle-sprites`) |
+| 3D liquid + sprites | `devtools,glsl,spatial,droplet,gpu-liquid,aetherloom,particle-sprites` |
 | Static sand, pouring and avalanches | `sand` (`vela-sand`, CPU) / `gpu-sand` (`sand,gpu`, in default; `vela::gpu::sand`) |
 | CPU muscle chains / HDR crawlers / interactive view | `crawlers` (`spatial`) / `gpu-crawlers` (`crawlers,hdr,gpu`) / `crawler-view` (`crawlers,devtools,preview`); `preview` = `desktop + anyhow` |
 | Indoor HDR water / static voxel collider cache | `hdr-water` (`water,hdr,gpu`) / `voxel-cache` (`spatial`) |
 | Build-time shader contracts (zero `wgpu`) / post serde | `shader-contracts` (`vela-post/contracts`, `vela-lighting/contracts`) · `post-serde` |
 | Audio EFX / strict physics serde | `audio-efx` (`vela-audio/efx`) · `physics-serde-strict` (`deny_unknown_fields`) |
 | Articulated ragdoll / 3D debug gizmos | `articulated` (`spatial`, opt-in) · `debug-draw` (`gpu`; included in `devtools`) |
-| Pluggable opaque render methods | `render-forward-plus`, `render-deferred-tiled`, `render-vis-compute`, `render-vrs-coarse`, `render-sw-raster`, `render-visibility-true`, `render-hybrid`, `render-all` (`gpu,hdr`, opt-in) |
+| Pluggable opaque render methods | `render-forward-plus`, `render-deferred-tiled`, `render-vis-compute`, `render-vrs-coarse`, `render-sw-raster`, `render-visibility-true`, `render-hybrid` (`gpu,hdr`, opt-in) |
 
 ## Implication Gotchas
 
@@ -43,7 +44,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 - `pbr-parallax` (`pbr`, `vela-texture/parallax`) enables POM in forward `gpu::Renderer` without `advanced-lighting`/`hdr`; `parallax` composes `pbr-parallax` + `advanced-lighting` (`vela-lighting/parallax`). Both compile `VELA_PARALLAX` into lit fragment shaders even when `default_parallax_scale == 0.0` — enable only when using height relief.
 - `pbr-glass` (`pbr`) enables forward `AlphaMode::Glass` sky-hemisphere dielectric reflection via `override FORWARD_GLASS` (zero cost on opaque/mask); `instance-uv-phase` (zero deps) enables per-instance `InstancedMesh` UV phase on CPU and forward `PbrBindings` (zero SSBO when unused); `texture-render-target` (`textures`, `vela-texture/render-target`) enables GPU-renderable `D2Array` allocation.
 - `dag_cull.glsl` compiles under `gpu`; `gpu-driven` gates `MULTI_DRAW_INDIRECT_COUNT` for both whole-instance Hi-Z culling and DAGs.
-- `showcase` = `texture-rgba8, textured-geometry, ibl, hdr-transparency`; `gameplay` = `character, input, events, prefab, navigation, ui`.
+- `gameplay` = `character, input, events, prefab, navigation, ui`.
 - `water`/`fluid` enable explicit SIMD kernels in `vela-water`/`vela-fluid`.
 
 ## `vela::prelude::*` vs Explicit Imports

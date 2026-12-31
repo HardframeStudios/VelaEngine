@@ -3,7 +3,6 @@
 //!
 //! Interactive:
 //!   cargo run --release --example render_methods
-//!   cargo run --release --example render_methods --features advanced-lighting,texture-rgba8,render-forward-plus,render-deferred-tiled,render-vis-compute,render-vrs-coarse
 //!
 //! Headless benchmark:
 //!   cargo run --release --example render_methods -- --benchmark --frames 60 --warmup 15
@@ -12,7 +11,6 @@
 pub mod assets;
 pub mod bench;
 pub mod metrics;
-#[cfg(feature = "neural-outdoors")]
 #[path = "../shared/outdoor_fields.rs"]
 pub mod outdoor_fields;
 pub mod report;
@@ -52,7 +50,6 @@ pub struct Options {
     pub benchmark: bool,
     pub switch_test: bool,
     pub scenarios: Vec<ScenarioId>,
-    #[cfg(feature = "neural-outdoors")]
     pub clouds: Option<String>,
     pub method: Option<RenderMethod>,
     pub resolution: [u32; 2],
@@ -80,7 +77,6 @@ impl Default for Options {
             benchmark: false,
             switch_test: false,
             scenarios: ScenarioId::ALL.to_vec(),
-            #[cfg(feature = "neural-outdoors")]
             clouds: None,
             method: None,
             resolution: DEFAULT_RES,
@@ -185,7 +181,6 @@ impl Options {
                     opts.sw_cluster_px = Some(value("--sw-cluster-px")?.parse()?);
                 }
                 "--moving" => opts.moving = true,
-                #[cfg(feature = "neural-outdoors")]
                 "--clouds" => opts.clouds = Some(value("--clouds")?),
                 "--output" => opts.output = Some(value("--output")?),
                 "--json" => opts.json = Some(value("--json")?),
@@ -195,7 +190,6 @@ impl Options {
             }
         }
         ensure!(opts.frames > 0, "--frames must be positive");
-        #[cfg(feature = "neural-outdoors")]
         if opts.clouds.is_some() {
             ensure!(
                 opts.scenarios == [ScenarioId::OverdrawFoliage]
@@ -213,7 +207,6 @@ impl Options {
 }
 
 pub fn print_help() {
-    #[cfg(feature = "neural-outdoors")]
     println!("--clouds FILE: cached sky for --scenario overdraw-foliage (B toggles it)");
     let keys: Vec<&str> = RenderMethod::all_available()
         .iter()
@@ -269,9 +262,7 @@ pub struct Demo {
     pub format: w::TextureFormat,
     pub size: [u32; 2],
     pub pipe: LightingPipeline,
-    #[cfg(feature = "neural-outdoors")]
     pub spare_clouds: Option<vela::lighting::gpu_surface::SurfaceState>,
-    #[cfg(feature = "neural-outdoors")]
     pub clouds_enabled: bool,
     pub hud: Hud,
     pub scenario: BuiltScenario,
@@ -306,7 +297,6 @@ impl Demo {
             .copied()
             .unwrap_or(ScenarioId::OverdrawFoliage);
         let scenario = build_scenario(initial_scenario, scenario_cfg, &mut pipe, &queue)?;
-        #[cfg(feature = "neural-outdoors")]
         outdoor_fields::install(&mut pipe, &queue, None, opts.clouds.as_deref())?;
         let method = opts.method.unwrap_or_default();
         let render_config = RenderMethodConfig::default();
@@ -325,9 +315,7 @@ impl Demo {
             format,
             size,
             pipe,
-            #[cfg(feature = "neural-outdoors")]
             spare_clouds: None,
-            #[cfg(feature = "neural-outdoors")]
             clouds_enabled: opts.clouds.is_some(),
             hud,
             orbit_angle: scenario.orbit.initial_angle,
@@ -363,20 +351,17 @@ impl Demo {
         pipe.settings.render_method = self.method;
         pipe.settings.render_config = self.render_config;
         self.orbit_angle = scenario.orbit.initial_angle;
-        #[cfg(feature = "neural-outdoors")]
+        // Same device, layout and target format; only the group
+        // references the old renderer's screen textures.
+        if let Some(state) = self.pipe.renderer.surface.take() {
+            self.spare_clouds = Some(state);
+        }
+        if next_id == ScenarioId::OverdrawFoliage
+            && self.clouds_enabled
+            && let Some(mut state) = self.spare_clouds.take()
         {
-            // Same device, layout and target format; only the group
-            // references the old renderer's screen textures.
-            if let Some(state) = self.pipe.renderer.surface.take() {
-                self.spare_clouds = Some(state);
-            }
-            if next_id == ScenarioId::OverdrawFoliage
-                && self.clouds_enabled
-                && let Some(mut state) = self.spare_clouds.take()
-            {
-                state.group = None;
-                pipe.renderer.surface = Some(state);
-            }
+            state.group = None;
+            pipe.renderer.surface = Some(state);
         }
         self.scenario = scenario;
         self.pipe = pipe;
@@ -583,7 +568,6 @@ impl WindowHost for Demo {
             Key::Named(NamedKey::Escape) => events.exit(),
             Key::Named(NamedKey::Space) => self.paused = !self.paused,
             Key::Character("h" | "H") => self.show_hud = !self.show_hud,
-            #[cfg(feature = "neural-outdoors")]
             Key::Character("b" | "B") if self.scenario.id == ScenarioId::OverdrawFoliage => {
                 std::mem::swap(&mut self.spare_clouds, &mut self.pipe.renderer.surface);
                 self.clouds_enabled = self.pipe.renderer.surface.is_some();
@@ -654,7 +638,6 @@ pub fn run_headless_single(gpu: GpuCtx<'_>, opts: &Options) -> Result<()> {
     );
     pipe.renderer.temporal_jitter = false;
     let mut built = build_scenario(scenario_id, scenario_cfg, &mut pipe, gpu.queue)?;
-    #[cfg(feature = "neural-outdoors")]
     outdoor_fields::install(&mut pipe, gpu.queue, None, opts.clouds.as_deref())?;
     pipe.settings.render_method = method;
 
@@ -741,7 +724,6 @@ pub fn main() -> Result<()> {
         let bench_cfg = BenchConfig {
             scenarios: opts.scenarios,
             resolutions,
-            #[cfg(feature = "neural-outdoors")]
             clouds: opts.clouds,
             method_filter: opts.method,
             scenario_cfg: ScenarioConfig {

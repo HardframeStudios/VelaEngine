@@ -1,6 +1,7 @@
 [workspace]
 # The runtime's clock and scheduler live in the dependency-free time core.
-members = ["crates/vela-time", "crates/vela-hardware", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-onnx", "crates/vela-ui", "crates/vela-fluid", "crates/vela-sand", "crates/vela-water", "crates/vela-web", "examples/web", "tests/benchmark", "tests/compare", "tests/lint", "tests/npu", "tests/web"]
+members = ["crates/vela-time", "crates/vela-hardware", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-onnx", "crates/vela-ui", "crates/vela-fluid", "crates/vela-sand", "crates/vela-water", "crates/vela-web", "examples", "examples/web", "tests/benchmark", "tests/compare", "tests/lint", "tests/npu", "tests/web"]
+default-members = [".", "examples"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -16,12 +17,13 @@ repository = "https://github.com/HardframeStudios/VelaEngine"
 
 [package]
 name = "vela-engine"
+autoexamples = false
 version = "0.1.15"
 edition.workspace = true
 description = "Vector Engine for Live Agents — a scene and simulation core with native rendering hooks"
 license-file.workspace = true
 repository.workspace = true
-include = ["build.rs", "src/**", "examples/**", "tests/**", "!tests/npu/assets/**", "!**/AGENTS.md", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
+include = ["build.rs", "src/**", "tests/**", "!tests/npu/assets/**", "!**/AGENTS.md", "README.md", "LICENSE", "Cargo.toml", "Cargo.lock"]
 
 [lib]
 name = "vela"
@@ -32,8 +34,7 @@ test = false
 default = [
     "texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj", "glsl", "clouds", "virtual-geometry",
     "devtools", "devtools-capture", "input", "events", "navigation", "ui-charts", "crawler-view",
-    "lighting", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "taa", "optics", "example-sound", "pelagia", "gpu-sand",
-    "npu", "neural-outdoors", "render-hybrid",
+    "lighting", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "taa", "optics", "gpu-sand",
 ]
 shader = ["dep:vela-shader"]
 shader-contracts = ["shader", "dep:vela-post", "vela-post/contracts", "dep:vela-lighting", "vela-lighting/contracts"]
@@ -57,8 +58,6 @@ audio-flac = ["audio-stream", "vela-audio/flac"]
 audio-wav = ["audio-stream", "vela-audio/wav"]
 audio-asset = ["audio", "vela-audio/archive"]
 audio-qoa = ["audio-asset", "vela-audio/archive-qoa"]
-example-sound = ["audio-voices", "audio-output"]
-audio-demo = ["devtools", "softbuffer", "ui", "input", "audio-room", "audio-output", "audio-hrtf", "audio-stream", "audio-scene", "audio-reverb"]
 animation = ["dep:vela-animation", "vela-animation/simd"]
 animation-blending = ["animation", "vela-animation/blending"]
 particles = ["dep:vela-particles", "vela-particles/cpu"]
@@ -78,8 +77,6 @@ gpu-water = ["water", "gpu"]
 hdr-water = ["water", "hdr", "gpu", "vela-lighting/hdr-water"]
 droplet = ["water", "vela-water/droplet"]
 fracture = ["collision", "vela-physics/fracture"]
-pelagia = ["devtools", "glsl", "spatial", "droplet", "gpu-liquid", "aetherloom", "particle-sprites"]
-animation-demo = ["advanced-lighting", "texture-rgba8", "csm", "animation-state", "root-motion", "gpu-skinning", "morph-targets", "character", "gpu-particles", "taa", "motion-vectors", "devtools"]
 animation-state = ["animation-blending", "vela-animation/state-machine"]
 root-motion = ["animation-blending", "vela-animation/root-motion"]
 skinning = ["animation", "vela-animation/skinning"]
@@ -118,8 +115,6 @@ asset-light = ["asset", "dag-uv"]
 baked-light = ["asset-light", "advanced-lighting", "vela-lighting/baked-light"]
 # A function of the application that changes a surface of `LightingPipeline` before it is lit.
 surface-shader = ["advanced-lighting", "vela-lighting/surface-shader"]
-# Optional example consumers of portable maps and live `cargo npu` weather.
-neural-outdoors = ["surface-shader", "glsl", "textured-geometry", "texture-rgba8", "sunset-clouds"]
 virtual-geometry = []
 asset = ["virtual-geometry", "dep:bytemuck", "bytemuck/extern_crate_alloc"]
 asset-compress = ["asset", "dep:miniz_oxide"]
@@ -133,7 +128,6 @@ visibility-streaming = ["texture-streaming", "pbr"]
 resource-streaming = ["range-streaming", "texture-buckets", "visibility-streaming"]
 pipeline-cache = ["gpu", "vela-shader/pipeline-cache"]
 gpu-driven = ["advanced-lighting", "vela-lighting/gpu-driven"]
-streaming-demo = ["resource-streaming", "gpu-driven", "pipeline-cache", "profile-bc", "textured-geometry", "mip-reuse"]
 mip-reuse = ["texture-streaming"]
 profile-bc = ["asset", "texture-bc1", "texture-bc4", "texture-bc5", "texture-bc6h", "texture-bc7"]
 profile-astc = ["asset", "texture-astc", "texture-rgba16f", "texture-rgba8"]
@@ -183,7 +177,6 @@ zstd = ["ktx2", "vela-texture/zstd"]
 hud = ["gpu", "dep:font8x8"]
 hud-images = ["hud"]
 desktop = ["gpu", "dep:winit"]
-atom = ["desktop", "hud", "diagnostics", "devtools"]
 csm = ["virtual-geometry", "dep:vela-lighting", "vela-lighting/csm"]
 shadow-cache = ["csm", "vela-lighting/shadow-cache"]
 taa = ["post", "vela-post/taa"]
@@ -208,7 +201,6 @@ volume-scattering = ["transmission", "vela-optics/scattering"]
 transmission-shadows = ["transmission", "vela-lighting/transmission-shadows"]
 caustics = ["transmission-shadows", "vela-optics/caustics"]
 optics = ["rough-transmission", "dispersion", "iridescence", "volume-scattering", "caustics"]
-showcase = ["texture-rgba8", "textured-geometry", "ibl", "hdr-transparency"]
 gtao = ["hdr", "vela-lighting/gtao"]
 contact-shadows = ["hdr", "vela-lighting/contact-shadows"]
 contact-filter = ["gpu", "contact-shadows", "vela-lighting/contact-filter"]
@@ -231,7 +223,6 @@ render-vrs-coarse = ["gpu", "hdr", "vela-lighting/render-vrs-coarse"]
 render-sw-raster = ["gpu", "hdr", "vela-lighting/render-sw-raster"]
 render-visibility-true = ["gpu", "hdr", "vela-lighting/render-visibility-true"]
 render-hybrid = ["gpu", "hdr", "render-vis-compute", "render-deferred-tiled", "render-vrs-coarse", "render-sw-raster", "vela-lighting/render-hybrid"]
-render-all = ["render-forward-plus", "render-deferred-tiled", "render-vis-compute", "render-vrs-coarse", "render-sw-raster", "render-visibility-true", "render-hybrid"]
 
 [build-dependencies]
 vela-shader = { path = "crates/vela-shader", version = "0.1.7", optional = true, features = ["glsl"] }
@@ -263,7 +254,7 @@ miniz_oxide = { version = "0.9", optional = true, default-features = false, feat
 
 [dev-dependencies]
 anyhow = "1"
-# Garden uses the GPU budget controller with its own spatial resolve, without TAA.
+# CPU tests exercise the resolution controller without TAA.
 vela-post = { path = "crates/vela-post", version = "0.1.8", default-features = false, features = ["resolution-budget"] }
 
 [target.'cfg(windows)'.dev-dependencies]
@@ -277,8 +268,6 @@ tobj = { version = "4.0.5", optional = true, default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = "0.4"
-# The examples can host their own weather worker; games never link the launcher.
-vela-npu = { path = "tests/npu" }
 # tests/shader_backends.rs runs the writers of every platform on this one.
 naga = { version = "30.0.2", default-features = false, features = ["wgsl-in", "wgsl-out", "spv-out", "msl-out", "hlsl-out", "glsl-out"] }
 
@@ -287,90 +276,6 @@ anyhow = { version = "1", optional = true }
 winit = { version = "0.30.13", optional = true }
 gilrs = { version = "0.11.2", optional = true }
 softbuffer = { version = "0.4.8", optional = true, default-features = false, features = ["wayland", "wayland-dlopen", "x11", "x11-dlopen"] }
-
-[[example]]
-name = "audio"
-required-features = ["devtools", "audio-demo"]
-
-[[example]]
-name = "studio"
-required-features = ["devtools", "ui-charts", "input", "preview"]
-
-[[example]]
-name = "gameplay"
-required-features = ["devtools", "gameplay", "preview"]
-
-[[example]]
-name = "pelagia"
-required-features = ["devtools", "pelagia", "preview"]
-
-[[example]]
-name = "arakis"
-required-features = ["devtools", "gpu-sand", "glsl", "preview"]
-
-[[example]]
-name = "swarm"
-required-features = ["devtools", "glsl", "input", "events", "navigation", "ui", "preview"]
-
-[[example]]
-name = "worms"
-required-features = ["devtools", "crawler-view"]
-
-[[example]]
-name = "optics"
-required-features = ["devtools", "glsl", "optics", "post", "ui", "input", "preview"]
-
-[[example]]
-name = "animation"
-required-features = ["devtools", "animation-blending", "gpu-skinning", "morph-targets", "collision", "input", "ui", "preview"]
-
-[[example]]
-name = "large_world"
-required-features = ["devtools", "glsl", "streaming-demo", "ui", "input", "preview"]
-
-[[example]]
-name = "baked"
-required-features = ["devtools", "asset", "textured-geometry", "hdr-transparency", "ibl", "texture-bc5", "texture-bc6h", "texture-bc7"]
-
-[[example]]
-name = "baked_light"
-required-features = ["lighting", "baked-light", "texture-rgba16f", "hud", "devtools", "preview"]
-
-[[example]]
-name = "surface_shader"
-required-features = ["lighting", "surface-shader", "glsl", "ibl", "ssr", "hdr-transparency", "texture-rgba8", "hud", "devtools", "preview"]
-
-[[example]]
-name = "atom"
-required-features = ["devtools", "clouds", "software", "input", "ui", "preview"]
-
-[[example]]
-name = "garden"
-required-features = ["lighting", "virtual-geometry", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "clouds", "devtools", "software", "glsl", "input", "ui", "preview"]
-
-[[example]]
-name = "terrain"
-required-features = ["lighting", "virtual-geometry", "devtools", "input", "ui", "preview"]
-
-[[example]]
-name = "shaders"
-required-features = ["devtools", "glsl", "input", "ui", "preview"]
-
-[[example]]
-name = "afterlight"
-required-features = ["taa", "glsl", "devtools", "ui", "input", "preview"]
-
-[[example]]
-name = "embedded"
-required-features = ["devtools", "glsl", "taa", "preview"]
-
-[[example]]
-name = "render_methods"
-required-features = ["devtools", "lighting", "sunset-clouds", "mip-blur", "aerial-perspective", "preview"]
-
-[[example]]
-name = "volumetrics"
-required-features = ["taa", "lighting", "devtools", "software", "input", "ui", "preview"]
 
 [lints]
 workspace = true

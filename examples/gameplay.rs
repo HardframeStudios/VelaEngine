@@ -1,4 +1,4 @@
-//! cargo run --release --example gameplay --features gameplay,gamepad
+//! cargo run --release --example gameplay
 //! Walk to the gold relays with WASD (or left stick), use E or south button.
 //! Navigate the dock with arrows and Enter, D-pad and Start, or the mouse;
 //! P pauses, T toggles the scout trail, B remaps the use key.

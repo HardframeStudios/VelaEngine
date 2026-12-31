@@ -7,8 +7,7 @@
 //! `--maximized --render-height 900` caps the 3D view but not the HUD.
 //! `--render-height auto` follows GPU timings (default for neural lighting windows).
 //! `--render-height native` fixes full resolution. Z toggles the cap/auto vs native.
-//! Add `--features showcase` for baked skylight and mapped surfaces.
-//! `--features neural-outdoors` adds `--canopy FILE` and `--clouds FILE` (N).
+//! Load baked fields with `--canopy FILE` and `--clouds FILE` (N).
 //! `cargo npu sci --model MODEL.onnx` runs a supplied FP16 SCI graph (L).
 //! `cargo run --release --example garden -- --froxels auto`
 //! runs built-in volumetric lighting from the scene (N toggles native/ONNX).
@@ -25,7 +24,6 @@ pub mod bench;
 pub mod budget;
 #[path = "garden_sim/devtools.rs"]
 pub mod devtools;
-#[cfg(feature = "neural-outdoors")]
 #[path = "garden_sim/exposure.rs"]
 pub mod exposure;
 #[path = "shared/feedback.rs"]
@@ -42,7 +40,6 @@ pub mod hud;
 #[cfg(feature = "npu")]
 #[path = "shared/neural_lighting.rs"]
 pub mod neural_lighting;
-#[cfg(feature = "neural-outdoors")]
 #[path = "shared/outdoor_fields.rs"]
 pub mod outdoor_fields;
 #[cfg(any(
@@ -59,7 +56,6 @@ pub mod resolution;
 pub mod shader_bench;
 #[path = "garden_sim/trail.rs"]
 pub mod trail;
-#[cfg(feature = "neural-outdoors")]
 #[path = "shared/weather.rs"]
 pub mod weather;
 #[path = "garden_sim/window.rs"]
@@ -93,18 +89,14 @@ pub mod options;
 pub use options::{Options, parse_args};
 
 pub struct GardenDemo {
-    #[cfg(feature = "neural-outdoors")]
     pub weather: Option<weather::Weather>,
-    #[cfg(feature = "neural-outdoors")]
     pub exposure: Option<exposure::Effect>,
     pub opts: Options,
     pub device: w::Device,
     pub queue: w::Queue,
     pub pipeline: LightingPipeline,
     pub resolution: resolution::Resolution,
-    #[cfg(feature = "neural-outdoors")]
     pub spare_fields: Option<vela::lighting::gpu_surface::SurfaceState>,
-    #[cfg(feature = "neural-outdoors")]
     pub spare_ao: Option<u32>,
     pub extractor: SceneLightingExtractor,
     pub hud: Hud,
@@ -223,7 +215,6 @@ impl GardenDemo {
                 roughness: 0.61 + 0.37 * moss,
             }
         })?;
-        #[cfg(feature = "neural-outdoors")]
         outdoor_fields::install(
             &mut pipeline,
             &queue,
@@ -231,15 +222,12 @@ impl GardenDemo {
             opts.clouds.as_deref(),
         )?;
         let cam_pos = opts.start + Vec3::Y * opts.altitude;
-        #[cfg(feature = "neural-outdoors")]
         let weather =
             opts.weather
                 .install(&mut pipeline, &queue, opts.scale as u32, cam_pos, world.sun)?;
-        #[cfg(feature = "neural-outdoors")]
         let spare_ao = opts
             .ambient
             .configure(&mut settings, opts.canopy.is_some() || opts.weather.ambient)?;
-        #[cfg(feature = "neural-outdoors")]
         if opts.replace_shafts {
             let Some(pass) = weather.as_ref().filter(|w| w.layout.transport) else {
                 anyhow::bail!("--replace-shafts needs live light transport");
@@ -266,7 +254,6 @@ impl GardenDemo {
         view.mesh_fade = Some(horizon::HANDOFF);
         view.table.force_rebuild = !opts.retained_table;
 
-        #[cfg(feature = "neural-outdoors")]
         let exposure = opts
             .exposure
             .as_ref()
@@ -282,18 +269,14 @@ impl GardenDemo {
             })
             .transpose()?;
         Ok(Self {
-            #[cfg(feature = "neural-outdoors")]
             exposure,
-            #[cfg(feature = "neural-outdoors")]
             weather,
             opts,
             device,
             queue,
             pipeline,
             resolution,
-            #[cfg(feature = "neural-outdoors")]
             spare_fields: None,
-            #[cfg(feature = "neural-outdoors")]
             spare_ao,
             extractor: SceneLightingExtractor::new(),
             hud,
@@ -320,7 +303,6 @@ impl GardenDemo {
     }
 
     pub fn rebuild_world(&mut self, scale: usize, lights: usize) -> Result<()> {
-        #[cfg(feature = "neural-outdoors")]
         if scale != self.opts.scale && self.weather.take().is_some() {
             self.opts.weather = weather::Options::default();
             if self.pipeline.renderer.surface.is_some() {
@@ -334,7 +316,6 @@ impl GardenDemo {
             self.pipeline.renderer.set_surface_shader(None);
             println!("Weather cleared: planting preset changed");
         }
-        #[cfg(feature = "neural-outdoors")]
         if scale != self.opts.scale && self.opts.canopy.take().is_some() {
             // A different planting invalidates the original atlas, not the sky.
             let enabled = self.pipeline.renderer.surface.is_some();
@@ -544,7 +525,6 @@ impl GardenDemo {
         let sun_radius = DirectionalLight::primary_from_scene(&self.world.scene)
             .map_or(self.world.sun.source_radius, |(_, d)| d.source_radius);
         self.world.sun = vela::lighting::sun_from_light(scene_light, sun_radius);
-        #[cfg(feature = "neural-outdoors")]
         if let Some(weather) = &mut self.weather {
             if self.opts.benchmark && self.time.frame == u64::from(self.opts.warmup) + 1 {
                 weather.stats = weather::Stats::default();
@@ -630,7 +610,6 @@ impl GardenDemo {
         )?;
         let resolved = resolve.map_or(target, |pass| &pass.color);
         let scene_target = resolved;
-        #[cfg(feature = "neural-outdoors")]
         let scene_target = match self.exposure.as_mut().filter(|effect| effect.enabled) {
             Some(effect) => effect.prepare(&self.device, &self.pipeline),
             None => scene_target,
@@ -645,7 +624,6 @@ impl GardenDemo {
             &mut self.extractor,
             self.world.scene.background,
         );
-        #[cfg(feature = "neural-outdoors")]
         if let Some(effect) = self.exposure.as_mut().filter(|effect| effect.enabled) {
             effect.apply(
                 &self.device,
@@ -676,7 +654,6 @@ impl GardenDemo {
                 .and_then(vela::diagnostics::NpuStats::from_lighting),
             ..Default::default()
         };
-        #[cfg(feature = "neural-outdoors")]
         let work = self
             .weather
             .as_ref()
@@ -754,7 +731,6 @@ impl GardenDemo {
         let mut status = std::mem::take(&mut self.status);
         status.push_str(" | ");
         self.geometry_status(&mut status);
-        #[cfg(feature = "neural-outdoors")]
         if let Some(weather) = &self.weather {
             status.push_str(" | ");
             status.push_str(weather.readout());
@@ -837,53 +813,46 @@ pub fn fmt_ms(v: Option<f64>) -> String {
 }
 
 fn main() -> Result<()> {
-    #[cfg(all(
-        feature = "npu",
-        feature = "neural-outdoors",
-        not(target_arch = "wasm32")
-    ))]
+    #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
     if vela_npu::example_worker()? {
         return Ok(());
     }
     let opts = parse_args()?;
-    #[cfg(feature = "neural-outdoors")]
-    {
-        if opts.exposure.is_some() {
-            anyhow::ensure!(
-                !opts.software && opts.shader_mode == shader_bench::ShaderMode::Lighting,
-                "SCI requires the lighting renderer on GPU"
-            );
-            anyhow::ensure!(
-                !opts.benchmark || opts.single,
-                "SCI benchmarks require --single"
-            );
-        }
-        if let Some(path) = &opts.dump_crowns {
-            return world::dump_crowns(path, opts.scale);
-        }
-        if let Some(path) = &opts.dump_occluders {
-            return world::dump_occluders(path, opts.scale);
-        }
-        if let Some(path) = &opts.dump_heights {
-            return weather::dump_heights(path, 512, 128., world::height);
-        }
+    if opts.exposure.is_some() {
         anyhow::ensure!(
-            opts.weather.source.is_none() || !opts.benchmark || opts.single,
-            "weather benchmarks require --single"
+            !opts.software && opts.shader_mode == shader_bench::ShaderMode::Lighting,
+            "SCI requires the lighting renderer on GPU"
         );
-        opts.weather.validate(
-            opts.render_method,
-            opts.software
-                || opts.canopy.is_some()
-                || opts.clouds.is_some()
-                || opts.shader_mode != shader_bench::ShaderMode::Lighting,
-        )?;
         anyhow::ensure!(
-            (opts.canopy.is_none() && opts.clouds.is_none())
-                || (!opts.software && matches!(opts.render_method.key(), "vis-prepass" | "hybrid")),
-            "outdoor fields require --method vis-prepass or hybrid on GPU"
+            !opts.benchmark || opts.single,
+            "SCI benchmarks require --single"
         );
     }
+    if let Some(path) = &opts.dump_crowns {
+        return world::dump_crowns(path, opts.scale);
+    }
+    if let Some(path) = &opts.dump_occluders {
+        return world::dump_occluders(path, opts.scale);
+    }
+    if let Some(path) = &opts.dump_heights {
+        return weather::dump_heights(path, 512, 128., world::height);
+    }
+    anyhow::ensure!(
+        opts.weather.source.is_none() || !opts.benchmark || opts.single,
+        "weather benchmarks require --single"
+    );
+    opts.weather.validate(
+        opts.render_method,
+        opts.software
+            || opts.canopy.is_some()
+            || opts.clouds.is_some()
+            || opts.shader_mode != shader_bench::ShaderMode::Lighting,
+    )?;
+    anyhow::ensure!(
+        (opts.canopy.is_none() && opts.clouds.is_none())
+            || (!opts.software && matches!(opts.render_method.key(), "vis-prepass" | "hybrid")),
+        "outdoor fields require --method vis-prepass or hybrid on GPU"
+    );
     if opts.software {
         return run_software(opts);
     }

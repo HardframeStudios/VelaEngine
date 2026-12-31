@@ -10,7 +10,7 @@
     feature = "virtual-geometry",
     not(target_arch = "wasm32")
 ))]
-use crate::baked_light::{Bench, SIZE};
+use crate::baked_light::Bench;
 use anyhow::{Context, Result, ensure};
 use vela::{
     gpu::wgpu as w,
@@ -301,6 +301,7 @@ fn files_bring_their_environments() -> Result<()> {
 #[cfg(feature = "decals")]
 #[test]
 fn a_decal_is_lit_like_its_wall() -> Result<()> {
+    use crate::baked_light::SIZE;
     use vela::lighting::{DecalInstance, HdrDecalsConfig, HdrDecalsPass};
     let Some(mut b) = Bench::new()? else {
         return Ok(());
@@ -373,6 +374,7 @@ fn a_decal_is_lit_like_its_wall() -> Result<()> {
 #[cfg(all(feature = "gpu-crawlers", feature = "hdr-liquid"))]
 #[test]
 fn crawlers_and_liquid_are_lit_from_the_right_side() -> Result<()> {
+    use crate::baked_light::SIZE;
     use vela::{
         fluid::Liquid,
         glam::Vec3A,

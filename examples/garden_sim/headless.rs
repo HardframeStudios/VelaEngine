@@ -39,7 +39,6 @@ pub fn run_headless(opts: Options) -> Result<()> {
             neural_lighting::report(&demo.pipeline, opts.neural_lighting.as_ref())?;
         }
 
-        #[cfg(feature = "neural-outdoors")]
         if let Some(effect) = &mut demo.exposure {
             effect.report();
         }

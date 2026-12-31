@@ -108,7 +108,7 @@ fn sets(sets: impl IntoIterator<Item = (&'static str, String)>) -> Result<(), St
         let start = Instant::now();
         let library = ["-p", package, "--lib", "--no-default-features"];
         let examples: &[&str] = if features.split_whitespace().any(|f| f == "preview") {
-            &["--examples"]
+            &["-p", "vela-examples", "--examples"]
         } else {
             &[]
         };

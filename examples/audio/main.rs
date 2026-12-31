@@ -1,4 +1,4 @@
-//! Echo Labyrinth — cargo run --release --example audio --features audio-demo
+//! Echo Labyrinth — cargo run --release --example audio
 //! Click a material, then an interior wall to paint. Right-click a panel to sample.
 //! U: fill panels, M: mixed reset, A/T: absorption/transmission, F: pulse frequency.
 //! V: show direction of smoothed acoustic power at the panel probes.

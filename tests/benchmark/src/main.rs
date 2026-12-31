@@ -148,11 +148,11 @@ fn build() -> Outcome<PathBuf> {
     let packages = workspace["packages"]
         .as_array()
         .ok_or("no Cargo packages")?;
-    let engine = packages
+    let examples = packages
         .iter()
-        .find(|p| p["name"] == "vela-engine")
-        .ok_or("no vela-engine")?;
-    for item in engine["targets"].as_array().ok_or("no Cargo targets")? {
+        .find(|p| p["name"] == "vela-examples")
+        .ok_or("no vela-examples")?;
+    for item in examples["targets"].as_array().ok_or("no Cargo targets")? {
         if item["kind"][0] == "example" {
             let name = item["name"].as_str().ok_or("unnamed example")?;
             if name != "baked"
@@ -164,7 +164,7 @@ fn build() -> Outcome<PathBuf> {
         }
     }
     for args in [
-        &["-p", "vela-engine", "--examples"][..],
+        &["-p", "vela-engine", "-p", "vela-examples", "--examples"][..],
         &["-p", "vela-bake", "--bin", "vela-bake"],
     ] {
         let status = Command::new(&cargo)

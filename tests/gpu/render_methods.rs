@@ -1,6 +1,8 @@
 //! End-to-end GPU parity & real-time switching tests across all compiled `RenderMethod` variants.
 #![cfg(all(
-    feature = "render-all",
+    feature = "render-forward-plus",
+    feature = "render-visibility-true",
+    feature = "render-hybrid",
     feature = "lighting",
     not(target_arch = "wasm32")
 ))]

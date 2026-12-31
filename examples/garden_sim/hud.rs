@@ -47,7 +47,6 @@ pub enum Command {
     /// M: lighting, GLSL or TSL woodland shader.
     Shader,
     /// L: bypass the SCI low-light pass.
-    #[cfg(feature = "neural-outdoors")]
     Exposure,
     /// V: present mode.
     Vsync,
@@ -279,7 +278,6 @@ impl GardenDemo {
         if let Some((us, bytes)) = readout.shader {
             write!(shader, "CMPL {us:.0} US  WGSL {bytes} B")?;
         }
-        #[cfg(feature = "neural-outdoors")]
         if shader.is_empty()
             && let Some(weather) = &self.weather
         {
@@ -507,7 +505,6 @@ impl GardenDemo {
         let [q0, q1] = hint("Q/E", "SUN");
         let [h0, h1] = hint("H", "HUD");
         let shader = tab(&o.shader_tab, Command::Shader);
-        #[cfg(feature = "neural-outdoors")]
         let shader = match &self.exposure {
             Some(effect) if self.opts.shader_mode == ShaderMode::Lighting => tab(
                 match (effect.mode(), effect.enabled) {
@@ -553,7 +550,6 @@ impl GardenDemo {
         let toggles: [Element<'_, Command>; 7] = std::array::from_fn(|i| {
             let (stage, label) = STAGES[i];
             let enabled = self.settings.stage_enabled(stage);
-            #[cfg(feature = "neural-outdoors")]
             if stage == STAGE_GTAO
                 && !enabled
                 && self.opts.weather.ambient

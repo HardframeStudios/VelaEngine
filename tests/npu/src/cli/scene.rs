@@ -41,9 +41,7 @@ impl Scene {
                 "--release",
                 "--locked",
                 "-p",
-                "vela-engine",
-                "--features",
-                "render-all,neural-outdoors",
+                "vela-examples",
                 "--example",
                 name,
                 "--message-format=json-render-diagnostics",
@@ -141,7 +139,7 @@ impl Scene {
         Ok(depth)
     }
 
-    pub fn weather(&self, assets: &Path, side: usize) -> Result<PathBuf> {
+    pub fn weather(&self, noise: &Path, side: usize) -> Result<PathBuf> {
         let mountain = self.preset == TERRAIN;
         let source = if mountain { MOUNTAIN } else { GROVE };
         let h = downsample(&self.heights()?, source, side);
@@ -158,7 +156,7 @@ impl Scene {
         let mut data = vec![f16::ZERO; INPUTS * pixels];
         // Soil grain, cloud bank and fine mist are the original periodic FP16
         // training inputs, shared by both scenes. No clamped prediction cache.
-        let mut noise = GzDecoder::new(fs::File::open(assets.join("weather.f16.gz"))?);
+        let mut noise = GzDecoder::new(fs::File::open(noise)?);
         noise.read_exact(bytemuck::cast_slice_mut(&mut data[5 * pixels..8 * pixels]))?;
         ensure!(noise.read(&mut [0])? == 0, "wrong weather noise resolution");
         let slope_scale = if mountain { 1.25 } else { 0.45 };

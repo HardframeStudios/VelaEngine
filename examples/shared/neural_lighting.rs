@@ -8,7 +8,7 @@ use vela::{
 
 pub fn install(pipeline: &mut LightingPipeline, target: &Target) -> Result<()> {
     #[cfg(not(target_arch = "wasm32"))]
-    if let Err(error) = vela_npu::cli::runtime::example() {
+    if let Err(error) = vela_npu::cli::runtime::example(target) {
         if target != &Target::Auto {
             return Err(error);
         }

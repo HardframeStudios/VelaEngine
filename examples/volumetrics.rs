@@ -7,17 +7,16 @@
 //!   cargo run --release --example volumetrics -- --no-npu
 //!   cargo run --release --example volumetrics -- --froxels npu --lamps-only
 //!   cargo run --release --example volumetrics -- --post taa
-//!   cargo run --release --features motion-vectors --example volumetrics -- --post vectors
-//!   cargo run --release --features temporal-upscaling --example volumetrics -- --post upscale
-//!   cargo run --release --features dynamic-resolution --example volumetrics -- --post dynamic
-//!   cargo run --release --features ssr --example volumetrics -- --post ssr
+//!   cargo run --release --example volumetrics -- --post vectors
+//!   cargo run --release --example volumetrics -- --post upscale
+//!   cargo run --release --example volumetrics -- --post dynamic
+//!   cargo run --release --example volumetrics -- --post ssr
 //!   cargo run --release --example volumetrics -- --headless --post rain --output /tmp/volumetrics_post.ppm
 //!   cargo run --release --example volumetrics -- --headless --benchmark --post bodycam --save
 //!
 //! Controls: 1-6 switch presets | [ / ] Mie droplet diameter (um) | V cycle DebugView | O cycle Post | P pause | WASD move
 //! N toggles the loaded ONNX volume against native GPU fog on the same scene.
 
-//! Add `--features showcase` for baked skylight and mapped surfaces.
 #[path = "volumetrics_sim/bench.rs"]
 pub mod bench;
 #[path = "volumetrics_sim/devtools.rs"]

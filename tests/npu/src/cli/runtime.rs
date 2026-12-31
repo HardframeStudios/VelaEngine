@@ -11,18 +11,62 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
 };
+use vela_onnx::Target;
 
 pub const VERSION: &str = "1.32.0";
 
+/// Only consulted on a cache miss. A supplied runtime may have providers
+/// that the pinned Microsoft archive doesn't ship.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Download {
+    LocalOnly,
+    Inference,
+    NeuralEngine,
+    Metal,
+}
+
+impl Download {
+    pub fn for_target(target: &Target) -> Self {
+        match target {
+            Target::Auto | Target::Npu => Self::NeuralEngine,
+            Target::Gpu => Self::Metal,
+            Target::Cpu => Self::Inference,
+            Target::Exact(_) => Self::LocalOnly,
+        }
+    }
+
+    pub fn available(self, platform: &str) -> bool {
+        match self {
+            Self::LocalOnly => false,
+            Self::Inference => true,
+            // Only the macOS archive includes Core ML. Check for the ANE
+            // before fetching it: an arm64 VM need not expose the device.
+            Self::Metal => platform == "osx-arm64",
+            Self::NeuralEngine => {
+                platform == "osx-arm64"
+                    && Command::new("/usr/sbin/ioreg")
+                        .args(["-r", "-n", "ane", "-d", "1"])
+                        .output()
+                        .is_ok_and(|out| out.status.success() && !out.stdout.is_empty())
+            }
+        }
+    }
+}
+
 /// Cargo places examples one directory deeper than the lab executable.
 /// Share its verified runtime, including custom target directories and triples.
-pub fn example() -> Result<vela_onnx::Runtime> {
+pub fn example(request: &Target) -> Result<vela_onnx::Runtime> {
     let exe = env::current_exe()?;
     let target = exe
         .ancestors()
         .nth(3)
         .context("missing Cargo target directory")?;
-    let path = resolve(None, &target.join("npu"), env::var_os("CARGO").is_none())?;
+    let download = if env::var_os("CARGO").is_some() {
+        Download::for_target(request)
+    } else {
+        Download::LocalOnly
+    };
+    let path = resolve(None, &target.join("npu"), download)?;
     vela_onnx::Runtime::open(path)
 }
 
@@ -70,15 +114,15 @@ impl Dist {
         })
     }
 
-    pub fn install(&self, cache: &Path, offline: bool) -> Result<PathBuf> {
+    pub fn install(&self, cache: &Path, download: Download) -> Result<PathBuf> {
         let name = format!("onnxruntime-{}-{VERSION}", self.platform);
         let folder = cache.join(&name);
         let file = format!("{}onnxruntime{}", consts::DLL_PREFIX, consts::DLL_SUFFIX);
         let path = folder.join(&file);
         if !path.exists() {
             ensure!(
-                !offline,
-                "offline and {} missing; supply --runtime or ORT_DYLIB_PATH",
+                download.available(self.platform),
+                "no suitable runtime download for {download:?}; {} missing; supply --runtime or ORT_DYLIB_PATH",
                 path.display()
             );
             fs::create_dir_all(&folder)?;
@@ -154,7 +198,7 @@ pub fn verify(path: &Path, expected: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn resolve(explicit: Option<PathBuf>, cache: &Path, offline: bool) -> Result<PathBuf> {
+pub fn resolve(explicit: Option<PathBuf>, cache: &Path, download: Download) -> Result<PathBuf> {
     if let Some(path) = explicit.or_else(|| env::var_os("ORT_DYLIB_PATH").map(PathBuf::from)) {
         return path
             .canonicalize()
@@ -168,6 +212,10 @@ pub fn resolve(explicit: Option<PathBuf>, cache: &Path, offline: bool) -> Result
     if bundled.is_file() {
         return Ok(bundled);
     }
-    let offline = offline || env::var("CARGO_NET_OFFLINE").is_ok_and(|s| s == "true");
-    Dist::host()?.install(cache, offline)
+    let download = if env::var("CARGO_NET_OFFLINE").is_ok_and(|s| s == "true") {
+        Download::LocalOnly
+    } else {
+        download
+    };
+    Dist::host()?.install(cache, download)
 }

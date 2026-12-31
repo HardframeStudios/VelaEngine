@@ -2847,7 +2847,6 @@ dependencies = [
  "vela-hardware",
  "vela-lighting",
  "vela-navigation",
- "vela-npu",
  "vela-onnx",
  "vela-optics",
  "vela-particles",
@@ -2862,6 +2861,20 @@ dependencies = [
  "wgpu",
  "winapi-util",
  "winit",
+]
+
+[[package]]
+name = "vela-examples"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "glam",
+ "pollster",
+ "vela-engine",
+ "vela-npu",
+ "vela-post",
+ "winapi-util",
 ]
 
 [[package]]

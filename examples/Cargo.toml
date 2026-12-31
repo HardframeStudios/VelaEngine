@@ -1,0 +1,214 @@
+[package]
+name = "vela-examples"
+version = "0.0.0"
+edition.workspace = true
+publish = false
+
+# Demo defaults belong here, not in the engine's dependency graph.
+[features]
+default = [
+    "devtools", "devtools-capture", "preview", "glsl", "software", "input", "ui", "ui-charts",
+    "events", "navigation", "gameplay", "gamepad", "crawler-view", "gpu-sand", "optics", "clouds",
+    "lighting", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "area-lights", "npu",
+    "surface-shader", "ssr", "motion-vectors", "dynamic-resolution",
+    "render-forward-plus", "render-visibility-true", "render-hybrid",
+    "asset-scene", "animation-asset", "baked-light", "texture-rgba16f", "packed-vertices", "ktx2",
+    "audio-voices", "audio-output", "audio-occlusion", "audio-wav", "audio-vorbis", "audio-opus", "audio-flac",
+    "animation-demo", "audio-demo", "pelagia", "showcase", "streaming-demo",
+    "collision",
+]
+
+animation-demo = ["advanced-lighting", "texture-rgba8", "vela/csm", "vela/animation-state", "vela/root-motion", "gpu-skinning", "morph-targets", "vela/character", "vela/gpu-particles", "taa", "motion-vectors", "devtools"]
+audio-demo = ["devtools", "vela/softbuffer", "ui", "input", "vela/audio-room", "audio-output", "vela/audio-hrtf", "vela/audio-stream", "vela/audio-scene", "vela/audio-reverb"]
+pelagia = ["devtools", "glsl", "vela/spatial", "vela/droplet", "vela/gpu-liquid", "vela/aetherloom", "vela/particle-sprites"]
+showcase = ["texture-rgba8", "textured-geometry", "ibl", "hdr-transparency"]
+streaming-demo = ["resource-streaming", "vela/gpu-driven", "pipeline-cache", "vela/profile-bc", "texture-bc5", "texture-bc6h", "texture-bc7", "textured-geometry", "vela/mip-reuse"]
+
+advanced-lighting = ["vela/advanced-lighting", "pbr"]
+aerial-perspective = ["vela/aerial-perspective"]
+animation-asset = ["vela/animation-asset", "animation-blending", "morph-targets"]
+animation-blending = ["vela/animation-blending"]
+area-lights = ["vela/area-lights"]
+asset = ["vela/asset"]
+asset-scene = ["vela/asset-scene", "asset"]
+audio-flac = ["vela/audio-flac"]
+audio-occlusion = ["vela/audio-occlusion"]
+audio-opus = ["vela/audio-opus"]
+audio-output = ["vela/audio-output"]
+audio-voices = ["vela/audio-voices"]
+audio-vorbis = ["vela/audio-vorbis"]
+audio-wav = ["vela/audio-wav"]
+baked-light = ["vela/baked-light"]
+clouds = ["vela/clouds"]
+collision = ["vela/collision"]
+crawler-view = ["vela/crawler-view"]
+devtools = ["vela/devtools"]
+devtools-capture = ["vela/devtools-capture"]
+dynamic-resolution = ["vela/dynamic-resolution", "temporal-upscaling"]
+events = ["vela/events"]
+gamepad = ["vela/gamepad"]
+gameplay = ["vela/gameplay"]
+glsl = ["vela/glsl"]
+gpu-sand = ["vela/gpu-sand"]
+gpu-skinning = ["vela/gpu-skinning"]
+hdr-transparency = ["vela/hdr-transparency"]
+ibl = ["vela/ibl"]
+input = ["vela/input"]
+ktx2 = ["vela/ktx2"]
+lighting = ["vela/lighting"]
+mesh-fade = ["vela/mesh-fade"]
+mip-blur = ["vela/mip-blur"]
+morph-targets = ["vela/morph-targets"]
+motion-vectors = ["vela/motion-vectors"]
+navigation = ["vela/navigation"]
+npu = ["vela/npu", "dep:vela-npu"]
+optics = ["vela/optics"]
+packed-vertices = ["vela/packed-vertices"]
+pbr = ["vela/pbr"]
+pipeline-cache = ["vela/pipeline-cache"]
+post = ["vela/post"]
+preview = ["vela/preview"]
+render-deferred-tiled = ["vela/render-deferred-tiled"]
+render-forward-plus = ["vela/render-forward-plus"]
+render-hybrid = ["vela/render-hybrid", "render-vis-compute", "render-deferred-tiled", "render-vrs-coarse", "render-sw-raster"]
+render-sw-raster = ["vela/render-sw-raster"]
+render-vis-compute = ["vela/render-vis-compute"]
+render-visibility-true = ["vela/render-visibility-true"]
+render-vrs-coarse = ["vela/render-vrs-coarse"]
+resource-streaming = ["vela/resource-streaming"]
+software = ["vela/software"]
+ssr = ["vela/ssr"]
+sunset-clouds = ["vela/sunset-clouds"]
+surface-shader = ["vela/surface-shader", "advanced-lighting"]
+taa = ["vela/taa", "post"]
+temporal-upscaling = ["vela/temporal-upscaling", "taa"]
+texture-bc5 = ["vela/texture-bc5"]
+texture-bc6h = ["vela/texture-bc6h"]
+texture-bc7 = ["vela/texture-bc7"]
+texture-rgba16f = ["vela/texture-rgba16f"]
+texture-rgba8 = ["vela/texture-rgba8"]
+textured-geometry = ["vela/textured-geometry", "advanced-lighting"]
+ui = ["vela/ui"]
+ui-charts = ["vela/ui-charts"]
+
+[dev-dependencies]
+vela = { package = "vela-engine", path = "..", default-features = false }
+vela-post = { path = "../crates/vela-post", default-features = false, features = ["resolution-budget"] }
+anyhow = "1"
+bytemuck = { version = "1.25.2", features = ["derive"] }
+glam = { version = "0.34.3", default-features = false, features = ["std"] }
+pollster = "0.4"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+vela-npu = { path = "../tests/npu", optional = true }
+
+[target.'cfg(windows)'.dev-dependencies]
+winapi-util = "0.1"
+
+[[example]]
+name = "audio"
+path = "audio/main.rs"
+required-features = ["devtools", "audio-demo"]
+
+[[example]]
+name = "studio"
+path = "studio.rs"
+required-features = ["devtools", "ui-charts", "input", "preview"]
+
+[[example]]
+name = "gameplay"
+path = "gameplay.rs"
+required-features = ["devtools", "gameplay", "preview"]
+
+[[example]]
+name = "pelagia"
+path = "pelagia/main.rs"
+required-features = ["devtools", "pelagia", "preview"]
+
+[[example]]
+name = "arakis"
+path = "arakis/main.rs"
+required-features = ["devtools", "gpu-sand", "glsl", "preview"]
+
+[[example]]
+name = "swarm"
+path = "swarm/main.rs"
+required-features = ["devtools", "glsl", "input", "events", "navigation", "ui", "preview"]
+
+[[example]]
+name = "worms"
+path = "worms/main.rs"
+required-features = ["devtools", "crawler-view"]
+
+[[example]]
+name = "optics"
+path = "optics/main.rs"
+required-features = ["devtools", "glsl", "optics", "post", "ui", "input", "preview"]
+
+[[example]]
+name = "animation"
+path = "animation.rs"
+required-features = ["devtools", "animation-blending", "gpu-skinning", "morph-targets", "collision", "input", "ui", "preview"]
+
+[[example]]
+name = "large_world"
+path = "large_world.rs"
+required-features = ["devtools", "glsl", "streaming-demo", "ui", "input", "preview"]
+
+[[example]]
+name = "baked"
+path = "baked.rs"
+required-features = ["devtools", "asset", "textured-geometry", "hdr-transparency", "ibl", "texture-bc5", "texture-bc6h", "texture-bc7"]
+
+[[example]]
+name = "baked_light"
+path = "baked_light/main.rs"
+required-features = ["lighting", "baked-light", "texture-rgba16f", "devtools", "preview"]
+
+[[example]]
+name = "surface_shader"
+path = "surface_shader/main.rs"
+required-features = ["lighting", "surface-shader", "glsl", "ibl", "ssr", "hdr-transparency", "texture-rgba8", "devtools", "preview"]
+
+[[example]]
+name = "atom"
+path = "atom.rs"
+required-features = ["devtools", "clouds", "software", "input", "ui", "preview"]
+
+[[example]]
+name = "garden"
+path = "garden.rs"
+required-features = ["lighting", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "clouds", "devtools", "software", "glsl", "surface-shader", "texture-rgba8", "input", "ui", "preview"]
+
+[[example]]
+name = "terrain"
+path = "terrain.rs"
+required-features = ["lighting", "glsl", "surface-shader", "textured-geometry", "texture-rgba8", "devtools", "input", "ui", "preview"]
+
+[[example]]
+name = "shaders"
+path = "shaders.rs"
+required-features = ["devtools", "glsl", "input", "ui", "preview"]
+
+[[example]]
+name = "afterlight"
+path = "afterlight/main.rs"
+required-features = ["taa", "glsl", "devtools", "ui", "input", "preview"]
+
+[[example]]
+name = "embedded"
+path = "embedded/main.rs"
+required-features = ["devtools", "glsl", "taa", "preview"]
+
+[[example]]
+name = "render_methods"
+path = "render_methods/main.rs"
+required-features = ["devtools", "lighting", "sunset-clouds", "mip-blur", "aerial-perspective", "glsl", "surface-shader", "texture-rgba8", "preview"]
+
+[[example]]
+name = "volumetrics"
+path = "volumetrics.rs"
+required-features = ["taa", "lighting", "devtools", "software", "input", "ui", "preview"]
+
+[lints]
+workspace = true

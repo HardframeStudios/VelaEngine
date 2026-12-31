@@ -176,7 +176,7 @@ impl Debris {
             module: &module,
             entry_point: Some("classify"),
             compilation_options: Default::default(),
-            cache: vela_shader::pipeline_cache!(device),
+            cache: vela::vela_shader::pipeline_cache!(device),
         });
         let compute_group = device.create_bind_group(&w::BindGroupDescriptor {
             label: None,
@@ -315,7 +315,7 @@ impl Debris {
             }),
             multisample: Default::default(),
             multiview_mask: None,
-            cache: vela_shader::pipeline_cache!(device),
+            cache: vela::vela_shader::pipeline_cache!(device),
         });
         Ok(Self {
             classify,

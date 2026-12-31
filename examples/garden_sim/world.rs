@@ -386,7 +386,6 @@ pub fn tree_library(rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Vec<Mesh>
 /// Grounded objects for the optional ambient transport head. One little-endian
 /// (x, z, footprint radius, height) record per patch, rock or tree trunk.
 /// The crown is separate: the weather graph already predicts its sky coverage.
-#[cfg(feature = "neural-outdoors")]
 pub fn dump_occluders(path: &str, scale: usize) -> Result<()> {
     use std::io::Write;
     let world = build_world_with(scale, 0, None)?;
@@ -413,7 +412,6 @@ pub fn dump_occluders(path: &str, scale: usize) -> Result<()> {
 
 /// Static crown footprint in world metres. Use the same tree geometry and
 /// seeded placements as the demo, not a second generator in the NPU lab.
-#[cfg(feature = "neural-outdoors")]
 pub fn dump_crowns(path: &str, scale: usize) -> Result<()> {
     use std::io::Write;
     let world = build_world_with(scale, 0, None)?;

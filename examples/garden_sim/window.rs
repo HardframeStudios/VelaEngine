@@ -103,7 +103,6 @@ impl GardenHost {
                 d.set_occlusion(d.opts.occlusion);
             }
             Command::Shader => d.opts.shader_mode = d.opts.shader_mode.next(),
-            #[cfg(feature = "neural-outdoors")]
             Command::Exposure => {
                 if let Some(effect) = &mut d.exposure {
                     effect.enabled = !effect.enabled;
@@ -139,7 +138,6 @@ impl GardenHost {
             }
             Command::Stage(7) => {
                 d.settings.toggle_stage(vela::lighting::STAGE_GOD_RAYS);
-                #[cfg(feature = "neural-outdoors")]
                 if d.weather
                     .as_ref()
                     .is_some_and(crate::weather::Weather::integrates_mist)
@@ -176,7 +174,6 @@ impl GardenHost {
                     let next = self.demo.pipeline.settings.render_method.next();
                     self.demo.pipeline.settings.render_method = next;
                 }
-                #[cfg(feature = "neural-outdoors")]
                 "n" => {
                     std::mem::swap(
                         &mut self.demo.spare_fields,
@@ -350,7 +347,6 @@ impl WindowHost for GardenHost {
                     pass.paused = !pass.paused;
                     return Ok(());
                 }
-                #[cfg(feature = "neural-outdoors")]
                 if !event.repeat
                     && let Some(weather) = &mut self.demo.weather
                     && weather.key(
@@ -372,7 +368,6 @@ impl WindowHost for GardenHost {
                     }
                     return Ok(());
                 }
-                #[cfg(feature = "neural-outdoors")]
                 if matches!(event.physical_key, PhysicalKey::Code(KeyL))
                     && !event.repeat
                     && self.demo.exposure.is_some()
@@ -397,7 +392,6 @@ impl WindowHost for GardenHost {
 
 pub fn run(opts: Options) -> Result<()> {
     let title = "Vela · Garden · Wildwood | WASD move | Space fly | Click to capture mouse | Esc release | Q/E sun | H HUD";
-    #[cfg(feature = "neural-outdoors")]
     let title = if opts.weather.source.is_some() {
         crate::weather::TITLE
     } else {

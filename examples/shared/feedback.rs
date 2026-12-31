@@ -1,6 +1,6 @@
 //! A short, quiet confirmation for discrete dock actions. No output device
 //! is opened by captures, benchmarks, or idle windows.
-#[cfg(feature = "example-sound")]
+#[cfg(all(feature = "audio-voices", feature = "audio-output"))]
 use vela::audio::{
     AudioControl, AudioRenderer, Clip,
     output::{Output, cpal},
@@ -8,12 +8,12 @@ use vela::audio::{
 
 #[derive(Default)]
 pub struct Feedback {
-    #[cfg(feature = "example-sound")]
+    #[cfg(all(feature = "audio-voices", feature = "audio-output"))]
     pub output: std::cell::OnceCell<Option<(AudioControl, cpal::Stream)>>,
 }
 
 impl Feedback {
-    #[cfg(feature = "example-sound")]
+    #[cfg(all(feature = "audio-voices", feature = "audio-output"))]
     pub fn channel(rate: u32) -> (AudioControl, AudioRenderer) {
         let frames = (0..rate / 24)
             .map(|i| {
@@ -25,7 +25,7 @@ impl Feedback {
         AudioRenderer::channel(rate, [Clip::new(rate, frames)], 4, 4, 8)
     }
 
-    #[cfg(feature = "example-sound")]
+    #[cfg(all(feature = "audio-voices", feature = "audio-output"))]
     pub fn open() -> anyhow::Result<(AudioControl, cpal::Stream)> {
         let output = Output::system()?;
         let (control, mut renderer) = Self::channel(output.config.sample_rate());
@@ -37,7 +37,7 @@ impl Feedback {
     }
 
     pub fn click(&mut self) {
-        #[cfg(feature = "example-sound")]
+        #[cfg(all(feature = "audio-voices", feature = "audio-output"))]
         {
             // Remember unavailable devices too; don't retry on every keypress.
             self.output.get_or_init(|| {

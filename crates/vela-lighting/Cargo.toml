@@ -58,7 +58,6 @@ render-vrs-coarse = ["hdr", "gpu"]
 render-sw-raster = ["hdr", "gpu"]
 render-visibility-true = ["hdr", "gpu"]
 render-hybrid = ["render-vis-compute", "render-deferred-tiled", "render-vrs-coarse", "render-sw-raster"]
-render-all = ["render-forward-plus", "render-deferred-tiled", "render-vis-compute", "render-vrs-coarse", "render-sw-raster", "render-visibility-true", "render-hybrid"]
 
 [build-dependencies]
 vela-shader = { path = "../vela-shader", version = "0.1.7", optional = true, features = ["glsl"] }

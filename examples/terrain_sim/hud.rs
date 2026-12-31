@@ -265,13 +265,10 @@ impl TerrainDemo {
             if over { chrome::AMBER } else { chrome::INK },
             chrome::OFF,
         );
-        #[cfg(feature = "neural-outdoors")]
         let weather = self
             .weather
             .as_ref()
             .map_or("", crate::weather::Weather::readout);
-        #[cfg(not(feature = "neural-outdoors"))]
-        let weather = "";
         let body = [
             row(&header).gap(8. * k),
             row(&graph).gap(0.),

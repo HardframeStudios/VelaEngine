@@ -16,6 +16,8 @@ pub use model::*;
 pub use query::*;
 pub use serde_json;
 pub use serde_json::{Value, json};
+#[cfg(all(target_os = "android", feature = "android-preview"))]
+pub use winit as android_winit;
 
 use anyhow::{Context, anyhow};
 use std::{

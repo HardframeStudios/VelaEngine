@@ -57,22 +57,22 @@ pub const EFFECTS: [(&str, KeyCode); 5] = [
     ("shade", KeyCode::KeyY),
 ];
 pub const CLIMATES: [(&str, [f32; 2]); 3] = [
-    ("Rain", [0.86, 0.32]),
+    ("Rain", protocol::INITIAL_CLIMATE),
     ("Frost", [0.89, 0.93]),
     ("Dry", [0.06, 0.04]),
 ];
 
-#[derive(Clone, Debug)]
 pub enum Source {
     #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
-    Auto,
+    Ready(Box<(Link, Frame)>),
     Field(String),
     Live(String),
 }
 
-#[derive(Clone, Debug)]
 pub struct Options {
     pub source: Option<Source>,
+    #[cfg(feature = "npu")]
+    pub plugins: Vec<(String, String)>,
     pub ambient: bool,
     pub hz: Option<u32>,
     pub field_hz: Option<u32>,
@@ -83,6 +83,8 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             source: None,
+            #[cfg(feature = "npu")]
+            plugins: Vec::with_capacity(1),
             ambient: false,
             hz: None,
             field_hz: None,
@@ -109,24 +111,52 @@ pub fn uniform_vectors(layout: Layout) -> usize {
 impl Options {
     /// Explicit fields and renderer choices take priority over demo defaults.
     #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
-    pub fn auto(&mut self, method: &mut RenderMethod) -> bool {
+    pub fn auto(&mut self, method: &mut RenderMethod, preset: u32) -> bool {
         if self.source.is_some()
             || self.field_hz.is_some()
             || !matches!(method.key(), "vis-prepass" | "hybrid")
         {
             return false;
         }
+        // Probe the actual model and keep the warmed worker. The automatic
+        // preset has no camera-dependent atlas, so no scene is needed yet.
+        let plugins = std::mem::take(&mut self.plugins);
+        let ready = vela_npu::cli::example_weather(preset, &plugins, |path| {
+            let (link, frame) = Link::open(path, preset, protocol::View::default())?;
+            ensure!(
+                frame.target == "NPU" && !frame.layout.transport,
+                "unexpected automatic weather endpoint or layout"
+            );
+            Ok((link, frame))
+        });
+        match ready {
+            Ok(pair) => self.source = Some(Source::Ready(Box::new(pair))),
+            Err(error) => {
+                eprintln!("NPU weather unavailable; using native GPU rendering: {error:#}");
+                *self = Self::default();
+                return false;
+            }
+        }
         if !std::env::args_os().any(|arg| arg == "--method")
             && let Some(hybrid) = RenderMethod::from_key("hybrid")
         {
             *method = hybrid;
         }
-        self.source = Some(Source::Auto);
         true
     }
 
     pub fn parse(&mut self, flag: &str, value: String) -> Result<()> {
         match flag {
+            #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+            "--plugin" => {
+                let plugin = vela_npu::cli::pair(&value).map_err(anyhow::Error::msg)?;
+                ensure!(
+                    !self.plugins.iter().any(|(name, _)| *name == plugin.0),
+                    "duplicate --plugin name {}",
+                    plugin.0
+                );
+                self.plugins.push(plugin);
+            }
             "--weather" | "--weather-live" => {
                 ensure!(self.source.is_none(), "select only one weather source");
                 self.source = Some(if flag == "--weather" {
@@ -163,6 +193,11 @@ impl Options {
     }
 
     pub fn validate(&self, method: RenderMethod, conflict: bool) -> Result<()> {
+        #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+        ensure!(
+            self.plugins.is_empty(),
+            "--plugin NAME=PATH requires automatic NPU weather in a window"
+        );
         ensure!(
             self.hz.is_none() || !matches!(self.source, None | Some(Source::Field(_))),
             "--weather-hz needs --weather-live"
@@ -188,26 +223,19 @@ impl Options {
     }
 
     pub fn install(
-        &self,
+        &mut self,
         pipe: &mut LightingPipeline,
         queue: &w::Queue,
         preset: u32,
         eye: Vec3,
         sun: SunLight,
     ) -> Result<Option<Weather>> {
-        let (mut link, initial) = match &self.source {
+        let (mut link, initial) = match self.source.take() {
             None => return Ok(None),
             #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
-            Some(Source::Auto) => {
-                match vela_npu::cli::example_weather(preset, |path| {
-                    Link::open(path, preset, view(eye, sun))
-                }) {
-                    Ok((link, frame)) => (Some(link), frame),
-                    Err(error) => {
-                        eprintln!("NPU weather unavailable; using native GPU rendering: {error:#}");
-                        return Ok(None);
-                    }
-                }
+            Some(Source::Ready(pair)) => {
+                let (link, frame) = *pair;
+                (Some(link), frame)
             }
             Some(Source::Field(path)) => {
                 let mut file = File::open(path)?;
@@ -235,7 +263,7 @@ impl Options {
                 )
             }
             Some(Source::Live(path)) => {
-                let (link, frame) = Link::open(path, preset, view(eye, sun))?;
+                let (link, frame) = Link::open(&path, preset, view(eye, sun))?;
                 (Some(link), frame)
             }
         };
@@ -323,10 +351,12 @@ impl Options {
             spare: None,
             climate: 0,
             conditions: CLIMATES[0].1,
+            field_controls: protocol::initial_controls(),
             schedule: Schedule::new(self.hz.unwrap_or(DEFAULT_HZ), self.field_hz, view(eye, sun)),
             banks: Banks::default(),
             eyes: [eye; 2],
             seconds: 0.,
+            presentation: 0.,
             stats: Stats::default(),
         };
         weather.uniforms(queue);
@@ -358,10 +388,12 @@ pub struct Weather {
     pub spare: Option<SurfaceState>,
     pub climate: usize,
     pub conditions: [f32; 2],
+    pub field_controls: protocol::Controls,
     pub schedule: Schedule,
     pub banks: Banks,
     pub eyes: [Vec3; 2],
     pub seconds: f64,
+    pub presentation: f64,
     pub stats: Stats,
 }
 
@@ -431,11 +463,11 @@ impl Weather {
 
     pub fn uniforms(&self, queue: &w::Queue) {
         let params = [
-            self.banks.fields.params(self.seconds, self.mask),
+            self.banks.fields.params(self.presentation, self.mask),
             self.eyes[0].extend(0.).to_array(),
             self.eyes[1].extend(0.).to_array(),
-            self.banks.lighting.params(self.seconds, 0),
-            self.banks.fog.params(self.seconds, 0),
+            self.banks.lighting.params(self.presentation, 0),
+            self.banks.fog.params(self.presentation, 0),
         ];
         let words = params.map(|v| v.map(f32::to_le_bytes));
         let count = uniform_vectors(self.layout);
@@ -449,7 +481,7 @@ impl Weather {
     /// Translate water vapour across the deck and project two crown heights
     /// relative to the reference azimuth. Motion is in world units, never UV
     /// offsets derived from the camera. Preserve identical speed at both sizes.
-    pub fn controls(&self, sun: SunLight) -> [[u8; 4]; protocol::COMMAND / 4] {
+    pub fn controls(&self, sun: SunLight) -> protocol::Controls {
         let scale = self.layout.side as f32 / 256.;
         let t = self.seconds as f32;
         let (dx, dz) = if self.layout.preset == TERRAIN {
@@ -467,7 +499,7 @@ impl Weather {
             dx * 19.,
             dz * 19.,
         ];
-        let mut words = [[0; 4]; protocol::COMMAND / 4];
+        let mut words = protocol::Controls::default();
         let (motion, climate) = words.split_at_mut(offsets.len());
         motion.copy_from_slice(&offsets.map(|v| ((v * scale).round() as i32).to_le_bytes()));
         // Rain bands replenish standing water between bursts. As the
@@ -479,7 +511,8 @@ impl Weather {
     }
 
     pub fn upload(&mut self, queue: &w::Queue, frame: &Frame) -> Result<()> {
-        self.banks.advance(self.layout, &self.schedule);
+        self.banks
+            .advance(self.layout, &self.schedule, self.presentation);
         let [x, y, z, ..] = self.schedule.view;
         self.eyes = [
             self.eyes[1],
@@ -504,12 +537,20 @@ impl Weather {
         Ok(())
     }
 
-    pub fn advance(&mut self, queue: &w::Queue, eye: Vec3, sun: SunLight, dt: f64) -> Result<()> {
-        if self.link.is_none() || self.spare.is_some() || dt <= 0. {
+    pub fn advance(
+        &mut self,
+        queue: &w::Queue,
+        eye: Vec3,
+        sun: SunLight,
+        dt: f64,
+        wall: std::time::Duration,
+    ) -> Result<()> {
+        if self.link.is_none() || self.spare.is_some() {
             return Ok(());
         }
+        self.presentation += wall.as_secs_f64();
         self.seconds += dt;
-        self.stats.active_s += dt;
+        self.stats.active_s += wall.as_secs_f64();
         // Ease into the new weather rather than popping the whole snow line.
         let blend = 1. - (-1.4 * dt as f32).exp();
         for (current, target) in self.conditions.iter_mut().zip(CLIMATES[self.climate].1) {
@@ -518,8 +559,9 @@ impl Weather {
         let Some(link) = &mut self.link else {
             return Ok(());
         };
+        let received = link.receive()?;
         let mut idle = link.idle.take();
-        if let Some(frame) = link.receive()? {
+        if let Some(frame) = received {
             let start = Instant::now();
             self.upload(queue, &frame)?;
             self.stats.upload_ms += start.elapsed().as_secs_f64() * 1e3;
@@ -537,21 +579,27 @@ impl Weather {
             idle = Some(frame.data);
         }
         if let Some(data) = idle {
-            let request = self
-                .schedule
-                .request(self.seconds, view(eye, sun), self.mask & FOG != 0);
-            let command = request.map(|update| Control {
-                update,
-                weather: if update == Update::Full {
-                    self.controls(sun)
-                } else {
-                    Default::default()
-                },
-                view: self.schedule.view,
+            let request = self.schedule.request(
+                self.presentation,
+                (dt > 0.).then_some(self.seconds),
+                self.layout,
+                view(eye, sun),
+                self.mask & FOG != 0,
+            );
+            let command = request.map(|update| {
+                if self.schedule.refresh_fields {
+                    self.field_controls = self.controls(sun);
+                }
+                Control {
+                    update,
+                    weather: self.field_controls,
+                    view: self.schedule.view,
+                }
             });
             if let Some(link) = &mut self.link {
                 if let Some(command) = command {
                     link.requests.try_send((command, data))?;
+                    link.pending_since = Some(Instant::now());
                 } else {
                     link.idle = Some(data);
                 }

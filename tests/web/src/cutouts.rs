@@ -11,7 +11,7 @@ use vela::{
 /// Frames to wait for the browser's compiler.
 const PATIENCE: u32 = 2_000;
 
-/// A solid ball in clusters and a whole masked box under the sun. Returns after how many frames
+/// A solid panel in clusters and a whole masked box under the sun. Returns after how many frames
 /// they had shaders of their own.
 pub async fn check(device: &w::Device, queue: &w::Queue, target: &w::Texture) -> Checked<u32> {
     let view = target.create_view(&Default::default());
@@ -41,13 +41,17 @@ pub async fn check(device: &w::Device, queue: &w::Queue, target: &w::Texture) ->
         .add("sun")
         .at(2., 3., 4.)
         .with(DirectionalLight::new(Vec3::ONE, 3.));
-    let ball = Geometry::sphere_geometry(1., 32, 16)
-        .and_then(|ball| ball.clustered(32))
-        .map_err(text)?;
+    // As in tests/gpu/coverage.rs, keep adjacent faces parallel. On Metal removing `discard`
+    // can change face derivatives at triangle edges on a sphere, even with identical coverage.
+    let panel = Geometry::surface(16, 16, |u, v| {
+        Vertex::new(Vec3::new((u - 0.5) * 1.5, (v - 0.5) * 2., 0.), Vec3::Z)
+    })
+    .and_then(|panel| panel.clustered(32))
+    .map_err(text)?;
     scene
-        .add("ball")
-        .at(-0.8, 0., 0.)
-        .with(Mesh::new(ball, Vec3::ONE).with_material_id(0));
+        .add("panel")
+        .at(-1., 0., 0.)
+        .with(Mesh::new(panel, Vec3::ONE).with_material_id(0));
     let block = Geometry::box_geometry(1., 1., 1.).map_err(text)?;
     scene
         .add("box")
@@ -61,6 +65,14 @@ pub async fn check(device: &w::Device, queue: &w::Queue, target: &w::Texture) ->
         return Err("the first frame waited for the shaders of solid surfaces".into());
     }
     let first = read_back(device, queue, target).await?;
+    // Require both draw paths to be visible, even when both frames agree on an empty image.
+    let pixels = first.as_chunks::<4>().0;
+    let center = (SIZE * (SIZE / 2)) as usize;
+    for (name, x) in [("panel", SIZE / 4), ("box", 3 * SIZE / 4)] {
+        if pixels[center + x as usize] == pixels[0] {
+            return Err(format!("missing {name} before the shaders split"));
+        }
+    }
     let mut frames = 1;
     while !(pipe.splits_cutouts && pipe.splits_shadow_cutouts) {
         if frames == PATIENCE {
@@ -73,7 +85,7 @@ pub async fn check(device: &w::Device, queue: &w::Queue, target: &w::Texture) ->
     }
     let split = read_back(device, queue, target).await?;
     let off = first.iter().zip(&split).filter(|(a, b)| a != b).count();
-    if off != 0 || first.iter().all(|byte| *byte == first[0]) {
+    if off != 0 {
         return Err(format!("{off} values changed with the shaders"));
     }
     Ok(frames)

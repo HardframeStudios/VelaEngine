@@ -22,7 +22,7 @@ animation-demo = ["advanced-lighting", "texture-rgba8", "vela/csm", "vela/animat
 audio-demo = ["devtools", "vela/softbuffer", "ui", "input", "vela/audio-room", "audio-output", "vela/audio-hrtf", "vela/audio-stream", "vela/audio-scene", "vela/audio-reverb"]
 pelagia = ["devtools", "glsl", "vela/spatial", "vela/droplet", "vela/gpu-liquid", "vela/aetherloom", "vela/particle-sprites"]
 showcase = ["texture-rgba8", "textured-geometry", "ibl", "hdr-transparency"]
-streaming-demo = ["resource-streaming", "vela/gpu-driven", "pipeline-cache", "vela/profile-bc", "texture-bc5", "texture-bc6h", "texture-bc7", "textured-geometry", "vela/mip-reuse"]
+streaming-demo = ["resource-streaming", "vela/gpu-driven", "pipeline-cache", "vela/profile-bc", "vela/profile-astc", "texture-bc5", "texture-bc6h", "texture-bc7", "textured-geometry", "vela/mip-reuse"]
 
 advanced-lighting = ["vela/advanced-lighting", "pbr"]
 aerial-perspective = ["vela/aerial-perspective"]
@@ -101,6 +101,9 @@ pollster = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 vela-npu = { path = "../tests/npu", optional = true }
+
+[target.'cfg(target_os = "android")'.dev-dependencies]
+vela = { package = "vela-engine", path = "..", default-features = false, features = ["android-preview"] }
 
 [target.'cfg(windows)'.dev-dependencies]
 winapi-util = "0.1"

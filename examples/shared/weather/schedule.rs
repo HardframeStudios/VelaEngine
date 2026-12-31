@@ -27,9 +27,11 @@ impl Cadence {
 pub struct Schedule {
     pub fast: Cadence,
     pub fields: Cadence,
-    pub sent_at: f64,
     pub view: View,
     pub update: Update,
+    /// A coupled worker needs a full packet even for a camera-only refresh.
+    /// Resend the last field controls in that case rather than advancing them.
+    pub refresh_fields: bool,
     pub light_changed: bool,
     pub moved: bool,
 }
@@ -39,9 +41,9 @@ impl Schedule {
         Self {
             fast: Cadence::new(hz),
             fields: Cadence::new(field_hz.unwrap_or(hz)),
-            sent_at: 0.,
             view,
             update: Update::Full,
+            refresh_fields: false,
             light_changed: false,
             moved: false,
         }
@@ -49,15 +51,26 @@ impl Schedule {
 
     /// Called only when the previous frame has been received. A change of
     /// sun, sky or ground invalidates *both* the lighting and the fog atlas.
-    pub fn request(&mut self, now: f64, view: View, mist: bool) -> Option<Update> {
+    /// `now` is presentation time. The weather clock stops on pause, but
+    /// the camera can still move and existing blends must finish.
+    pub fn request(
+        &mut self,
+        now: f64,
+        weather: Option<f64>,
+        layout: Layout,
+        view: View,
+        mist: bool,
+    ) -> Option<Update> {
         if now < self.fast.next {
             return None;
         }
         self.fast.consume(now);
-        self.light_changed = self.view[3..] != view[3..];
-        self.moved = self.view[..3] != view[..3];
-        self.update = if now >= self.fields.next {
-            self.fields.consume(now);
+        self.light_changed = layout.transport && self.view[3..] != view[3..];
+        self.moved = layout.transport && self.view[..3] != view[..3];
+        let due = weather.filter(|&t| t >= self.fields.next);
+        self.refresh_fields = due.is_some();
+        self.update = if let Some(t) = due {
+            self.fields.consume(t);
             Update::Full
         } else if self.light_changed {
             Update::Relight
@@ -66,7 +79,11 @@ impl Schedule {
         } else {
             return None;
         };
-        self.sent_at = now;
+        // Only split streams have an update byte. Older workers always
+        // read the complete control packet, even for a camera-only change.
+        if !layout.split {
+            self.update = Update::Full;
+        }
         self.view = view;
         Some(self.update)
     }
@@ -94,10 +111,10 @@ impl Default for Blend {
 }
 
 impl Blend {
-    pub fn advance(&mut self, layout: Layout, sent_at: f64, period: f64) {
+    pub fn advance(&mut self, layout: Layout, received_at: f64, period: f64) {
         self.from = self.to;
         self.to = layout.layers - self.from;
-        self.start = sent_at;
+        self.start = received_at;
         self.period = period;
     }
 
@@ -115,8 +132,10 @@ pub struct Banks {
 }
 
 impl Banks {
-    pub fn advance(&mut self, layout: Layout, schedule: &Schedule) {
-        let t = schedule.sent_at;
+    pub fn advance(&mut self, layout: Layout, schedule: &Schedule, received_at: f64) {
+        // Latency must not count as interpolation: even an overdue prediction
+        // contributes zero on its first displayed frame.
+        let t = received_at;
         let slow = schedule.fields.period;
         let fast = schedule.fast.period;
         if schedule.update == Update::Full {

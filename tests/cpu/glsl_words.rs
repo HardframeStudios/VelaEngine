@@ -1,4 +1,5 @@
-//! Words of GLSL that mean something else outside a layout, and shadow levels that fold to zero.
+//! Words of GLSL that mean something else outside a layout, shadow levels that fold to zero,
+//! and arrays of arrays whose dimensions the GLSL front end reads in the other order.
 
 #[cfg(feature = "glsl")]
 #[test]
@@ -51,5 +52,45 @@ void main() {{ color=vec4(textureLod(sampler2DShadow(tex,cmp),vec3(0.),{lod})); 
     for other in ["1.0/2.0", "vec2(1.,0.).x", "gl_FragCoord.x"] {
         assert!(sample(other).is_err_and(|e| e.to_string().contains("level 0")));
     }
+    Ok(())
+}
+
+#[cfg(feature = "glsl")]
+#[test]
+pub fn glsl_rejects_reversed_array_extents() -> anyhow::Result<()> {
+    use vela::shader::{ShaderContract, compile_glsl_str};
+    let contract = ShaderContract::new("arrays").fragment_entry("main");
+    let compile = |body: &str| {
+        let src = format!(
+            "#version 450\n#define DIMS [2][3]\nlayout(location=0) out vec4 color;\n{body}"
+        );
+        compile_glsl_str(&src, &[], contract.clone())
+    };
+    for declaration in [
+        "float a[2][3];",
+        "float a DIMS;",
+        "float[2] b[3]; float a[2] /* ] */ [3];",
+        "float[2][3] a;",
+        "float b, a[2][3];",
+    ] {
+        let body = format!("void main(){{ {declaration} color=vec4(a[0][0]); }}");
+        let Err(error) = compile(&body) else {
+            anyhow::bail!("accepted {declaration}")
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("glsl:4:") && message.contains("float[3] a[2]"),
+            "{message}"
+        );
+    }
+    let member = "struct G { float g[2][3]; }; void main(){ G s; color=vec4(s.g[0][0]); }";
+    assert!(compile(member).is_err_and(|e| e.to_string().contains("`float[3] g[2]`")));
+    compile(
+        "#if 0
+float bad[2][3];
+#endif
+void main(){ float[3] a[2]; float b[2][1+1]; float c[2][3][2];
+    color=vec4(max(0.,a[1][2])+b[1][1]+c[1][2][0]); }",
+    )?;
     Ok(())
 }

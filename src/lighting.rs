@@ -818,7 +818,7 @@ impl LightingPipeline {
                 #[cfg(feature = "shadow-cache")]
                 let (caching_active, rebuild_static_mask, composite_clean_mask, hit_mask) = (
                     extracted.cache_plan.caching_active,
-                    extracted.cache_plan.rebuild_static_mask,
+                    extracted.cache_plan.raster_static_mask(),
                     extracted.cache_plan.composite_clean_mask,
                     extracted.cache_plan.hit_mask,
                 );

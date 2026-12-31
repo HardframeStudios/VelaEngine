@@ -629,7 +629,7 @@ impl SceneLightingExtractor {
             }
         }
         #[cfg(feature = "shadow-cache")]
-        let (caching_active, rebuild_static_mask) = {
+        let (caching_active, rebuild_static_mask, transient) = {
             let mut cache_cfg = settings.cache;
             cache_cfg.sun_cone = sun.angular_radius(settings.fog.sun_angular_radius).tan();
             cache_cfg.enabled &= settings.stage_enabled(STAGE_SHADOW_CACHE);
@@ -647,18 +647,23 @@ impl SceneLightingExtractor {
             self.telemetry.cache_hits_total = self.shadow_cache.total_hits;
             self.telemetry.cache_misses_total = self.shadow_cache.total_misses;
             for c in 0..count {
-                if (plan.rebuild_static_mask & (1u8 << c)) != 0
-                    && (!settings.cache.settle_resting || self.settle_cooldown[c] > 0)
+                if plan.transient_static_mask & (1 << c) != 0
+                    || (plan.rebuild_static_mask & (1 << c) != 0
+                        && (!settings.cache.settle_resting || self.settle_cooldown[c] > 0))
                 {
                     self.settled_pages[c].clear();
                 }
             }
-            (plan.caching_active, plan.rebuild_static_mask)
+            (
+                plan.caching_active,
+                plan.raster_static_mask(),
+                plan.transient_static_mask,
+            )
         };
         #[cfg(not(feature = "shadow-cache"))]
-        let (caching_active, rebuild_static_mask) = {
+        let (caching_active, rebuild_static_mask, transient) = {
             let _ = static_rev;
-            (false, ((1u16 << count) - 1) as u8)
+            (false, ((1u16 << count) - 1) as u8, 0u8)
         };
 
         let content = (table.id, table.caster_version);
@@ -870,7 +875,7 @@ impl SceneLightingExtractor {
                 if slabs.active & (1u8 << c) == 0 {
                     continue;
                 }
-                let (lod, texel) = if static_pass {
+                let (lod, texel) = if static_pass && transient & (1 << c) == 0 {
                     // A static page can outlive the current camera footprint.
                     let page = &set.slices[c];
                     (
@@ -890,7 +895,9 @@ impl SceneLightingExtractor {
                     0.0
                 };
                 #[cfg(feature = "shadow-cache")]
-                let can_settle = settings.cache.settle_resting && self.settle_cooldown[c] == 0;
+                let can_settle = transient & (1 << c) == 0
+                    && settings.cache.settle_resting
+                    && self.settle_cooldown[c] == 0;
                 #[cfg(not(feature = "shadow-cache"))]
                 let can_settle = false;
                 let (statics, movables, combined) = (
@@ -950,10 +957,14 @@ impl SceneLightingExtractor {
                 if (rebuild_static_mask & (1u8 << i)) != 0 {
                     self.static_lists[i].finalize();
                     #[cfg(feature = "shadow-cache")]
-                    self.remember_baked_page_with_settle(
-                        i,
-                        settings.cache.settle_resting && self.settle_cooldown[i] == 0,
-                    );
+                    if transient & (1 << i) == 0 {
+                        self.remember_baked_page_with_settle(
+                            i,
+                            settings.cache.settle_resting && self.settle_cooldown[i] == 0,
+                        );
+                    } else {
+                        self.static_pages[i].clear();
+                    }
                     #[cfg(not(feature = "shadow-cache"))]
                     self.remember_baked_page(i);
                     static_total += self.static_lists[i].caster_count();

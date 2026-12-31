@@ -50,7 +50,6 @@ pub const HEIGHT: u32 = 720;
 /// Side of the square terrain in meters.
 pub const EXTENT: f32 = 1600.0;
 
-#[derive(Clone, Debug)]
 pub struct Options {
     /// Quads per side: `size * size * 2` triangles.
     pub size: u32,
@@ -111,7 +110,7 @@ impl Default for Options {
             single: false,
             micro: false,
             save: false,
-            vsync: false,
+            vsync: vela::gpu::DEFAULT_VSYNC,
             hud: true,
             headless: false,
             benchmark: false,
@@ -139,7 +138,7 @@ pub fn parse_args() -> Result<Options> {
             "--no-npu" => auto_weather = false,
             "--alpine" => o.alpine = Some(value("--alpine")?),
             "--weather" | "--weather-live" | "--weather-off" | "--weather-hz"
-            | "--weather-field-hz" => o.weather.parse(&arg, value(&arg)?)?,
+            | "--weather-field-hz" | "--plugin" => o.weather.parse(&arg, value(&arg)?)?,
             "--replace-gtao" | "--no-gtao" => o.ambient.select(&arg)?,
             "--dump-heights" => o.dump_heights = Some(value("--dump-heights")?),
             "--size" => o.size = value("--size")?.parse::<u32>()?.clamp(16, 4000),
@@ -190,16 +189,19 @@ pub fn parse_args() -> Result<Options> {
             "--headless" => o.headless = true,
             "--benchmark" => (o.benchmark, o.headless) = (true, true),
             "--vsync" => o.vsync = true,
+            "--no-vsync" => o.vsync = false,
             "--no-hud" => o.hud = false,
             other => anyhow::bail!("unknown option: {other}"),
         }
     }
     #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
     if auto_weather
+        && o.dump_heights.is_none()
         && !o.headless
         && o.alpine.is_none()
         && o.ambient != outdoor_fields::Ambient::Replace
-        && o.weather.auto(&mut o.render_method)
+        && o.weather
+            .auto(&mut o.render_method, weather::protocol::TERRAIN)
         && !std::env::args_os().any(|arg| arg == "--size")
     {
         o.size = 1024;
@@ -350,7 +352,7 @@ pub struct TerrainDemo {
 }
 impl TerrainDemo {
     pub fn new(
-        opts: Options,
+        mut opts: Options,
         adapter: &w::Adapter,
         format: w::TextureFormat,
         (width, height): (u32, u32),
@@ -554,13 +556,20 @@ impl TerrainDemo {
         };
         view.capture(&mut self.scene, self.camera, width, height)?;
         let sun = sun_from_light(Light::from_scene(&self.scene), self.pipeline.sun_radius);
-        if !self.paused
-            && let Some(weather) = &mut self.weather
-        {
+        if let Some(weather) = &mut self.weather {
             if self.opts.benchmark && self.time.frame == u64::from(self.opts.warmup) + 1 {
                 weather.stats = weather::Stats::default();
             }
-            weather.advance(&self.queue, self.cam_pos, sun, wall.as_secs_f64())?;
+            let dt = if self.paused { 0. } else { wall.as_secs_f64() };
+            if let Err(error) = weather.advance(&self.queue, self.cam_pos, sun, dt, wall) {
+                if self.opts.benchmark {
+                    return Err(error.context("weather worker failed during Terrain benchmark"));
+                }
+                eprintln!("Weather worker failed; using native GPU rendering: {error:#}");
+                self.pipeline.renderer.set_surface_shader(None);
+                self.weather = None;
+                self.opts.weather = weather::Options::default();
+            }
         }
         let settings = self.pipeline.settings;
         self.pipeline.sync_shadow_cache(&mut extractor);
@@ -712,7 +721,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
         ),
     )?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
-    let mut demo = TerrainDemo::new(opts.clone(), &adapter, format, (WIDTH, HEIGHT))?;
+    let mut demo = TerrainDemo::new(opts, &adapter, format, (WIDTH, HEIGHT))?;
     let texture = demo.device.create_texture(&w::TextureDescriptor {
         label: Some("vela terrain offscreen"),
         size: w::Extent3d {
@@ -728,8 +737,8 @@ pub fn run_headless(opts: Options) -> Result<()> {
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    let frames = opts.frames.unwrap_or(120).max(20);
-    if opts.benchmark || opts.micro {
+    let frames = demo.opts.frames.unwrap_or(120).max(20);
+    if demo.opts.benchmark || demo.opts.micro {
         bench::run(&mut demo, &adapter.get_info(), &view)?;
     } else {
         for _ in 0..frames {
@@ -738,9 +747,9 @@ pub fn run_headless(opts: Options) -> Result<()> {
         }
         println!("{}", demo.status);
     }
-    if let Some(path) = &opts.output {
+    if let Some(path) = demo.opts.output.take() {
         demo.draw(&view, WIDTH, HEIGHT)?;
-        vela::devtools::readback::save_image(&demo.device, &demo.queue, &texture, path)?;
+        vela::devtools::readback::save_image(&demo.device, &demo.queue, &texture, &path)?;
     }
     Ok(())
 }

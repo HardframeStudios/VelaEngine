@@ -9,7 +9,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
     let info = adapter.get_info();
     let format = w::TextureFormat::Rgba8UnormSrgb;
     let color = {
-        let mut demo = GardenDemo::new(opts.clone(), &adapter, format, WIDTH, HEIGHT)?;
+        let mut demo = GardenDemo::new(opts, &adapter, format, WIDTH, HEIGHT)?;
         let tex = demo.device.create_texture(&w::TextureDescriptor {
             label: Some("vela garden offscreen"),
             size: w::Extent3d {
@@ -25,9 +25,9 @@ pub fn run_headless(opts: Options) -> Result<()> {
             view_formats: &[],
         });
         let view = tex.create_view(&Default::default());
-        let frames = opts.frames.unwrap_or(60).max(8);
+        let frames = demo.opts.frames.unwrap_or(60).max(8);
 
-        if opts.benchmark || opts.micro {
+        if demo.opts.benchmark || demo.opts.micro {
             bench::run(&mut demo, &info, &view)?;
         } else {
             for _ in 0..frames {
@@ -36,16 +36,16 @@ pub fn run_headless(opts: Options) -> Result<()> {
             }
             println!("{}", demo.status);
             #[cfg(feature = "npu")]
-            neural_lighting::report(&demo.pipeline, opts.neural_lighting.as_ref())?;
+            neural_lighting::report(&demo.pipeline, demo.opts.neural_lighting.as_ref())?;
         }
 
         if let Some(effect) = &mut demo.exposure {
             effect.report();
         }
 
-        if let Some(path) = &opts.output {
+        if let Some(path) = demo.opts.output.take() {
             demo.draw(&view, WIDTH, HEIGHT)?;
-            vela::devtools::readback::save_image(&demo.device, &demo.queue, &tex, path)?;
+            vela::devtools::readback::save_image(&demo.device, &demo.queue, &tex, &path)?;
         }
         tex
     };
@@ -54,7 +54,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
 }
 
 pub fn run_software(opts: Options) -> Result<()> {
-    let mut world = build_world_with(0, opts.lights.min(256), None)?;
+    let mut world = build_world_with(0, opts.lights.min(256), None, opts.lod_pixels)?;
     let mut canvas = Canvas::new(640, 360)?;
     canvas.list.mesh_fade = Some(horizon::HANDOFF);
     let tr = world.scene.transform_mut(world.camera)?;

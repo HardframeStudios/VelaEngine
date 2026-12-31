@@ -69,7 +69,7 @@ impl Options {
             follow: false,
             cinematic: false,
             tracked: 0,
-            vsync: false,
+            vsync: vela::gpu::DEFAULT_VSYNC,
         };
         let mut population = None;
         let mut tracked = None;
@@ -98,6 +98,7 @@ impl Options {
                 }
                 "--no-hud" => opts.show_hud = false,
                 "--vsync" => opts.vsync = true,
+                "--no-vsync" => opts.vsync = false,
                 _ => bail!("unknown argument {arg}"),
             }
         }

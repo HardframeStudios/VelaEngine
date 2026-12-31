@@ -1,6 +1,6 @@
 [package]
 name = "vela-devtools"
-version = "0.1.7"
+version = "0.1.8"
 edition.workspace = true
 description = "Vela frame recorder, browser debugger and MCP tools"
 license-file.workspace = true
@@ -15,6 +15,7 @@ default = []
 web = []
 capture = ["devtools"]
 video = ["capture"]
+android-preview = ["dep:winit"]
 devtools = ["web", "dep:base64"]
 
 [dependencies]
@@ -24,6 +25,11 @@ serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 png = "0.18"
 base64 = { version = "0.22", optional = true }
+
+# Keep the optional preview host separate from the engine's desktop backend:
+# enabling diagnostics alone must not select a game's Android activity type.
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30.13", optional = true, features = ["android-native-activity"] }
 
 [lints]
 workspace = true

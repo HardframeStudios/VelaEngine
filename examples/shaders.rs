@@ -116,7 +116,7 @@ impl Default for Options {
             frames: None,
             output: None,
             hud: true,
-            vsync: false,
+            vsync: vela::gpu::DEFAULT_VSYNC,
             frozen: false,
             port: None,
         }
@@ -163,6 +163,7 @@ pub fn parse_args() -> Result<Options> {
             }
             "--no-hud" => o.hud = false,
             "--vsync" => o.vsync = true,
+            "--no-vsync" => o.vsync = false,
             "--frozen" => o.frozen = true,
             "--port" => {
                 let raw = it.next().context("--port requires a port")?;

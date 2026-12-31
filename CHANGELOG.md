@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### ONNX, diagnostics and mobile previews
+
+- `vela-onnx` provides portable inference workers. The optional `npu` feature adds
+  scene-driven volumetric lighting. Demo defaults live in `vela-examples`; the
+  engine does not pull in ONNX Runtime by default. `cargo npu` and `cargo river`
+  run the bundled outdoor models.
+- Interactive Garden and Terrain now apply weather presets only after a successful
+  first prediction. If a live worker fails, the scene continues with native
+  lighting. Paused cameras can refresh transport without animating the weather.
+- `--out` works on either side of the NPU subcommand. Discovery and model probes
+  now run in time-limited children (`--timeout SECONDS`); invalid CPU provider
+  options fail before setup. The three interactive examples accept vendor plugins.
+- Hardware monitoring joins the sampler before native GPU drivers unload. Turning
+  monitoring off during a frame only requests shutdown; it does not wait for it.
+- Benchmark JSON includes the compiled example and engine features. Comparison and
+  merging reject different or unknown feature sets. Garden adds `--lod-pixels`
+  and `--shadow-trace` for per-frame cascade masks, shadow and GPU timings.
+- Android headless examples enable `android-preview` without imposing a window
+  backend on other Android engine builds. Android previews prefer FIFO, and
+  Large World can stream ASTC 4×4 tiles on devices without BC7.
+- GLSL reports ambiguous multidimensional declarations instead of silently
+  swapping array extents. Reduced wasm builds avoid unused native SIMD inputs.
+- Engine packages no longer include integration tests tied to the example workspace.
+
 ### Rebake
 
 Bake assets again to get these changes, except to mips built while loading. Files

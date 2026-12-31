@@ -46,7 +46,7 @@ pub struct HardwareStats {
 }
 
 /// Keep one monitor per application. At most one pending sample; dropping
-/// the monitor closes its channel. On the web only frame telemetry is available.
+/// the monitor joins its worker. On the web only frame telemetry is available.
 pub struct HardwareMonitor {
     pub enabled: bool,
     pub interval: Duration,
@@ -71,12 +71,19 @@ impl HardwareMonitor {
     /// Call from the frame loop. Returns the last completed reading, never
     /// waits for one. Pass `None` for inference running in the game process.
     pub fn poll(&mut self, worker_pid: Option<u32>) -> Option<&HardwareStats> {
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(sampler) = &mut self.sampler
+            && (!self.enabled || sampler.stopping)
+        {
+            self.latest = None;
+            sampler.stop();
+            if sampler.thread.as_ref().is_some_and(|t| !t.is_finished()) {
+                return None;
+            }
+            self.sampler = None;
+        }
         if !self.enabled {
             self.latest = None;
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                self.sampler = None;
-            }
             return None;
         }
         #[cfg(not(target_arch = "wasm32"))]

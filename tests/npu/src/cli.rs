@@ -20,8 +20,9 @@ use std::{
     fs,
     path::{Path, PathBuf},
     process::Command,
+    time::Duration,
 };
-use vela_onnx::{Runtime, Target};
+use vela_onnx::Target;
 
 #[derive(Parser)]
 #[command(
@@ -55,6 +56,9 @@ pub struct Cli {
     pub out: Option<PathBuf>,
     #[arg(long, global = true, default_value_t = 1)]
     pub threads: usize,
+    /// Kill a stalled discovery or probe child after this many seconds.
+    #[arg(long, global = true, default_value_t = probe::DEFAULT_TIMEOUT_SECS, value_parser = clap::value_parser!(u64).range(1..=3600))]
+    pub timeout: u64,
 }
 
 #[derive(Subcommand)]
@@ -131,20 +135,49 @@ impl WeatherAssets {
     }
 }
 
+/// Resolve the complete plugin list before loading any native libraries.
+pub fn resolve_plugins(plugins: &[(String, String)]) -> Result<Vec<(String, PathBuf)>> {
+    let mut resolved = Vec::with_capacity(plugins.len());
+    for (name, path) in plugins {
+        ensure!(!name.trim().is_empty(), "plugin name must not be empty");
+        ensure!(
+            !resolved.iter().any(|(key, _)| key == name),
+            "duplicate --plugin name {name}"
+        );
+        let path =
+            fs::canonicalize(path).with_context(|| format!("opening --plugin {name}={path}"))?;
+        resolved.push((name.clone(), input_file(path)?));
+    }
+    Ok(resolved)
+}
+
 /// Prepare a live balanced field from the running example, without building a
 /// second binary. Keep the temporary inputs until the worker reads its first frame.
-pub fn example_weather<T>(preset: u32, open: impl FnOnce(&str) -> Result<T>) -> Result<T> {
+pub fn example_weather<T>(
+    preset: u32,
+    plugins: &[(String, String)],
+    open: impl FnOnce(&str) -> Result<T>,
+) -> Result<T> {
     let assets = WeatherAssets::new(Quality::Balanced, preset)?;
     let layout = assets.layout;
-    let runtime = runtime::example(&Target::Npu)?;
-    let selections = probe::candidates(runtime.devices()?, Target::Npu, None, Vec::new())?;
+    let resolved = resolve_plugins(plugins)?;
+    let library = runtime::example_library(&Target::Npu, !resolved.is_empty())?;
     let temp = tempfile::Builder::new().prefix("vela-weather-").tempdir()?;
+    let directory = temp.path().canonicalize()?;
+    let inventory = probe::inventory(
+        &directory.join("inventory.json"),
+        &library,
+        &resolved,
+        probe::DEFAULT_TIMEOUT,
+    )?;
+    let selections = probe::candidates(inventory.devices, Target::Npu, None, Vec::new())?;
     let lab = Lab {
-        directory: temp.path().canonicalize()?,
-        runtime: runtime.library,
-        plugins: Vec::new(),
+        directory,
+        runtime: library,
+        plugins: resolved,
         selections,
         threads: 1,
+        timeout: probe::DEFAULT_TIMEOUT,
     };
     let scene = Scene {
         program: env::current_exe()?,
@@ -193,8 +226,8 @@ pub struct Demo {
     pub render_height: Option<String>,
     #[arg(long)]
     pub maximized: bool,
-    /// Generate and validate the request without opening a window; use with --out.
-    #[arg(long, requires = "out")]
+    /// Generate and validate the request without opening a window; requires --out.
+    #[arg(long)]
     pub prepare_only: bool,
     /// Arguments passed to the example, e.g. -- --headless --frames 60.
     #[arg(last = true)]
@@ -210,6 +243,15 @@ pub fn pair(text: &str) -> Result<(String, String), String> {
 }
 
 impl Demo {
+    /// Check flags with cross-field requirements before provisioning a runtime.
+    pub fn validate(&self, out: Option<&Path>) -> Result<()> {
+        ensure!(
+            !self.prepare_only || out.is_some(),
+            "--prepare-only requires --out DIR"
+        );
+        Ok(())
+    }
+
     pub fn gpu_window(&self) -> bool {
         !self
             .extra
@@ -335,8 +377,28 @@ impl Weather {
     }
 }
 
+/// Validate cross-field requirements before resolving, downloading or opening a runtime.
+pub fn validate_cli(cli: &Cli) -> Result<()> {
+    ensure!(cli.threads > 0, "threads must be positive");
+    ensure!(cli.timeout > 0, "timeout must be positive");
+    match &cli.job {
+        Job::River(w) | Job::Garden(w) | Job::Terrain(w) => w.demo.validate(cli.out.as_deref())?,
+        Job::Sci { demo, .. } => demo.validate(cli.out.as_deref())?,
+        Job::Devices => {}
+    }
+    probe::validate(&cli.target, cli.ep.as_deref(), &cli.option)?;
+    if matches!(&cli.job, Job::Devices) {
+        ensure!(
+            cli.option.is_empty(),
+            "--option applies only to model jobs, not device discovery"
+        );
+    }
+    Ok(())
+}
+
 pub fn run() -> Result<()> {
     let mut cli = Cli::parse();
+    validate_cli(&cli)?;
     let devices_only = matches!(cli.job, Job::Devices);
     let river = matches!(cli.job, Job::River(_));
     let terrain = matches!(cli.job, Job::Terrain(_));
@@ -355,17 +417,24 @@ pub fn run() -> Result<()> {
         }
         Job::Devices => None,
     };
-    ensure!(cli.threads > 0, "threads must be positive");
     let exe = env::current_exe()?;
     let cache = exe
         .parent()
         .and_then(Path::parent)
         .context("no Cargo target directory")?
         .join("npu");
-    let mut plugins = Vec::with_capacity(cli.plugin.len());
-    for (key, value) in cli.plugin {
-        plugins.push((key, input_file(fs::canonicalize(value)?)?));
-    }
+    let plugins = resolve_plugins(&cli.plugin)?;
+    let temp;
+    let directory = match cli.out {
+        Some(dir) => dir,
+        None => {
+            temp = tempfile::Builder::new().prefix("vela-npu-").tempdir()?;
+            temp.path().to_path_buf()
+        }
+    };
+    fs::create_dir_all(&directory)?;
+    let directory = directory.canonicalize()?;
+    let timeout = Duration::from_secs(cli.timeout);
     let download = if cli.offline || devices_only {
         Download::LocalOnly
     } else if !plugins.is_empty() || matches!(cli.target, Target::Auto | Target::Cpu) {
@@ -380,35 +449,33 @@ pub fn run() -> Result<()> {
     } else {
         Download::LocalOnly
     };
-    let runtime = Runtime::open(runtime::resolve(cli.runtime, &cache, download)?)?;
-    for (key, path) in &plugins {
-        runtime.env.register_ep_library(key, path)?;
-    }
-    let devices = runtime.devices()?;
+    let library = runtime::resolve(cli.runtime, &cache, download)?;
+    // Discovery loads and registers plugins in a child too: a broken driver can
+    // hang or crash before the first probe request is written.
+    let discovered = probe::inventory(
+        &directory.join("inventory.json"),
+        &library,
+        &plugins,
+        timeout,
+    )?;
+    let devices = discovered.devices;
     if devices_only {
+        let visible = probe::filter_devices(devices, cli.target, cli.ep.as_deref(), &cli.option)?;
         println!(
             "{}",
             serde_json::to_string_pretty(
-                &json!({"runtime":runtime.library, "build":ort::info(), "devices":devices})
+                &json!({"runtime": library, "build": discovered.build, "devices": visible})
             )?
         );
         return Ok(());
     }
-    let temp;
-    let directory = match cli.out {
-        Some(dir) => dir,
-        None => {
-            temp = tempfile::Builder::new().prefix("vela-npu-").tempdir()?;
-            temp.path().to_path_buf()
-        }
-    };
-    fs::create_dir_all(&directory)?;
     let lab = Lab {
-        directory: directory.canonicalize()?,
-        runtime: runtime.library,
+        directory,
+        runtime: library,
         plugins,
         threads: cli.threads,
         selections: probe::candidates(devices, cli.target, cli.ep.as_deref(), cli.option)?,
+        timeout,
     };
     if let Some((w, assets)) = weather {
         return w.launch(&lab, assets, river);

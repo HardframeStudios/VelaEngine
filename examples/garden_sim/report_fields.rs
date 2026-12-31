@@ -57,6 +57,16 @@ impl<'a> Field<'a> {
             .unwrap_or_else(|| default.to_owned())
     }
 
+    pub fn strings(&self) -> Option<Vec<String>> {
+        let Self::Array(items) = self else {
+            return None;
+        };
+        items
+            .iter()
+            .map(|item| item.read(|value| value.as_str().map(str::to_owned)))
+            .collect()
+    }
+
     pub fn resolution(&self) -> Option<(u64, u64)> {
         let [Self::Leaf(w, width), Self::Leaf(h, height), ..] =
             self.get("resolution")?.as_array()?

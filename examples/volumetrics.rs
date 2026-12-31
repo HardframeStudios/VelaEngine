@@ -224,6 +224,8 @@ pub struct Options {
     pub lamps_only: bool,
     #[cfg(feature = "npu")]
     pub neural_lighting: Option<vela::onnx::Target>,
+    #[cfg(feature = "npu")]
+    pub plugins: Vec<(String, String)>,
 }
 
 impl Default for Options {
@@ -245,6 +247,8 @@ impl Default for Options {
             lamps_only: false,
             #[cfg(feature = "npu")]
             neural_lighting: None,
+            #[cfg(feature = "npu")]
+            plugins: Vec::with_capacity(1),
         }
     }
 }
@@ -287,7 +291,7 @@ impl Options {
         }
         #[cfg(feature = "npu")]
         if let Some(target) = &self.neural_lighting {
-            neural_lighting::install(pipeline, target)?;
+            neural_lighting::install(pipeline, target, &self.plugins)?;
         }
         Ok(())
     }
@@ -306,6 +310,12 @@ pub fn parse_args() -> Result<Options> {
             "--lamps-only" => opts.lamps_only = true,
             #[cfg(feature = "npu")]
             "--no-npu" => auto_npu = false,
+            #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+            "--plugin" => {
+                let arg = it.next().context("--plugin needs NAME=PATH")?;
+                opts.plugins
+                    .push(vela_npu::cli::pair(&arg).map_err(anyhow::Error::msg)?);
+            }
             #[cfg(feature = "npu")]
             "--froxels" => {
                 opts.neural_lighting = Some(
@@ -382,6 +392,11 @@ pub fn parse_args() -> Result<Options> {
     if auto_npu && !opts.headless && !opts.software && opts.preset >= 4 {
         opts.neural_lighting.get_or_insert(vela::onnx::Target::Auto);
     }
+    #[cfg(feature = "npu")]
+    anyhow::ensure!(
+        opts.neural_lighting.is_some() || opts.plugins.is_empty(),
+        "--plugin needs neural lighting (--froxels)"
+    );
     #[cfg(feature = "npu")]
     if opts.neural_lighting.is_some() {
         anyhow::ensure!(
@@ -867,7 +882,6 @@ fn main() -> Result<()> {
             "Vela Volumetric & Fog Showcase [1-6: Presets | V: View | O: Post | P: Pause | H: HUD]"
                 .into(),
         size: [WIDTH, HEIGHT],
-        vsync: false,
         frames: std::env::args_os()
             .any(|arg| arg == "--frames")
             .then_some(opts.frames),

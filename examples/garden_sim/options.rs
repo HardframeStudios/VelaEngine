@@ -2,11 +2,12 @@
 use super::*;
 use anyhow::Context;
 
-#[derive(Clone, Debug)]
 pub struct Options {
     pub scale: usize,
     #[cfg(feature = "npu")]
     pub neural_lighting: Option<vela::onnx::Target>,
+    #[cfg(feature = "npu")]
+    pub neural_plugins: Vec<(String, String)>,
     pub weather: weather::Options,
     /// Trade the dynamic CSM shaft pass for the transport graph's canopy proxy.
     pub replace_shafts: bool,
@@ -26,6 +27,7 @@ pub struct Options {
     pub cluster_triangles: u32,
     /// Per-frame DAG refinement budget. Zero selects eager upload for A/B runs.
     pub stream_budget_kb: u64,
+    pub lod_pixels: f32,
     pub lod_fade: f32,
     pub stream_cap_mb: u64,
     pub clustered_shadows: bool,
@@ -47,6 +49,8 @@ pub struct Options {
     pub frozen: bool,
     pub sun_move: bool,
     pub camera_move: bool,
+    pub shadow_trace: bool,
+    pub shadow_fill_budget: u8,
     pub start: Vec3,
     pub altitude: f32,
     pub frames: Option<u32>,
@@ -66,6 +70,8 @@ impl Default for Options {
             scale: 2,
             #[cfg(feature = "npu")]
             neural_lighting: None,
+            #[cfg(feature = "npu")]
+            neural_plugins: Vec::default(),
             canopy: None,
             weather: weather::Options::default(),
             replace_shafts: false,
@@ -83,6 +89,7 @@ impl Default for Options {
             show_clusters: false,
             cluster_triangles: vela::clusters::CLUSTER_TRIANGLES,
             stream_budget_kb: 4096,
+            lod_pixels: Camera::default().lod_pixels,
             lod_fade: vela::view::lod::DEFAULT_FADE,
             stream_cap_mb: 96,
             clustered_shadows: true,
@@ -94,7 +101,7 @@ impl Default for Options {
             single: false,
             micro: false,
             save: false,
-            vsync: false,
+            vsync: vela::gpu::DEFAULT_VSYNC,
             maximized: false,
             render_height: None,
             hud: true,
@@ -104,6 +111,8 @@ impl Default for Options {
             frozen: false,
             sun_move: false,
             camera_move: false,
+            shadow_trace: false,
+            shadow_fill_budget: 0,
             start: world::START,
             altitude: 36.,
             frames: None,
@@ -141,7 +150,7 @@ pub fn parse_args() -> Result<Options> {
             "--canopy" => o.canopy = Some(it.next().context("--canopy requires a field")?),
             "--replace-shafts" => o.replace_shafts = true,
             "--weather" | "--weather-live" | "--weather-off" | "--weather-hz"
-            | "--weather-field-hz" => o
+            | "--weather-field-hz" | "--plugin" => o
                 .weather
                 .parse(&arg, it.next().context("weather option needs a value")?)?,
             "--dump-heights" => {
@@ -198,6 +207,16 @@ pub fn parse_args() -> Result<Options> {
                     .context("--shadow-size requires texels")?
                     .parse::<u32>()?
                     .clamp(256, 4096)
+            }
+            "--lod-pixels" => {
+                o.lod_pixels = it
+                    .next()
+                    .context("--lod-pixels requires a pixel budget")?
+                    .parse()?;
+                anyhow::ensure!(
+                    o.lod_pixels.is_finite() && o.lod_pixels >= 0.,
+                    "--lod-pixels requires a finite non-negative value (0 = original meshes)"
+                );
             }
             "--lod-fade" => {
                 o.lod_fade = it.next().context("--lod-fade requires 0..0.5")?.parse()?;
@@ -275,6 +294,7 @@ pub fn parse_args() -> Result<Options> {
             }
             "--software" => o.software = true,
             "--vsync" => o.vsync = true,
+            "--no-vsync" => o.vsync = false,
             "--maximized" => o.maximized = true,
             "--render-height" => {
                 let raw = it
@@ -293,6 +313,17 @@ pub fn parse_args() -> Result<Options> {
             "--frozen" => o.frozen = true,
             "--sun-move" => o.sun_move = true,
             "--camera-move" => o.camera_move = true,
+            "--shadow-trace" => o.shadow_trace = true,
+            "--shadow-fill-budget" => {
+                o.shadow_fill_budget = it
+                    .next()
+                    .context("--shadow-fill-budget requires a page count")?
+                    .parse()?;
+                anyhow::ensure!(
+                    usize::from(o.shadow_fill_budget) <= vela::lighting::csm::MAX_CASCADES,
+                    "--shadow-fill-budget requires 0..4 (0 = unlimited)"
+                );
+            }
             "--position" => {
                 let x: f32 = it.next().context("--position needs X Z")?.parse()?;
                 let z: f32 = it.next().context("--position needs X Z")?.parse()?;
@@ -318,8 +349,19 @@ pub fn parse_args() -> Result<Options> {
             other => anyhow::bail!("unknown option: {other}"),
         }
     }
+    // Keep the reference and headless budget unchanged. Only interactive
+    // mobile views opt into the measured 2px geometry budget by default.
+    if cfg!(any(target_os = "android", target_os = "ios"))
+        && !o.headless
+        && !std::env::args_os().any(|arg| arg == "--lod-pixels")
+    {
+        o.lod_pixels = 2.;
+    }
     #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
     if auto_weather
+        && o.dump_heights.is_none()
+        && o.dump_occluders.is_none()
+        && o.dump_crowns.is_none()
         && !o.headless
         && !o.software
         && o.shader_mode == shader_bench::ShaderMode::Lighting
@@ -329,7 +371,7 @@ pub fn parse_args() -> Result<Options> {
         && o.exposure.is_none()
         && !o.replace_shafts
         && o.ambient != outdoor_fields::Ambient::Replace
-        && o.weather.auto(&mut o.render_method)
+        && o.weather.auto(&mut o.render_method, o.scale as u32)
     {
         if !std::env::args_os().any(|arg| arg == "--altitude") {
             o.altitude = 0.;
@@ -337,9 +379,14 @@ pub fn parse_args() -> Result<Options> {
         o.render_height
             .get_or_insert(resolution::RenderHeight::Auto);
     }
+    anyhow::ensure!(
+        !o.shadow_trace || (o.benchmark && o.json.is_some()),
+        "--shadow-trace requires --benchmark --json FILE"
+    );
     o.weather.ambient = o.weather.source.is_some() && o.ambient == outdoor_fields::Ambient::Replace;
     #[cfg(feature = "npu")]
     if o.neural_lighting.is_some() {
+        o.neural_plugins = std::mem::take(&mut o.weather.plugins);
         if !o.headless {
             o.render_height
                 .get_or_insert(resolution::RenderHeight::Auto);

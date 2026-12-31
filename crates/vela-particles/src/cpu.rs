@@ -358,7 +358,11 @@ impl Pool {
             all(target_arch = "aarch64", target_feature = "neon"),
             all(target_arch = "x86_64", target_feature = "sse2")
         )))]
-        self.integrate_scalar(dt, acceleration, drag);
+        for p in &mut self.live {
+            p.position += p.velocity * travel + shift;
+            p.velocity = p.velocity * decay + impulse;
+            p.age += dt;
+        }
     }
 
     pub fn step(&mut self, dt: f32, acceleration: Vec3, drag: f32) {

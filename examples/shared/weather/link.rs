@@ -1,7 +1,7 @@
 //! Single in-flight prediction. The render thread never reads a pipe or
 //! waits for the worker after startup. The same backing store makes the trip
 //! every time, even when rendering is slower than inference.
-use super::protocol::{self, COMMAND, Layout, Update, View};
+use super::protocol::{self, Controls, Layout, Update, View};
 use crate::outdoor_fields::Worker;
 use anyhow::{Context, Result, ensure};
 use std::{
@@ -11,6 +11,10 @@ use std::{
     time::Duration,
 };
 use vela::time::Instant;
+
+/// Startup may compile the model, but an already warm worker must respond
+/// within seconds. A completed result always wins over the deadline.
+pub const LIVE_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub struct Frame {
     pub layout: Layout,
@@ -37,7 +41,7 @@ impl Frame {
 
 pub struct Control {
     pub update: Update,
-    pub weather: [[u8; 4]; COMMAND / 4],
+    pub weather: Controls,
     pub view: View,
 }
 
@@ -51,6 +55,7 @@ pub struct Link {
     pub pass: &'static str,
     pub status: String,
     pub since: Instant,
+    pub pending_since: Option<Instant>,
     pub updates: u32,
     pub model_ms: f64,
 }
@@ -132,6 +137,7 @@ impl Link {
                 pass,
                 status,
                 since: Instant::now(),
+                pending_since: None,
                 updates: 0,
                 model_ms: 0.,
             },
@@ -142,7 +148,8 @@ impl Link {
     pub fn receive(&mut self) -> Result<Option<Frame>> {
         let frame = match self.results.try_recv() {
             Ok(result) => {
-                let frame = result?;
+                let frame = result.context("receiving live weather")?;
+                self.pending_since = None;
                 self.updates += 1;
                 self.model_ms += frame.model_ms;
                 Some(frame)
@@ -154,6 +161,15 @@ impl Link {
         // maps received by the renderer, and exclude the startup prediction.
         let elapsed = self.since.elapsed().as_secs_f64();
         if elapsed >= 1.0 {
+            if let Some(status) = self.worker.0.try_wait()? {
+                anyhow::bail!("weather worker exited: {status}");
+            }
+            if let Some(start) = self.pending_since {
+                ensure!(
+                    start.elapsed() < LIVE_TIMEOUT,
+                    "weather prediction timed out"
+                );
+            }
             let hz = f64::from(self.updates) / elapsed;
             self.status.clear();
             write!(self.status, "{}/{}  {hz:.1} HZ", self.pass, self.target)?;

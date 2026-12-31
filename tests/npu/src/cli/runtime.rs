@@ -53,21 +53,39 @@ impl Download {
     }
 }
 
+/// Plain examples keep the per-target policy; a vendor plugin needs the general
+/// ONNX Runtime archive instead of the Core ML-only build.
+pub fn example_download(request: &Target, plugins: bool) -> Download {
+    if plugins {
+        Download::Inference
+    } else {
+        Download::for_target(request)
+    }
+}
+
 /// Cargo places examples one directory deeper than the lab executable.
 /// Share its verified runtime, including custom target directories and triples.
-pub fn example(request: &Target) -> Result<vela_onnx::Runtime> {
+pub fn example_library(request: &Target, plugins: bool) -> Result<PathBuf> {
     let exe = env::current_exe()?;
     let target = exe
         .ancestors()
         .nth(3)
         .context("missing Cargo target directory")?;
     let download = if env::var_os("CARGO").is_some() {
-        Download::for_target(request)
+        example_download(request, plugins)
     } else {
         Download::LocalOnly
     };
-    let path = resolve(None, &target.join("npu"), download)?;
-    vela_onnx::Runtime::open(path)
+    resolve(None, &target.join("npu"), download)
+}
+
+pub fn example(request: &Target, plugins: &[(String, String)]) -> Result<vela_onnx::Runtime> {
+    let plugins = super::resolve_plugins(plugins)?;
+    let runtime = vela_onnx::Runtime::open(example_library(request, !plugins.is_empty())?)?;
+    for (name, path) in plugins {
+        runtime.env.register_ep_library(&name, &path)?;
+    }
+    Ok(runtime)
 }
 
 pub struct Dist {

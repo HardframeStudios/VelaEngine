@@ -90,7 +90,7 @@ impl Default for Options {
             moving: false,
             output: None,
             json: None,
-            vsync: false,
+            vsync: vela::gpu::DEFAULT_VSYNC,
             port: None,
             show_help: false,
         }
@@ -185,6 +185,7 @@ impl Options {
                 "--output" => opts.output = Some(value("--output")?),
                 "--json" => opts.json = Some(value("--json")?),
                 "--vsync" => opts.vsync = true,
+                "--no-vsync" => opts.vsync = false,
                 "--port" => opts.port = Some(value("--port")?.parse()?),
                 other => bail!("unknown option `{other}` (use --help)"),
             }

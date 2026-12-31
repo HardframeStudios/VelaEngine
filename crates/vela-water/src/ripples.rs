@@ -676,17 +676,21 @@ pub fn stencil_masked(
     out: &mut [f32],
     params: StencilParams,
 ) {
-    let StencilParams {
-        stride,
-        k,
-        damping,
-        dt,
-    } = params;
+    let StencilParams { stride, .. } = params;
     let n = out.len();
     assert_eq!(velocity.len(), n);
     assert_eq!(degree.len(), n);
     assert!(stride > 0 && h.len() > n && stride <= (h.len() - n - 1) / 2);
 
+    #[cfg(all(
+        feature = "simd",
+        any(
+            all(target_arch = "aarch64", target_feature = "neon"),
+            all(target_arch = "x86_64", target_feature = "avx2"),
+            all(target_arch = "x86_64", target_feature = "sse2")
+        )
+    ))]
+    let StencilParams { k, damping, dt, .. } = params;
     #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
     {
         use core::arch::aarch64::*;

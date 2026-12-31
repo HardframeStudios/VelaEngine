@@ -1,3 +1,5 @@
 [alias]
+# Reuse dev builds for CPU and NPU checks; only the full suite needs optimized shader writers.
+quick = "test --locked --profile dev -p vela-engine -p vela-npu --features vela-engine/npu --test cpu --bin vela-npu -j 6"
 npu = "run --release -p vela-npu --"
 river = "run --release -p vela-npu -- river"

@@ -4,15 +4,19 @@ pub mod capture;
 pub mod metrics;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod readback;
+#[cfg(all(
+    not(any(target_arch = "wasm32", target_os = "ios")),
+    any(not(target_os = "android"), feature = "android-preview")
+))]
+pub use crate::winit;
 pub use capture::*;
 #[cfg(all(
     feature = "softbuffer",
-    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    not(any(target_arch = "wasm32", target_os = "ios")),
+    any(not(target_os = "android"), feature = "android-preview")
 ))]
 pub use softbuffer;
 pub use vela_devtools::*;
-#[cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))]
-pub use winit;
 
 use crate::{prelude::*, runtime::FrameStats};
 use std::time::Duration;

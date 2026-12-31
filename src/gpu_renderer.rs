@@ -915,6 +915,9 @@ pub fn scene_pipeline(
     )
 }
 
+/// Android uses the display-paced FIFO path unless the host explicitly opts out.
+pub const DEFAULT_VSYNC: bool = cfg!(target_os = "android");
+
 /// Select a cross-platform surface present mode (`Fifo` with vsync, `Immediate`/`Mailbox`/`AutoNoVsync` unlocked).
 pub fn pick_present_mode(modes: &[w::PresentMode], vsync: bool) -> w::PresentMode {
     if vsync {

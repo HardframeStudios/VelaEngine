@@ -1,7 +1,7 @@
 //! Generate inputs from the actual demo geometry, never a saved frame. The
 //! learned FP16 graphs and the three repeatable noise planes are Vela assets.
 //! The worker advects the vapour and canopy projections as the wind changes.
-use crate::weather::protocol::{INPUTS, TERRAIN};
+use crate::weather::protocol::{INITIAL_CLIMATE, INPUTS, TERRAIN};
 use anyhow::{Context, Result, ensure};
 use flate2::read::GzDecoder;
 use half::f16;
@@ -79,8 +79,16 @@ impl Scene {
         Ok(cmd)
     }
 
+    /// Requests persist for replay. Another scene, scale or model size prepared
+    /// in the same --out directory must never replace their input tensors.
+    pub fn artifact(&self, suffix: &str) -> PathBuf {
+        let scene = Self::name(self.preset);
+        self.directory
+            .join(format!("{scene}-{}-{suffix}", self.preset))
+    }
+
     pub fn heights(&self) -> Result<Vec<f32>> {
-        let path = self.directory.join("heights.f32");
+        let path = self.artifact("heights.f32");
         let status = self.demo()?.arg("--dump-heights").arg(&path).status()?;
         ensure!(status.success(), "failed to export heights");
         let bytes = fs::read(path)?;
@@ -104,7 +112,7 @@ impl Scene {
 
     /// Project the tree crowns and trunks at 25 cm per texel.
     pub fn canopy(&self) -> Result<Vec<f32>> {
-        let path = self.directory.join("crowns.txt");
+        let path = self.artifact("crowns.txt");
         let status = self.demo()?.arg("--dump-crowns").arg(&path).status()?;
         ensure!(status.success(), "failed to export tree crowns");
         let mut depth = vec![0.0f32; GROVE * GROVE];
@@ -200,9 +208,13 @@ impl Scene {
                 data[9 * pixels + project(scale, 19 * scale)] = aperture;
             }
         }
-        data[10 * pixels..11 * pixels].fill(f16::from_f32(0.86));
-        data[11 * pixels..].fill(f16::from_f32(0.32));
-        let path = self.directory.join("weather.f16");
+        for (plane, value) in data[10 * pixels..]
+            .chunks_exact_mut(pixels)
+            .zip(INITIAL_CLIMATE)
+        {
+            plane.fill(f16::from_f32(value));
+        }
+        let path = self.artifact(&format!("weather-{side}.f16"));
         fs::write(&path, bytemuck::cast_slice(&data))?;
         Ok(path)
     }

@@ -9,6 +9,7 @@ description = "Formatting and Clippy over the feature sets that break: `cargo ru
 [[bin]]
 name = "vela-lint"
 path = "src/main.rs"
+test = false
 
 [lints]
 workspace = true

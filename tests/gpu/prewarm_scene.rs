@@ -305,6 +305,10 @@ fn looking_away_from_baked_light_builds_nothing() -> Result<()> {
             "glass {glass}, post {post}: another picture"
         );
         pollster::block_on(shots[0].pipe.pipelines().compile_each());
+        ensure!(
+            shots[0].pipe.pipelines().pending() == 0,
+            "unfinished pipelines"
+        );
         let (stopped, late) = shots[0].draw(&device, &queue)?;
         ensure!(stopped == 0, "stopped for {stopped} pipelines after all");
         ensure!(!shots[0].pipe.baked.visible, "stays without a reason");

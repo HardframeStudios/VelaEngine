@@ -38,7 +38,10 @@ struct Options {
 }
 impl Options {
     fn parse() -> Result<Self> {
-        let mut opt = Self::default();
+        let mut opt = Self {
+            vsync: gpu::DEFAULT_VSYNC,
+            ..Self::default()
+        };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -49,6 +52,7 @@ impl Options {
                 "--output" => opt.output = Some(args.next().context("file.png")?),
                 "--hud" => opt.hud = true,
                 "--vsync" => opt.vsync = true,
+                "--no-vsync" => opt.vsync = false,
                 _ => bail!("unknown option {arg}"),
             }
         }

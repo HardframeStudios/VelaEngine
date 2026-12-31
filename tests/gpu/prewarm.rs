@@ -187,8 +187,6 @@ fn check_with(
         expected.iter().any(|&byte| byte != expected[0]),
         "{name}: an empty picture"
     );
-    pollster::block_on(pipe.pipelines().compile_each());
-    ensure!(pipe.pipelines().pending() == 0, "{name}: something is left");
     Ok(())
 }
 

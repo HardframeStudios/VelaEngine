@@ -98,7 +98,12 @@ pub fn maybe_cluster(geom: Geometry, cluster_triangles: Option<u32>) -> Result<G
 }
 
 pub fn build_world(preset_index: usize, light_count: usize) -> Result<GardenWorld> {
-    build_world_with(preset_index, light_count, None)
+    build_world_with(
+        preset_index,
+        light_count,
+        None,
+        Camera::default().lod_pixels,
+    )
 }
 
 /// Move the scene's sun object to where `sun` shines from.
@@ -388,7 +393,7 @@ pub fn tree_library(rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Vec<Mesh>
 /// The crown is separate: the weather graph already predicts its sky coverage.
 pub fn dump_occluders(path: &str, scale: usize) -> Result<()> {
     use std::io::Write;
-    let world = build_world_with(scale, 0, None)?;
+    let world = build_world(scale, 0)?;
     let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
     for plot in &world.plots {
         let roots = plot.plants.iter().filter_map(|plant| plant.parts.first());
@@ -414,7 +419,7 @@ pub fn dump_occluders(path: &str, scale: usize) -> Result<()> {
 /// seeded placements as the demo, not a second generator in the NPU lab.
 pub fn dump_crowns(path: &str, scale: usize) -> Result<()> {
     use std::io::Write;
-    let world = build_world_with(scale, 0, None)?;
+    let world = build_world(scale, 0)?;
     let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
     for plot in &world.plots {
         for tree in plot.plants.iter().take_while(|p| p.sway > 0.) {
@@ -444,6 +449,7 @@ pub fn build_world_with(
     preset_index: usize,
     light_count: usize,
     cluster: Option<u32>,
+    lod_pixels: f32,
 ) -> Result<GardenWorld> {
     let preset_index = preset_index.min(2);
     let patches = PRESETS[preset_index].patches;
@@ -670,7 +676,10 @@ pub fn build_world_with(
     let camera = scene
         .add("camera")
         .at(0., START.y, 0.)
-        .with(Camera::perspective(61., 0.055, HORIZON))
+        .with(Camera {
+            lod_pixels,
+            ..Camera::perspective(61., 0.055, HORIZON)
+        })
         .id();
     let sun_azimuth = SUN_AZIMUTH;
     let sun_elevation = SUN_ELEVATION;

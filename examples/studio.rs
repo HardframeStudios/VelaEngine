@@ -344,13 +344,17 @@ impl Chamber {
 }
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let mut opts = Options::default();
+    let mut opts = Options {
+        vsync: vela::gpu::DEFAULT_VSYNC,
+        ..Default::default()
+    };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--headless" => opts.headless = true,
             "--benchmark" => opts.benchmark = true,
             "--save" => opts.save = true,
             "--vsync" => opts.vsync = true,
+            "--no-vsync" => opts.vsync = false,
             "--day" => opts.day = true,
             "--script" => opts.script = true,
             "--dialog" => opts.dialog = true,

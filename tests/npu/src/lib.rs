@@ -73,19 +73,20 @@ pub struct Case {
     pub fog_transport: Option<PathBuf>,
 }
 
-/// The example binary doubles as its own isolated worker. Handle the stream
-/// before parsing renderer options, opening a window or probing devices.
+/// The example binary doubles as its own isolated worker. Handle the inventory
+/// request and the stream before parsing renderer options, opening a window or
+/// probing devices.
 pub fn example_worker() -> Result<bool> {
     let mut args = env::args_os().skip(1);
     let (Some(path), Some(mode)) = (args.next(), args.next()) else {
         return Ok(false);
     };
-    if mode != "--weather-stream" || args.next().is_some() {
+    if !matches!(mode.to_str(), Some("--weather-stream" | "--inventory")) || args.next().is_some() {
         return Ok(false);
     }
     ensure!(
         replay(path.into(), Some(mode))? == ExitCode::SUCCESS,
-        "weather session rejected"
+        "NPU worker request rejected"
     );
     Ok(true)
 }
@@ -95,9 +96,14 @@ pub fn replay(path: PathBuf, option: Option<std::ffi::OsString>) -> Result<ExitC
     let directory = path.parent().context("request path has no parent")?;
     let mode = option.as_deref().and_then(std::ffi::OsStr::to_str);
     let stream = matches!(mode, Some("--sci-stream" | "--weather-stream"));
+    let inventory = mode == Some("--inventory");
+    ensure!(
+        !inventory || request.case.is_none(),
+        "discovery expects an inventory request"
+    );
     let runtime = option
         .as_ref()
-        .filter(|_| !stream)
+        .filter(|_| !stream && !inventory)
         .map_or(request.runtime, PathBuf::from);
     let env = ort::init_from(runtime)?.with_telemetry(false).build()?;
     for (name, path) in request.plugins {

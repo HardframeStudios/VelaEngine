@@ -1,7 +1,10 @@
 //! cargo run --release --example garden
 //! cargo run --release --example garden -- --headless --benchmark --frames 120 --output /tmp/garden.ppm
 //! Endless woodland. Hold Space to ascend, release to land. P pauses the wind.
-//! Start on the trail with live NPU weather; `--no-npu` restores the stock overlook.
+//! Start on the trail if live NPU weather is ready; otherwise keep the stock overlook.
+//! `--no-npu` skips probing. Use `--plugin NAME=PATH` with a trusted vendor EP.
+//! `--lod-pixels N` sets the camera budget; `--benchmark --single --shadow-trace
+//! --json FILE` records per-frame shadow timings and cascade masks.
 //! `--position -1 -36 --altitude 0` starts by the stream. For the animated
 //! weather and light transport preset run `cargo river` or `cargo river --target npu`.
 //! `--maximized --render-height 900` caps the 3D view but not the HUD.
@@ -123,7 +126,7 @@ pub struct GardenDemo {
 
 impl GardenDemo {
     pub fn new(
-        opts: Options,
+        mut opts: Options,
         adapter: &w::Adapter,
         format: w::TextureFormat,
         width: u32,
@@ -162,6 +165,7 @@ impl GardenDemo {
         settings.contact.ray_length = 0.25;
         settings.csm.cascade_count = opts.cascades;
         settings.csm.shadow_size = opts.shadow_size;
+        settings.cache.static_fill_budget = opts.shadow_fill_budget;
         settings.csm.receiver_culling = opts.receiver_culling;
         settings.csm.lod_scale = 1.5;
         settings.csm.lod_fade_scale = 0.0;
@@ -193,6 +197,7 @@ impl GardenDemo {
             opts.scale,
             opts.lights,
             opts.clustered.then_some(opts.cluster_triangles),
+            opts.lod_pixels,
         )?;
         #[cfg(feature = "ibl")]
         outdoors::skylight(
@@ -238,7 +243,7 @@ impl GardenDemo {
         if let Some(target) = &opts.neural_lighting {
             // Garden drives extract/prepare manually with its own settings copy.
             pipeline.settings = settings;
-            neural_lighting::install(&mut pipeline, target)?;
+            neural_lighting::install(&mut pipeline, target, &opts.neural_plugins)?;
             settings = pipeline.settings;
         }
         let dt_bridge = vela::devtools::LiveBridge::start(
@@ -302,18 +307,27 @@ impl GardenDemo {
         })
     }
 
+    pub fn clear_weather(&mut self) {
+        // N may already have swapped back to native AO. Restore only stages
+        // replaced by this worker, never an explicit --no-gtao setting.
+        if self.pipeline.renderer.surface.is_some() {
+            outdoor_fields::swap_ao(&mut self.settings, &mut self.spare_ao);
+        }
+        if self.spare_ao.take().is_some() {
+            self.opts.ambient = outdoor_fields::Ambient::Screen;
+        }
+        if self.opts.replace_shafts {
+            self.settings.set_stage(STAGE_GOD_RAYS, true);
+            self.opts.replace_shafts = false;
+        }
+        self.pipeline.renderer.set_surface_shader(None);
+        self.weather = None;
+        self.opts.weather = weather::Options::default();
+    }
+
     pub fn rebuild_world(&mut self, scale: usize, lights: usize) -> Result<()> {
-        if scale != self.opts.scale && self.weather.take().is_some() {
-            self.opts.weather = weather::Options::default();
-            if self.pipeline.renderer.surface.is_some() {
-                outdoor_fields::swap_ao(&mut self.settings, &mut self.spare_ao);
-            }
-            self.spare_ao = None;
-            if self.opts.replace_shafts {
-                self.settings.set_stage(STAGE_GOD_RAYS, true);
-                self.opts.replace_shafts = false;
-            }
-            self.pipeline.renderer.set_surface_shader(None);
+        if scale != self.opts.scale && self.weather.is_some() {
+            self.clear_weather();
             println!("Weather cleared: planting preset changed");
         }
         if scale != self.opts.scale && self.opts.canopy.take().is_some() {
@@ -341,6 +355,7 @@ impl GardenDemo {
             self.opts.scale,
             self.opts.lights,
             self.opts.clustered.then_some(self.opts.cluster_triangles),
+            self.opts.lod_pixels,
         )?;
         self.extractor.invalidate_static_shadows();
         Ok(())
@@ -534,7 +549,15 @@ impl GardenDemo {
             } else {
                 f64::from(dt)
             };
-            weather.advance(&self.queue, self.cam_pos, self.world.sun, elapsed)?;
+            if let Err(error) =
+                weather.advance(&self.queue, self.cam_pos, self.world.sun, elapsed, wall)
+            {
+                if self.opts.benchmark {
+                    return Err(error.context("weather worker failed during Garden benchmark"));
+                }
+                eprintln!("Weather worker failed; using native GPU rendering: {error:#}");
+                self.clear_weather();
+            }
         }
         if self.opts.shader_mode != shader_bench::ShaderMode::Lighting {
             self.dt_bridge

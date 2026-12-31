@@ -2,7 +2,7 @@
 use super::{GpuStats, HardwareStats, ProcessStats};
 use std::{
     io,
-    sync::mpsc::{Receiver, SyncSender, TryRecvError, sync_channel},
+    sync::mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
     thread,
     time::{Duration, Instant},
 };
@@ -10,8 +10,15 @@ use sysinfo::{
     Gpus, MINIMUM_CPU_UPDATE_INTERVAL, Pid, ProcessRefreshKind, ProcessesToUpdate, System,
 };
 
+pub enum Request {
+    Sample(Option<u32>),
+    Stop,
+}
+
 pub struct Sampler {
-    pub requests: SyncSender<Option<u32>>,
+    pub requests: SyncSender<Request>,
+    pub thread: Option<thread::JoinHandle<()>>,
+    pub stopping: bool,
     pub replies: Receiver<HardwareStats>,
     pub pending: bool,
     pub last_request: Option<Instant>,
@@ -19,9 +26,11 @@ pub struct Sampler {
 
 impl Sampler {
     pub fn start() -> io::Result<Self> {
-        let (requests, incoming) = sync_channel(1);
+        // One outstanding reading plus a reserved stop message. Disabling
+        // diagnostics in the frame loop must not wait for the driver.
+        let (requests, incoming) = sync_channel(2);
         let (results, replies) = sync_channel(1);
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("vela hardware".into())
             .spawn(move || {
                 let mut gpus = Gpus::new().ok();
@@ -30,7 +39,7 @@ impl Sampler {
                 };
                 let mut previous = None;
                 let mut previous_worker = None;
-                while let Ok(worker) = incoming.recv() {
+                while let Ok(Request::Sample(worker)) = incoming.recv() {
                     // Don't retain old processes or reuse a previous PID's CPU baseline.
                     if previous_worker.is_some() && previous_worker != worker {
                         let Ok(fresh) = System::new() else { break };
@@ -42,17 +51,28 @@ impl Sampler {
                     previous = Some(Instant::now());
                     previous_worker = worker;
                     let stats = sample(&mut system, gpus.as_mut(), worker, ready);
-                    if results.send(stats).is_err() {
+                    if results.try_send(stats).is_err() {
                         break;
                     }
                 }
             })?;
         Ok(Self {
             requests,
+            thread: Some(thread),
+            stopping: false,
             replies,
             pending: false,
             last_request: None,
         })
+    }
+
+    pub fn stop(&mut self) {
+        if !self.stopping {
+            self.stopping = !matches!(
+                self.requests.try_send(Request::Stop),
+                Err(TrySendError::Full(_))
+            );
+        }
     }
 
     pub fn poll(
@@ -76,12 +96,25 @@ impl Sampler {
             .is_none_or(|at| at.elapsed() >= interval.max(MINIMUM_CPU_UPDATE_INTERVAL))
         {
             self.requests
-                .try_send(worker)
+                .try_send(Request::Sample(worker))
                 .map_err(|_| TryRecvError::Disconnected)?;
             self.last_request = Some(Instant::now());
             self.pending = true;
         }
         Ok(reading)
+    }
+}
+
+// A detached sysinfo call can still be in Vulkan when the process starts
+// unloading GPU drivers. Shut down and join even if startup is still running.
+impl Drop for Sampler {
+    fn drop(&mut self) {
+        if !self.stopping {
+            let _ = self.requests.send(Request::Stop);
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 

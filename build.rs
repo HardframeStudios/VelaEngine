@@ -1,9 +1,16 @@
+#[path = "src/build_features.rs"]
+pub mod build_features;
 #[cfg(feature = "gpu")]
 #[path = "src/shader_contracts.rs"]
 pub mod shader_contracts;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=src/build_features.rs");
+    println!(
+        "cargo::rustc-env=VELA_ENGINE_FEATURES={}",
+        build_features::enabled()
+    );
     #[cfg(all(not(feature = "gpu"), feature = "shader"))]
     let _ = core::mem::size_of::<vela_shader::ShaderContract>();
     #[cfg(feature = "gpu")]

@@ -6,10 +6,19 @@ use vela::{
     onnx::Target,
 };
 
-pub fn install(pipeline: &mut LightingPipeline, target: &Target) -> Result<()> {
+pub fn install(
+    pipeline: &mut LightingPipeline,
+    target: &Target,
+    plugins: &[(String, String)],
+) -> Result<()> {
+    #[cfg(target_arch = "wasm32")]
+    ensure!(
+        plugins.is_empty(),
+        "native plugins are unavailable in a browser"
+    );
     #[cfg(not(target_arch = "wasm32"))]
-    if let Err(error) = vela_npu::cli::runtime::example(target) {
-        if target != &Target::Auto {
+    if let Err(error) = vela_npu::cli::runtime::example(target, plugins) {
+        if target != &Target::Auto || !plugins.is_empty() {
             return Err(error);
         }
         eprintln!("NPU runtime unavailable: {error:#}");

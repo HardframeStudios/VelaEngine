@@ -23,6 +23,15 @@ pub const INPUTS: usize = 12;
 pub const MOVING: usize = 6;
 pub const OFFSETS: usize = 4;
 pub const COMMAND: usize = (OFFSETS * 2 + 2) * 4;
+pub type Controls = [[u8; 4]; COMMAND / 4];
+/// Match the unadvected input generated for the worker's first prediction.
+pub const INITIAL_CLIMATE: [f32; 2] = [0.86, 0.32];
+
+pub fn initial_controls() -> Controls {
+    let mut controls = Controls::default();
+    controls[OFFSETS * 2..].copy_from_slice(&INITIAL_CLIMATE.map(f32::to_le_bytes));
+    controls
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]

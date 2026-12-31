@@ -2,11 +2,11 @@
 //! and baseline `--compare` reporting for `examples/terrain.rs`.
 
 use crate::{HEIGHT, TerrainDemo, WIDTH, report};
-use anyhow::{Context, Result};
-use std::{fs, hint::black_box, time::Instant};
+use anyhow::Result;
+use std::{hint::black_box, time::Instant};
 use vela::{
     clusters::{ClusterCull, Clusters},
-    devtools::{Value, json, serde_json},
+    devtools::{Value, json},
     gpu::wgpu as w,
     lighting::{OcclusionStats, PassTimings},
     prelude::*,
@@ -161,6 +161,7 @@ pub fn measure_mode(
     warmup: u32,
     frames: u32,
 ) -> Result<ModeResult> {
+    let had_weather = demo.weather.is_some();
     demo.set_clustered(spec.clustered)?;
     demo.set_occlusion(spec.occlusion);
     demo.set_retained_table(spec.retained_table);
@@ -236,6 +237,10 @@ pub fn measure_mode(
         total_ms: median_opt(&mut slot_samples[10]),
     };
 
+    anyhow::ensure!(
+        !had_weather || demo.weather.is_some(),
+        "weather worker failed; discarding mixed benchmark"
+    );
     Ok(ModeResult {
         label: spec.label.to_string(),
         clustered: spec.clustered,
@@ -595,10 +600,7 @@ pub fn terrain_payload(
 }
 
 pub fn print_compare(path: &str, shadows: bool, rows: &[ModeResult]) -> Result<()> {
-    let resolved = report::resolve_compare_path(path)?;
-    let text =
-        fs::read_to_string(&resolved).with_context(|| format!("read baseline {resolved}"))?;
-    let root: Value = serde_json::from_str(&text).with_context(|| format!("parse {resolved}"))?;
+    let (resolved, root) = report::resolve_comparison(path, &report::enabled_features())?;
     let section = if shadows {
         "terrain_shadows"
     } else {

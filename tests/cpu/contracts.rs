@@ -4,6 +4,56 @@ use anyhow::Context;
 use std::time::Duration;
 use vela::prelude::*;
 
+#[cfg(all(feature = "diagnostics", not(target_arch = "wasm32")))]
+#[test]
+fn hardware_shutdown_joins_an_in_flight_sample() -> anyhow::Result<()> {
+    use std::{sync::mpsc::sync_channel, thread};
+    use vela_hardware::{
+        HardwareMonitor,
+        native::{Request, Sampler},
+    };
+
+    for disable in [false, true] {
+        let (requests, incoming) = sync_channel(2);
+        let (_results, replies) = sync_channel(1);
+        let (release, blocked) = sync_channel(1);
+        let (done, finished) = sync_channel(1);
+        let worker = thread::spawn(move || {
+            let wait = Duration::from_secs(3);
+            assert!(matches!(
+                incoming.recv_timeout(wait),
+                Ok(Request::Sample(Some(42)))
+            ));
+            // Waiting here simulates sampling a driver at the moment the HUD is disabled.
+            assert!(blocked.recv_timeout(wait).is_ok());
+            assert!(matches!(incoming.recv_timeout(wait), Ok(Request::Stop)));
+            let _ = done.send(());
+        });
+        let mut monitor = HardwareMonitor {
+            sampler: Some(Sampler {
+                requests: requests.clone(),
+                thread: Some(worker),
+                replies,
+                pending: false,
+                stopping: false,
+                last_request: None,
+            }),
+            ..Default::default()
+        };
+        assert!(monitor.poll(Some(42)).is_none());
+        if disable {
+            monitor.enabled = false;
+            assert!(monitor.poll(None).is_none());
+        }
+        release.send(())?;
+        drop(monitor);
+        // The cloned request handle is still live. Drop must explicitly stop and join.
+        finished.try_recv()?;
+        drop(requests);
+    }
+    Ok(())
+}
+
 #[test]
 fn scene_lifetime_hierarchy_and_sparse_columns() -> anyhow::Result<()> {
     let mut scene = Scene::new();

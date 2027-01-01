@@ -1,11 +1,11 @@
-//! A single reusable job. No frame backlog, waiting for a free slot, or model
-//! destruction on the render thread. Dropping the sender shuts down the worker.
+//! A single reusable job. No frame backlog or waiting for a free slot during a
+//! frame. Dropping the worker closes its channels and joins the thread cleanly.
 use crate::{Endpoint, Model};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use ort::value::{PrimitiveTensorElementType, Shape};
 use std::{
     fmt::Debug,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError},
+    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
     thread,
     time::Duration,
 };
@@ -13,8 +13,21 @@ use vela_time::Instant;
 
 pub struct Worker<T> {
     pub idle: Option<T>,
-    pub send: SyncSender<T>,
-    pub done: Receiver<Result<T>>,
+    pub send: Option<SyncSender<T>>,
+    pub done: Option<Receiver<Result<T>>>,
+    pub thread: Option<thread::JoinHandle<()>>,
+    pub stopped: bool,
+}
+
+impl<T> Drop for Worker<T> {
+    fn drop(&mut self) {
+        self.stopped = true;
+        self.send = None;
+        self.done = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 impl<T: Send + 'static> Worker<T> {
@@ -24,7 +37,7 @@ impl<T: Send + 'static> Worker<T> {
     ) -> Result<Self> {
         let (send, input) = mpsc::sync_channel(1);
         let (output, done) = mpsc::sync_channel(1);
-        thread::Builder::new()
+        let thread = thread::Builder::new()
             .name("vela-onnx".into())
             .spawn(move || {
                 while let Ok(mut slot) = input.recv() {
@@ -37,37 +50,80 @@ impl<T: Send + 'static> Worker<T> {
             })?;
         Ok(Self {
             idle: Some(slot),
-            send,
-            done,
+            send: Some(send),
+            done: Some(done),
+            thread: Some(thread),
+            stopped: false,
         })
     }
 
     /// `fill` is not called if the previous job is running or uncollected.
     pub fn try_submit(&mut self, fill: impl FnOnce(&mut T)) -> Result<bool> {
+        if self.stopped {
+            anyhow::bail!("ONNX worker stopped");
+        }
+        let Some(send) = self.send.as_ref() else {
+            self.stopped = true;
+            anyhow::bail!("ONNX worker stopped");
+        };
         let Some(mut slot) = self.idle.take() else {
             return Ok(false);
         };
         fill(&mut slot);
-        self.send
-            .try_send(slot)
-            .map_err(|_| anyhow::anyhow!("ONNX worker stopped"))?;
-        Ok(true)
+        match send.try_send(slot) {
+            Ok(()) => Ok(true),
+            Err(TrySendError::Full(slot)) => {
+                self.idle = Some(slot);
+                Ok(false)
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.stopped = true;
+                anyhow::bail!("ONNX worker stopped");
+            }
+        }
     }
 
     pub fn poll(&mut self) -> Result<Option<&T>> {
-        match self.done.try_recv() {
-            Ok(result) => Ok(Some(self.idle.insert(result?))),
+        if self.stopped {
+            anyhow::bail!("ONNX worker stopped");
+        }
+        let Some(done) = self.done.as_ref() else {
+            self.stopped = true;
+            anyhow::bail!("ONNX worker stopped");
+        };
+        match done.try_recv() {
+            Ok(Ok(slot)) => Ok(Some(self.idle.insert(slot))),
+            Ok(Err(error)) => {
+                self.stopped = true;
+                Err(error)
+            }
             Err(TryRecvError::Empty) => Ok(None),
-            Err(TryRecvError::Disconnected) => anyhow::bail!("ONNX worker stopped"),
+            Err(TryRecvError::Disconnected) => {
+                self.stopped = true;
+                anyhow::bail!("ONNX worker stopped");
+            }
         }
     }
 
     /// For loading, offline processing and tests only. Never wait inside a frame.
     pub fn wait(&mut self) -> Result<&T> {
+        ensure!(!self.stopped, "ONNX worker stopped");
         ensure!(self.idle.is_none(), "no outstanding ONNX job");
-        Ok(self
-            .idle
-            .insert(self.done.recv().context("ONNX worker stopped")??))
+        let Some(done) = self.done.as_ref() else {
+            self.stopped = true;
+            anyhow::bail!("ONNX worker stopped");
+        };
+        match done.recv() {
+            Ok(Ok(slot)) => Ok(self.idle.insert(slot)),
+            Ok(Err(error)) => {
+                self.stopped = true;
+                Err(error)
+            }
+            Err(_) => {
+                self.stopped = true;
+                anyhow::bail!("ONNX worker stopped");
+            }
+        }
     }
 }
 

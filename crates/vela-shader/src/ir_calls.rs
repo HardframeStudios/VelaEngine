@@ -7,12 +7,24 @@
 //! (`Expression [N] is not cached!`), so the shader runs on Metal and stops the process on Vulkan.
 //! Later naga versions reject the call in the validator, on every backend (gfx-rs/wgpu#11091).
 
-use crate::error::ShaderError;
-use naga::{
-    AddressSpace, Arena, Block, Expression, Function, GlobalVariable, Handle, LocalVariable,
-    Module, Range, Span, Statement, Type, TypeInner,
+use crate::{
+    error::ShaderError,
+    glsl::glsl_tokens,
+    ir_arrays::{
+        match_open_rev, reject_do_while_continue, reject_shared_array_declarators, semantic_error,
+        skip_balanced, span_between, split_comma_ranges,
+    },
+    ir_shadow::{punct, word},
 };
-use std::collections::HashMap;
+use naga::{
+    AddressSpace, Arena, Block, Expression, FastHashMap, Function, GlobalVariable, Handle,
+    LocalVariable, Module, Range, Span, Statement, Type, TypeInner, front::glsl::ParseErrors,
+};
+use pp_rs::token::{Punct, Token, TokenValue};
+use std::{
+    collections::{HashMap, HashSet},
+    ops::Range as StdRange,
+};
 
 /// What a pointer parameter points to. Naga allows the `function` and `private` spaces here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -286,6 +298,607 @@ pub fn check_calls_in_block(
             } => {
                 check(body)?;
                 check(continuing)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Reject GLSL constructs that `naga` 30 accepts yet silently miscompiles:
+/// - Multi-declarator array statements (`float a[2], b;` leaks `array<f32, 2>` onto `b`).
+/// - Compound assignment whose LHS has side effects (`d[k++] += 3` evaluates `k++` twice).
+/// - `atomic*` / `out` / `inout` arguments with side effects or sibling-argument index mutations.
+/// - `&&` / `||` whose RHS has side effects (Naga evaluates both operands eagerly).
+/// - `continue` whose innermost loop is `do ... while` (Naga skips the `while` condition).
+pub fn reject_glsl_semantics(
+    module: &Module,
+    source: &str,
+    defines: &FastHashMap<String, String>,
+) -> Result<(), ParseErrors> {
+    let check_shared_array = source.contains(',')
+        && module
+            .types
+            .iter()
+            .any(|(_, ty)| matches!(ty.inner, TypeInner::Array { .. }));
+    let check_compound = has_compound_assign_str(source);
+    let check_out_args = has_out_or_atomic_source(module, source);
+    let check_short_circuit = source.contains("&&") || source.contains("||");
+    let check_do_continue = source.contains("do") && source.contains("continue");
+
+    if !check_shared_array
+        && !check_compound
+        && !check_out_args
+        && !check_short_circuit
+        && !check_do_continue
+    {
+        return Ok(());
+    }
+
+    let tokens: Vec<Token> = glsl_tokens(source, defines).collect();
+    if check_shared_array {
+        reject_shared_array_declarators(&tokens)?;
+    }
+    if check_compound || check_out_args || check_short_circuit {
+        let mutating_starts = collect_mutating_call_starts(module);
+        if check_compound {
+            reject_compound_lhs_side_effects(&tokens, &mutating_starts)?;
+        }
+        if check_out_args {
+            reject_out_arg_side_effects(&tokens, &mutating_starts)?;
+        }
+        if check_short_circuit {
+            reject_short_circuit_side_effects(&tokens, &mutating_starts)?;
+        }
+    }
+    if check_do_continue {
+        reject_do_while_continue(&tokens)?;
+    }
+    Ok(())
+}
+
+pub fn has_compound_assign_str(source: &str) -> bool {
+    ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="]
+        .iter()
+        .any(|op| source.contains(op))
+}
+
+pub fn has_out_or_atomic_source(module: &Module, source: &str) -> bool {
+    let any_pointer = module.functions.iter().any(|(_, func)| {
+        func.arguments
+            .iter()
+            .any(|arg| matches!(module.types[arg.ty].inner, TypeInner::Pointer { .. }))
+    });
+    any_pointer
+        || [
+            "atomic",
+            "modf",
+            "frexp",
+            "uaddCarry",
+            "usubBorrow",
+            "umulExtended",
+            "imulExtended",
+        ]
+        .iter()
+        .any(|name| source.contains(name))
+}
+
+pub fn is_compound_assign_punct(p: Punct) -> bool {
+    matches!(
+        p,
+        Punct::AddAssign
+            | Punct::SubAssign
+            | Punct::MulAssign
+            | Punct::DivAssign
+            | Punct::ModAssign
+            | Punct::LeftShiftAssign
+            | Punct::RightShiftAssign
+            | Punct::AndAssign
+            | Punct::XorAssign
+            | Punct::OrAssign
+    )
+}
+
+pub fn is_mutating_punct(p: Punct) -> bool {
+    matches!(p, Punct::Increment | Punct::Decrement | Punct::Equal) || is_compound_assign_punct(p)
+}
+
+pub fn is_mutating_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "atomicAdd"
+            | "atomicMin"
+            | "atomicMax"
+            | "atomicAnd"
+            | "atomicOr"
+            | "atomicXor"
+            | "atomicExchange"
+            | "atomicCompSwap"
+            | "imageStore"
+            | "imageAtomicAdd"
+            | "imageAtomicMin"
+            | "imageAtomicMax"
+            | "imageAtomicAnd"
+            | "imageAtomicOr"
+            | "imageAtomicXor"
+            | "imageAtomicExchange"
+            | "imageAtomicCompSwap"
+            | "modf"
+            | "frexp"
+            | "uaddCarry"
+            | "usubBorrow"
+            | "umulExtended"
+            | "imulExtended"
+    )
+}
+
+/// Scan `block` for non-local side effects and collect direct callees for transitive closure.
+pub fn block_has_side_effects(
+    block: &Block,
+    func: &Function,
+    callees: &mut Vec<Handle<Function>>,
+) -> bool {
+    let mut mutates = false;
+    for stmt in block.iter() {
+        match stmt {
+            Statement::Store { pointer, .. } => {
+                if !matches!(
+                    base_variable(&func.expressions, *pointer),
+                    Some(BaseVariable::Local(_))
+                ) {
+                    mutates = true;
+                }
+            }
+            Statement::Atomic { .. }
+            | Statement::ImageStore { .. }
+            | Statement::ImageAtomic { .. }
+            | Statement::Kill
+            | Statement::ControlBarrier(_)
+            | Statement::MemoryBarrier(_) => mutates = true,
+            Statement::Call { function, .. } => callees.push(*function),
+            Statement::Block(inner) => mutates |= block_has_side_effects(inner, func, callees),
+            Statement::If { accept, reject, .. } => {
+                mutates |= block_has_side_effects(accept, func, callees);
+                mutates |= block_has_side_effects(reject, func, callees);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    mutates |= block_has_side_effects(&case.body, func, callees);
+                }
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                mutates |= block_has_side_effects(body, func, callees);
+                mutates |= block_has_side_effects(continuing, func, callees);
+            }
+            _ => {}
+        }
+    }
+    mutates
+}
+
+/// Collect every function handle in `module` with observable side effects (direct or transitive).
+pub fn collect_mutating_functions(module: &Module) -> HashSet<Handle<Function>> {
+    let mut mutating = HashSet::with_capacity(module.functions.len());
+    let mut direct_calls: HashMap<Handle<Function>, Vec<Handle<Function>>> =
+        HashMap::with_capacity(module.functions.len());
+
+    for (handle, func) in module.functions.iter() {
+        let has_out = func
+            .arguments
+            .iter()
+            .any(|arg| matches!(module.types[arg.ty].inner, TypeInner::Pointer { .. }));
+        let mut callees = Vec::new();
+        let body_mutates = block_has_side_effects(&func.body, func, &mut callees);
+        if has_out || body_mutates {
+            mutating.insert(handle);
+        } else if !callees.is_empty() {
+            direct_calls.insert(handle, callees);
+        }
+    }
+
+    let mut changed = true;
+    while changed {
+        changed = false;
+        direct_calls.retain(|&fh, callees| {
+            if callees.iter().any(|c| mutating.contains(c)) {
+                mutating.insert(fh);
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+    }
+    mutating
+}
+
+pub fn collect_mutating_spans_in_block(
+    block: &Block,
+    mutating: &HashSet<Handle<Function>>,
+    out: &mut HashSet<u32>,
+) {
+    for (stmt, span) in block.span_iter() {
+        let record = match stmt {
+            Statement::Call { function, .. } => mutating.contains(function),
+            Statement::Atomic { .. }
+            | Statement::ImageStore { .. }
+            | Statement::ImageAtomic { .. } => true,
+            _ => false,
+        };
+        if record
+            && let Some(range) = span.to_range()
+            && let Ok(start) = u32::try_from(range.start)
+        {
+            out.insert(start);
+        }
+        match stmt {
+            Statement::Block(inner) => collect_mutating_spans_in_block(inner, mutating, out),
+            Statement::If { accept, reject, .. } => {
+                collect_mutating_spans_in_block(accept, mutating, out);
+                collect_mutating_spans_in_block(reject, mutating, out);
+            }
+            Statement::Switch { cases, .. } => {
+                for case in cases {
+                    collect_mutating_spans_in_block(&case.body, mutating, out);
+                }
+            }
+            Statement::Loop {
+                body, continuing, ..
+            } => {
+                collect_mutating_spans_in_block(body, mutating, out);
+                collect_mutating_spans_in_block(continuing, mutating, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Source byte start offsets of every call/atomic/image-store with observable side effects.
+pub fn collect_mutating_call_starts(module: &Module) -> HashSet<u32> {
+    let mutating = collect_mutating_functions(module);
+    let mut starts = HashSet::with_capacity(16);
+    for (_, func) in module.functions.iter() {
+        collect_mutating_spans_in_block(&func.body, &mutating, &mut starts);
+    }
+    for ep in &module.entry_points {
+        collect_mutating_spans_in_block(&ep.function.body, &mutating, &mut starts);
+    }
+    starts
+}
+
+/// First side-effecting operator or mutating call in `tokens[range]`, returning its `Span`.
+pub fn first_side_effect(
+    tokens: &[Token],
+    range: StdRange<usize>,
+    mutating_starts: &HashSet<u32>,
+) -> Option<Span> {
+    for (i, token) in tokens.iter().enumerate().take(range.end).skip(range.start) {
+        match &token.value {
+            TokenValue::Punct(p) if is_mutating_punct(*p) => {
+                return Some(Span::new(token.location.start, token.location.end));
+            }
+            TokenValue::Ident(name) if punct(tokens, i + 1) == Some(Punct::LeftParen) => {
+                let loc = &token.location;
+                if mutating_starts.contains(&loc.start) || is_mutating_builtin(name) {
+                    return Some(Span::new(loc.start, loc.end));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Start index of the GLSL postfix l-value immediately preceding an assignment operator at `op_idx`.
+pub fn lvalue_start(tokens: &[Token], op_idx: usize) -> usize {
+    let mut i = op_idx;
+    while i > 0 {
+        match &tokens[i - 1].value {
+            TokenValue::Punct(Punct::RightBracket) => {
+                i = match_open_rev(tokens, i - 1, Punct::LeftBracket, Punct::RightBracket);
+            }
+            TokenValue::Punct(Punct::RightParen)
+                if i == op_idx
+                    || matches!(punct(tokens, i), Some(Punct::Dot | Punct::LeftBracket)) =>
+            {
+                i = match_open_rev(tokens, i - 1, Punct::LeftParen, Punct::RightParen);
+                break;
+            }
+            TokenValue::Ident(_) => {
+                i -= 1;
+                if i > 0 && punct(tokens, i - 1) == Some(Punct::Dot) {
+                    i -= 1;
+                } else {
+                    break;
+                }
+            }
+            _ => break,
+        }
+    }
+    i
+}
+
+/// Reject compound assignments (`+=`, `-=`, ...) whose LHS contains side effects.
+pub fn reject_compound_lhs_side_effects(
+    tokens: &[Token],
+    mutating_starts: &HashSet<u32>,
+) -> Result<(), ParseErrors> {
+    for (op_idx, token) in tokens.iter().enumerate() {
+        let TokenValue::Punct(p) = token.value else {
+            continue;
+        };
+        if !is_compound_assign_punct(p) {
+            continue;
+        }
+        let lhs_start = lvalue_start(tokens, op_idx);
+        if first_side_effect(tokens, lhs_start..op_idx, mutating_starts).is_some() {
+            let meta = span_between(
+                tokens[lhs_start].location.start,
+                token.location.end,
+                token.location.end,
+            );
+            return Err(semantic_error(
+                meta,
+                "compound assignment left-hand side contains a side effect, which Naga evaluates \
+                 twice; bind the index to a temporary variable before the assignment"
+                    .to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Map each function name with `out`/`inout` or atomic parameters to its per-overload `out` masks.
+pub fn collect_out_param_signatures(tokens: &[Token]) -> HashMap<&str, Vec<Vec<bool>>> {
+    let mut sigs: HashMap<&str, Vec<Vec<bool>>> = HashMap::with_capacity(16);
+    for (name, mask) in [
+        ("atomicAdd", vec![true, false]),
+        ("atomicMin", vec![true, false]),
+        ("atomicMax", vec![true, false]),
+        ("atomicAnd", vec![true, false]),
+        ("atomicOr", vec![true, false]),
+        ("atomicXor", vec![true, false]),
+        ("atomicExchange", vec![true, false]),
+        ("atomicCompSwap", vec![true, false, false]),
+        ("modf", vec![false, true]),
+        ("frexp", vec![false, true]),
+        ("uaddCarry", vec![false, false, true]),
+        ("usubBorrow", vec![false, false, true]),
+        ("umulExtended", vec![false, false, true, true]),
+        ("imulExtended", vec![false, false, true, true]),
+    ] {
+        sigs.entry(name).or_default().push(mask);
+    }
+
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < tokens.len() {
+        match &tokens[i].value {
+            TokenValue::Punct(Punct::LeftBrace) => brace_depth += 1,
+            TokenValue::Punct(Punct::RightBrace) => brace_depth = brace_depth.saturating_sub(1),
+            TokenValue::Ident(name)
+                if brace_depth == 0
+                    && punct(tokens, i + 1) == Some(Punct::LeftParen)
+                    && !matches!(name.as_str(), "layout" | "if" | "while" | "for" | "switch") =>
+            {
+                let after = skip_balanced(tokens, i + 1, Punct::LeftParen, Punct::RightParen);
+                if matches!(
+                    punct(tokens, after),
+                    Some(Punct::LeftBrace | Punct::Semicolon)
+                ) {
+                    let close = after.saturating_sub(1);
+                    let params = split_comma_ranges(tokens, i + 2, close);
+                    let is_void_only = params.len() == 1
+                        && params[0].len() == 1
+                        && word(tokens, params[0].start) == Some("void");
+                    if !is_void_only && !params.is_empty() {
+                        let mask: Vec<bool> = params
+                            .iter()
+                            .map(|r| {
+                                tokens[r.clone()].iter().any(|t| {
+                                    matches!(&t.value, TokenValue::Ident(w) if w == "out" || w == "inout")
+                                })
+                            })
+                            .collect();
+                        if mask.iter().any(|&b| b) {
+                            let list = sigs.entry(name.as_str()).or_default();
+                            if !list.contains(&mask) {
+                                list.push(mask);
+                            }
+                        }
+                    }
+                }
+                i = after;
+                continue;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    sigs
+}
+
+/// Identifiers read inside `[...]` subscripts of `tokens[range]`.
+pub fn subscript_identifiers(tokens: &[Token], range: StdRange<usize>) -> Vec<&str> {
+    let mut idents = Vec::new();
+    let mut bracket_depth = 0usize;
+    for (i, token) in tokens.iter().enumerate().take(range.end).skip(range.start) {
+        match &token.value {
+            TokenValue::Punct(Punct::LeftBracket) => bracket_depth += 1,
+            TokenValue::Punct(Punct::RightBracket) => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+            }
+            TokenValue::Ident(name)
+                if bracket_depth > 0
+                    && (i == range.start || punct(tokens, i - 1) != Some(Punct::Dot))
+                    && punct(tokens, i + 1) != Some(Punct::LeftParen)
+                    && !idents.contains(&name.as_str()) =>
+            {
+                idents.push(name.as_str());
+            }
+            _ => {}
+        }
+    }
+    idents
+}
+
+/// Whether `tokens[range]` directly mutates `ident` via `++`, `--`, `=`, or compound assignment.
+pub fn range_mutates_ident(tokens: &[Token], range: StdRange<usize>, ident: &str) -> bool {
+    for (i, token) in tokens.iter().enumerate().take(range.end).skip(range.start) {
+        let TokenValue::Ident(w) = &token.value else {
+            continue;
+        };
+        if w != ident || (i > range.start && punct(tokens, i - 1) == Some(Punct::Dot)) {
+            continue;
+        }
+        if i > range.start
+            && matches!(
+                punct(tokens, i - 1),
+                Some(Punct::Increment | Punct::Decrement)
+            )
+        {
+            return true;
+        }
+        let mut after = i + 1;
+        while after + 1 < range.end
+            && punct(tokens, after) == Some(Punct::Dot)
+            && word(tokens, after + 1).is_some()
+        {
+            after += 2;
+        }
+        if after < range.end && punct(tokens, after).is_some_and(is_mutating_punct) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Reject side effects inside `atomic*` / `out` / `inout` arguments and sibling arguments that
+/// mutate an index used by an `out` / `inout` argument.
+pub fn reject_out_arg_side_effects(
+    tokens: &[Token],
+    mutating_starts: &HashSet<u32>,
+) -> Result<(), ParseErrors> {
+    let sigs = collect_out_param_signatures(tokens);
+    let mut brace_depth = 0usize;
+    for (i, token) in tokens.iter().enumerate() {
+        match &token.value {
+            TokenValue::Punct(Punct::LeftBrace) => brace_depth += 1,
+            TokenValue::Punct(Punct::RightBrace) => brace_depth = brace_depth.saturating_sub(1),
+            TokenValue::Ident(name)
+                if brace_depth > 0
+                    && punct(tokens, i + 1) == Some(Punct::LeftParen)
+                    && (i == 0 || punct(tokens, i - 1) != Some(Punct::Dot)) =>
+            {
+                let Some(overloads) = sigs.get(name.as_str()) else {
+                    continue;
+                };
+                let after = skip_balanced(tokens, i + 1, Punct::LeftParen, Punct::RightParen);
+                let close = after.saturating_sub(1);
+                let args = split_comma_ranges(tokens, i + 2, close);
+                for (arg_idx, arg_range) in args.iter().enumerate() {
+                    let is_out = overloads
+                        .iter()
+                        .any(|mask| mask.len() == args.len() && mask[arg_idx]);
+                    if !is_out {
+                        continue;
+                    }
+                    if let Some(se_span) =
+                        first_side_effect(tokens, arg_range.clone(), mutating_starts)
+                    {
+                        return Err(semantic_error(
+                            se_span,
+                            format!(
+                                "argument {} of `{name}` is an `out`/`inout` or atomic target \
+                                 containing a side effect, which Naga evaluates twice; bind the \
+                                 index to a temporary variable before the call",
+                                arg_idx + 1
+                            ),
+                        ));
+                    }
+                    for ident in subscript_identifiers(tokens, arg_range.clone()) {
+                        let mutated_elsewhere = args.iter().enumerate().any(|(j, other)| {
+                            j != arg_idx && range_mutates_ident(tokens, other.clone(), ident)
+                        });
+                        if mutated_elsewhere {
+                            let meta = span_between(
+                                token.location.start,
+                                tokens[close].location.end,
+                                token.location.end,
+                            );
+                            return Err(semantic_error(
+                                meta,
+                                format!(
+                                    "call to `{name}` mutates `{ident}` while using it to index \
+                                     an `out`/`inout` argument; copy `{ident}` to a temporary \
+                                     variable before the call"
+                                ),
+                            ));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+/// Token index ending the RHS operand of `&&` or `||` starting at `start`.
+pub fn logical_rhs_end(tokens: &[Token], start: usize, stop_at_and: bool) -> usize {
+    let mut depth = 0usize;
+    let mut i = start;
+    while i < tokens.len() {
+        match punct(tokens, i) {
+            Some(Punct::LeftParen | Punct::LeftBracket | Punct::LeftBrace) => depth += 1,
+            Some(Punct::RightParen | Punct::RightBracket | Punct::RightBrace) => {
+                if depth == 0 {
+                    return i;
+                }
+                depth -= 1;
+            }
+            Some(Punct::Semicolon | Punct::Comma | Punct::Question | Punct::Colon)
+                if depth == 0 =>
+            {
+                return i;
+            }
+            Some(Punct::LogicalOr) if depth == 0 => return i,
+            Some(Punct::LogicalAnd) if depth == 0 && stop_at_and => return i,
+            _ => {}
+        }
+        i += 1;
+    }
+    i
+}
+
+/// Reject `&&` and `||` whose RHS contains side effects (Naga 30 evaluates both sides eagerly).
+pub fn reject_short_circuit_side_effects(
+    tokens: &[Token],
+    mutating_starts: &HashSet<u32>,
+) -> Result<(), ParseErrors> {
+    let mut brace_depth = 0usize;
+    for (op_idx, token) in tokens.iter().enumerate() {
+        match token.value {
+            TokenValue::Punct(Punct::LeftBrace) => brace_depth += 1,
+            TokenValue::Punct(Punct::RightBrace) => brace_depth = brace_depth.saturating_sub(1),
+            TokenValue::Punct(Punct::LogicalAnd | Punct::LogicalOr) if brace_depth > 0 => {
+                let is_and = token.value == TokenValue::Punct(Punct::LogicalAnd);
+                let rhs_end = logical_rhs_end(tokens, op_idx + 1, is_and);
+                if let Some(se_span) =
+                    first_side_effect(tokens, (op_idx + 1)..rhs_end, mutating_starts)
+                {
+                    let op_str = if is_and { "&&" } else { "||" };
+                    return Err(semantic_error(
+                        se_span,
+                        format!(
+                            "right-hand side of `{op_str}` contains a side effect, which Naga \
+                             evaluates eagerly without short-circuiting; guard it with an \
+                             explicit `if` instead"
+                        ),
+                    ));
+                }
             }
             _ => {}
         }

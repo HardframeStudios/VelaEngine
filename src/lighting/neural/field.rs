@@ -19,6 +19,36 @@ use vela_onnx::{
 pub const INPUT_FIELDS: usize = 18;
 pub const OUTPUT_FIELDS: usize = 4;
 pub const MAX_CELLS: usize = 2_097_152;
+/// Below this extinction threshold `density.recip()` approaches overflow and
+/// subnormal fog contributes zero optical depth in FP16.
+pub const MIN_MIX_DENSITY: f32 = 1e-20;
+pub const COLOR_ABS_TOLERANCE: f32 = 0.05;
+pub const RELATIVE_TOLERANCE: f32 = 0.1;
+pub const DENSITY_ABS_TOLERANCE: f32 = 1e-5;
+pub const FALLOFF_ABS_TOLERANCE: f32 = 1e-3;
+pub const HEIGHT_OPTICAL_TOLERANCE: f32 = 0.15;
+
+pub fn finite_f16(value: f32, max: f32) -> f16 {
+    f16::from_f32(if value.is_finite() {
+        value.clamp(0., max)
+    } else {
+        0.
+    })
+}
+
+pub fn approx_f32(a: f32, b: f32, abs_tol: f32, rel_tol: f32) -> bool {
+    if !a.is_finite() || !b.is_finite() {
+        return false;
+    }
+    let scale = a.abs().max(b.abs());
+    (a - b).abs() <= abs_tol.max(scale * rel_tol)
+}
+
+pub fn approx_vec3(a: Vec3, b: Vec3, abs_tol: f32, rel_tol: f32) -> bool {
+    approx_f32(a.x, b.x, abs_tol, rel_tol)
+        && approx_f32(a.y, b.y, abs_tol, rel_tol)
+        && approx_f32(a.z, b.z, abs_tol, rel_tol)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Grid {
@@ -88,7 +118,6 @@ impl Frame {
             .is_some_and(|age| age <= options.max_age)
             && self.scene == previous.scene
             && self.stages == previous.stages
-            && (self.sun.radiance == Vec3::ZERO) == (previous.sun.radiance == Vec3::ZERO)
             && self.grid.z_params() == previous.grid.z_params()
             && self.camera.orthographic == previous.camera.orthographic
             && self
@@ -96,6 +125,8 @@ impl Frame {
                 .projection
                 .abs_diff_eq(previous.camera.projection, 0.01)
             && self.within_motion(&previous.camera, options)
+            && self.within_lighting(previous, options)
+            && self.within_fog(previous, options)
     }
 
     pub fn within_motion(&self, old: &CameraSliceInput, options: &NeuralLighting) -> bool {
@@ -104,6 +135,110 @@ impl Frame {
         now.eye.distance_squared(old.eye) <= options.max_translation.powi(2)
             && now.forward.dot(old.forward) >= min_dot
             && now.up.dot(old.up) >= min_dot
+    }
+
+    pub fn within_lighting(&self, previous: &Self, options: &NeuralLighting) -> bool {
+        let now_lit = self.sun.radiance != Vec3::ZERO;
+        let old_lit = previous.sun.radiance != Vec3::ZERO;
+        if now_lit != old_lit {
+            return false;
+        }
+        if now_lit {
+            let min_dot = options.max_rotation_radians.cos();
+            let now_dir = self.sun.direction.normalize_or_zero();
+            let old_dir = previous.sun.direction.normalize_or_zero();
+            if now_dir.dot(old_dir) < min_dot
+                || !approx_vec3(
+                    self.sun.radiance,
+                    previous.sun.radiance,
+                    COLOR_ABS_TOLERANCE,
+                    RELATIVE_TOLERANCE,
+                )
+            {
+                return false;
+            }
+        }
+        approx_vec3(
+            self.sun.sky,
+            previous.sun.sky,
+            COLOR_ABS_TOLERANCE,
+            RELATIVE_TOLERANCE,
+        ) && approx_vec3(
+            self.sun.ground,
+            previous.sun.ground,
+            COLOR_ABS_TOLERANCE,
+            RELATIVE_TOLERANCE,
+        )
+    }
+
+    pub fn within_fog(&self, previous: &Self, options: &NeuralLighting) -> bool {
+        if !approx_vec3(
+            self.fog.inscatter_color,
+            previous.fog.inscatter_color,
+            COLOR_ABS_TOLERANCE,
+            RELATIVE_TOLERANCE,
+        ) || !approx_f32(
+            self.fog.start_distance,
+            previous.fog.start_distance,
+            options.max_translation,
+            0.,
+        ) {
+            return false;
+        }
+        if self.sun.radiance != Vec3::ZERO {
+            let now_sun_fog = self.fog.sun_inscatter_intensity > 0.;
+            let old_sun_fog = previous.fog.sun_inscatter_intensity > 0.;
+            if now_sun_fog != old_sun_fog
+                || !approx_f32(
+                    self.fog.sun_inscatter_intensity,
+                    previous.fog.sun_inscatter_intensity,
+                    COLOR_ABS_TOLERANCE,
+                    RELATIVE_TOLERANCE,
+                )
+            {
+                return false;
+            }
+        }
+        self.fog
+            .layers
+            .iter()
+            .zip(previous.fog.layers.iter())
+            .all(|(now, old)| {
+                if !now.density.is_finite() || !old.density.is_finite() {
+                    return false;
+                }
+                let now_on = now.density > 0.;
+                let old_on = old.density > 0.;
+                if now_on != old_on {
+                    return false;
+                }
+                if !now_on {
+                    return true;
+                }
+                if !now.falloff.is_finite() || !old.falloff.is_finite() {
+                    return false;
+                }
+                let height_delta = (now.height - old.height).abs();
+                let max_falloff = now.falloff.max(old.falloff).max(0.);
+                approx_f32(
+                    now.density,
+                    old.density,
+                    DENSITY_ABS_TOLERANCE,
+                    RELATIVE_TOLERANCE,
+                ) && approx_f32(
+                    now.falloff.max(0.),
+                    old.falloff.max(0.),
+                    FALLOFF_ABS_TOLERANCE,
+                    RELATIVE_TOLERANCE,
+                ) && approx_vec3(
+                    now.albedo,
+                    old.albedo,
+                    COLOR_ABS_TOLERANCE,
+                    RELATIVE_TOLERANCE,
+                ) && height_delta.is_finite()
+                    && height_delta <= options.max_translation
+                    && height_delta * max_falloff <= HEIGHT_OPTICAL_TOLERANCE
+            })
     }
 }
 
@@ -176,14 +311,21 @@ impl Mixture {
             return;
         }
         for layer in frame.fog.layers {
-            if layer.density <= 0. {
+            if !layer.density.is_finite() || layer.density <= 0. {
                 continue;
             }
-            let rate = layer.falloff.max(0.);
+            let rate = if layer.falloff.is_finite() {
+                layer.falloff.max(0.)
+            } else {
+                0.
+            };
             let d = layer.density
                 * (-rate * (sample.position.y - layer.height))
                     .clamp(-80., 35.)
                     .exp();
+            if !d.is_finite() || d <= 0. {
+                continue;
+            }
             self.density += d;
             self.scattering += layer.albedo * d;
             self.eccentricity += g * d;
@@ -329,17 +471,23 @@ impl Sampler {
                     .map_or_else(Medium::default, |f| f(sample));
                 mix.add(custom, mu);
                 let index = z * self.rays.len() + xy;
-                let tau = mix.density * step * ray.distance_scale;
-                self.input[index] = f16::from_f32(tau.clamp(0., 8.));
-                if mix.density <= 0. {
+                if !mix.density.is_finite() || mix.density <= MIN_MIX_DENSITY {
+                    self.input[index] = f16::ZERO;
                     // Keep the other channels finite even for third-party graphs.
                     for offset in 1..INPUT_FIELDS {
                         self.input[index + offset * cells] = f16::ZERO;
                     }
                     continue;
                 }
+                let tau = mix.density * step * ray.distance_scale;
+                self.input[index] = finite_f16(tau, 8.);
                 let inv = mix.density.recip();
                 let g = mix.eccentricity * inv;
+                let g = if g.is_finite() {
+                    g.clamp(-0.95, 0.95)
+                } else {
+                    0.
+                };
                 let sun = frame.sun;
                 let ambient = sun
                     .ground
@@ -348,18 +496,19 @@ impl Sampler {
                     + custom.illumination;
                 let (lamps, path) = incident(&self.lights, sample, step, g);
                 let key = if distance >= frame.fog.sun_inscatter_start {
+                    let visibility = if custom.sun_visibility.is_finite() {
+                        custom.sun_visibility.clamp(0., 1.)
+                    } else {
+                        0.
+                    };
                     sun.radiance
-                        * (frame.fog.sun_inscatter_intensity
-                            * mix.sun_phase
-                            * inv
-                            * custom.sun_visibility.clamp(0., 1.))
+                        * (frame.fog.sun_inscatter_intensity * mix.sun_phase * inv * visibility)
                 } else {
                     Vec3::ZERO
                 };
                 let mut rgb = |field: usize, value: Vec3| {
                     for (channel, v) in value.to_array().into_iter().enumerate() {
-                        self.input[index + (field + channel) * cells] =
-                            f16::from_f32(v.clamp(0., 16_000.));
+                        self.input[index + (field + channel) * cells] = finite_f16(v, 16_000.);
                     }
                 };
                 rgb(1, (mix.scattering * inv).min(Vec3::ONE));
@@ -367,8 +516,8 @@ impl Sampler {
                 rgb(7, ambient);
                 rgb(10, lamps);
                 rgb(14, key);
-                self.input[index + 13 * cells] = f16::from_f32((path * mix.density).clamp(0., 8.));
-                self.input[index + 17 * cells] = f16::from_f32(mix.sun_depth.clamp(0., 8.));
+                self.input[index + 13 * cells] = finite_f16(path * mix.density, 8.);
+                self.input[index + 17 * cells] = finite_f16(mix.sun_depth, 8.);
             }
         }
     }

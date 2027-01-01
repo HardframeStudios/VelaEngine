@@ -588,6 +588,7 @@ pub fn compile_preprocessed(
         }
 
         crate::ir_arrays::reject_turned_arrays(&module, &source, &opts.defines).map_err(refused)?;
+        crate::ir_calls::reject_glsl_semantics(&module, &source, &opts.defines).map_err(refused)?;
         crate::ir_shadow::reject_shadow_levels(&module, &source, &opts.defines)?;
         lower_glsl_atomic_stubs(&mut module)?;
         upgrade_glsl_atomics(&mut module, &contract)?;

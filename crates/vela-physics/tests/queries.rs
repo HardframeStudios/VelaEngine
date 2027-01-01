@@ -2640,3 +2640,6 @@ fn oriented_capsule_ray_narrowphase_sweep_long_and_soa_clamp() {
 #[cfg(feature = "voxel-cache")]
 #[path = "suite/voxel_filter.rs"]
 pub mod voxel_filter;
+
+#[path = "suite/audit_fixes.rs"]
+pub mod audit_fixes;

@@ -14,28 +14,15 @@
 layout(set = 0, binding = 22) uniform texture2DArray spot_cookie_array;
 
 vec2 spot_cookie_uv(GpuLocalLight light, vec3 pos) {
-#ifdef VELA_LOCAL_SHADOWS
-    uint slot_p1 = uint(light.attenuation.y + 0.5);
-    if (slot_p1 != 0u && (slot_p1 - 1u) < local_shadows.counts.x && (slot_p1 - 1u) < 32u) {
-        vec4 clip = local_shadows.slots[slot_p1 - 1u].view_proj * vec4(pos, 1.0);
-        if (clip.w > 1e-5) {
-            vec2 ndc = clip.xy / clip.w;
-            return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        }
-        return vec2(-1.0);
-    }
-#endif
     vec3 sd = light.spot_dir_cos.xyz;
-    float sgn = (sd.z >= 0.0) ? 1.0 : -1.0;
-    float a = -1.0 / (sgn + sd.z);
-    float b = sd.x * sd.y * a;
-    vec3 right = vec3(1.0 + sgn * sd.x * sd.x * a, sgn * b, -sgn * sd.x);
-    vec3 up = vec3(b, sgn + sd.y * sd.y * a, -sd.y);
     vec3 d = pos - light.world_pos_radius.xyz;
     float z = dot(d, sd);
     if (z <= 1e-4) {
         return vec2(-1.0);
     }
+    vec3 ref_up = (abs(sd.y) < 0.99) ? vec3(0.0, 1.0, 0.0) : vec3(0.0, 0.0, 1.0);
+    vec3 right = normalize(cross(sd, ref_up));
+    vec3 up = cross(right, sd);
     float oc = clamp(light.spot_dir_cos.w, 1e-3, 0.9999);
     float inv_tan = oc * inversesqrt(max(1.0 - oc * oc, 1e-6));
     return vec2(dot(d, right), -dot(d, up)) * (inv_tan / z) * 0.5 + vec2(0.5);

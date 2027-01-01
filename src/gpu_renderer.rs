@@ -12,7 +12,8 @@ use crate::{
     scene::{Object, Scene},
     shader::{
         CompiledShader, FAST_PIPELINE_OPTIONS, NodeMaterial, ShaderError,
-        create_checked_shader_module, create_trusted_shader_module, scene_contract,
+        bind_group_layout_from_contract, create_checked_shader_module,
+        create_trusted_shader_module, scene_contract,
     },
     view::{Camera, Light, RenderList},
 };
@@ -78,18 +79,7 @@ impl Renderer {
         let _ = clouds;
         #[cfg(feature = "pbr")]
         if let Some(pbr) = &mut self.pbr {
-            let options = pbr.options();
-            pbr.blend_pipeline.get_or_insert_with(|| {
-                scene_pipeline(
-                    &self.device,
-                    &pbr.shader,
-                    Some(self.surface_format),
-                    true,
-                    Some(&pbr.layout),
-                    true,
-                    options,
-                )
-            });
+            pbr.ensure_blend_pipeline(&self.device, self.surface_format);
         }
         self
     }
@@ -210,6 +200,8 @@ impl Renderer {
         Self::from_shader_module(device, format, shadow_size, &shader, scene_gpu)
     }
     /// Shared constructor wiring pipelines, uniforms, shadow resources, and bind groups for `shader`.
+    /// Uses explicit bind group layouts derived from [`scene_contract`] so custom shaders omitting
+    /// shadow bindings still accept the standard 4-binding scene bind group without validation errors.
     pub fn from_shader_module(
         device: &w::Device,
         format: w::TextureFormat,
@@ -217,8 +209,39 @@ impl Renderer {
         shader: &w::ShaderModule,
         scene_gpu: SharedGpuScene,
     ) -> Self {
-        let main = pipeline(device, shader, Some(format));
-        let shadow = pipeline(device, shader, None);
+        let mut contract = scene_contract();
+        let make_layout = |contract: &crate::shader::ShaderContract, label| {
+            let frame = bind_group_layout_from_contract(device, contract, 0, Some(label));
+            device.create_pipeline_layout(&w::PipelineLayoutDescriptor {
+                label: Some(label),
+                bind_group_layouts: &[Some(&frame)],
+                immediate_size: 0,
+            })
+        };
+        let main_layout = make_layout(&contract, "vela scene");
+        // Never bind the shadow attachment as a sampled image in its own pass.
+        contract
+            .bindings
+            .retain(|b| b.group == 0 && matches!(b.binding, 0 | 3));
+        let shadow_layout = make_layout(&contract, "vela depth");
+        let main = scene_pipeline(
+            device,
+            shader,
+            Some(format),
+            false,
+            Some(&main_layout),
+            false,
+            FAST_PIPELINE_OPTIONS,
+        );
+        let shadow = scene_pipeline(
+            device,
+            shader,
+            None,
+            false,
+            Some(&shadow_layout),
+            false,
+            FAST_PIPELINE_OPTIONS,
+        );
         Self::from_pipelines(device, format, shadow_size, main, shadow, scene_gpu)
     }
 
@@ -431,6 +454,9 @@ impl Renderer {
         }
         #[cfg(feature = "pbr")]
         if let Some(pbr) = &mut self.pbr {
+            if let Some(main) = pbr.sync_parallax(&self.device, self.surface_format) {
+                self.main = main;
+            }
             gpu.pool.enable_uvs(&self.device, queue);
             #[cfg(feature = "instance-uv-phase")]
             pbr.sync_with_format(
@@ -591,6 +617,10 @@ pub fn build_auto_shadow_view(
     for i in 0..table.len() {
         let cx = table.cx[i];
         if !cx.is_finite() {
+            continue;
+        }
+        let kind = table.kind_of(i);
+        if !kind.cast_shadows || kind.layers == 0 || kind.levels.is_empty() {
             continue;
         }
         let c = Vec3::new(cx, table.cy[i], table.cz[i]);

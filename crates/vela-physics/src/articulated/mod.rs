@@ -603,8 +603,16 @@ impl ArticulatedBody {
             return;
         }
         let grav = Vec3A::from(Vec3::from_array(self.config.gravity));
-        let lin_damp = self.config.linear_damping.max(0.0);
-        let ang_damp = self.config.angular_damping.max(0.0);
+        let damp_rate = |d: f32| {
+            let d = d.max(0.0);
+            if dt > 0.0 && d > 0.0 {
+                -(-d * dt).exp_m1() / dt
+            } else {
+                d
+            }
+        };
+        let lin_damp = damp_rate(self.config.linear_damping);
+        let ang_damp = damp_rate(self.config.angular_damping);
 
         // Pass 1: initialize rigid-body inertias and bias forces (including gravity & damping)
         for l in &mut self.links {
@@ -615,9 +623,11 @@ impl ArticulatedBody {
             // Gravity force in link local frame
             let g_local = Mat3A::from_quat(l.world_rot.conjugate()) * grav;
             let f_g = g_local * l.inertia.mass;
+            let v_com = v.lin + v.ang.cross(l.inertia.com);
+            let f_lin = f_g - v_com * (lin_damp * l.inertia.mass);
             let f_ext = SpatialVec::new(
-                l.inertia.com.cross(f_g) - v.ang * (ang_damp * l.inertia.mass),
-                f_g - v.lin * (lin_damp * l.inertia.mass),
+                l.inertia.com.cross(f_lin) - (l.inertia.inertia * v.ang) * ang_damp,
+                f_lin,
             );
             pa = pa.minus(f_ext);
             l.ia = im;

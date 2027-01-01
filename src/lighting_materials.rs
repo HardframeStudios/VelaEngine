@@ -196,6 +196,7 @@ impl LightingMaterials {
             self.has_blend
                 && settings.hdr.enabled
                 && settings.stage_enabled(super::STAGE_HDR)
+                && settings.render_method.uses_hdr_pipeline()
                 && settings.debug_view == super::DebugView::Lit
         }) else {
             return Ok(settings);
@@ -259,7 +260,8 @@ impl LightingPipeline {
         }
         self.materials.has_cutouts =
             (table.entries.iter()).any(|m| m.alpha != crate::texture::AlphaMode::Opaque);
-        self.renderer.set_map_wraps(table.wraps());
+        self.renderer
+            .set_map_options(table.wraps(), table.has_parallax());
         self.materials.table = Some(table);
         self.materials.stamp = None;
         self.materials.bound = None;
@@ -286,6 +288,8 @@ impl LightingPipeline {
         if self.materials.group.is_none() || self.color.buffer.is_none() {
             return;
         }
+        #[cfg(feature = "clustered-lights")]
+        self.renderer.ensure_light_grid(encoder);
         #[cfg(feature = "ssr")]
         {
             let copy_hdr = self.settings.stage_enabled(vela_lighting::STAGE_SSR)

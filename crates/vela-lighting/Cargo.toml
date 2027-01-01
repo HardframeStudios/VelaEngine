@@ -60,12 +60,12 @@ render-visibility-true = ["hdr", "gpu"]
 render-hybrid = ["render-vis-compute", "render-deferred-tiled", "render-vrs-coarse", "render-sw-raster"]
 
 [build-dependencies]
-vela-shader = { path = "../vela-shader", version = "0.1.7", optional = true, features = ["glsl"] }
+vela-shader = { path = "../vela-shader", version = "0.1.8", optional = true, features = ["glsl"] }
 
 [dependencies]
 vela-ibl = { path = "../vela-ibl", version = "0.1.1", optional = true }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
-vela-shader = { path = "../vela-shader", version = "0.1.7", optional = true, default-features = false }
+vela-shader = { path = "../vela-shader", version = "0.1.8", optional = true, default-features = false }
 wgpu = { version = "30.0.2", optional = true }
 bytemuck = { version = "1.25.2", optional = true, features = ["derive"] }
 

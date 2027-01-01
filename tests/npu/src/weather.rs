@@ -27,16 +27,31 @@ pub fn advect(src: &[f16], dst: &mut [f16], side: usize, offset: [i32; 2]) {
 
 /// The four rows of scratch space fit in L1 even at high resolution.
 pub fn pack(values: &[f16], rgba: &mut [u8], rows: &mut [f32], side: usize) -> Result<()> {
-    let pixels = side * side;
-    ensure!(values.len() == rgba.len(), "wrong weather result size");
+    let pixels = side
+        .checked_mul(side)
+        .context("weather side length overflow")?;
+    let stride = pixels
+        .checked_mul(4)
+        .context("weather layer stride overflow")?;
+    ensure!(
+        side > 0
+            && values.len() == rgba.len()
+            && values.len().is_multiple_of(stride)
+            && rows.len() >= 4 * side,
+        "wrong weather result size"
+    );
     for (planes, layer) in values
-        .chunks_exact(4 * pixels)
-        .zip(rgba.chunks_exact_mut(4 * pixels))
+        .chunks_exact(stride)
+        .zip(rgba.chunks_exact_mut(stride))
     {
         for (y, output) in layer.chunks_exact_mut(4 * side).enumerate() {
             for (src, row) in planes.chunks_exact(pixels).zip(rows.chunks_exact_mut(side)) {
                 src[y * side..(y + 1) * side].convert_to_f32_slice(row);
             }
+            ensure!(
+                rows[..4 * side].iter().all(|v| v.is_finite()),
+                "non-finite weather output on row {y}"
+            );
             let (r, rest) = rows.split_at(side);
             let (g, rest) = rest.split_at(side);
             let (b, a) = rest.split_at(side);

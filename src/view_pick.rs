@@ -236,7 +236,58 @@ pub struct PickRay {
     pub instance: usize,
 }
 
-/// Exact scalar two-sided Möller–Trumbore test for one triangle.
+/// Precomputed Woop–Benthin–Wald (2013) watertight ray shear in local triangle space.
+#[derive(Clone, Copy, Debug)]
+pub struct WbwRay {
+    pub origin: [f32; 3],
+    pub kx: usize,
+    pub ky: usize,
+    pub kz: usize,
+    pub sx: f32,
+    pub sy: f32,
+    pub sz: f32,
+}
+
+impl WbwRay {
+    #[inline]
+    pub fn new(origin: Vec3, dir: Vec3) -> Option<Self> {
+        if !origin.is_finite() || !dir.is_finite() {
+            return None;
+        }
+        let d = dir.to_array();
+        let ad = d.map(f32::abs);
+        let kz = if ad[0] >= ad[1] && ad[0] >= ad[2] {
+            0
+        } else if ad[1] >= ad[2] {
+            1
+        } else {
+            2
+        };
+        let dz = d[kz];
+        if dz == 0. {
+            return None;
+        }
+        let sz = dz.recip();
+        if !sz.is_finite() {
+            return None;
+        }
+        let (mut kx, mut ky) = ((kz + 1) % 3, (kz + 2) % 3);
+        if dz < 0. {
+            core::mem::swap(&mut kx, &mut ky);
+        }
+        Some(Self {
+            origin: origin.to_array(),
+            kx,
+            ky,
+            kz,
+            sx: d[kx] * sz,
+            sy: d[ky] * sz,
+            sz,
+        })
+    }
+}
+
+/// Exact scalar two-sided watertight (Woop–Benthin–Wald 2013) test for one triangle.
 #[inline]
 pub fn pick_triangle_scalar(
     vertices: &[crate::geometry::Vertex],
@@ -247,42 +298,60 @@ pub fn pick_triangle_scalar(
     best: &mut f32,
     hit: &mut Option<Hit>,
 ) {
-    let (o, d) = (ray.local_origin, ray.local_dir);
+    let Some(wbw) = WbwRay::new(ray.local_origin, ray.local_dir) else {
+        return;
+    };
     let [a, b, c] = ids.map(|i| Vec3::from(vertices[i as usize].position));
-    let (e1, e2) = (b - a, c - a);
-    let h = d.cross(e2);
-    let det = e1.dot(h);
-    if det == 0. {
+    let pa = (a - ray.local_origin).to_array();
+    let pb = (b - ray.local_origin).to_array();
+    let pc = (c - ray.local_origin).to_array();
+    let (kx, ky, kz) = (wbw.kx, wbw.ky, wbw.kz);
+    let (ax, ay) = (pa[kx] - wbw.sx * pa[kz], pa[ky] - wbw.sy * pa[kz]);
+    let (bx, by) = (pb[kx] - wbw.sx * pb[kz], pb[ky] - wbw.sy * pb[kz]);
+    let (cx, cy) = (pc[kx] - wbw.sx * pc[kz], pc[ky] - wbw.sy * pc[kz]);
+    let (u, v, w) = (cx * by - cy * bx, ax * cy - ay * cx, bx * ay - by * ax);
+    if (u < 0. || v < 0. || w < 0.) && (u > 0. || v > 0. || w > 0.) {
         return;
     }
-    let inv_det = 1.0 / det;
-    let s = o - a;
-    let u = s.dot(h) * inv_det;
-    const EDGE: f32 = 8. * f32::EPSILON;
-    if !(-EDGE..=1.0 + EDGE).contains(&u) {
-        return;
-    }
-    let q = s.cross(e1);
-    let v = d.dot(q) * inv_det;
-    if v < -EDGE || u + v > 1. + EDGE {
-        return;
-    }
-    let t = e2.dot(q) * inv_det;
-    if t >= 0. && t < *best {
+    let det = u + v + w;
+    let inv_det = det.recip();
+    let (t, bary) = if u == 0. || v == 0. || w == 0. || !det.is_finite() || !inv_det.is_finite() {
+        let (ax, ay) = (f64::from(ax), f64::from(ay));
+        let (bx, by) = (f64::from(bx), f64::from(by));
+        let (cx, cy) = (f64::from(cx), f64::from(cy));
+        let (u64, v64, w64) = (cx * by - cy * bx, ax * cy - ay * cx, bx * ay - by * ax);
+        if (u64 < 0. || v64 < 0. || w64 < 0.) && (u64 > 0. || v64 > 0. || w64 > 0.) {
+            return;
+        }
+        let det64 = u64 + v64 + w64;
+        if det64 == 0. || !det64.is_finite() {
+            return;
+        }
+        let inv64 = det64.recip();
+        let (ba, bb, bc) = (u64 * inv64, v64 * inv64, w64 * inv64);
+        let t = ((ba * f64::from(pa[kz]) + bb * f64::from(pb[kz]) + bc * f64::from(pc[kz]))
+            * f64::from(wbw.sz)) as f32;
+        (t, Vec3::new(ba as f32, bb as f32, bc as f32))
+    } else {
+        let (ba, bb, bc) = (u * inv_det, v * inv_det, w * inv_det);
+        let t = (ba * pa[kz] + bb * pb[kz] + bc * pc[kz]) * wbw.sz;
+        (t, Vec3::new(ba, bb, bc))
+    };
+    if t.is_finite() && t >= 0. && t < *best {
+        let t = t.max(0.);
         *best = t;
         let triangle = source_triangles
             .and_then(|map| map.get(raw_triangle).copied())
             .map_or(raw_triangle, |orig| orig as usize);
+        let bary = bary.max(Vec3::ZERO);
+        let sum = bary.element_sum();
         *hit = Some(Hit {
             object: ray.object,
             instance: ray.instance,
             triangle,
             raw_triangle,
             position: ray.world_start + t * ray.world_ray,
-            barycentric: {
-                let w = Vec3::new(1. - u - v, u, v).max(Vec3::ZERO);
-                w / w.element_sum()
-            },
+            barycentric: if sum > 0. { bary / sum } else { Vec3::X },
             cloud_sphere: None,
         });
     }
@@ -301,241 +370,227 @@ pub struct TriPacket4 {
     pub e2z: [f32; 4],
 }
 
-/// 4-wide division-free SIMD Möller–Trumbore candidate pre-filter (0 divisions on misses).
+/// Axis-permuted SoA vertex packet `(kx, ky, kz)` for 4-wide watertight SIMD pre-filtering.
+pub struct WbwPacket4 {
+    pub ax: [f32; 4],
+    pub ay: [f32; 4],
+    pub az: [f32; 4],
+    pub bx: [f32; 4],
+    pub by: [f32; 4],
+    pub bz: [f32; 4],
+    pub cx: [f32; 4],
+    pub cy: [f32; 4],
+    pub cz: [f32; 4],
+}
+
+/// 4-wide division-free watertight SIMD Woop–Benthin–Wald pre-filter (0 divisions on misses).
 ///
-/// Uses sign-bit XOR on `(det, u_num, v_num, t_num)` for branchless two-sided testing with a
-/// tiny conservative `1e-5 * |det|` guard so exact scalar verification never misses a hit.
+/// Mirrors [`pick_triangle_scalar`] bit-for-bit on edge functions `(u, v, w)` without FMA
+/// contraction, and rejects triangles wholly behind `0` or beyond `best`.
 #[inline]
-pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
+pub fn filter_wbw_x4(wbw: &WbwRay, best: f32, p: &WbwPacket4) -> u8 {
+    let z_lim = best * (1.0 + 8.0 * f32::EPSILON) + f32::EPSILON;
     #[cfg(target_arch = "aarch64")]
     {
-        // SAFETY: NEON is mandatory on aarch64; every array in `TriPacket4` has length 4.
+        // SAFETY: NEON is mandatory on aarch64; every array in `WbwPacket4` has length 4.
         unsafe {
             use core::arch::aarch64::{
-                vaddq_f32, vaddvq_u32, vandq_u32, vcgeq_f32, vcgtq_f32, vcleq_f32, vdupq_n_f32,
-                vdupq_n_u32, veorq_u32, vld1q_f32, vld1q_u32, vmulq_f32, vnegq_f32,
-                vreinterpretq_f32_u32, vreinterpretq_u32_f32, vsubq_f32,
+                vaddvq_u32, vandq_u32, vbicq_u32, vcgeq_f32, vcgtq_f32, vcleq_f32, vcltq_f32,
+                vdupq_n_f32, vld1q_f32, vld1q_u32, vmaxnmq_f32, vminnmq_f32, vmulq_f32, vorrq_u32,
+                vsubq_f32,
             };
             const BITS: [u32; 4] = [1, 2, 4, 8];
-            let (ox, oy, oz) = (vdupq_n_f32(o.x), vdupq_n_f32(o.y), vdupq_n_f32(o.z));
-            let (dx, dy, dz) = (vdupq_n_f32(d.x), vdupq_n_f32(d.y), vdupq_n_f32(d.z));
-
-            let e1x = vld1q_f32(p.e1x.as_ptr());
-            let e1y = vld1q_f32(p.e1y.as_ptr());
-            let e1z = vld1q_f32(p.e1z.as_ptr());
-            let e2x = vld1q_f32(p.e2x.as_ptr());
-            let e2y = vld1q_f32(p.e2y.as_ptr());
-            let e2z = vld1q_f32(p.e2z.as_ptr());
-
-            let hx = vsubq_f32(vmulq_f32(dy, e2z), vmulq_f32(dz, e2y));
-            let hy = vsubq_f32(vmulq_f32(dz, e2x), vmulq_f32(dx, e2z));
-            let hz = vsubq_f32(vmulq_f32(dx, e2y), vmulq_f32(dy, e2x));
-
-            let det = vaddq_f32(
-                vaddq_f32(vmulq_f32(e1x, hx), vmulq_f32(e1y, hy)),
-                vmulq_f32(e1z, hz),
-            );
-            let sign = vandq_u32(vreinterpretq_u32_f32(det), vdupq_n_u32(0x8000_0000));
-            let abs_det = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(det), sign));
-            let eps = vmulq_f32(abs_det, vdupq_n_f32(1e-5));
-            let neg_eps = vnegq_f32(eps);
-
-            let sx = vsubq_f32(ox, vld1q_f32(p.ax.as_ptr()));
-            let sy = vsubq_f32(oy, vld1q_f32(p.ay.as_ptr()));
-            let sz = vsubq_f32(oz, vld1q_f32(p.az.as_ptr()));
-            let u_raw = vaddq_f32(
-                vaddq_f32(vmulq_f32(sx, hx), vmulq_f32(sy, hy)),
-                vmulq_f32(sz, hz),
-            );
-            let su = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(u_raw), sign));
-
-            let ok_det = vcgtq_f32(abs_det, vdupq_n_f32(0.0));
-            let ok_u = vandq_u32(
-                vcgeq_f32(su, neg_eps),
-                vcleq_f32(su, vaddq_f32(abs_det, eps)),
-            );
-            let mask_u = vandq_u32(ok_det, ok_u);
-            if vaddvq_u32(vandq_u32(mask_u, vld1q_u32(BITS.as_ptr()))) == 0 {
+            let bits = vld1q_u32(BITS.as_ptr());
+            let zero = vdupq_n_f32(0.0);
+            let voz = vdupq_n_f32(wbw.origin[wbw.kz]);
+            let vsz = vdupq_n_f32(wbw.sz);
+            let dza = vsubq_f32(vld1q_f32(p.az.as_ptr()), voz);
+            let dzb = vsubq_f32(vld1q_f32(p.bz.as_ptr()), voz);
+            let dzc = vsubq_f32(vld1q_f32(p.cz.as_ptr()), voz);
+            let paz = vmulq_f32(dza, vsz);
+            let pbz = vmulq_f32(dzb, vsz);
+            let pcz = vmulq_f32(dzc, vsz);
+            let min_z = vminnmq_f32(paz, vminnmq_f32(pbz, pcz));
+            let max_z = vmaxnmq_f32(paz, vmaxnmq_f32(pbz, pcz));
+            let ok_z = vandq_u32(vcgeq_f32(max_z, zero), vcleq_f32(min_z, vdupq_n_f32(z_lim)));
+            if vaddvq_u32(vandq_u32(ok_z, bits)) == 0 {
                 return 0;
             }
-
-            let qx = vsubq_f32(vmulq_f32(sy, e1z), vmulq_f32(sz, e1y));
-            let qy = vsubq_f32(vmulq_f32(sz, e1x), vmulq_f32(sx, e1z));
-            let qz = vsubq_f32(vmulq_f32(sx, e1y), vmulq_f32(sy, e1x));
-
-            let v_raw = vaddq_f32(
-                vaddq_f32(vmulq_f32(dx, qx), vmulq_f32(dy, qy)),
-                vmulq_f32(dz, qz),
+            let vox = vdupq_n_f32(wbw.origin[wbw.kx]);
+            let voy = vdupq_n_f32(wbw.origin[wbw.ky]);
+            let vsx = vdupq_n_f32(wbw.sx);
+            let vsy = vdupq_n_f32(wbw.sy);
+            let ax = vsubq_f32(
+                vsubq_f32(vld1q_f32(p.ax.as_ptr()), vox),
+                vmulq_f32(vsx, dza),
             );
-            let sv = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(v_raw), sign));
-            let t_raw = vaddq_f32(
-                vaddq_f32(vmulq_f32(e2x, qx), vmulq_f32(e2y, qy)),
-                vmulq_f32(e2z, qz),
+            let ay = vsubq_f32(
+                vsubq_f32(vld1q_f32(p.ay.as_ptr()), voy),
+                vmulq_f32(vsy, dza),
             );
-            let st = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(t_raw), sign));
-
-            let ok_v = vandq_u32(
-                vcgeq_f32(sv, neg_eps),
-                vcleq_f32(vaddq_f32(su, sv), vaddq_f32(abs_det, eps)),
+            let bx = vsubq_f32(
+                vsubq_f32(vld1q_f32(p.bx.as_ptr()), vox),
+                vmulq_f32(vsx, dzb),
             );
-            let ok_t = vandq_u32(
-                vcgeq_f32(st, neg_eps),
-                vcleq_f32(st, vaddq_f32(vmulq_f32(vdupq_n_f32(best), abs_det), eps)),
+            let by = vsubq_f32(
+                vsubq_f32(vld1q_f32(p.by.as_ptr()), voy),
+                vmulq_f32(vsy, dzb),
             );
-            let ok = vandq_u32(mask_u, vandq_u32(ok_v, ok_t));
-            vaddvq_u32(vandq_u32(ok, vld1q_u32(BITS.as_ptr()))) as u8
+            let cx = vsubq_f32(
+                vsubq_f32(vld1q_f32(p.cx.as_ptr()), vox),
+                vmulq_f32(vsx, dzc),
+            );
+            let cy = vsubq_f32(
+                vsubq_f32(vld1q_f32(p.cy.as_ptr()), voy),
+                vmulq_f32(vsy, dzc),
+            );
+            let u = vsubq_f32(vmulq_f32(cx, by), vmulq_f32(cy, bx));
+            let v = vsubq_f32(vmulq_f32(ax, cy), vmulq_f32(ay, cx));
+            let w = vsubq_f32(vmulq_f32(bx, ay), vmulq_f32(by, ax));
+            let any_neg = vorrq_u32(
+                vorrq_u32(vcltq_f32(u, zero), vcltq_f32(v, zero)),
+                vcltq_f32(w, zero),
+            );
+            let any_pos = vorrq_u32(
+                vorrq_u32(vcgtq_f32(u, zero), vcgtq_f32(v, zero)),
+                vcgtq_f32(w, zero),
+            );
+            let ok = vbicq_u32(ok_z, vandq_u32(any_neg, any_pos));
+            vaddvq_u32(vandq_u32(ok, bits)) as u8
         }
     }
     #[cfg(target_arch = "x86_64")]
     {
-        // SAFETY: SSE2 is mandatory on x86_64; every array in `TriPacket4` has length 4.
+        // SAFETY: SSE2 is mandatory on x86_64; every array in `WbwPacket4` has length 4.
         unsafe {
             use core::arch::x86_64::{
-                _mm_add_ps, _mm_and_ps, _mm_cmpge_ps, _mm_cmpgt_ps, _mm_cmple_ps, _mm_loadu_ps,
-                _mm_movemask_ps, _mm_mul_ps, _mm_set1_ps, _mm_sub_ps, _mm_xor_ps,
+                _mm_and_ps, _mm_andnot_ps, _mm_cmpge_ps, _mm_cmpgt_ps, _mm_cmple_ps, _mm_cmplt_ps,
+                _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_movemask_ps, _mm_mul_ps, _mm_or_ps,
+                _mm_set1_ps, _mm_setzero_ps, _mm_sub_ps,
             };
-            let (ox, oy, oz) = (_mm_set1_ps(o.x), _mm_set1_ps(o.y), _mm_set1_ps(o.z));
-            let (dx, dy, dz) = (_mm_set1_ps(d.x), _mm_set1_ps(d.y), _mm_set1_ps(d.z));
-
-            let e1x = _mm_loadu_ps(p.e1x.as_ptr());
-            let e1y = _mm_loadu_ps(p.e1y.as_ptr());
-            let e1z = _mm_loadu_ps(p.e1z.as_ptr());
-            let e2x = _mm_loadu_ps(p.e2x.as_ptr());
-            let e2y = _mm_loadu_ps(p.e2y.as_ptr());
-            let e2z = _mm_loadu_ps(p.e2z.as_ptr());
-
-            let hx = _mm_sub_ps(_mm_mul_ps(dy, e2z), _mm_mul_ps(dz, e2y));
-            let hy = _mm_sub_ps(_mm_mul_ps(dz, e2x), _mm_mul_ps(dx, e2z));
-            let hz = _mm_sub_ps(_mm_mul_ps(dx, e2y), _mm_mul_ps(dy, e2x));
-
-            let det = _mm_add_ps(
-                _mm_add_ps(_mm_mul_ps(e1x, hx), _mm_mul_ps(e1y, hy)),
-                _mm_mul_ps(e1z, hz),
+            let zero = _mm_setzero_ps();
+            let voz = _mm_set1_ps(wbw.origin[wbw.kz]);
+            let vsz = _mm_set1_ps(wbw.sz);
+            let dza = _mm_sub_ps(_mm_loadu_ps(p.az.as_ptr()), voz);
+            let dzb = _mm_sub_ps(_mm_loadu_ps(p.bz.as_ptr()), voz);
+            let dzc = _mm_sub_ps(_mm_loadu_ps(p.cz.as_ptr()), voz);
+            let paz = _mm_mul_ps(dza, vsz);
+            let pbz = _mm_mul_ps(dzb, vsz);
+            let pcz = _mm_mul_ps(dzc, vsz);
+            let min_z = _mm_min_ps(paz, _mm_min_ps(pbz, pcz));
+            let max_z = _mm_max_ps(paz, _mm_max_ps(pbz, pcz));
+            let ok_z = _mm_and_ps(
+                _mm_cmpge_ps(max_z, zero),
+                _mm_cmple_ps(min_z, _mm_set1_ps(z_lim)),
             );
-            let sign_bit = _mm_set1_ps(-0.0);
-            let sign = _mm_and_ps(det, sign_bit);
-            let abs_det = _mm_xor_ps(det, sign);
-            let eps = _mm_mul_ps(abs_det, _mm_set1_ps(1e-5));
-            let neg_eps = _mm_xor_ps(eps, sign_bit);
-
-            let sx = _mm_sub_ps(ox, _mm_loadu_ps(p.ax.as_ptr()));
-            let sy = _mm_sub_ps(oy, _mm_loadu_ps(p.ay.as_ptr()));
-            let sz = _mm_sub_ps(oz, _mm_loadu_ps(p.az.as_ptr()));
-            let u_raw = _mm_add_ps(
-                _mm_add_ps(_mm_mul_ps(sx, hx), _mm_mul_ps(sy, hy)),
-                _mm_mul_ps(sz, hz),
-            );
-            let su = _mm_xor_ps(u_raw, sign);
-
-            let ok_u = _mm_and_ps(
-                _mm_cmpgt_ps(abs_det, _mm_set1_ps(0.0)),
-                _mm_and_ps(
-                    _mm_cmpge_ps(su, neg_eps),
-                    _mm_cmple_ps(su, _mm_add_ps(abs_det, eps)),
-                ),
-            );
-            if _mm_movemask_ps(ok_u) == 0 {
+            if _mm_movemask_ps(ok_z) == 0 {
                 return 0;
             }
-
-            let qx = _mm_sub_ps(_mm_mul_ps(sy, e1z), _mm_mul_ps(sz, e1y));
-            let qy = _mm_sub_ps(_mm_mul_ps(sz, e1x), _mm_mul_ps(sx, e1z));
-            let qz = _mm_sub_ps(_mm_mul_ps(sx, e1y), _mm_mul_ps(sy, e1x));
-
-            let v_raw = _mm_add_ps(
-                _mm_add_ps(_mm_mul_ps(dx, qx), _mm_mul_ps(dy, qy)),
-                _mm_mul_ps(dz, qz),
+            let vox = _mm_set1_ps(wbw.origin[wbw.kx]);
+            let voy = _mm_set1_ps(wbw.origin[wbw.ky]);
+            let vsx = _mm_set1_ps(wbw.sx);
+            let vsy = _mm_set1_ps(wbw.sy);
+            let ax = _mm_sub_ps(
+                _mm_sub_ps(_mm_loadu_ps(p.ax.as_ptr()), vox),
+                _mm_mul_ps(vsx, dza),
             );
-            let sv = _mm_xor_ps(v_raw, sign);
-            let t_raw = _mm_add_ps(
-                _mm_add_ps(_mm_mul_ps(e2x, qx), _mm_mul_ps(e2y, qy)),
-                _mm_mul_ps(e2z, qz),
+            let ay = _mm_sub_ps(
+                _mm_sub_ps(_mm_loadu_ps(p.ay.as_ptr()), voy),
+                _mm_mul_ps(vsy, dza),
             );
-            let st = _mm_xor_ps(t_raw, sign);
-
-            let ok_v = _mm_and_ps(
-                _mm_cmpge_ps(sv, neg_eps),
-                _mm_cmple_ps(_mm_add_ps(su, sv), _mm_add_ps(abs_det, eps)),
+            let bx = _mm_sub_ps(
+                _mm_sub_ps(_mm_loadu_ps(p.bx.as_ptr()), vox),
+                _mm_mul_ps(vsx, dzb),
             );
-            let ok_t = _mm_and_ps(
-                _mm_cmpge_ps(st, neg_eps),
-                _mm_cmple_ps(st, _mm_add_ps(_mm_mul_ps(_mm_set1_ps(best), abs_det), eps)),
+            let by = _mm_sub_ps(
+                _mm_sub_ps(_mm_loadu_ps(p.by.as_ptr()), voy),
+                _mm_mul_ps(vsy, dzb),
             );
-            _mm_movemask_ps(_mm_and_ps(ok_u, _mm_and_ps(ok_v, ok_t))) as u8
+            let cx = _mm_sub_ps(
+                _mm_sub_ps(_mm_loadu_ps(p.cx.as_ptr()), vox),
+                _mm_mul_ps(vsx, dzc),
+            );
+            let cy = _mm_sub_ps(
+                _mm_sub_ps(_mm_loadu_ps(p.cy.as_ptr()), voy),
+                _mm_mul_ps(vsy, dzc),
+            );
+            let u = _mm_sub_ps(_mm_mul_ps(cx, by), _mm_mul_ps(cy, bx));
+            let v = _mm_sub_ps(_mm_mul_ps(ax, cy), _mm_mul_ps(ay, cx));
+            let w = _mm_sub_ps(_mm_mul_ps(bx, ay), _mm_mul_ps(by, ax));
+            let any_neg = _mm_or_ps(
+                _mm_or_ps(_mm_cmplt_ps(u, zero), _mm_cmplt_ps(v, zero)),
+                _mm_cmplt_ps(w, zero),
+            );
+            let any_pos = _mm_or_ps(
+                _mm_or_ps(_mm_cmpgt_ps(u, zero), _mm_cmpgt_ps(v, zero)),
+                _mm_cmpgt_ps(w, zero),
+            );
+            _mm_movemask_ps(_mm_andnot_ps(_mm_and_ps(any_neg, any_pos), ok_z)) as u8
         }
     }
     #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
     {
-        // SAFETY: compiled with wasm32 `simd128`; every array in `TriPacket4` has length 4.
+        // SAFETY: compiled with wasm32 `simd128`; every array in `WbwPacket4` has length 4.
         unsafe {
             use core::arch::wasm32::{
-                f32x4_add, f32x4_ge, f32x4_gt, f32x4_le, f32x4_mul, f32x4_neg, f32x4_splat,
-                f32x4_sub, i32x4_bitmask, u32x4_splat, v128_and, v128_load, v128_xor,
+                f32x4_ge, f32x4_gt, f32x4_le, f32x4_lt, f32x4_max, f32x4_min, f32x4_mul,
+                f32x4_splat, f32x4_sub, i32x4_bitmask, v128_and, v128_andnot, v128_load, v128_or,
             };
-            let (ox, oy, oz) = (f32x4_splat(o.x), f32x4_splat(o.y), f32x4_splat(o.z));
-            let (dx, dy, dz) = (f32x4_splat(d.x), f32x4_splat(d.y), f32x4_splat(d.z));
-
-            let e1x = v128_load(p.e1x.as_ptr().cast());
-            let e1y = v128_load(p.e1y.as_ptr().cast());
-            let e1z = v128_load(p.e1z.as_ptr().cast());
-            let e2x = v128_load(p.e2x.as_ptr().cast());
-            let e2y = v128_load(p.e2y.as_ptr().cast());
-            let e2z = v128_load(p.e2z.as_ptr().cast());
-
-            let hx = f32x4_sub(f32x4_mul(dy, e2z), f32x4_mul(dz, e2y));
-            let hy = f32x4_sub(f32x4_mul(dz, e2x), f32x4_mul(dx, e2z));
-            let hz = f32x4_sub(f32x4_mul(dx, e2y), f32x4_mul(dy, e2x));
-
-            let det = f32x4_add(
-                f32x4_add(f32x4_mul(e1x, hx), f32x4_mul(e1y, hy)),
-                f32x4_mul(e1z, hz),
-            );
-            let sign = v128_and(det, u32x4_splat(0x8000_0000));
-            let abs_det = v128_xor(det, sign);
-            let eps = f32x4_mul(abs_det, f32x4_splat(1e-5));
-            let neg_eps = f32x4_neg(eps);
-
-            let sx = f32x4_sub(ox, v128_load(p.ax.as_ptr().cast()));
-            let sy = f32x4_sub(oy, v128_load(p.ay.as_ptr().cast()));
-            let sz = f32x4_sub(oz, v128_load(p.az.as_ptr().cast()));
-            let u_raw = f32x4_add(
-                f32x4_add(f32x4_mul(sx, hx), f32x4_mul(sy, hy)),
-                f32x4_mul(sz, hz),
-            );
-            let su = v128_xor(u_raw, sign);
-
-            let ok_u = v128_and(
-                f32x4_gt(abs_det, f32x4_splat(0.0)),
-                v128_and(f32x4_ge(su, neg_eps), f32x4_le(su, f32x4_add(abs_det, eps))),
-            );
-            if i32x4_bitmask(ok_u) == 0 {
+            let zero = f32x4_splat(0.0);
+            let voz = f32x4_splat(wbw.origin[wbw.kz]);
+            let vsz = f32x4_splat(wbw.sz);
+            let dza = f32x4_sub(v128_load(p.az.as_ptr().cast()), voz);
+            let dzb = f32x4_sub(v128_load(p.bz.as_ptr().cast()), voz);
+            let dzc = f32x4_sub(v128_load(p.cz.as_ptr().cast()), voz);
+            let paz = f32x4_mul(dza, vsz);
+            let pbz = f32x4_mul(dzb, vsz);
+            let pcz = f32x4_mul(dzc, vsz);
+            let min_z = f32x4_min(paz, f32x4_min(pbz, pcz));
+            let max_z = f32x4_max(paz, f32x4_max(pbz, pcz));
+            let ok_z = v128_and(f32x4_ge(max_z, zero), f32x4_le(min_z, f32x4_splat(z_lim)));
+            if i32x4_bitmask(ok_z) == 0 {
                 return 0;
             }
-
-            let qx = f32x4_sub(f32x4_mul(sy, e1z), f32x4_mul(sz, e1y));
-            let qy = f32x4_sub(f32x4_mul(sz, e1x), f32x4_mul(sx, e1z));
-            let qz = f32x4_sub(f32x4_mul(sx, e1y), f32x4_mul(sy, e1x));
-
-            let v_raw = f32x4_add(
-                f32x4_add(f32x4_mul(dx, qx), f32x4_mul(dy, qy)),
-                f32x4_mul(dz, qz),
+            let vox = f32x4_splat(wbw.origin[wbw.kx]);
+            let voy = f32x4_splat(wbw.origin[wbw.ky]);
+            let vsx = f32x4_splat(wbw.sx);
+            let vsy = f32x4_splat(wbw.sy);
+            let ax = f32x4_sub(
+                f32x4_sub(v128_load(p.ax.as_ptr().cast()), vox),
+                f32x4_mul(vsx, dza),
             );
-            let sv = v128_xor(v_raw, sign);
-            let t_raw = f32x4_add(
-                f32x4_add(f32x4_mul(e2x, qx), f32x4_mul(e2y, qy)),
-                f32x4_mul(e2z, qz),
+            let ay = f32x4_sub(
+                f32x4_sub(v128_load(p.ay.as_ptr().cast()), voy),
+                f32x4_mul(vsy, dza),
             );
-            let st = v128_xor(t_raw, sign);
-
-            let ok_v = v128_and(
-                f32x4_ge(sv, neg_eps),
-                f32x4_le(f32x4_add(su, sv), f32x4_add(abs_det, eps)),
+            let bx = f32x4_sub(
+                f32x4_sub(v128_load(p.bx.as_ptr().cast()), vox),
+                f32x4_mul(vsx, dzb),
             );
-            let ok_t = v128_and(
-                f32x4_ge(st, neg_eps),
-                f32x4_le(st, f32x4_add(f32x4_mul(f32x4_splat(best), abs_det), eps)),
+            let by = f32x4_sub(
+                f32x4_sub(v128_load(p.by.as_ptr().cast()), voy),
+                f32x4_mul(vsy, dzb),
             );
-            i32x4_bitmask(v128_and(ok_u, v128_and(ok_v, ok_t))) as u8
+            let cx = f32x4_sub(
+                f32x4_sub(v128_load(p.cx.as_ptr().cast()), vox),
+                f32x4_mul(vsx, dzc),
+            );
+            let cy = f32x4_sub(
+                f32x4_sub(v128_load(p.cy.as_ptr().cast()), voy),
+                f32x4_mul(vsy, dzc),
+            );
+            let u = f32x4_sub(f32x4_mul(cx, by), f32x4_mul(cy, bx));
+            let v = f32x4_sub(f32x4_mul(ax, cy), f32x4_mul(ay, cx));
+            let w = f32x4_sub(f32x4_mul(bx, ay), f32x4_mul(by, ax));
+            let any_neg = v128_or(
+                v128_or(f32x4_lt(u, zero), f32x4_lt(v, zero)),
+                f32x4_lt(w, zero),
+            );
+            let any_pos = v128_or(
+                v128_or(f32x4_gt(u, zero), f32x4_gt(v, zero)),
+                f32x4_gt(w, zero),
+            );
+            i32x4_bitmask(v128_andnot(ok_z, v128_and(any_neg, any_pos))) as u8
         }
     }
     #[cfg(not(any(
@@ -544,9 +599,37 @@ pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
         all(target_arch = "wasm32", target_feature = "simd128")
     )))]
     {
-        let _ = (o, d, best, p);
+        let _ = (wbw, z_lim, p);
         0x0F
     }
+}
+
+/// 4-wide division-free SIMD candidate pre-filter over [`TriPacket4`] (0 divisions on misses).
+#[inline]
+pub fn filter_triangles_x4(o: Vec3, d: Vec3, best: f32, p: &TriPacket4) -> u8 {
+    let Some(wbw) = WbwRay::new(o, d) else {
+        return 0;
+    };
+    let axis = |k: usize| match k {
+        0 => (&p.ax, &p.e1x, &p.e2x),
+        1 => (&p.ay, &p.e1y, &p.e2y),
+        _ => (&p.az, &p.e1z, &p.e2z),
+    };
+    let (ax, e1x, e2x) = axis(wbw.kx);
+    let (ay, e1y, e2y) = axis(wbw.ky);
+    let (az, e1z, e2z) = axis(wbw.kz);
+    let pkt = WbwPacket4 {
+        ax: *ax,
+        ay: *ay,
+        az: *az,
+        bx: core::array::from_fn(|i| ax[i] + e1x[i]),
+        by: core::array::from_fn(|i| ay[i] + e1y[i]),
+        bz: core::array::from_fn(|i| az[i] + e1z[i]),
+        cx: core::array::from_fn(|i| ax[i] + e2x[i]),
+        cy: core::array::from_fn(|i| ay[i] + e2y[i]),
+        cz: core::array::from_fn(|i| az[i] + e2z[i]),
+    };
+    filter_wbw_x4(&wbw, best, &pkt)
 }
 
 /// Test a contiguous slice of triangles against a ray using 4-wide division-free SIMD
@@ -574,36 +657,40 @@ pub fn pick_triangles_mapped(
     best: &mut f32,
     hit: &mut Option<Hit>,
 ) {
+    let Some(wbw) = WbwRay::new(ray.local_origin, ray.local_dir) else {
+        return;
+    };
+    let (kx, ky, kz) = (wbw.kx, wbw.ky, wbw.kz);
     let mut offset = 0usize;
     let n = triangles.len();
     while offset + 4 <= n {
-        let mut pkt = TriPacket4 {
+        let mut pkt = WbwPacket4 {
             ax: [0.0; 4],
             ay: [0.0; 4],
             az: [0.0; 4],
-            e1x: [0.0; 4],
-            e1y: [0.0; 4],
-            e1z: [0.0; 4],
-            e2x: [0.0; 4],
-            e2y: [0.0; 4],
-            e2z: [0.0; 4],
+            bx: [0.0; 4],
+            by: [0.0; 4],
+            bz: [0.0; 4],
+            cx: [0.0; 4],
+            cy: [0.0; 4],
+            cz: [0.0; 4],
         };
         for lane in 0..4 {
             let [i0, i1, i2] = triangles[offset + lane];
             let a = vertices[i0 as usize].position;
             let b = vertices[i1 as usize].position;
             let c = vertices[i2 as usize].position;
-            pkt.ax[lane] = a[0];
-            pkt.ay[lane] = a[1];
-            pkt.az[lane] = a[2];
-            pkt.e1x[lane] = b[0] - a[0];
-            pkt.e1y[lane] = b[1] - a[1];
-            pkt.e1z[lane] = b[2] - a[2];
-            pkt.e2x[lane] = c[0] - a[0];
-            pkt.e2y[lane] = c[1] - a[1];
-            pkt.e2z[lane] = c[2] - a[2];
+            pkt.ax[lane] = a[kx];
+            pkt.ay[lane] = a[ky];
+            pkt.az[lane] = a[kz];
+            pkt.bx[lane] = b[kx];
+            pkt.by[lane] = b[ky];
+            pkt.bz[lane] = b[kz];
+            pkt.cx[lane] = c[kx];
+            pkt.cy[lane] = c[ky];
+            pkt.cz[lane] = c[kz];
         }
-        let mut mask = filter_triangles_x4(ray.local_origin, ray.local_dir, *best, &pkt);
+        let mut mask = filter_wbw_x4(&wbw, *best, &pkt);
         while mask != 0 {
             let lane = mask.trailing_zeros() as usize;
             mask &= mask - 1;
@@ -635,7 +722,61 @@ pub fn pick_triangles_mapped(
 }
 
 impl RenderList {
-    /// Exact two-sided triangle and analytical sphere picking in normalized device
+    /// Layer bitmask of mesh draw slot `draw_index` (defaults to `u32::MAX` when unavailable).
+    #[inline]
+    pub fn instance_layers_at(&self, draw_index: usize) -> u32 {
+        if let Some(&layers) = self.layers.get(draw_index) {
+            return layers;
+        }
+        if let Some(&row_word) = self.rows.get(draw_index) {
+            let row = (row_word & crate::view::lod::ROW_MASK) as usize;
+            if let Some(&kind_idx) = self.table.kind.get(row)
+                && let Some(kind) = self.table.kinds.kinds.get(kind_idx as usize)
+            {
+                return kind.layers;
+            }
+        }
+        u32::MAX
+    }
+
+    /// Materialize per-instance mesh layer masks for [`Self::snapshot`].
+    pub fn snapshot_layers(&self) -> Vec<u32> {
+        if !self.layers.is_empty() {
+            self.layers.clone()
+        } else {
+            (0..self.rows.len())
+                .map(|i| self.instance_layers_at(i))
+                .collect()
+        }
+    }
+
+    /// Populate per-instance sphere-cloud layer masks matching [`Self::cloud_objects`].
+    #[cfg(feature = "clouds")]
+    pub fn sync_cloud_layers(&mut self, scene: &crate::scene::Scene) {
+        self.cloud_layers.clear();
+        if self.cloud_objects.is_empty() {
+            return;
+        }
+        self.cloud_layers.reserve(self.cloud_objects.len());
+        for &id in &self.cloud_objects {
+            let layers = scene
+                .get::<crate::cloud::SphereCloud>(id)
+                .map_or(u32::MAX, |c| c.layers);
+            self.cloud_layers.push(layers);
+        }
+    }
+
+    /// Layer bitmask of sphere-cloud draw slot `draw_index`.
+    #[cfg(feature = "clouds")]
+    #[inline]
+    pub fn cloud_layers_at(&self, draw_index: usize, fallback: u32) -> u32 {
+        self.cloud_layers
+            .get(draw_index)
+            .copied()
+            .unwrap_or(fallback)
+    }
+
+    /// Exact two-sided watertight triangle and analytical sphere picking in normalized device
     /// coordinates (Y up). The ray is clipped to the camera range and uses the selected LOD.
     /// Clustered geometries prune ray tests against cluster AABBs in local space via 4-wide SIMD
     /// and remap [`Hit::triangle`] back to the original source triangle index.
@@ -648,8 +789,13 @@ impl RenderList {
         }
         let inverse = self.clip.inverse();
         let start = inverse.project_point3(ndc.extend(1.));
-        let ray = inverse.project_point3(ndc.extend(0.)) - start;
-        let mut best = 1.;
+        let span = inverse.project_point3(ndc.extend(0.)) - start;
+        let len = span.length();
+        if !(len > 1e-9 && len.is_finite()) {
+            return None;
+        }
+        let ray = span / len;
+        let mut best = len;
         let mut hit = None;
         for b in &self.batches {
             for index in b.instances.clone() {

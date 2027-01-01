@@ -22,7 +22,7 @@ collision = ["dep:vela-physics"]
 archive = ["skinning", "morph-targets"]
 
 [dependencies]
-vela-physics = { path = "../vela-physics", version = "0.1.7", optional = true, default-features = false }
+vela-physics = { path = "../vela-physics", version = "0.1.8", optional = true, default-features = false }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }
 
 [lints]

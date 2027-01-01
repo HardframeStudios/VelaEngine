@@ -130,6 +130,9 @@ pub fn candidates(
             });
         }
     }
+    if matches!(target, Target::Gpu) {
+        selections.sort_by_key(|s| s.endpoint.as_ref().map_or(u8::MAX, vela_onnx::gpu_priority));
+    }
     let cpu_fallback = match &target {
         Target::Cpu => true,
         Target::Auto => !constrained || (ep == Some(vela_onnx::CPU_PROVIDER) && options.is_empty()),
@@ -328,6 +331,91 @@ pub fn run(path: &Path, selection: &Selection, mode: Mode, timeout: Duration) ->
     Ok(captured.stdout)
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CoreMlPlan {
+    pub ane_ops: usize,
+    pub gpu_ops: usize,
+    pub cpu_ops: usize,
+    pub elided_ops: usize,
+    pub other_ops: usize,
+}
+
+impl CoreMlPlan {
+    /// Parse one Core ML `ProfileComputePlan` graph section emitted after
+    /// `Vela Core ML graph: `.
+    pub fn parse(section: &str) -> Self {
+        let mut plan = Self::default();
+        for line in section.lines() {
+            let Some((_, usage)) = line.split_once("Device Usage: ") else {
+                continue;
+            };
+            let usage = usage.trim_start();
+            if usage.starts_with("<MLNeuralEngineComputeDevice") {
+                plan.ane_ops += 1;
+            } else if usage.starts_with("<MLGPUComputeDevice") {
+                plan.gpu_ops += 1;
+            } else if usage.starts_with("<MLCPUComputeDevice") {
+                plan.cpu_ops += 1;
+            } else if usage.starts_with("(null)") {
+                plan.elided_ops += 1;
+            } else {
+                plan.other_ops += 1;
+            }
+        }
+        plan
+    }
+
+    pub fn active_ops(self) -> usize {
+        self.ane_ops + self.gpu_ops + self.cpu_ops + self.other_ops
+    }
+
+    /// Reject missing plans and any graph that falls back active ops to CPU or
+    /// another compute device when a specific accelerator was requested.
+    pub fn check_residency(self, target: [u8; 4], graph_index: usize, log: &Path) -> Result<()> {
+        let active = self.active_ops();
+        let (requested, label) = if target == protocol::NPU {
+            (self.ane_ops, "ANE")
+        } else if target == protocol::GPU {
+            (self.gpu_ops, "GPU")
+        } else {
+            (self.cpu_ops, "CPU")
+        };
+        ensure!(
+            active > 0 && requested == active,
+            "Core ML graph #{graph_index} placed {requested}/{active} active ops on {label} \
+             (ane={}, gpu={}, cpu={}, other={}, elided={}; see {})",
+            self.ane_ops,
+            self.gpu_ops,
+            self.cpu_ops,
+            self.other_ops,
+            self.elided_ops,
+            log.display()
+        );
+        Ok(())
+    }
+}
+
+/// Verify every Core ML graph emitted a compute plan whose active operations
+/// all execute on the requested hardware device.
+pub fn check_coreml_plans(
+    text: &str,
+    target: [u8; 4],
+    expected_graphs: usize,
+    log: &Path,
+) -> Result<()> {
+    let mut count = 0usize;
+    for (index, section) in text.split("Vela Core ML graph: ").skip(1).enumerate() {
+        CoreMlPlan::parse(section).check_residency(target, index, log)?;
+        count += 1;
+    }
+    ensure!(
+        count == expected_graphs,
+        "Core ML plan logged {count}/{expected_graphs} graphs (see {})",
+        log.display()
+    );
+    Ok(())
+}
+
 /// Keep stdout validation and stderr plan diagnostics separate from process I/O.
 pub fn validate_response(
     mode: Mode,
@@ -337,31 +425,18 @@ pub fn validate_response(
     log: &Path,
 ) -> Result<()> {
     let device = selection.endpoint.as_ref();
-    let target = match device.map(|d| d.kind.as_str()) {
-        Some("NPU") => protocol::NPU,
-        Some("GPU") => protocol::GPU,
+    let target = match (selection.coreml_cpu, device.map(|d| d.kind.as_str())) {
+        (true, _) => protocol::CPU,
+        (false, Some("NPU")) => protocol::NPU,
+        (false, Some("GPU")) => protocol::GPU,
         _ => protocol::CPU,
     };
     if device.is_some_and(|d| d.provider == "CoreMLExecutionProvider") {
-        let expected = if target == protocol::NPU {
-            "Device Usage: <MLNeuralEngineComputeDevice"
-        } else {
-            "Device Usage: <MLGPUComputeDevice"
-        };
         let graphs = match mode {
             Mode::Weather(l) => 1 + usize::from(l.transport) + usize::from(l.split),
             _ => 1,
         };
-        let placed = text
-            .split("Vela Core ML graph: ")
-            .skip(1)
-            .filter(|s| s.contains(expected))
-            .count();
-        ensure!(
-            placed == graphs,
-            "Core ML plan includes requested device for {placed}/{graphs} graphs (see {})",
-            log.display()
-        );
+        check_coreml_plans(text, target, graphs, log)?;
     }
     match mode {
         Mode::Sci => ensure!(bytes == b"SCI1".as_slice(), "invalid SCI probe response"),

@@ -72,7 +72,7 @@ impl BakedBlend {
                         depth_write: false,
                         depth_compare: w::CompareFunction::Greater,
                         blend: Some(TRANSPARENT_BLEND),
-                        options: wraps.options(),
+                        options: wraps.surface_options(),
                     },
                 )
             }),

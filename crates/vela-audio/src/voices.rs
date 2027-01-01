@@ -143,18 +143,12 @@ impl VoiceBudget {
             let Some(params) = voice.prepare(bus) else {
                 continue;
             };
-            let send = voice.send;
-            let dry_g = if send.dry.is_finite() {
-                send.dry.abs()
-            } else {
-                0.
-            };
-            let rev_g = if send.reverb.is_finite() {
-                send.reverb.abs()
-            } else {
-                0.
-            };
-            let send_scale = dry_g.max(rev_g);
+            let send_target = voice.retarget_send();
+            let mut send_scale = send_target[0].abs().max(send_target[1].abs());
+            if voice.send_ramps.gain_left > 0 {
+                let [a, b] = voice.send_ramps.gain(send_target);
+                send_scale = send_scale.max(a.abs()).max(b.abs());
+            }
             let [l, r] = params.target;
             let mut peak = l.abs().max(r.abs()) * send_scale;
             if voice.ramps.gain_left > 0 {
@@ -181,34 +175,16 @@ impl VoiceBudget {
         }
         self.prune(voices, len, bus.rate, limit);
         self.stats.audible = self.candidates.len();
-        let mut scratch = [[0.0f32; 2]; 256];
         for c in &self.candidates {
             let voice = &mut voices[c.slot];
-            let send = voice.send;
-            let dry_g = if send.dry.is_finite() { send.dry } else { 0. };
-            let rev_g = if send.reverb.is_finite() {
-                send.reverb
-            } else {
-                0.
-            };
-            if rev_g == 0. && dry_g == 1. {
-                voice.mix_prepared(&mut dry[..len], bus, c.params);
-                continue;
-            }
-            let mut off = 0usize;
-            while off < len && voice.playing {
-                let n = (len - off).min(scratch.len());
-                let sub = &mut scratch[..n];
-                sub.fill([0.; 2]);
-                voice.mix_prepared(sub, bus, c.params);
-                if dry_g != 0. {
-                    crate::simd::add(&mut dry[off..off + n], sub, [dry_g; 2]);
-                }
-                if rev_g != 0. {
-                    crate::simd::add(&mut reverb_send[off..off + n], sub, [rev_g; 2]);
-                }
-                off += n;
-            }
+            let target = voice.sanitized_send();
+            voice.mix_sends_prepared(
+                &mut dry[..len],
+                &mut reverb_send[..len],
+                bus,
+                c.params,
+                target,
+            );
         }
     }
 }
@@ -255,10 +231,9 @@ impl Voice {
                 phase -= period;
             }
         }
-        self.ramps.gain_left = self
-            .ramps
-            .gain_left
-            .saturating_sub(frames.min(u32::MAX as usize) as u32);
+        let decay = frames.min(u32::MAX as usize) as u32;
+        self.ramps.gain_left = self.ramps.gain_left.saturating_sub(decay);
+        self.send_ramps.gain_left = self.send_ramps.gain_left.saturating_sub(decay);
         let remaining = (frames - ramp) as f64;
         if self.looping {
             // As in the filtered path, reduce extreme pitches before adding
@@ -358,6 +333,9 @@ pub enum AudioCommand {
     Listener(crate::spatial::Listener),
     #[cfg(feature = "spatial")]
     Spatial(AudioHandle, crate::spatial::Emitter, f32),
+    /// Atomically translate the listener and all live spatial emitters by `delta` on floating-origin rebase.
+    #[cfg(feature = "spatial")]
+    ShiftOrigin(glam::Vec3),
     /// Toggle HRTF binaural processing on/off at runtime without rebuilding the renderer.
     #[cfg(feature = "hrtf")]
     Hrtf(bool),
@@ -592,6 +570,19 @@ impl AudioRenderer {
                 if let Some(v) = self.voice(h) {
                     v.emitter = Some(emitter);
                     v.transmission = transmission;
+                }
+            }
+            #[cfg(feature = "spatial")]
+            ShiftOrigin(delta) => {
+                if delta.is_finite() {
+                    self.mixer.bus.listener.position += delta;
+                    for (live, v) in self.live.iter().zip(&mut self.mixer.voices) {
+                        if live.is_some()
+                            && let Some(emitter) = &mut v.emitter
+                        {
+                            emitter.position += delta;
+                        }
+                    }
                 }
             }
             #[cfg(feature = "hrtf")]

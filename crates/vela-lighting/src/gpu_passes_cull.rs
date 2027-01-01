@@ -246,8 +246,12 @@ impl LitRenderer {
         }
 
         #[cfg(feature = "clustered-lights")]
-        if !self.skips_clustered_light_grid() {
-            self.encode_light_grid(encoder);
+        {
+            self.light_grid_encoded.set(false);
+            if !self.skips_clustered_light_grid() {
+                self.encode_light_grid(encoder);
+                self.light_grid_encoded.set(true);
+            }
         }
 
         #[cfg(feature = "gtao")]
@@ -448,15 +452,78 @@ impl LitRenderer {
         }
     }
 
-    /// Whether the active rendering method replaces the 3D clustered light grid (e.g. 2.5D tiled LDS).
-    pub fn skips_clustered_light_grid(&self) -> bool {
-        match self.render_method {
-            #[cfg(feature = "render-deferred-tiled")]
-            crate::RenderMethod::DeferredTiled => true,
-            #[cfg(feature = "render-hybrid")]
-            crate::RenderMethod::Hybrid => self.hybrid_uses_25d_tiled_lights(),
-            _ => false,
+    /// Whether the active rendering method runs 2.5D tiled LDS light culling for opaque geometry.
+    pub fn uses_25d_tiled_lights(&self) -> bool {
+        #[cfg(feature = "render-deferred-tiled")]
+        if self.render_method == crate::RenderMethod::DeferredTiled {
+            return true;
         }
+        #[cfg(feature = "render-hybrid")]
+        if self.render_method == crate::RenderMethod::Hybrid {
+            return self.hybrid_uses_25d_tiled_lights();
+        }
+        false
+    }
+
+    /// Whether the active rendering method replaces the 3D clustered light grid (e.g. 2.5D tiled LDS)
+    /// and no opaque-stage downstream 3D light-grid consumer is active in this frame.
+    pub fn skips_clustered_light_grid(&self) -> bool {
+        #[cfg(feature = "volumetric-fog")]
+        let vol = (self.volume_compute_mask(self.active_stages)
+            & (crate::STAGE_FROXEL_FOG | crate::STAGE_GOD_RAYS))
+            != 0;
+        #[cfg(not(feature = "volumetric-fog"))]
+        let vol = false;
+        #[cfg(feature = "baked-light")]
+        let baked = self.baked.get().and_then(|b| b.resolve()).is_some();
+        #[cfg(not(feature = "baked-light"))]
+        let baked = false;
+        #[cfg(feature = "surface-shader")]
+        let surface = self.surface.is_some();
+        #[cfg(not(feature = "surface-shader"))]
+        let surface = false;
+        self.uses_25d_tiled_lights()
+            && (self.active_stages & crate::STAGE_HDR) != 0
+            && !(vol || baked || surface)
+    }
+
+    /// Populate the 3D clustered light grid on demand (with GPU timing) for late HDR passes
+    /// such as transparents when the opaque pass skipped it via 2.5D tiled LDS culling.
+    #[cfg(feature = "clustered-lights")]
+    pub fn ensure_light_grid(&mut self, encoder: &mut w::CommandEncoder) {
+        if !self.skips_clustered_light_grid() || self.light_grid_encoded.get() {
+            return;
+        }
+        self.encode_light_grid(encoder);
+        self.light_grid_encoded.set(true);
+    }
+
+    /// Populate the 3D clustered light grid on demand from an immutable reference (for `effects`
+    /// passes such as water, decals, crawlers, and liquid) when 2.5D tiling skipped it.
+    #[cfg(feature = "clustered-lights")]
+    pub fn ensure_light_grid_untimed(&self, encoder: &mut w::CommandEncoder) {
+        if !self.skips_clustered_light_grid() || self.light_grid_encoded.get() {
+            return;
+        }
+        if (self.active_stages & crate::STAGE_CLUSTERED_LIGHTS) == 0
+            || self.active_local_lights == 0
+        {
+            return;
+        }
+        let [gx, gy, gz] = self.active_grid_dims;
+        if gx == 0 || gy == 0 || gz == 0 {
+            return;
+        }
+        let mut pass = encoder.begin_compute_pass(&w::ComputePassDescriptor {
+            label: Some("vela-lighting light grid (late)"),
+            timestamp_writes: None,
+        });
+        pass.set_bind_group(0, &self.grid_bg, &[]);
+        pass.set_pipeline(&self.grid_reset_pipeline);
+        pass.dispatch_workgroups(1, 1, 1);
+        pass.set_pipeline(&self.grid_inject_pipeline);
+        pass.dispatch_workgroups(gx, gy, 1);
+        self.light_grid_encoded.set(true);
     }
 
     #[cfg(feature = "hdr")]

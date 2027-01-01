@@ -4,7 +4,7 @@ pub mod chain;
 pub mod terrain;
 use crate::{Aabb, SphereGrid};
 pub use chain::*;
-use glam::{Vec3, Vec3A};
+use glam::{Vec2, Vec3, Vec3A};
 use std::f32::consts::TAU;
 pub use terrain::{Block, Field};
 
@@ -95,6 +95,8 @@ pub struct Colony {
     pub pending_blast: Option<Vec3A>,
     pub center: Vec3A,
     pub pairs: usize,
+    /// Current world-space origin of the arena (`Field` bounds & cell mask live relative to this).
+    pub origin: Vec3A,
 }
 impl Colony {
     pub const MAX_COUNT: usize = 2000;
@@ -188,6 +190,7 @@ impl Colony {
             pending_blast: None,
             center: Vec3A::ZERO,
             pairs: 0,
+            origin: Vec3A::ZERO,
         };
         sim.center = sim.points.iter().copied().sum::<Vec3A>() / sim.points.len() as f32;
         for _ in 0..settings.settle_ticks {
@@ -226,7 +229,8 @@ impl Colony {
             chain::scatter_chain(points, velocity, &state, origin, speed, &cfg);
         }
     }
-    /// Translate every world-space position inside the colony by `delta` for sliding-origin arenas.
+    /// Translate every world-space position inside the colony — beads, blocks, arena origin,
+    /// spatial grid, and goals — by `delta` for sliding-origin arenas.
     pub fn shift_origin(&mut self, delta: Vec3A) {
         if !delta.is_finite() || delta == Vec3A::ZERO {
             return;
@@ -237,6 +241,13 @@ impl Colony {
         for p in &mut self.previous {
             *p += delta;
         }
+        let delta_xz = Vec2::new(delta.x, delta.z);
+        for b in &mut self.blocks {
+            b.center += delta_xz;
+            b.height += delta.y;
+        }
+        self.origin += delta;
+        self.grid.origin += delta;
         self.center += delta;
         self.target += delta;
         if let Some(m) = &mut self.manual {
@@ -247,6 +258,48 @@ impl Colony {
         }
         if let Some(origin) = &mut self.pending_blast {
             *origin += delta;
+        }
+    }
+    /// World-space surface support query relative to [`Self::origin`].
+    #[inline]
+    pub fn support_at(
+        field: &Field,
+        blocks: &[Block],
+        origin: Vec3A,
+        p: Vec3A,
+    ) -> Option<(Vec3A, f32)> {
+        let skin = field.radius * 1.045;
+        let mut mask = field.mask(p - origin);
+        while mask != 0 {
+            if let Some(&b) = blocks.get(mask.trailing_zeros() as usize) {
+                let (distance, normal) = b.surface(p);
+                if distance <= skin {
+                    return Some((normal, b.height - p.y));
+                }
+            }
+            mask &= mask - 1;
+        }
+        (p.y - origin.y <= skin).then_some((Vec3A::Y, 0.))
+    }
+    /// Clamp and project a world-space bead against the shifted arena walls, ceiling, and blocks.
+    #[inline]
+    pub fn project_at(field: &Field, blocks: &[Block], origin: Vec3A, p: &mut Vec3A) {
+        let wall = field.limit - field.radius;
+        let max_y = field
+            .ceiling
+            .map_or(wall, |c| (c - field.radius).min(wall))
+            .max(field.radius);
+        *p = p.clamp(
+            origin + Vec3A::new(-wall, field.radius, -wall),
+            origin + Vec3A::new(wall, max_y, wall),
+        );
+        let mut mask = field.mask(*p - origin);
+        while mask != 0 {
+            if let Some(&b) = blocks.get(mask.trailing_zeros() as usize) {
+                let (distance, normal) = b.surface(*p);
+                *p += normal * (field.radius - distance).max(0.);
+            }
+            mask &= mask - 1;
         }
     }
     /// One fixed tick. Only supported pads drive the chain; muscular bending
@@ -307,7 +360,9 @@ impl Colony {
                     *rest = cfg.link * (1. - cfg.contraction * (0.5 + 0.5 * c));
                 }
                 let mut speed = v - Vec3A::Y * (cfg.gravity / HZ);
-                if let Some((normal, rise)) = self.field.support(*p, &self.blocks) {
+                if let Some((normal, rise)) =
+                    Self::support_at(&self.field, &self.blocks, self.origin, *p)
+                {
                     // Move the pad backwards against the surface. Redirect
                     // only the part pushing into a vertical face up the wall.
                     let front = 1. - i as f32 / (POINTS - 1) as f32;
@@ -396,11 +451,11 @@ impl Colony {
             .zip(&self.worms)
         {
             for p in &mut *points {
-                self.field.project(p, &self.blocks);
+                Self::project_at(&self.field, &self.blocks, self.origin, p);
             }
             Self::links(points, &worm.rest);
             for p in points {
-                self.field.project(p, &self.blocks);
+                Self::project_at(&self.field, &self.blocks, self.origin, p);
                 sum += *p;
             }
         }

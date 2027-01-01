@@ -39,6 +39,7 @@ pub mod particles;
 pub mod post;
 pub mod prewarm;
 pub mod prewarm_scene;
+pub mod render_audit_fixes;
 pub mod render_methods;
 pub mod renderer;
 #[cfg(all(feature = "gpu-sand", not(target_arch = "wasm32")))]

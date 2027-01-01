@@ -64,6 +64,11 @@ pub fn abandoned_timestamps_do_not_stall_or_contaminate_the_next_view() -> Resul
     for _ in 0..3 {
         queue.submit([record(&mut timers, SLOT_PREPASS).finish()]);
     }
+    for _ in 0..2 {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        timers.resolve_deferred(&mut encoder);
+        queue.submit([encoder.finish()]);
+    }
     device.poll(w::PollType::wait_indefinitely())?;
     let latest = timers.poll();
     assert_eq!(latest.sample_seq, 4);

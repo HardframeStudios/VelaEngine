@@ -191,6 +191,8 @@ pub struct LitRenderer {
     pub active_local_lights: u32,
     #[cfg(feature = "clustered-lights")]
     pub uploaded_lights: Vec<GpuLocalLight>,
+    #[cfg(feature = "clustered-lights")]
+    pub light_grid_encoded: std::cell::Cell<bool>,
     pub active_stages: u32,
     pub render_method: crate::RenderMethod,
     pub render_config: crate::RenderMethodConfig,
@@ -334,7 +336,7 @@ impl LitRenderer {
                         depth_write,
                         depth_compare,
                         blend: None,
-                        options: wraps.options(),
+                        options: wraps.surface_options(),
                     },
                 )
             })
@@ -366,7 +368,7 @@ impl LitRenderer {
                         depth_write: false,
                         depth_compare: w::CompareFunction::Greater,
                         blend: Some(crate::gpu_layouts::TRANSPARENT_BLEND),
-                        options: wraps.options(),
+                        options: wraps.surface_options(),
                     },
                 )
             })
@@ -912,6 +914,8 @@ impl LitRenderer {
             active_local_lights: 0,
             #[cfg(feature = "clustered-lights")]
             uploaded_lights: Vec::with_capacity(lights_capacity as usize),
+            #[cfg(feature = "clustered-lights")]
+            light_grid_encoded: std::cell::Cell::new(false),
             active_stages: LightingSettings::compiled_stage_mask(),
             render_method: crate::RenderMethod::default(),
             render_config: crate::RenderMethodConfig::default(),

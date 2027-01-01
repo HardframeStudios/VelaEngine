@@ -106,12 +106,7 @@ impl Runtime {
     ) -> Result<Model> {
         let devices = self.devices()?;
         let mut rejection = format!("no matching ONNX device for {target:?}");
-        for endpoint in devices.iter().filter(|d| match &target {
-            Target::Auto | Target::Npu => d.kind == "NPU",
-            Target::Gpu => d.kind == "GPU",
-            Target::Cpu => d.provider == CPU_PROVIDER,
-            Target::Exact(want) => *d == want,
-        }) {
+        for endpoint in matching_endpoints(&devices, &target) {
             match endpoint
                 .builder(&self.env, self.threads, &[], false)
                 .and_then(&mut build)
@@ -147,6 +142,29 @@ impl Runtime {
 }
 
 pub const CPU_PROVIDER: &str = "CPUExecutionProvider";
+pub const WEBGPU_PROVIDER: &str = "WebGpuExecutionProvider";
+
+/// Prefer native hardware GPU execution providers (CoreML, CUDA, DirectML,
+/// ROCm, OpenVINO, etc.) over the generic WebGPU bridge for `Target::Gpu`.
+pub fn gpu_priority(endpoint: &Endpoint) -> u8 {
+    u8::from(endpoint.provider == WEBGPU_PROVIDER)
+}
+
+/// Filter discovered endpoints for `target`, ordering native GPU EPs before
+/// WebGPU when `Target::Gpu` is requested while keeping `Target::Exact` exact.
+pub fn matching_endpoints<'a>(devices: &'a [Endpoint], target: &Target) -> Vec<&'a Endpoint> {
+    let mut matched = Vec::with_capacity(devices.len());
+    matched.extend(devices.iter().filter(|d| match target {
+        Target::Auto | Target::Npu => d.kind == "NPU",
+        Target::Gpu => d.kind == "GPU",
+        Target::Cpu => d.provider == CPU_PROVIDER,
+        Target::Exact(want) => *d == want,
+    }));
+    if matches!(target, Target::Gpu) {
+        matched.sort_by_key(|endpoint| gpu_priority(endpoint));
+    }
+    matched
+}
 
 impl Endpoint {
     pub fn describe(device: &Device<'_>) -> ort::Result<Self> {

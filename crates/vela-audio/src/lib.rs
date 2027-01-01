@@ -55,10 +55,7 @@ pub struct SendGain {
 }
 impl Default for SendGain {
     fn default() -> Self {
-        Self {
-            dry: 1.,
-            reverb: 0.,
-        }
+        Self::new(1., 0.)
     }
 }
 impl SendGain {
@@ -228,6 +225,9 @@ pub struct Voice {
     pub gain: f32,
     pub pitch: f32,
     pub send: SendGain,
+    /// Last rendered sanitized `[dry, reverb]` send gains for click-free send transitions.
+    pub send_previous: Option<Frame>,
+    pub send_ramps: Ramps,
     /// Remaining frames in an active click-free stop fade (`0` = no fade active).
     pub fade_out_left: u32,
     /// Duration and first gain of the current linear stop segment.
@@ -263,6 +263,8 @@ impl Voice {
             gain: 1.,
             pitch: 1.,
             send: SendGain::default(),
+            send_previous: None,
+            send_ramps: Ramps::default(),
             fade_out_left: 0,
             fade_out_total: 0,
             fade_out_start: 1.,
@@ -309,6 +311,8 @@ impl Voice {
         self.phase_ticks = 0.;
         self.previous = None;
         self.ramps = Ramps::default();
+        self.send_previous = None;
+        self.send_ramps = Ramps::default();
         #[cfg(feature = "occlusion")]
         {
             self.obstruction = Default::default();
@@ -316,6 +320,52 @@ impl Voice {
         #[cfg(feature = "hrtf")]
         if let Some(filter) = &mut self.binaural {
             filter.reset();
+        }
+    }
+    #[inline]
+    pub fn sanitized_send(&self) -> Frame {
+        let finite = |g: f32| if g.is_finite() { g } else { 0. };
+        [finite(self.send.dry), finite(self.send.reverb)]
+    }
+    #[inline]
+    pub fn retarget_send(&mut self) -> Frame {
+        let target = self.sanitized_send();
+        if let Some(prev) = self.send_previous.replace(target) {
+            self.send_ramps.retarget((prev, 0.), target, 0.);
+        }
+        target
+    }
+    #[inline]
+    pub fn mix_sends_prepared(
+        &mut self,
+        dry: &mut [Frame],
+        rev: &mut [Frame],
+        bus: &Bus,
+        params: MixParams,
+        target: Frame,
+    ) {
+        let len = dry.len().min(rev.len());
+        if self.send_ramps.gain_left == 0 && target == [1., 0.] {
+            self.mix_prepared(&mut dry[..len], bus, params);
+            return;
+        }
+        let mut scratch = [[0.0f32; 2]; 256];
+        for (d_out, r_out) in dry[..len].chunks_mut(256).zip(rev[..len].chunks_mut(256)) {
+            if !self.playing {
+                break;
+            }
+            let sub = &mut scratch[..d_out.len()];
+            sub.fill([0.; 2]);
+            self.mix_prepared(sub, bus, params);
+            let ramp = sub.len().min(self.send_ramps.gain_left as usize);
+            for ((d, r), &s) in d_out.iter_mut().zip(r_out.iter_mut()).zip(&sub[..ramp]) {
+                self.send_ramps.gain_left -= 1;
+                let [dry_g, rev_g] = self.send_ramps.gain(target);
+                simd::add_frame(d, s, [dry_g; 2]);
+                simd::add_frame(r, s, [rev_g; 2]);
+            }
+            simd::add(&mut d_out[ramp..], &sub[ramp..], [target[0]; 2]);
+            simd::add(&mut r_out[ramp..], &sub[ramp..], [target[1]; 2]);
         }
     }
     pub fn mix(&mut self, output: &mut [Frame], bus: &Bus) {
@@ -887,40 +937,26 @@ impl Mixer {
             return budget.mix_with_sends(&mut self.voices, dry, rev, &self.bus);
         }
         let len = dry.len().min(rev.len());
+        if len == 0 || self.bus.rate == 0 {
+            return;
+        }
         let (dry, rev) = (&mut dry[..len], &mut rev[..len]);
-        let mut scratch = [[0.0f32; 2]; 256];
         for voice in &mut self.voices {
-            let dry_g = if voice.send.dry.is_finite() {
-                voice.send.dry
-            } else {
-                0.
-            };
-            let rev_g = if voice.send.reverb.is_finite() {
-                voice.send.reverb
-            } else {
-                0.
-            };
-            if rev_g == 0. && dry_g == 1. {
-                voice.mix(dry, &self.bus);
-                continue;
-            }
             let Some(params) = voice.prepare(&self.bus) else {
                 continue;
             };
-            let mut off = 0usize;
-            while off < len && voice.playing {
-                let n = (len - off).min(scratch.len());
-                let sub = &mut scratch[..n];
-                sub.fill([0.; 2]);
-                voice.mix_prepared(sub, &self.bus, params);
-                if dry_g != 0. {
-                    simd::add(&mut dry[off..off + n], sub, [dry_g; 2]);
-                }
-                if rev_g != 0. {
-                    simd::add(&mut rev[off..off + n], sub, [rev_g; 2]);
-                }
-                off += n;
-            }
+            let target = voice.retarget_send();
+            voice.mix_sends_prepared(dry, rev, &self.bus, params, target);
+        }
+    }
+
+    #[cfg(feature = "stream")]
+    pub fn mix_music(&mut self, output: &mut [Frame]) {
+        let gain = self.bus.gain;
+        #[cfg(feature = "voices")]
+        let gain = gain * self.bus.gains[AudioBus::Music as usize];
+        for music in &mut self.music {
+            music.mix(output, gain);
         }
     }
 
@@ -933,12 +969,7 @@ impl Mixer {
         }
         self.render_voices(output);
         #[cfg(feature = "stream")]
-        for music in &mut self.music {
-            let gain = self.bus.gain;
-            #[cfg(feature = "voices")]
-            let gain = gain * self.bus.gains[AudioBus::Music as usize];
-            music.mix(output, gain);
-        }
+        self.mix_music(output);
     }
 
     /// Render voices into separate `dry` and `reverb_send` buses according to each voice's
@@ -954,11 +985,6 @@ impl Mixer {
         }
         self.render_voices_with_sends(dry, rev);
         #[cfg(feature = "stream")]
-        for music in &mut self.music {
-            let gain = self.bus.gain;
-            #[cfg(feature = "voices")]
-            let gain = gain * self.bus.gains[AudioBus::Music as usize];
-            music.mix(dry, gain);
-        }
+        self.mix_music(dry);
     }
 }

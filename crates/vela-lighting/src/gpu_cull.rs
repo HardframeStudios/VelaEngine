@@ -215,7 +215,7 @@ impl GpuClusterCuller {
                     format,
                     depth_write,
                     depth_compare,
-                    wraps.options(),
+                    wraps.surface_options(),
                 )
             })
         };

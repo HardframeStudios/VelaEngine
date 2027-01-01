@@ -22,12 +22,10 @@ use crate::{
 };
 use vela_shader::{LazyCompute, LazyPipeline, LazyRender};
 use wgpu as w;
-
 /// Build-time Naga-validated WGSL compiled from `src/shaders/true_vis.glsl`.
 pub const TRUE_VIS_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/true_vis.wgsl"));
 
 pub use crate::gpu_true_vis_types::*;
-
 /// Render pipelines rebuilt together when `MapWraps` toggles at runtime.
 pub struct TrueVisRenderSet {
     pub whole: [LazyRender; 2],
@@ -38,7 +36,6 @@ pub struct TrueVisRenderSet {
     #[cfg(feature = "materials")]
     pub tex_virtual: [LazyRender; 2],
 }
-
 /// Pipeline and bind-group layouts owned by [`TrueVisState`].
 pub struct TrueVisLayouts {
     pub compact_bgl: w::BindGroupLayout,
@@ -52,7 +49,6 @@ pub struct TrueVisLayouts {
     #[cfg(feature = "materials")]
     pub tex_pl: w::PipelineLayout,
 }
-
 /// Pipelines, transient buffers, and cached bind groups for `RenderMethod::TrueVisibility`.
 pub struct TrueVisState {
     pub module: w::ShaderModule,
@@ -61,6 +57,7 @@ pub struct TrueVisState {
     pub cs: [LazyCompute; 5],
     pub render: TrueVisRenderSet,
     pub map_wraps: bool,
+    pub map_parallax: bool,
     pub targets: TrueVisTargets,
     pub targets_ready: bool,
     pub dummy_buf: w::Buffer,
@@ -94,7 +91,6 @@ pub struct TrueVisState {
     pub ran_whole_occ: bool,
     pub ran_fallback: bool,
 }
-
 /// Upload 4-byte-aligned bytes to `dst` via a one-shot mapped staging buffer copy.
 pub fn tv_upload_staging(
     d: &w::Device,
@@ -162,10 +158,13 @@ pub fn build_tv_render_set(
     d: &w::Device,
     l: &TrueVisLayouts,
     m: &w::ShaderModule,
-    opts: w::PipelineCompilationOptions<'static>,
+    wraps: &crate::gpu_map_wraps::MapWraps,
 ) -> TrueVisRenderSet {
-    let mk = |pl: &w::PipelineLayout, vs, fs, depth: Option<(bool, w::CompareFunction)>, surf| {
-        let (pl, m, opts) = (pl.clone(), m.clone(), opts.clone());
+    let mk = |pl: &w::PipelineLayout,
+              (vs, fs),
+              (depth, surf): (Option<(bool, w::CompareFunction)>, bool),
+              opts: w::PipelineCompilationOptions<'static>| {
+        let (pl, m) = (pl.clone(), m.clone());
         LazyPipeline::new(d, move |d| {
             let targets = [
                 Some(VIS_FORMAT.into()),
@@ -202,8 +201,7 @@ pub fn build_tv_render_set(
             })
         })
     };
-    let pair =
-        |pl, vs, fs: [&'static str; 2], dp, s| [mk(pl, vs, fs[0], dp, s), mk(pl, vs, fs[1], dp, s)];
+    let (cut, surf) = (wraps.options(), wraps.surface_options());
     let dp_pre = Some((true, w::CompareFunction::Greater));
     #[cfg(feature = "materials")]
     let (dp_dec, dp_eq) = (
@@ -212,23 +210,44 @@ pub fn build_tv_render_set(
     );
     #[cfg(not(feature = "materials"))]
     let dp_dec = None;
-    let pfs = ["tv_fs_solid", "tv_fs_cutout"];
+    let dec_opts = if cfg!(all(feature = "materials", feature = "textured-geometry")) {
+        surf.clone()
+    } else {
+        FAST_PIPELINE_OPTIONS
+    };
+    let pre = |vs| {
+        let ds = (dp_pre, false);
+        [
+            mk(
+                &l.prepass_pl,
+                (vs, "tv_fs_solid"),
+                ds,
+                FAST_PIPELINE_OPTIONS,
+            ),
+            mk(&l.prepass_pl, (vs, "tv_fs_cutout"), ds, cut.clone()),
+        ]
+    };
     #[cfg(feature = "materials")]
-    let tfs = ["tv_tex_fs_solid", "tv_tex_fs_cutout"];
+    let tex = |vs| {
+        let ds = (dp_eq, true);
+        [
+            mk(&l.tex_pl, (vs, "tv_tex_fs_solid"), ds, surf.clone()),
+            mk(&l.tex_pl, (vs, "tv_tex_fs_cutout"), ds, surf.clone()),
+        ]
+    };
     TrueVisRenderSet {
-        whole: pair(&l.prepass_pl, "tv_vs_whole", pfs, dp_pre, false),
-        virtual_p: pair(&l.prepass_pl, "tv_vs_virtual", pfs, dp_pre, false),
+        whole: pre("tv_vs_whole"),
+        virtual_p: pre("tv_vs_virtual"),
         decode_fs: mk(
             &l.decode_fs_pl,
-            "tv_decode_vs",
-            "tv_decode_fs",
-            dp_dec,
-            cfg!(feature = "materials"),
+            ("tv_decode_vs", "tv_decode_fs"),
+            (dp_dec, cfg!(feature = "materials")),
+            dec_opts,
         ),
         #[cfg(feature = "materials")]
-        tex_whole: pair(&l.tex_pl, "tv_tex_vs_whole", tfs, dp_eq, true),
+        tex_whole: tex("tv_tex_vs_whole"),
         #[cfg(feature = "materials")]
-        tex_virtual: pair(&l.tex_pl, "tv_tex_vs_virtual", tfs, dp_eq, true),
+        tex_virtual: tex("tv_tex_vs_virtual"),
     }
 }
 
@@ -382,7 +401,12 @@ impl TrueVisState {
             #[cfg(feature = "materials")]
             tex_pl,
         };
-        let render = build_tv_render_set(d, &layouts, &module, FAST_PIPELINE_OPTIONS);
+        let render = build_tv_render_set(
+            d,
+            &layouts,
+            &module,
+            &crate::gpu_map_wraps::MapWraps::default(),
+        );
         let cs = [
             "tv_prep_virtual_cs",
             "tv_prep_whole_cs",
@@ -399,6 +423,7 @@ impl TrueVisState {
             cs,
             render,
             map_wraps: false,
+            map_parallax: false,
             targets: TrueVisTargets::new(d, 1, 1),
             targets_ready: false,
             dummy_buf: tv_sbuf(d, "tv dummy", 128, w::BufferUsages::UNIFORM),
@@ -430,10 +455,11 @@ impl TrueVisState {
     }
 
     pub fn sync_map_wraps(&mut self, d: &w::Device, wraps: &crate::gpu_map_wraps::MapWraps) {
-        let cur = wraps.get();
-        if cfg!(feature = "materials") && self.map_wraps != cur {
-            self.map_wraps = cur;
-            self.render = build_tv_render_set(d, &self.layouts, &self.module, wraps.options());
+        let (cur_w, cur_p) = (wraps.get(), wraps.parallax());
+        if cfg!(feature = "materials") && (self.map_wraps != cur_w || self.map_parallax != cur_p) {
+            self.map_wraps = cur_w;
+            self.map_parallax = cur_p;
+            self.render = build_tv_render_set(d, &self.layouts, &self.module, wraps);
         }
     }
 

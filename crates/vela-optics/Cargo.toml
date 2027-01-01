@@ -20,10 +20,10 @@ caustics = []
 motion = []
 
 [build-dependencies]
-vela-shader = { path = "../vela-shader", version = "0.1.6", features = ["glsl"] }
+vela-shader = { path = "../vela-shader", version = "0.1.8", features = ["glsl"] }
 
 [dependencies]
-vela-shader = { path = "../vela-shader", version = "0.1.6", features = ["wgpu"] }
+vela-shader = { path = "../vela-shader", version = "0.1.8", features = ["wgpu"] }
 wgpu = "30.0.2"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 glam = { version = "0.34.3", default-features = false, features = ["std"] }

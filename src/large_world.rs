@@ -3,6 +3,7 @@
 //! while preserving zero per-frame instance uploads inside each origin cell.
 
 use crate::{
+    lights::{DirectionalLight, SpotLight},
     scene::{Builder, Object, Scene, SceneError},
     view::{Hit, RenderList},
 };
@@ -120,6 +121,44 @@ impl Scene {
                     *wp = wp.with_local(node.local.position, old);
                     node.local.position = wp.relative_to(snapped);
                     self.graph.mark(id);
+                }
+            }
+        }
+        let delta = Vec3::new(
+            (snapped[0] - old[0]) as f32,
+            (snapped[1] - old[1]) as f32,
+            (snapped[2] - old[2]) as f32,
+        );
+        if delta.is_finite() && delta != Vec3::ZERO {
+            if let Some(col) = self.components.get_mut::<DirectionalLight>() {
+                let mut touched = false;
+                for (&id, light) in col.ids.iter().zip(&mut col.values) {
+                    if let Some(node) = self.graph.nodes.get(id.index())
+                        && node.live
+                        && node.generation == id.generation
+                    {
+                        light.target -= delta;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    col.bump_epoch();
+                }
+            }
+            if let Some(col) = self.components.get_mut::<SpotLight>() {
+                let mut touched = false;
+                for (&id, light) in col.ids.iter().zip(&mut col.values) {
+                    if let Some(node) = self.graph.nodes.get(id.index())
+                        && node.live
+                        && node.generation == id.generation
+                        && let Some(target) = &mut light.target
+                    {
+                        *target -= delta;
+                        touched = true;
+                    }
+                }
+                if touched {
+                    col.bump_epoch();
                 }
             }
         }

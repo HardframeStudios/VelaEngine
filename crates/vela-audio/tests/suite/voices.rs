@@ -297,3 +297,65 @@ fn virtual_looping_voice_stops_and_sends_respect_budget_and_dsp_edge_cases() {
         assert!(frames.iter().all(|f| f[0].is_finite() && f[1].is_finite()));
     }
 }
+
+#[test]
+fn send_gain_command_ramps_smoothly_and_finishes_mute_fade_before_virtualizing()
+-> Result<(), AudioError> {
+    let clip = Clip::mono(48_000, &[1.; 512]);
+    let (mut control, mut renderer) = AudioRenderer::channel(48_000, [clip], 1, 1, 8);
+    let h = control.play(
+        0,
+        Playback {
+            looping: true,
+            send: SendGain::new(1., 0.),
+            ..Default::default()
+        },
+    )?;
+    let mut warm_d = [[0.; 2]; 32];
+    let mut warm_w = [[0.; 2]; 32];
+    renderer.render_with_sends(&mut warm_d, &mut warm_w);
+    assert_eq!(warm_d[31], [1.; 2]);
+    assert_eq!(warm_w[31], [0.; 2]);
+
+    // Full-scale dry->reverb send swap must ramp smoothly without a 1.0 click.
+    control.set_send(h, SendGain::new(0., 1.))?;
+    let mut dry = [[0.; 2]; 192];
+    let mut wet = [[0.; 2]; 192];
+    let before = CALLS.get();
+    for (d, w) in dry.chunks_mut(48).zip(wet.chunks_mut(48)) {
+        renderer.render_with_sends(d, w);
+    }
+    assert_eq!(before, CALLS.get());
+    let max_step = 1. / Ramps::FRAMES as f32 + 1e-5;
+    let mut prev_d = [1.; 2];
+    let mut prev_w = [0.; 2];
+    for (&d, &w) in dry.iter().zip(&wet) {
+        assert!((d[0] - prev_d[0]).abs() <= max_step);
+        assert!((w[0] - prev_w[0]).abs() <= max_step);
+        prev_d = d;
+        prev_w = w;
+    }
+    assert_eq!(dry[127], [0.; 2]);
+    assert_eq!(wet[127], [1.; 2]);
+    assert_eq!(wet[191], [1.; 2]);
+
+    // Muting both sends must finish the 128-frame fade before VoiceBudget virtualizes it.
+    control.set_send(h, SendGain::new(0., 0.))?;
+    let mut fade_d = [[0.; 2]; 129];
+    let mut fade_w = [[0.; 2]; 129];
+    for (d, w) in fade_d[..128]
+        .chunks_mut(37)
+        .zip(fade_w[..128].chunks_mut(37))
+    {
+        renderer.render_with_sends(d, w);
+    }
+    renderer.render_with_sends(&mut fade_d[128..], &mut fade_w[128..]);
+    assert_eq!(
+        renderer.mixer.budget.as_ref().map(|b| b.stats.virtualized),
+        Some(1)
+    );
+    for (i, frame) in fade_w.iter().enumerate() {
+        assert_eq!(*frame, [127_usize.saturating_sub(i) as f32 / 128.; 2]);
+    }
+    Ok(())
+}

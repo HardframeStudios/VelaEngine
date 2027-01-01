@@ -24,10 +24,12 @@ pub mod lighting_brdf;
 pub mod loader_mips;
 #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
 pub mod neural_lighting;
+pub mod npu_audit_fixes;
 #[cfg(all(feature = "onnx", not(target_arch = "wasm32")))]
 pub mod onnx;
 #[cfg(feature = "packed-vertices")]
 pub mod packed_vertices;
+pub mod picking_rebase_fixes;
 pub mod regressions;
 pub mod render_method;
 #[cfg(all(feature = "devtools", any(unix, windows)))]
@@ -40,9 +42,11 @@ pub mod rows;
 pub mod sand;
 #[path = "../shared/scene.rs"]
 pub mod scene;
+pub mod shader_semantics_fixes;
 pub mod shadow_settle;
 pub mod simulation;
 pub mod software_fog_transport;
+pub mod streaming_audio_fixes;
 pub mod swarm;
 pub mod threejs;
 pub mod weather;

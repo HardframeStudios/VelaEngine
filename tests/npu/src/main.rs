@@ -133,4 +133,177 @@ mod tests {
         assert!(result.timed_out && !result.status.success());
         Ok(())
     }
+
+    #[test]
+    fn coreml_residency_rejects_partial_cpu_fallback_and_accepts_full_ane() -> Result<()> {
+        use probe::{CoreMlPlan, Mode};
+        use std::fmt::Write as _;
+        use vela_npu::{provider::Selection, weather::protocol};
+
+        let make_graph = |ane: usize, gpu: usize, cpu: usize, elided: usize| -> Result<String> {
+            let mut text = String::with_capacity((ane + gpu + cpu + elided) * 112 + 64);
+            writeln!(text, "Vela Core ML graph: test.onnx")?;
+            writeln!(text, "profile function : main")?;
+            for _ in 0..ane {
+                writeln!(
+                    text,
+                    "Operation: ios18.conv, Device Usage: <MLNeuralEngineComputeDevice: 0x1>, Estimated Cost: 0.01"
+                )?;
+            }
+            for _ in 0..gpu {
+                writeln!(
+                    text,
+                    "Operation: ios18.conv, Device Usage: <MLGPUComputeDevice: 0x2> Apple M3, Estimated Cost: 0.01"
+                )?;
+            }
+            for _ in 0..cpu {
+                writeln!(
+                    text,
+                    "Operation: ios18.conv, Device Usage: <MLCPUComputeDevice: 0x3>, Estimated Cost: 0.01"
+                )?;
+            }
+            for _ in 0..elided {
+                writeln!(
+                    text,
+                    "Operation: ios18.sub, Device Usage: (null), Estimated Cost: 0.000000"
+                )?;
+            }
+            Ok(text)
+        };
+
+        let npu_selection = Selection {
+            endpoint: Some(Endpoint {
+                provider: "CoreMLExecutionProvider".into(),
+                vendor: "Apple".into(),
+                kind: "NPU".into(),
+                id: 0,
+            }),
+            ..Default::default()
+        };
+        let gpu_selection = Selection {
+            endpoint: Some(Endpoint {
+                provider: "CoreMLExecutionProvider".into(),
+                vendor: "Apple".into(),
+                kind: "GPU".into(),
+                id: 1,
+            }),
+            ..Default::default()
+        };
+        let log = Path::new("probe.log");
+
+        // 100% ANE (including zero-cost elided ops seen on real M3 graphs) passes.
+        let full_ane = make_graph(180, 0, 0, 5)?;
+        let parsed = CoreMlPlan::parse(&full_ane);
+        assert_eq!(parsed.ane_ops, 180);
+        assert_eq!(parsed.cpu_ops, 0);
+        assert_eq!(parsed.elided_ops, 5);
+        probe::validate_response(Mode::Sci, &npu_selection, b"SCI1", &full_ane, log)?;
+
+        // 1 ANE op + 179 CPU ops must be rejected (formerly false-positived via `.contains`).
+        let partial_fallback = make_graph(1, 0, 179, 0)?;
+        assert!(
+            probe::validate_response(Mode::Sci, &npu_selection, b"SCI1", &partial_fallback, log)
+                .is_err()
+        );
+        // 100% CPU, 100% GPU, and all-elided plans must also be rejected for NPU.
+        for bad in [
+            make_graph(0, 0, 180, 0)?,
+            make_graph(0, 180, 0, 0)?,
+            make_graph(0, 0, 0, 5)?,
+            String::new(),
+        ] {
+            assert!(
+                probe::validate_response(Mode::Sci, &npu_selection, b"SCI1", &bad, log).is_err()
+            );
+        }
+
+        // CoreML GPU requires GPU ops and rejects ANE-only or CPU-fallback plans.
+        let full_gpu = make_graph(0, 89, 0, 0)?;
+        probe::validate_response(Mode::Sci, &gpu_selection, b"SCI1", &full_gpu, log)?;
+        assert!(
+            probe::validate_response(Mode::Sci, &gpu_selection, b"SCI1", &full_ane, log).is_err()
+        );
+        assert!(
+            probe::validate_response(
+                Mode::Sci,
+                &gpu_selection,
+                b"SCI1",
+                &make_graph(0, 88, 1, 0)?,
+                log
+            )
+            .is_err()
+        );
+
+        // Multi-graph plan fails if the second graph falls back to CPU.
+        let multi_good = format!("{}{}", make_graph(7, 0, 0, 0)?, make_graph(143, 0, 0, 5)?);
+        probe::check_coreml_plans(&multi_good, protocol::NPU, 2, log)?;
+        let multi_bad = format!("{}{}", make_graph(7, 0, 0, 0)?, make_graph(1, 0, 179, 0)?);
+        assert!(probe::check_coreml_plans(&multi_bad, protocol::NPU, 2, log).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn weather_pack_rejects_non_finite_values() -> Result<()> {
+        use half::f16;
+        use vela_npu::weather::pack;
+
+        let side = 2;
+        let pixels = side * side;
+        let mut values = vec![f16::ZERO; 4 * pixels];
+        values[..pixels].fill(f16::from_f32(0.0));
+        values[pixels..2 * pixels].fill(f16::from_f32(0.5));
+        values[2 * pixels..3 * pixels].fill(f16::from_f32(1.0));
+        values[3 * pixels..4 * pixels].fill(f16::from_f32(0.25));
+        let mut rgba = vec![0u8; 4 * pixels];
+        let mut rows = vec![0.0f32; 4 * side];
+        pack(&values, &mut rgba, &mut rows, side)?;
+        assert_eq!(&rgba[..4], &[0, 128, 255, 64]);
+
+        for bad in [f16::NAN, f16::INFINITY, f16::NEG_INFINITY] {
+            for idx in [0, pixels + 1, 2 * pixels + 2, 4 * pixels - 1] {
+                let mut poisoned = values.clone();
+                poisoned[idx] = bad;
+                assert!(
+                    pack(&poisoned, &mut rgba, &mut rows, side).is_err(),
+                    "accepted non-finite {bad:?} at index {idx}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_candidates_prioritize_native_providers_over_webgpu() -> Result<()> {
+        let webgpu = Endpoint {
+            provider: vela_onnx::WEBGPU_PROVIDER.into(),
+            vendor: "Apple".into(),
+            kind: "GPU".into(),
+            id: 0,
+        };
+        let coreml_gpu = Endpoint {
+            provider: "CoreMLExecutionProvider".into(),
+            vendor: "Apple".into(),
+            kind: "GPU".into(),
+            id: 1,
+        };
+        let ordered = probe::candidates(
+            vec![webgpu.clone(), coreml_gpu.clone()],
+            Target::Gpu,
+            None,
+            vec![],
+        )?;
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(ordered[0].endpoint.as_ref(), Some(&coreml_gpu));
+        assert_eq!(ordered[1].endpoint.as_ref(), Some(&webgpu));
+
+        let explicit = probe::candidates(
+            vec![webgpu.clone(), coreml_gpu],
+            Target::Gpu,
+            Some(vela_onnx::WEBGPU_PROVIDER),
+            vec![],
+        )?;
+        assert_eq!(explicit.len(), 1);
+        assert_eq!(explicit[0].endpoint.as_ref(), Some(&webgpu));
+        Ok(())
+    }
 }

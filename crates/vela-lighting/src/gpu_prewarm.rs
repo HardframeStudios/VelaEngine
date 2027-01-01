@@ -180,9 +180,10 @@ impl LitRenderer {
         let settings = &needs.settings;
         let on = |stage| settings.stage_enabled(stage);
         #[cfg(feature = "hdr")]
-        let hdr = settings.hdr.enabled && on(STAGE_HDR);
+        let hdr =
+            settings.hdr.enabled && on(STAGE_HDR) && settings.render_method.uses_hdr_pipeline();
         #[cfg(not(feature = "hdr"))]
-        let hdr = on(STAGE_HDR);
+        let hdr = on(STAGE_HDR) && settings.render_method.uses_hdr_pipeline();
         let cull = self.supports_gpu_cull;
         let virtual_draws = cull && needs.virtual_geometry();
         let mut set = PipelineSet::with_capacity(MAX_PIPELINES);

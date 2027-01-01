@@ -175,6 +175,11 @@ impl LitRenderer {
         clear: Vec3,
         cfg: CoarseVrsConfig,
     ) {
+        #[cfg(feature = "mip-blur")]
+        let distance_blur = self.vis_resolve.mips.is_some() && !self.vis_resolve.linear_output;
+        #[cfg(not(feature = "mip-blur"))]
+        let distance_blur = false;
+
         #[cfg(feature = "baked-light")]
         let has_baked = self.baked.get().and_then(|b| b.resolve()).is_some();
         #[cfg(not(feature = "baked-light"))]
@@ -184,7 +189,22 @@ impl LitRenderer {
         #[cfg(not(feature = "surface-shader"))]
         let has_surface = false;
         if has_baked || has_surface {
-            self.encode_vis_resolve_into(encoder, target, main_stream, clear);
+            let raw_hdr_needs_tonemap =
+                !self.vis_resolve.linear_output && !self.vis_resolve.edge_aa && !distance_blur;
+            if raw_hdr_needs_tonemap && let Some(target_view) = target {
+                if (self.screen.hdr_texture.width() != self.screen.width
+                    || self.screen.hdr_texture.height() != self.screen.height)
+                    && self.screen.set_hdr_scratch(&self.device, true)
+                {
+                    self.rebuild_bind_groups();
+                }
+                self.vis_resolve.linear_output = true;
+                self.encode_vis_resolve_into(encoder, None, main_stream, clear);
+                self.vis_resolve.linear_output = false;
+                self.encode_tonemap(encoder, target_view);
+            } else {
+                self.encode_vis_resolve_into(encoder, target, main_stream, clear);
+            }
             return;
         }
 
@@ -194,11 +214,6 @@ impl LitRenderer {
         {
             self.rebuild_bind_groups();
         }
-
-        #[cfg(feature = "mip-blur")]
-        let distance_blur = self.vis_resolve.mips.is_some() && !self.vis_resolve.linear_output;
-        #[cfg(not(feature = "mip-blur"))]
-        let distance_blur = false;
 
         let width = self.screen.width.max(1);
         let height = self.screen.height.max(1);

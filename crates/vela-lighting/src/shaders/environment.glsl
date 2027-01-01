@@ -12,7 +12,9 @@ layout(std140, set = 0, binding = 19) uniform Environments {
 };
 bool environment_installed(uint id) {
     // The sine and cosine of a real angle are never both zero.
-    return id < uint(ENVIRONMENTS) && (probes[id].params.x != 0.0 || probes[id].params.y != 0.0);
+    if (id >= uint(ENVIRONMENTS)) { return false; }
+    vec4 p = probes[id].params;
+    return p.x != 0.0 || p.y != 0.0;
 }
 vec3 environment_direction(uint id, vec3 d) {
     vec2 yaw = probes[id].params.xy;

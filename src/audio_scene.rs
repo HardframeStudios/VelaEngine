@@ -132,6 +132,16 @@ pub struct AudioScene {
     pub doppler_smoothing: f32,
     pub prev_listener_pos: Option<Vec3>,
     pub smoothed_listener_vel: Vec3,
+    /// Last synced [`Scene::origin_generation`] to suppress Doppler spikes on floating-origin rebase.
+    pub origin_generation: u64,
+    /// Last synced [`Scene::origin`] used to compute atomic origin-shift deltas.
+    pub origin: [f64; 3],
+    /// Whether `origin_generation` / `origin` have been initialized from a scene sync.
+    pub synced: bool,
+    /// Accumulated floating-origin delta waiting to cross the audio command queue atomically.
+    pub pending_origin_shift: Vec3,
+    /// Consecutive atomic deferrals under transient queue pressure (capped at 1 to prevent starvation).
+    pub defer_count: u8,
     #[cfg(feature = "audio-occlusion")]
     pub occlusion_cache: OcclusionCacheConfig,
     /// Caller-incremented epoch bumped whenever doors/moving colliders change.
@@ -157,6 +167,11 @@ impl AudioScene {
             doppler_smoothing: 0.25,
             prev_listener_pos: None,
             smoothed_listener_vel: Vec3::ZERO,
+            origin_generation: 0,
+            origin: [0.0; 3],
+            synced: false,
+            pending_origin_shift: Vec3::ZERO,
+            defer_count: 0,
             #[cfg(feature = "audio-occlusion")]
             occlusion_cache: OcclusionCacheConfig::default(),
             #[cfg(feature = "audio-occlusion")]
@@ -346,6 +361,33 @@ impl AudioScene {
     ) -> Result<(), AudioError> {
         self.control.collect();
         let mut listener = Self::listener_pose(scene);
+        if !self.synced {
+            self.origin_generation = scene.origin_generation;
+            self.origin = scene.origin;
+            self.synced = true;
+        } else if scene.origin_generation != self.origin_generation {
+            let shift = Vec3::new(
+                (self.origin[0] - scene.origin[0]) as f32,
+                (self.origin[1] - scene.origin[1]) as f32,
+                (self.origin[2] - scene.origin[2]) as f32,
+            );
+            if shift.is_finite() {
+                self.pending_origin_shift += shift;
+            }
+            self.origin_generation = scene.origin_generation;
+            self.origin = scene.origin;
+            self.prev_listener_pos = None;
+            self.smoothed_listener_vel = Vec3::ZERO;
+            for binding in &mut self.bindings {
+                binding.prev_position = None;
+                binding.smoothed_velocity = Vec3::ZERO;
+                #[cfg(feature = "audio-occlusion")]
+                {
+                    binding.cached_occlusion = None;
+                    binding.occlusion_probe = None;
+                }
+            }
+        }
         let derive_vel = self.doppler_dt > 0.0 && self.doppler_dt.is_finite();
         let alpha = if self.doppler_smoothing.is_finite() {
             self.doppler_smoothing.clamp(0.01, 1.0)
@@ -452,6 +494,62 @@ impl AudioScene {
             }
         }
 
+        if !self.pending_origin_shift.is_finite() {
+            self.pending_origin_shift = Vec3::ZERO;
+        }
+        let shift = self.pending_origin_shift;
+        let has_shift = shift != Vec3::ZERO;
+        let mut dirty = usize::from(has_shift);
+        let mut shifted_listener = self.listener;
+        if has_shift {
+            shifted_listener.position += shift;
+        }
+        if listener != shifted_listener {
+            dirty += 1;
+        }
+        for binding in &mut self.bindings {
+            if let Some(h) = binding.handle {
+                if !self.control.contains(h) {
+                    *binding = Binding::default();
+                } else if let Some(desired) = binding.desired {
+                    let mut sent = binding.sent;
+                    if has_shift && let Some((emitter, _)) = &mut sent {
+                        emitter.position += shift;
+                    }
+                    if sent != Some(desired) {
+                        dirty += 1;
+                    }
+                } else {
+                    dirty += 1;
+                }
+            }
+        }
+        if dirty == 0 {
+            self.defer_count = 0;
+            return Ok(());
+        }
+        if self.control.commands.is_abandoned() {
+            return Err(AudioError::Disconnected);
+        }
+        let free_slots = self.control.commands.slots();
+        let queue_cap = self.control.commands.buffer().capacity();
+        // Avoid splitting listener and spatial voices across epochs on transient queue pressure:
+        // defer one frame when the full batch fits the empty queue, falling back next tick if still busy.
+        if dirty > free_slots && dirty <= queue_cap && self.defer_count == 0 {
+            self.defer_count = 1;
+            return Err(AudioError::QueueFull);
+        }
+        if has_shift {
+            self.control.send(AudioCommand::ShiftOrigin(shift))?;
+            self.listener.position += shift;
+            for binding in &mut self.bindings {
+                if let Some((emitter, _)) = &mut binding.sent {
+                    emitter.position += shift;
+                }
+            }
+            self.pending_origin_shift = Vec3::ZERO;
+        }
+
         let count = self.bindings.len() + 1;
         for _ in 0..count {
             if self.next == 0 {
@@ -477,6 +575,7 @@ impl AudioScene {
             }
             self.next = (self.next + 1) % count;
         }
+        self.defer_count = 0;
         Ok(())
     }
 }

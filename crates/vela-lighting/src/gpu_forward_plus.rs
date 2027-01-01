@@ -199,6 +199,7 @@ pub struct ForwardPlusState {
     pub msaa_composite: LazyRender,
     pub dummy_vis_bg: w::BindGroup,
     pub cached_wraps: bool,
+    pub cached_parallax: bool,
     pub msaa: Option<MsaaTargets>,
 }
 
@@ -303,7 +304,7 @@ impl ForwardPlusState {
                         color: Some(HDR_FORMAT.into()),
                         depth: Some((write, cmp)),
                         sample_count,
-                        fs_options: wraps.options(),
+                        fs_options: wraps.surface_options(),
                     },
                 )
             })
@@ -433,6 +434,7 @@ impl ForwardPlusState {
             msaa_composite,
             dummy_vis_bg,
             cached_wraps: r.map_wraps.get(),
+            cached_parallax: r.map_wraps.parallax(),
             msaa: None,
         }
     }
@@ -442,6 +444,10 @@ impl ForwardPlusState {
             set.cutout = set.cutout.again();
             set.virtual_cutout = set.virtual_cutout.again();
         }
+        self.renew_for_parallax();
+    }
+
+    pub fn renew_for_parallax(&mut self) {
         for pair in &mut self.color_pairs {
             pair.whole = pair.whole.again();
             pair.clusters = pair.clusters.again();
@@ -564,10 +570,14 @@ impl LitRenderer {
         {
             self.rebuild_bind_groups();
         }
-        let wraps = self.map_wraps.get();
+        let (wraps, parallax) = (self.map_wraps.get(), self.map_wraps.parallax());
         if fp.cached_wraps != wraps {
             fp.cached_wraps = wraps;
+            fp.cached_parallax = parallax;
             fp.renew_for_wraps();
+        } else if fp.cached_parallax != parallax {
+            fp.cached_parallax = parallax;
+            fp.renew_for_parallax();
         }
         if plan.msaa_samples == 4 {
             let (w, h) = (self.screen.width.max(1), self.screen.height.max(1));

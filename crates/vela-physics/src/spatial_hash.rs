@@ -813,12 +813,11 @@ impl SpatialHash3D {
         range: Range<usize>,
         mut on_hit: impl FnMut(usize, [f32; 3], f32),
     ) {
-        let [ax, ay, az] = a;
-        let mut b = range.start;
-        let end = range.end;
-        let sx = self.sx.as_slice();
-        let sy = self.sy.as_slice();
-        let sz = self.sz.as_slice();
+        let (sx, sy, sz) = (self.sx.as_slice(), self.sy.as_slice(), self.sz.as_slice());
+        if range.start >= range.end || range.end > sx.len().min(sy.len()).min(sz.len()) {
+            return;
+        }
+        let ([ax, ay, az], mut b, end) = (a, range.start, range.end);
 
         #[cfg(all(feature = "simd", target_arch = "aarch64", target_feature = "neon"))]
         {
@@ -971,10 +970,14 @@ impl SpatialHash3D {
         range: Range<usize>,
         mut on_hit: impl FnMut(usize, [f32; 3], f32),
     ) {
-        let [ax, ay, az] = a;
-        let [nx, ny, nz] = cell;
+        let pos_len = self.sx.len().min(self.sy.len()).min(self.sz.len());
+        let cell_len = self.scx.len().min(self.scy.len()).min(self.scz.len());
+        if range.start >= range.end || range.end > pos_len.min(cell_len) {
+            return;
+        }
+        let ([ax, ay, az], [nx, ny, nz]) = (a, cell);
         for b in range {
-            // SAFETY: `b < end <= all SoA slices`.
+            // SAFETY: `range.start <= b < range.end <= min len of all SoA slices`.
             unsafe {
                 if *self.scx.get_unchecked(b) != nx
                     || *self.scy.get_unchecked(b) != ny

@@ -214,6 +214,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Walls stopped muffling sounds for some frames after `Scene::rebase_origin` where
+  `OcclusionCacheConfig::ray_budget` did not reach every source: what was known of them was dropped.
 - A sound clicked when it lost its place in the voice budget or got it back. It now ramps over 128
   frames. Sounds that keep their place play the same samples. `VoiceBudget::prune` takes what to do
   with the losers.

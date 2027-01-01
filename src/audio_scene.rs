@@ -381,10 +381,17 @@ impl AudioScene {
             for binding in &mut self.bindings {
                 binding.prev_position = None;
                 binding.smoothed_velocity = Vec3::ZERO;
+                // The walls moved along, so what is known of them holds.
                 #[cfg(feature = "audio-occlusion")]
                 {
-                    binding.cached_occlusion = None;
-                    binding.occlusion_probe = None;
+                    if let Some((origin, position, ..)) = &mut binding.cached_occlusion {
+                        *origin += shift;
+                        *position += shift;
+                    }
+                    if let Some(probe) = &mut binding.occlusion_probe {
+                        probe.origin += shift;
+                        probe.position += shift;
+                    }
                 }
             }
         }

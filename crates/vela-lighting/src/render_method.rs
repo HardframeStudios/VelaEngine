@@ -147,7 +147,8 @@ pub struct HybridConfig {
     pub resolve: HybridResolve,
     /// Use `NO_DISCARD` solid prepass pipeline for non-fading opaque geometry to enable HSR/Early-Z.
     pub enable_solid_hsr: bool,
-    /// Maximum roughness eligible for SSR tile classification when `ssr` is enabled.
+    /// Roughness past which the compute resolve skips reflections that `SsrConfig::max_roughness`
+    /// allows. `1.0` leaves the limit to that setting, as the fragment resolve does.
     pub ssr_roughness_cutoff: f32,
 }
 
@@ -157,7 +158,7 @@ impl Default for HybridConfig {
             tuning: HybridTuning::Auto,
             resolve: HybridResolve::Auto,
             enable_solid_hsr: false,
-            ssr_roughness_cutoff: 0.65,
+            ssr_roughness_cutoff: 1.0,
         }
     }
 }

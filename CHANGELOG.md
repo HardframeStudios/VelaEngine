@@ -240,6 +240,8 @@ same bytes as before, except with `--profile astc`.
   before the switch. Frames that do not track motion keep the cheap depth prepass.
 - Forward+ draws projected decals. They were missing, or landed by the normals of an older
   frame after a switch from Hybrid. The first decal pass of a frame draws the normals it needs.
+- The compute resolve of Hybrid reflects surfaces up to `ssr.max_roughness`, as the fragment
+  resolve does. `HybridConfig::ssr_roughness_cutoff` cut it at 0.65, now it is 1.0 by default.
 - `PlanePatchCache` answers a query with its own filter also right after `sync_dynamic` with
   another one.
 - A static caster that moves after another object was removed or added leaves no shadow behind

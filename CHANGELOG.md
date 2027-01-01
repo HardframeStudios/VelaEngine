@@ -235,6 +235,9 @@ same bytes as before, except with `--profile astc`.
   effects see where surfaces are. Frames that go through post, or draw sphere clouds, draw the
   depth once more for that: 0.22 ms for 2000 spheres at 1920x1080 on an RTX 4060 Ti. Others cost
   the same as before.
+- Forward+ tells temporal antialiasing, motion blur and the export of motion which surface each
+  pixel shows. Moving objects no longer smear, nor take the motion of a frame drawn by Hybrid
+  before the switch. Frames that do not track motion keep the cheap depth prepass.
 - `PlanePatchCache` answers a query with its own filter also right after `sync_dynamic` with
   another one.
 - A static caster that moves after another object was removed or added leaves no shadow behind

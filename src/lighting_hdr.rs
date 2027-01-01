@@ -358,6 +358,12 @@ impl LightingPipeline {
                 && settings.render_method.uses_hdr_pipeline()
                 && settings.debug_view == DebugView::Lit;
             settings.hdr.linear_output |= active;
+            #[cfg(feature = "render-forward-plus")]
+            {
+                self.renderer.reads_surface_ids = active
+                    && (self.post.as_ref())
+                        .is_some_and(|post| post.settings.temporal.tracks_motion());
+            }
             let id = active.then_some((scene.id.get(), camera, scene.origin_generation));
             if self.post_camera != id
                 && let Some(post) = &mut self.post

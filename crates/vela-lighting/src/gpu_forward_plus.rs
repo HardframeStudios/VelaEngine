@@ -7,11 +7,14 @@
 //! What is drawn later at one sample (transparency, clouds, effects, post) then gets
 //! `screen.depth_view` from a 1x prepass of its own, only in frames that have it. God rays alone
 //! take one of the four samples: see [`crate::gpu_msaa_depth`].
+//! Frames whose motion is tracked draw the prepass of the visibility buffer instead of the
+//! depth-only one.
 
 use crate::{
     gpu::{LitRenderer, MeshStreamRef},
     gpu_cull::GpuClusterCuller,
     gpu_layouts::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module, mesh_vertex_buffers},
+    gpu_passes::FrameCullFlags,
     gpu_passes::{draw_mesh_stream, draw_whole_indirect, draw_whole_part},
     gpu_targets::{DEPTH_FORMAT, HDR_FORMAT, ScreenTargets, VIS_FORMAT},
     gpu_timers::{
@@ -190,6 +193,8 @@ pub struct ForwardPlusPlan {
     pub scene_depth: bool,
     /// Under MSAA: god rays are its only reader, one of the samples will do.
     pub resolve_depth: bool,
+    /// Write `screen.vis_view` together with the 1x depth.
+    pub surface_ids: bool,
     pub has_gpu_clusters: bool,
     pub has_whole_occ: bool,
     pub has_flat_occ: bool,
@@ -199,6 +204,18 @@ pub struct ForwardPlusPlan {
     pub raw_hdr_output: bool,
     pub vol_sky: bool,
     pub msaa_deferred_sky: bool,
+}
+
+impl ForwardPlusPlan {
+    /// What of the culled lists a prepass draws.
+    pub fn cull_flags(&self) -> FrameCullFlags {
+        FrameCullFlags {
+            has_gpu_clusters: self.has_gpu_clusters,
+            has_cluster_occ: self.use_two_phase && self.has_cluster_occ,
+            has_whole_occ: self.use_two_phase && self.has_whole_occ,
+            run_two_phase: self.use_two_phase,
+        }
+    }
 }
 
 /// Lazily initialized GPU pipelines, MSAA targets, and cached bind groups for Forward+.
@@ -518,7 +535,9 @@ impl LitRenderer {
     pub fn build_forward_plus_plan(&self) -> ForwardPlusPlan {
         let cfg = self.render_config.forward_plus;
         let msaa_samples = if cfg.msaa_samples >= 4 { 4 } else { 1 };
-        let z_prepass = cfg.z_prepass;
+        let surface_ids = self.reads_surface_ids && self.vis_resolve.linear_output;
+        // The ids come with a depth, no reason to draw it again.
+        let z_prepass = cfg.z_prepass || (surface_ids && msaa_samples == 1);
         let gpu_cull = !self.used_legacy_occlusion;
         let has_flat = gpu_cull && self.culler.main_clusters.active_clusters > 0;
         let has_dag = gpu_cull && self.culler.main_clusters.active_dag_tiles > 0;
@@ -546,6 +565,7 @@ impl LitRenderer {
             z_prepass,
             scene_depth,
             resolve_depth: msaa_samples == 4 && god_rays && !scene_depth,
+            surface_ids,
             has_gpu_clusters: has_flat || has_dag,
             has_whole_occ,
             has_flat_occ,
@@ -588,7 +608,12 @@ impl LitRenderer {
             used_tile_compute: false,
             used_solid_hsr: true,
             msaa_samples: plan.msaa_samples,
-            gbuffer_bytes_per_px: if plan.z_prepass { 4 } else { 0 },
+            gbuffer_bytes_per_px: match (plan.surface_ids, plan.z_prepass) {
+                (true, _) if cfg!(feature = "materials") => 28,
+                (true, _) => 12,
+                (false, true) => 4,
+                (false, false) => 0,
+            },
         };
         if (self.screen.hdr_texture.width() != self.screen.width
             || self.screen.hdr_texture.height() != self.screen.height)
@@ -676,6 +701,10 @@ impl LitRenderer {
         plan: ForwardPlusPlan,
         late: bool,
     ) {
+        if plan.surface_ids && plan.msaa_samples == 1 {
+            self.encode_prepass_gpu_cull(encoder, stream, plan.cull_flags(), late);
+            return;
+        }
         let depth_view = if plan.msaa_samples == 4 {
             let Some(msaa) = fp.msaa.as_ref() else {
                 return;

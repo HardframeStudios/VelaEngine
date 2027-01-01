@@ -184,6 +184,7 @@ pub struct VolumetricGpuState {
     pub god_rays_size: [u32; 2],
     pub scatter_current: Option<w::TextureView>,
     pub history_key: Option<FroxelHistoryKey>,
+    pub history_origin: (Option<std::num::NonZeroU32>, u64),
     /// Projection of the next frame without its temporal jitter, taken by
     /// [`LitRenderer::upload_volumetrics`]. `None`: the camera's own. Without it a jittered
     /// projection looks like another camera and no froxel history survives a frame.
@@ -223,6 +224,14 @@ pub struct VolumetricGpuState {
 }
 
 impl VolumetricGpuState {
+    /// Even a sub-threshold rebase changes the coordinate system of the previous clip matrix.
+    pub fn set_origin(&mut self, scene: Option<std::num::NonZeroU32>, generation: u64) {
+        if self.history_origin != (scene, generation) {
+            self.history_origin = (scene, generation);
+            self.history_valid = false;
+        }
+    }
+
     pub fn new(device: &w::Device) -> Self {
         let fog_ubo = uniform_buffer(
             device,
@@ -349,6 +358,7 @@ impl VolumetricGpuState {
             god_rays_size: [0, 0],
             scatter_current: None,
             history_key: None,
+            history_origin: (None, 0),
             history_projection: None,
             scatter_history: None,
             scatter_views: None,

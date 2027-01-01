@@ -549,10 +549,7 @@ impl GpuClusterCuller {
                 CLUSTER_STATS_BYTES,
             );
         }
-        let tx = self.stats_tx.clone();
-        encoder.map_buffer_on_submit(&self.stats_staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
+        vela_shader::wgpu_ext::map_readback(encoder, &self.stats_staging, .., &self.stats_tx);
         self.inflight_clusters = ran_c;
         self.inflight_dag = ran_d;
         self.inflight_whole = ran_w;

@@ -143,10 +143,7 @@ impl PassTimer {
         let count = if self.has_compute { 4u32 } else { 2u32 };
         encoder.resolve_query_set(&self.queries, 0..count, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, u64::from(count) * 8);
-        let tx = self.tx.clone();
-        encoder.map_buffer_on_submit(&self.staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
+        vela_shader::wgpu_ext::map_readback(encoder, &self.staging, .., &self.tx);
         self.pending = true;
         self.pending_compute = self.has_compute;
         self.has_compute = false;

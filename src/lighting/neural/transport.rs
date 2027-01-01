@@ -125,6 +125,7 @@ pub struct Transport {
     pub worker: Worker<Box<Job>>,
     pub view: w::TextureView,
     pub start: Instant,
+    pub origin_generation: u64,
     /// Only this snapshot may be published when the single worker returns.
     pub pending: Option<Frame>,
     pub current: Option<Frame>,
@@ -181,6 +182,7 @@ impl Transport {
                 worker,
                 view,
                 start: Instant::now(),
+                origin_generation: 0,
                 pending: None,
                 current: None,
                 recovery: None,
@@ -225,6 +227,14 @@ impl Transport {
         };
         stats.lights = frame.lights;
         stats.volumes = frame.volumes;
+        if self.origin_generation != extracted.last_origin_generation {
+            // The worker owns the old job until it returns. Remove its publication ticket now,
+            // even when the shift is too small to trip the motion gate or is reversed at once.
+            self.origin_generation = extracted.last_origin_generation;
+            self.pending = None;
+            self.current = None;
+            self.recovery = None;
+        }
         if !enabled
             || self
                 .recovery

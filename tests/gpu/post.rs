@@ -10,6 +10,69 @@ use vela::{
     prelude::*,
 };
 
+#[cfg(feature = "dynamic-resolution")]
+#[test]
+pub fn abandoned_timestamps_do_not_stall_or_contaminate_the_next_view() -> Result<()> {
+    use vela::lighting::gpu_timers::{SLOT_POST, SLOT_PREPASS, StageTimers};
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let Some(mut timers) = StageTimers::new(&device, &queue) else {
+        return Ok(());
+    };
+    let target = support::target(&device, w::TextureFormat::Rgba8Unorm, [8, 8]);
+    let view = target.create_view(&Default::default());
+    let record = |timers: &mut StageTimers, slot| {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let writes = timers.render_writes(slot);
+        assert!(writes.is_some());
+        {
+            let _pass = encoder.begin_render_pass(&w::RenderPassDescriptor {
+                timestamp_writes: writes,
+                color_attachments: &[Some(w::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: w::Operations {
+                        load: w::LoadOp::Clear(w::Color::BLACK),
+                        store: w::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+        }
+        timers.finish(&mut encoder);
+        encoder
+    };
+    drop(record(&mut timers, SLOT_PREPASS));
+    drop(record(&mut timers, SLOT_POST).finish());
+    let _ = timers.poll();
+    queue.submit([record(&mut timers, SLOT_POST).finish()]);
+    for submit in [true, false] {
+        let mut encoder = device.create_command_encoder(&Default::default());
+        timers.resolve_deferred(&mut encoder);
+        if submit {
+            queue.submit([encoder.finish()]);
+        }
+    }
+    device.poll(w::PollType::wait_indefinitely())?;
+    assert_eq!(timers.poll().sample_seq, 0);
+    queue.submit([record(&mut timers, SLOT_PREPASS).finish()]);
+    timers.reset_view();
+    for _ in 0..3 {
+        queue.submit([record(&mut timers, SLOT_PREPASS).finish()]);
+    }
+    device.poll(w::PollType::wait_indefinitely())?;
+    let latest = timers.poll();
+    assert_eq!(latest.sample_seq, 4);
+    assert_eq!(timers.frame_ms, latest.frame_ms.map(|t| t as f32));
+    assert_eq!(timers.take_frame_times().count(), 3);
+    assert_eq!(timers.take_frame_times().count(), 0);
+    Ok(())
+}
+
 #[test]
 fn jitter_cycle_is_centered() {
     assert!(JITTER.iter().copied().sum::<Vec2>().length() < 1e-6);
@@ -832,6 +895,28 @@ fn daylight_and_channel_mixing() {
     assert_eq!(r, g);
     assert_eq!(r, b);
     assert_eq!(r, [0.2126, 0.7152, 0.0722, 0.]);
+}
+
+#[cfg(feature = "dynamic-resolution")]
+#[test]
+pub fn resolution_backlog_preserves_window_and_counts_one_display_tick() {
+    let mut controller = ResolutionController::default();
+    let display = [512, 288];
+    let config = DynamicResolution {
+        target_ms: 10.,
+        min_scale: 0.5,
+        max_scale: 1.,
+    };
+    controller.update(display, config, None);
+    controller.update_samples(display, config, [20., 21., 22., 23.]);
+    assert_eq!(controller.scale, 0.875);
+    assert_eq!(controller.last_ms, Some(23.));
+    assert_eq!(controller.total_frames, 2);
+    assert_eq!(controller.scale_history_len, 2);
+    controller.update_samples([128, 72], config, [30.; 4]);
+    assert_eq!(controller.scale, 1.);
+    assert_eq!(controller.count, 0);
+    assert_eq!(controller.total_frames, 1);
 }
 
 #[cfg(feature = "dynamic-resolution")]

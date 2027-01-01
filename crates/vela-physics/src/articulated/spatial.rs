@@ -354,7 +354,8 @@ impl SpatialInertia {
         let h = (half_segment.max(0.0)) * 2.0;
         let vol_cyl = core::f32::consts::PI * r * r * h;
         let vol_sph = (4.0 / 3.0) * core::f32::consts::PI * r * r * r;
-        let total = (vol_cyl + vol_sph).max(1e-8);
+        // The minimum radius already guarantees positive volume. A volume floor loses mass.
+        let total = vol_cyl + vol_sph;
         let m_cyl = m * (vol_cyl / total);
         let m_sph = m * (vol_sph / total);
         let iy = 0.5 * m_cyl * r * r + 0.4 * m_sph * r * r;

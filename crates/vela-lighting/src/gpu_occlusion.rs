@@ -268,10 +268,7 @@ impl Occlusion {
             return;
         }
         encoder.copy_buffer_to_buffer(&self.counts, 0, &self.counts_staging, 0, COUNTS_BYTES);
-        let tx = self.stats_tx.clone();
-        encoder.map_buffer_on_submit(&self.counts_staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
+        vela_shader::wgpu_ext::map_readback(encoder, &self.counts_staging, .., &self.stats_tx);
         self.inflight_candidates = self.count;
         self.stats_pending = true;
     }

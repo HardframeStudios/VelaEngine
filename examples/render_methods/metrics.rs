@@ -32,7 +32,7 @@ impl Stats {
         samples.sort_by(f64::total_cmp);
         let len = samples.len();
         let sum: f64 = samples.iter().copied().sum();
-        let idx95 = ((len - 1) * 95) / 100;
+        let idx95 = (len * 95).div_ceil(100) - 1;
         Self {
             p50: samples[len / 2],
             p95: samples[idx95],

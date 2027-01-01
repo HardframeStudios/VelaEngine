@@ -600,7 +600,43 @@ pub fn encode_bc7_mode6_block(px: [[u8; 4]; 16]) -> [u8; 16] {
     out
 }
 
-/// Fast runtime BC7 Mode 6 encoder (16 bytes per 4x4 block, full RGBA).
+/// Mode 5 index 1 interpolates two expanded seven-bit RGB endpoints at weight 21/64.
+/// Choose the pair at compile time so the decoded channel equals the input byte.
+pub const BC7_SOLID_ENDPOINTS: [[u8; 2]; 256] = {
+    const fn expand(v: usize) -> usize {
+        (v << 1) | (v >> 6)
+    }
+    let mut pairs = [[0; 2]; 256];
+    let mut value = 0;
+    while value < pairs.len() {
+        let low = (value / 2).saturating_sub(2);
+        let mut k = 0;
+        loop {
+            let (a, b) = (low + k / 5, low + k % 5);
+            if a < 128 && b < 128 && (43 * expand(a) + 21 * expand(b) + 32) >> 6 == value {
+                pairs[value] = [a as u8, b as u8];
+                break;
+            }
+            k += 1;
+            assert!(k < 25);
+        }
+        value += 1;
+    }
+    pairs
+};
+
+/// Encode a solid BC7 block with exact RGB and independent eight-bit alpha endpoints.
+pub fn encode_bc7_solid([r, g, b, a]: [u8; 4]) -> [u8; 16] {
+    // Mode 5, no channel rotation, RGB index 1 (one bit at the anchor), alpha index 0.
+    let mut bits = 0x20u128 | 1 << 66 | 0x1555_5555 << 67;
+    for (c, v) in [r, g, b].into_iter().enumerate() {
+        let [from, to] = BC7_SOLID_ENDPOINTS[usize::from(v)];
+        bits |= (u128::from(from) | u128::from(to) << 7) << (8 + 14 * c);
+    }
+    (bits | (u128::from(a) * 0x101) << 50).to_le_bytes()
+}
+
+/// Fast runtime BC7 encoder: exact Mode 5 solid blocks, Mode 6 for varying RGBA.
 pub fn encode_bc7_fast(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, TextureError> {
     let w = width as usize;
     let h = height as usize;
@@ -614,7 +650,12 @@ pub fn encode_bc7_fast(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, 
         for bx in 0..bw {
             let block = gather_rgba_block(rgba, w, h, bx * 4, by * 4);
             let o = (by * bw + bx) * 16;
-            out[o..o + 16].copy_from_slice(&encode_bc7_mode6_block(block));
+            let encoded = if block[1..].iter().all(|&px| px == block[0]) {
+                encode_bc7_solid(block[0])
+            } else {
+                encode_bc7_mode6_block(block)
+            };
+            out[o..o + 16].copy_from_slice(&encoded);
         }
     }
     Ok(out)

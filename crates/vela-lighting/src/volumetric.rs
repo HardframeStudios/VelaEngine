@@ -262,7 +262,7 @@ pub fn erf_scalar(x: f32) -> f32 {
 pub struct HeightFogLayer {
     /// Base extinction coefficient at `height` (in inverse world units). Zero disables the layer.
     pub density: f32,
-    /// Reference altitude `y_0` where `sigma(y_0) == density`.
+    /// World altitude `y_0` where `sigma(y_0) == density`. Scene extraction subtracts the origin.
     pub height: f32,
     /// Exponential decay rate `b >= 0` (`1 / scale_height`). Zero yields homogeneous fog.
     pub falloff: f32,
@@ -327,7 +327,7 @@ pub struct FogSettings {
     pub max_opacity: f32,
     /// iX-Ray quadratic horizon sky-dissolve factor `0..=1`.
     pub sky_dissolve: f32,
-    /// Effective optical integration distance for `vis.x == 0` sky rays.
+    /// Optical integration distance for sky rays. Infinity uses [`FogSettings::MAX_SKY_DISTANCE`].
     pub sky_max_distance: f32,
     /// Fade distant geometry into the same atmosphere as sky rays by `sky_max_distance`.
     /// Zero disables the fade. Distances are measured along the camera ray.
@@ -367,6 +367,16 @@ impl Default for FogSettings {
 }
 
 impl FogSettings {
+    /// Finite horizon for optical depth and ray endpoints, including clear air (`0 * infinity`).
+    pub const MAX_SKY_DISTANCE: f32 = 1e9;
+
+    pub fn sky_distance(&self) -> f32 {
+        match self.sky_max_distance {
+            d if d > 1.0 => d.min(Self::MAX_SKY_DISTANCE),
+            _ => 1.0,
+        }
+    }
+
     /// Implementation 1 preset: Homogeneous Beer-Lambert fog calibrated by Koschmieder visibility `V` (m).
     pub fn from_koschmieder_visibility(visibility_meters: f32, color: Vec3) -> Self {
         let sigma = KOSCHMIEDER_CONST / visibility_meters.max(1.0);
@@ -476,14 +486,11 @@ impl FogSettings {
                 collapsed[i] = (f64::from(layer.density) * exponent.exp()) as f32;
             }
         }
-        (
-            collapsed,
-            if max_obs_y.is_finite() {
-                max_obs_y
-            } else {
-                1e9
-            },
-        )
+        let limit = match max_obs_y {
+            y if y.is_finite() => y,
+            _ => 1e9,
+        };
+        (collapsed, limit)
     }
 }
 

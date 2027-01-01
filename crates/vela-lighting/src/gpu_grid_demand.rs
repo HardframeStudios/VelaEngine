@@ -47,11 +47,7 @@ impl GridDemand {
             return;
         }
         encoder.copy_buffer_to_buffer(allocator, 0, &self.staging, 0, DEMAND_BYTES);
-        let tx = self.tx.clone();
-        encoder.map_buffer_on_submit(&self.staging, w::MapMode::Read, .., move |result| {
-            // The receiver is gone with the renderer.
-            let _ = tx.try_send(result.is_ok());
-        });
+        vela_shader::wgpu_ext::map_readback(encoder, &self.staging, .., &self.tx);
         self.pending = true;
     }
 

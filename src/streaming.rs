@@ -406,10 +406,7 @@ impl VirtualStreamer {
         let feedback = residency_buf.size() / 2;
         encoder.copy_buffer_to_buffer(residency_buf, feedback, staging, 0, bytes);
         encoder.clear_buffer(residency_buf, feedback, Some(bytes));
-        let tx = self.readback_tx.clone();
-        encoder.map_buffer_on_submit(staging, w::MapMode::Read, 0..bytes, move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
+        vela_shader::wgpu_ext::map_readback(encoder, staging, 0..bytes, &self.readback_tx);
         self.readback_len = residency_len;
         self.readback_stamp = frame_stamp;
         self.readback_pending = true;

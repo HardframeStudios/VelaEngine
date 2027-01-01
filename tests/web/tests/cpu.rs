@@ -194,6 +194,40 @@ fn events_reach_actions() {
 }
 
 #[wasm_bindgen_test]
+fn parallel_box_faces_match_scalar() {
+    use vela::view::pick::{intersects, ray_boxes_x4};
+
+    let boxes = vela::simd::Boxes {
+        cx: &[0.; 4],
+        cy: &[0.; 4],
+        cz: &[0.; 4],
+        hx: &[1.; 4],
+        hy: &[1.; 4],
+        hz: &[1.; 4],
+    };
+    for face in 0..3 {
+        for axis in (0..3).filter(|&axis| axis != face) {
+            for sign in [-1., 1.] {
+                let mut d = Vec3::ZERO;
+                d[axis] = sign;
+                for side in [-1., 1.] {
+                    for start in [-2., 0., 2.] {
+                        let mut p = d * start;
+                        p[face] = side;
+                        let mask = ray_boxes_x4(p, d.recip().to_array(), 4., boxes, 0);
+                        assert_eq!(
+                            mask,
+                            15 * u8::from(intersects(p, d, Vec3::ONE, 4.)),
+                            "{p} {d}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[wasm_bindgen_test]
 fn losses_in_a_row_are_limited() {
     let mut restores = vela_web::restore::Restores::default();
     let mut lose = |now| restores.allow(now, 1000., 2);

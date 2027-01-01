@@ -142,32 +142,47 @@ impl ResolutionController {
         }
     }
 
+    pub fn is_view(&self, display: [u32; 2], config: DynamicResolution) -> bool {
+        self.view
+            .is_some_and(|(d, c)| d == display && c.same_config(config))
+    }
+
     /// Supply each fresh GPU duration once. Missing samples hold the current scale.
     /// A changed budget or display starts a fresh window at the upper bound.
     pub fn update(&mut self, display: [u32; 2], config: DynamicResolution, ms: Option<f32>) -> f32 {
+        self.update_samples(display, config, ms)
+    }
+
+    /// Consume all retired samples in submission order, but count only one display tick.
+    pub fn update_samples(
+        &mut self,
+        display: [u32; 2],
+        config: DynamicResolution,
+        samples: impl IntoIterator<Item = f32>,
+    ) -> f32 {
         let min_bound = config.clamp(0.5);
-        let same = self
-            .view
-            .is_some_and(|(d, c)| d == display && c.same_config(config));
-        if !same {
+        if !self.is_view(display, config) {
             self.reset();
             self.view = Some((display, config));
             self.scale = config.clamp(1.);
             self.min_scale_observed = self.scale;
             self.max_scale_observed = self.scale;
-            self.record_scale_sample(min_bound, ms);
+            self.record_scale_sample(min_bound, samples.into_iter().last());
             return self.scale;
         }
-        let valid_ms = ms.filter(|ms| ms.is_finite() && *ms > 0.);
-        let Some(ms_val) = valid_ms else {
-            self.record_scale_sample(min_bound, None);
-            return self.scale;
-        };
+        let mut latest = None;
+        for ms in samples.into_iter().filter(|ms| ms.is_finite() && *ms > 0.) {
+            latest = Some(ms);
+            if config.target_ms.is_finite() && config.target_ms > 0. {
+                self.observe(config, ms);
+            }
+        }
+        self.record_scale_sample(min_bound, latest);
+        self.scale
+    }
+
+    pub fn observe(&mut self, config: DynamicResolution, ms_val: f32) {
         let budget = config.target_ms;
-        if !budget.is_finite() || budget <= 0. {
-            self.record_scale_sample(min_bound, Some(ms_val));
-            return self.scale;
-        }
         self.samples[self.count] = ms_val;
         self.count += 1;
         self.overload = if ms_val > 1.5 * budget {
@@ -181,8 +196,7 @@ impl ResolutionController {
         } else if self.count == self.samples.len() {
             trimmed_ms(&self.samples)
         } else {
-            self.record_scale_sample(min_bound, Some(ms_val));
-            return self.scale;
+            return;
         };
         self.count = 0;
         self.overload = 0;
@@ -206,8 +220,6 @@ impl ResolutionController {
                 self.resize_count += 1;
             }
         }
-        self.record_scale_sample(min_bound, Some(ms_val));
-        self.scale
     }
 }
 

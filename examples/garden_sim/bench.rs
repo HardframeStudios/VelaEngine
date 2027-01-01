@@ -45,7 +45,7 @@ impl Stats {
         samples.sort_by(f64::total_cmp);
         let mean = samples.iter().sum::<f64>() / samples.len() as f64;
         let p50 = samples[samples.len() / 2];
-        let idx95 = ((samples.len() - 1) * 95) / 100;
+        let idx95 = (samples.len() * 95).div_ceil(100) - 1;
         let p95 = samples[idx95];
         Self { p50, p95, mean }
     }

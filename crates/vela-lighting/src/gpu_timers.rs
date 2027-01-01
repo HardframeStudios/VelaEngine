@@ -1,4 +1,4 @@
-//! Non-blocking multi-stage GPU timestamp profiler with a 3-slot ring buffer.
+//! Non-blocking multi-stage GPU timestamp profiler with a fixed-size ring buffer.
 //! Never polls the device or stalls submission, isolates inter-pass scheduler gaps,
 //! and keeps 100% per-frame telemetry cadence even when Metal defers composite
 //! query resolution to the next command submission.
@@ -61,6 +61,12 @@ pub struct TimerSlot {
     pub staging: w::Buffer,
     pub tx: SyncSender<bool>,
     pub rx: Receiver<bool>,
+    /// A deferred resolve and its timestamp writes can belong to different submissions.
+    pub source_tx: SyncSender<bool>,
+    pub source_rx: Receiver<bool>,
+    pub source_done: Option<bool>,
+    #[cfg(feature = "frame-timing")]
+    pub current_view: bool,
     pub state: SlotState,
     pub inflight_mask: u32,
     pub inflight_slots: [u8; MAX_TIMER_SPANS],
@@ -85,6 +91,7 @@ impl TimerSlot {
             })
         };
         let (tx, rx) = mpsc::sync_channel(1);
+        let (source_tx, source_rx) = mpsc::sync_channel(1);
         Self {
             queries,
             resolve: make_buf(
@@ -97,6 +104,11 @@ impl TimerSlot {
             ),
             tx,
             rx,
+            source_tx,
+            source_rx,
+            source_done: Some(true),
+            #[cfg(feature = "frame-timing")]
+            current_view: true,
             state: SlotState::Idle,
             inflight_mask: 0,
             inflight_slots: [INVALID_SPAN; MAX_TIMER_SPANS],
@@ -106,23 +118,30 @@ impl TimerSlot {
         }
     }
 
+    pub fn source_result(&mut self) -> Option<bool> {
+        if self.source_done.is_none() {
+            self.source_done = self.source_rx.try_recv().ok();
+        }
+        self.source_done
+    }
+
     fn resolve_and_map(&mut self, encoder: &mut w::CommandEncoder) {
         let queries_used = (self.inflight_count * 2) as u32;
         encoder.resolve_query_set(&self.queries, 0..queries_used, &self.resolve, 0);
         encoder.copy_buffer_to_buffer(&self.resolve, 0, &self.staging, 0, BUFFER_BYTES);
         self.state = SlotState::Mapping;
-        let tx = self.tx.clone();
-        encoder.map_buffer_on_submit(&self.staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
+        vela_shader::wgpu_ext::map_readback(encoder, &self.staging, .., &self.tx);
     }
 }
 
 pub struct StageTimers {
     pub defer_finish: bool,
-    /// One-shot GPU interval, first valid scene pass through display composite.
+    /// One-shot interval through the last scene pass or, when present, display composite.
     #[cfg(feature = "frame-timing")]
     pub frame_ms: Option<f32>,
+    /// Other unconsumed intervals in submission order, bounded by the in-flight ring.
+    #[cfg(feature = "frame-timing")]
+    pub earlier_ms: std::collections::VecDeque<f32>,
     pub ring: [TimerSlot; TIMER_RING],
     pub write_cursor: usize,
     pub read_cursor: usize,
@@ -148,6 +167,8 @@ impl StageTimers {
             defer_finish: false,
             #[cfg(feature = "frame-timing")]
             frame_ms: None,
+            #[cfg(feature = "frame-timing")]
+            earlier_ms: std::collections::VecDeque::with_capacity(TIMER_RING - 1),
             ring,
             write_cursor: 0,
             read_cursor: 0,
@@ -212,19 +233,43 @@ impl StageTimers {
         self.frame_reallocated |= reallocated;
     }
 
+    /// Ignore even late results of the old display/budget for resolution feedback.
+    /// General profiling still records those frames in `latest`.
+    #[cfg(feature = "frame-timing")]
+    pub fn reset_view(&mut self) {
+        self.frame_ms = None;
+        self.earlier_ms.clear();
+        for slot in &mut self.ring {
+            slot.current_view = false;
+        }
+    }
+
+    #[cfg(feature = "frame-timing")]
+    pub fn take_frame_times(&mut self) -> impl Iterator<Item = f32> + '_ {
+        self.earlier_ms.drain(..).chain(self.frame_ms.take())
+    }
+
     /// Consume any completed async GPU readbacks in FIFO ring order before recording passes.
     pub fn poll(&mut self) -> PassTimings {
         for _ in 0..TIMER_RING {
             let idx = self.read_cursor;
-            if self.ring[idx].state != SlotState::Mapping {
-                if self.ring[idx].state == SlotState::Idle {
-                    let any_mapping = self.ring.iter().any(|s| s.state == SlotState::Mapping);
-                    if any_mapping {
-                        self.read_cursor = (self.read_cursor + 1) % TIMER_RING;
-                        continue;
-                    }
+            if self.ring[idx].state == SlotState::Idle {
+                if self.ring.iter().all(|s| s.state == SlotState::Idle) {
+                    break;
                 }
+                self.read_cursor = (idx + 1) % TIMER_RING;
+                continue;
+            }
+            let Some(submitted) = self.ring[idx].source_result() else {
                 break;
+            };
+            if self.ring[idx].state != SlotState::Mapping {
+                if submitted {
+                    break;
+                }
+                self.ring[idx].state = SlotState::Idle;
+                self.read_cursor = (idx + 1) % TIMER_RING;
+                continue;
             }
             let Ok(mapped) = self.ring[idx].rx.try_recv() else {
                 break;
@@ -232,7 +277,7 @@ impl StageTimers {
             let slot_ref = &mut self.ring[idx];
             slot_ref.state = SlotState::Idle;
             if mapped {
-                if let Ok(bytes) = slot_ref.staging.get_mapped_range(..) {
+                if submitted && let Ok(bytes) = slot_ref.staging.get_mapped_range(..) {
                     let ticks = bytemuck::pod_read_unaligned::<[u64; MAX_TIMER_SPANS * 2]>(&bytes);
                     let mut first = u64::MAX;
                     let mut last_scene_end = 0u64;
@@ -309,10 +354,6 @@ impl StageTimers {
                                 frame_ms_opt = end
                                     .checked_sub(first)
                                     .map(|dt| dt as f64 * self.ms_per_tick);
-                                #[cfg(feature = "frame-timing")]
-                                {
-                                    self.frame_ms = frame_ms_opt.map(|ms| ms as f32);
-                                }
                             }
                         }
                     }
@@ -326,6 +367,19 @@ impl StageTimers {
                             .flatten()
                             .map(|dt| dt as f64 * self.ms_per_tick)
                     });
+                    #[cfg(feature = "frame-timing")]
+                    if slot_ref.current_view
+                        && let Some(ms) = frame_ms
+                    {
+                        if let Some(previous) = self.frame_ms.replace(ms as f32) {
+                            if self.earlier_ms.len() == TIMER_RING - 1 {
+                                self.earlier_ms.pop_front();
+                            }
+                            self.earlier_ms.push_back(previous);
+                        } else {
+                            self.earlier_ms.clear();
+                        }
+                    }
                     let (slot_extent, slot_realloc) = (slot_ref.extent, slot_ref.reallocated);
                     self.latest = PassTimings {
                         extent: slot_extent,
@@ -455,7 +509,11 @@ impl StageTimers {
     pub fn resolve_deferred(&mut self, encoder: &mut w::CommandEncoder) {
         for slot in &mut self.ring {
             match slot.state {
-                SlotState::DeferredResolve => slot.resolve_and_map(encoder),
+                SlotState::DeferredResolve => {
+                    if slot.source_result() != Some(false) {
+                        slot.resolve_and_map(encoder);
+                    }
+                }
                 SlotState::DeferredWait => slot.state = SlotState::DeferredResolve,
                 SlotState::Idle | SlotState::Mapping => {}
             }
@@ -477,6 +535,11 @@ impl StageTimers {
         if slot.state != SlotState::Idle {
             return;
         }
+        #[cfg(feature = "frame-timing")]
+        {
+            slot.current_view = true;
+        }
+        slot.source_done = Some(true);
         slot.inflight_mask = self.frame_mask;
         slot.inflight_slots = self.span_slots;
         slot.inflight_count = self.span_count;
@@ -502,6 +565,10 @@ impl StageTimers {
             // resolves counters in the same submission. Keep this ring slot
             // reserved and copy it in the next submission while another ring
             // slot records the next frame at full cadence.
+            // A successful map in a later submission cannot prove these queries were written.
+            let source = vela_shader::wgpu_ext::Completion::new(&slot.source_tx);
+            encoder.on_submitted_work_done(move || source.finish(true));
+            slot.source_done = None;
             slot.state = SlotState::DeferredWait;
             return;
         }

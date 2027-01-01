@@ -134,6 +134,8 @@ pub struct AudioScene {
     pub smoothed_listener_vel: Vec3,
     /// Last synced [`Scene::origin_generation`] to suppress Doppler spikes on floating-origin rebase.
     pub origin_generation: u64,
+    /// The origin shifted in the last sync. Derived velocities outlive one shift, not a row of them.
+    pub shifted: bool,
     /// Last synced [`Scene::origin`] used to compute atomic origin-shift deltas.
     pub origin: [f64; 3],
     /// Whether `origin_generation` / `origin` have been initialized from a scene sync.
@@ -168,6 +170,7 @@ impl AudioScene {
             prev_listener_pos: None,
             smoothed_listener_vel: Vec3::ZERO,
             origin_generation: 0,
+            shifted: false,
             origin: [0.0; 3],
             synced: false,
             pending_origin_shift: Vec3::ZERO,
@@ -361,11 +364,13 @@ impl AudioScene {
     ) -> Result<(), AudioError> {
         self.control.collect();
         let mut listener = Self::listener_pose(scene);
+        let shifted = self.synced && scene.origin_generation != self.origin_generation;
+        let again = std::mem::replace(&mut self.shifted, shifted) && shifted;
         if !self.synced {
             self.origin_generation = scene.origin_generation;
             self.origin = scene.origin;
             self.synced = true;
-        } else if scene.origin_generation != self.origin_generation {
+        } else if shifted {
             let shift = Vec3::new(
                 (self.origin[0] - scene.origin[0]) as f32,
                 (self.origin[1] - scene.origin[1]) as f32,
@@ -376,11 +381,17 @@ impl AudioScene {
             }
             self.origin_generation = scene.origin_generation;
             self.origin = scene.origin;
+            // Who moved along is for the application to know: derive nothing from this frame
+            // and go on with the velocities of the last one.
             self.prev_listener_pos = None;
-            self.smoothed_listener_vel = Vec3::ZERO;
+            if again {
+                self.smoothed_listener_vel = Vec3::ZERO;
+            }
             for binding in &mut self.bindings {
                 binding.prev_position = None;
-                binding.smoothed_velocity = Vec3::ZERO;
+                if again {
+                    binding.smoothed_velocity = Vec3::ZERO;
+                }
                 // The walls moved along, so what is known of them holds.
                 #[cfg(feature = "audio-occlusion")]
                 {
@@ -402,11 +413,11 @@ impl AudioScene {
             0.35
         };
         if derive_vel {
-            if let Some(prev) = self.prev_listener_pos
-                && listener.velocity == Vec3::ZERO
-            {
-                let inst = (listener.position - prev) / self.doppler_dt;
-                self.smoothed_listener_vel = self.smoothed_listener_vel.lerp(inst, alpha);
+            if listener.velocity == Vec3::ZERO {
+                if let Some(prev) = self.prev_listener_pos {
+                    let inst = (listener.position - prev) / self.doppler_dt;
+                    self.smoothed_listener_vel = self.smoothed_listener_vel.lerp(inst, alpha);
+                }
                 listener.velocity = self.smoothed_listener_vel;
             }
             self.prev_listener_pos = Some(listener.position);
@@ -482,12 +493,12 @@ impl AudioScene {
                     if let Some(world) = scene.world_matrix(object) {
                         emitter.position = world.transform_point3(emitter.position);
                         if derive_vel {
-                            if let Some(prev) = binding.prev_position
-                                && emitter.velocity == Vec3::ZERO
-                            {
-                                let inst = (emitter.position - prev) / self.doppler_dt;
-                                binding.smoothed_velocity =
-                                    binding.smoothed_velocity.lerp(inst, alpha);
+                            if emitter.velocity == Vec3::ZERO {
+                                if let Some(prev) = binding.prev_position {
+                                    let inst = (emitter.position - prev) / self.doppler_dt;
+                                    binding.smoothed_velocity =
+                                        binding.smoothed_velocity.lerp(inst, alpha);
+                                }
                                 emitter.velocity = binding.smoothed_velocity;
                             }
                             binding.prev_position = Some(emitter.position);

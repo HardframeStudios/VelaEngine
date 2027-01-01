@@ -293,6 +293,8 @@ same bytes as before, except with `--profile astc`.
   command queue was full on every call. The next call now resumes at the first that waited.
   A budget is never exceeded: a source that needs 5 rays takes what is left and goes on in the
   next call (`Binding::occlusion_probe`).
+- A surface function reads `vis_tex` and `vis_depth_tex` again. They were declared below it in
+  0.1.16, and a function that used them did not compile.
 
 ### Added
 

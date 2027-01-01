@@ -18,8 +18,10 @@
 //! what a screen space reflection hits. `Surface` holds the position in the world `p` and in
 //! the object `object_p`, the shading normal `n` with maps applied, the colour and metalness
 //! `base`, emission and roughness `glow` and the occlusion `ao` of the maps. `frame` and every
-//! helper of `common.glsl` can be used. There are no texture coordinates and no derivatives
-//! of the surface: neighbouring pixels may show another one.
+//! helper of `common.glsl` can be used, and so can the visibility buffer: `utexture2D vis_tex`
+//! (`x` is 0 for the sky) and `texture2D vis_depth_tex` at `ivec2(gl_FragCoord.xy)`. There are
+//! no texture coordinates and no derivatives of the surface: neighbouring pixels may show
+//! another one.
 //!
 //! Optional defines in that same source affect the entire resolve, not just `App`:
 //! `VELA_APP_MATERIAL` applies `Surface app_material(Surface s)` to every resolved
@@ -34,8 +36,9 @@
 //! bias and light in 0..1. The solar disk, horizon, atmosphere and exposure remain live.
 //!
 //! It changes the colour of a pixel and nothing before that: shadows, ambient occlusion and
-//! the depth are those of the mesh. Frames without the HDR stage and transparent surfaces do
-//! not call it.
+//! the depth are those of the mesh. Frames without the HDR stage, `RenderMethod::ForwardPlus`
+//! and transparent surfaces do not call it. `RenderMethod::Hybrid` resolves in a fragment
+//! shader while a function is set, also with `HybridResolve::Compute`.
 use crate::passes::vis_resolve_contract;
 use std::borrow::Cow;
 use vela_shader::{BindingKind, BindingSpec, SampleKind, ShaderContract, StageMask, TextureDim};

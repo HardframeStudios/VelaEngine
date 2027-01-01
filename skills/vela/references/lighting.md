@@ -58,7 +58,7 @@ let groups = asset.attach_light(&mut scene, &light, &objects, &Default::default(
 
 ## Surface shader (`surface-shader`)
 
-In Hybrid HDR visibility resolve, one function per renderer can edit opaque surfaces, including virtual geometry and SSR hits. No transparent, shadow or depth passes. `SurfaceDetail::App(id)` stores a `u8` ID in the metalness slot: set material metalness to zero. The shader may write final metalness. Use explicit LOD; derivatives are unavailable.
+In Hybrid HDR visibility resolve, one function per renderer can edit opaque surfaces, including virtual geometry and SSR hits. No transparent, shadow or depth passes. `SurfaceDetail::App(id)` stores a `u8` ID in the metalness slot: set material metalness to zero. The shader may write final metalness. Use explicit LOD; derivatives are unavailable. `texelFetch` on `vis_tex` (`x == 0u` is sky) and `vis_depth_tex` at `ivec2(gl_FragCoord.xy)` reads the visibility buffer.
 
 ```rust
 use vela::lighting::{gpu_surface::SurfaceInputs, surface_shader::SurfaceShader};

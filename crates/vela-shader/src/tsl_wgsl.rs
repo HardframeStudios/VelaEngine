@@ -45,6 +45,22 @@ pub fn emit_program_wgsl(
         out.push('\n');
     }
 
+    // A constant expression must not give NaN or infinity, and browsers reject one that does.
+    // The bits come from a variable, so they are read while the shader runs.
+    let mut special = Vec::new();
+    for node in &arena.nodes {
+        if let NodeOp::LitF32(bits) = node.op
+            && !f32::from_bits(bits).is_finite()
+            && !special.contains(&bits)
+        {
+            special.push(bits);
+            let _ = writeln!(out, "var<private> f32_bits_{bits}: u32 = {bits}u;");
+        }
+    }
+    if !special.is_empty() {
+        out.push('\n');
+    }
+
     for entry in &arena.entries {
         emit_entry(arena, entry, &mut out)?;
         out.push('\n');
@@ -538,7 +554,7 @@ pub fn emit_expr_inline(arena: &TslArena, analysis: &EntryAnalysis, id: NodeId, 
         NodeOp::LitF32(bits) => {
             let v = f32::from_bits(*bits);
             if !v.is_finite() {
-                let _ = write!(out, "bitcast<f32>({bits}u)");
+                let _ = write!(out, "bitcast<f32>(f32_bits_{bits})");
             } else if v.is_sign_negative() {
                 let _ = write!(out, "({v:?}f)");
             } else {

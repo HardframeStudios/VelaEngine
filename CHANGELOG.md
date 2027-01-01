@@ -295,6 +295,7 @@ same bytes as before, except with `--profile astc`.
   next call (`Binding::occlusion_probe`).
 - A surface function reads `vis_tex` and `vis_depth_tex` again. They were declared below it in
   0.1.16, and a function that used them did not compile.
+- A TSL literal of NaN or infinity compiles in browsers. Chrome refused the constant.
 
 ### Added
 

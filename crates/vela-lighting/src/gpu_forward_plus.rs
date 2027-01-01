@@ -171,7 +171,7 @@ pub struct ForwardColorPair {
 #[derive(Clone, Copy)]
 pub struct ForwardPlusPlan {
     pub msaa_samples: u32,
-    pub depth_prepass: bool,
+    pub z_prepass: bool,
     pub has_gpu_clusters: bool,
     pub has_whole_occ: bool,
     pub has_flat_occ: bool,
@@ -498,7 +498,7 @@ impl LitRenderer {
     pub fn build_forward_plus_plan(&self) -> ForwardPlusPlan {
         let cfg = self.render_config.forward_plus;
         let msaa_samples = if cfg.msaa_samples >= 4 { 4 } else { 1 };
-        let depth_prepass = cfg.depth_prepass;
+        let z_prepass = cfg.z_prepass;
         let gpu_cull = !self.used_legacy_occlusion;
         let has_flat = gpu_cull && self.culler.main_clusters.active_clusters > 0;
         let has_dag = gpu_cull && self.culler.main_clusters.active_dag_tiles > 0;
@@ -508,8 +508,7 @@ impl LitRenderer {
             && self.culler.whole_insts.active_instances > 0;
         let (has_flat_occ, has_dag_occ) = (occ_on && has_flat, occ_on && has_dag);
         let has_cluster_occ = has_flat_occ || has_dag_occ;
-        let use_two_phase =
-            (has_cluster_occ || has_whole_occ) && msaa_samples == 1 && depth_prepass;
+        let use_two_phase = (has_cluster_occ || has_whole_occ) && msaa_samples == 1 && z_prepass;
         #[cfg(feature = "mip-blur")]
         let distance_blur = self.vis_resolve.mips.is_some() && !self.vis_resolve.linear_output;
         #[cfg(not(feature = "mip-blur"))]
@@ -519,7 +518,7 @@ impl LitRenderer {
         let vol_sky = (self.active_stages & crate::STAGE_VOLUMETRICS) != 0;
         ForwardPlusPlan {
             msaa_samples,
-            depth_prepass,
+            z_prepass,
             has_gpu_clusters: has_flat || has_dag,
             has_whole_occ,
             has_flat_occ,
@@ -559,10 +558,10 @@ impl LitRenderer {
         self.render_stats = crate::RenderMethodStats {
             method: crate::RenderMethod::ForwardPlus,
             used_hdr_scratch: true,
+            used_tile_compute: false,
             used_solid_hsr: true,
             msaa_samples: plan.msaa_samples,
-            gbuffer_bytes_per_px: if plan.depth_prepass { 4 } else { 0 },
-            ..Default::default()
+            gbuffer_bytes_per_px: if plan.z_prepass { 4 } else { 0 },
         };
         if (self.screen.hdr_texture.width() != self.screen.width
             || self.screen.hdr_texture.height() != self.screen.height)
@@ -591,7 +590,7 @@ impl LitRenderer {
         } else {
             fp.msaa = None;
         }
-        if plan.depth_prepass {
+        if plan.z_prepass {
             self.encode_fp_z_prepass(fp, encoder, main_stream, plan, false);
             if plan.use_two_phase {
                 self.encode_fp_two_phase_late_cull(encoder, plan);
@@ -758,7 +757,7 @@ impl LitRenderer {
         encoder: &mut w::CommandEncoder,
         plan: ForwardPlusPlan,
     ) {
-        if plan.msaa_samples == 1 && plan.depth_prepass {
+        if plan.msaa_samples == 1 && plan.z_prepass {
             self.encode_volume_depth(encoder, plan.use_two_phase);
             return;
         }
@@ -808,7 +807,7 @@ impl LitRenderer {
                 a: 1.0,
             }
         };
-        let depth_load = if plan.depth_prepass {
+        let depth_load = if plan.z_prepass {
             w::LoadOp::Load
         } else {
             w::LoadOp::Clear(0.0)
@@ -834,7 +833,7 @@ impl LitRenderer {
                 w::StoreOp::Store,
             )
         };
-        let (whole_pipe, virtual_pipe) = match (plan.msaa_samples, plan.depth_prepass) {
+        let (whole_pipe, virtual_pipe) = match (plan.msaa_samples, plan.z_prepass) {
             (4, true) => (&fp.color_pairs[1].whole, &fp.color_pairs[1].clusters),
             (4, false) => (&fp.color_pairs[2].whole, &fp.color_pairs[2].clusters),
             (_, true) => (&self.lit_hdr_pipeline, &self.culler.lit_hdr_virtual),

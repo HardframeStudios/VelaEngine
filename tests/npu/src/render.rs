@@ -17,7 +17,7 @@ use serde_json::{Value, json};
 use std::time::Instant;
 use vela::{
     gpu::{self, wgpu as w},
-    lighting::{HybridQuality, LightingPipeline, RenderMethod, sun_from_light},
+    lighting::{HybridResolve, LightingPipeline, RenderMethod, sun_from_light},
     prelude::PointLight,
     view::Light,
 };
@@ -39,10 +39,7 @@ pub struct Config {
 #[derive(Clone, Copy, Debug)]
 pub enum Mode {
     Reference,
-    Exact,
-    Balanced,
-    Performance,
-    Deferred,
+    Hybrid,
     GpuGrid,
     GpuSphere(f32),
     Native(f32),
@@ -212,13 +209,7 @@ impl Config {
                 model.context("missing grid model")?,
             )?;
             let control = control::Control::new(&device, &queue, &grid)?;
-            modes.extend([
-                Mode::Exact,
-                Mode::Balanced,
-                Mode::Performance,
-                Mode::Deferred,
-                Mode::GpuGrid,
-            ]);
+            modes.extend([Mode::Hybrid, Mode::GpuGrid]);
             for &cutoff in &self.cutoffs {
                 modes.extend([
                     Mode::Native(cutoff),
@@ -419,22 +410,18 @@ impl Bench {
             lamp.intensity = if change && i % 2 == 0 { 0.0 } else { power };
         }
         let mut settings = built.settings;
-        settings.render_method = match mode {
-            Mode::Reference => RenderMethod::VisibilityPrepass,
-            Mode::Deferred => {
-                settings.render_config.deferred_tiled.use_25d_mask = true;
-                settings.render_config.deferred_tiled.max_tile_lights = 256;
-                RenderMethod::DeferredTiled
+        settings.render_method = RenderMethod::Hybrid;
+        match mode {
+            Mode::Reference => {
+                settings.render_config.hybrid.resolve = HybridResolve::Fragment;
+                settings.render_config.hybrid.enable_solid_hsr = false;
             }
-            _ => RenderMethod::Hybrid,
-        };
-        settings.render_config.hybrid.quality = match mode {
-            Mode::Exact => HybridQuality::Exact,
-            Mode::Balanced => HybridQuality::Balanced,
-            _ => HybridQuality::Performance,
-        };
+            _ => {
+                settings.render_config.hybrid.resolve = HybridResolve::Auto;
+                settings.render_config.hybrid.enable_solid_hsr = true;
+            }
+        }
         if let (Some(s), Work::Shadow(filter)) = (config.shadow, &self.work) {
-            settings.render_config.hybrid.quality = HybridQuality::Balanced;
             let steps = if let Mode::Shadow(n) = mode {
                 n
             } else {
@@ -451,7 +438,6 @@ impl Bench {
             Mode::Native(_) | Mode::Projection(_) | Mode::GpuGrid | Mode::GpuSphere(_)
         ) {
             settings.light_grid = config.grid();
-            settings.render_config.hybrid.tiled_light_cutoff = 0;
         }
         match &mut self.work {
             Work::Lights(_, control) if matches!(mode, Mode::GpuSphere(_)) => {

@@ -178,12 +178,8 @@ pub fn lit_group0_contract(name: &'static str) -> ShaderContract {
 }
 
 /// Group 0 (`lit_compute_bg`) contract bindings with `StageMask::COMPUTE` visibility for
-/// compute-based deferred, tile-classified, and adaptive VRS shading passes.
-#[cfg(any(
-    feature = "render-deferred-tiled",
-    feature = "render-vis-compute",
-    feature = "render-vrs-coarse"
-))]
+/// tile-classified compute visibility shading (`render-hybrid`).
+#[cfg(feature = "render-hybrid")]
 pub fn lit_group0_compute_contract(name: &'static str) -> ShaderContract {
     let mut contract = lit_group0_contract(name);
     for b in &mut contract.bindings {
@@ -619,16 +615,8 @@ pub fn all_lighting_contracts() -> Vec<ShaderContract> {
     let extra: &[fn() -> Vec<ShaderContract>] = &[
         #[cfg(feature = "render-forward-plus")]
         crate::forward_plus_contracts::all_contracts,
-        #[cfg(feature = "render-deferred-tiled")]
-        crate::deferred_tiled_contracts::all_contracts,
-        #[cfg(feature = "render-vis-compute")]
+        #[cfg(feature = "render-hybrid")]
         crate::vis_compute_contracts::all_contracts,
-        #[cfg(feature = "render-vrs-coarse")]
-        crate::vrs_coarse_contracts::all_contracts,
-        #[cfg(feature = "render-sw-raster")]
-        crate::sw_raster_contracts::all_contracts,
-        #[cfg(feature = "render-visibility-true")]
-        crate::true_vis_contracts::all_contracts,
     ];
     let mut all = base;
     for f in extra {

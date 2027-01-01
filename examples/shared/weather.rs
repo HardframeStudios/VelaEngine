@@ -112,10 +112,7 @@ impl Options {
     /// Explicit fields and renderer choices take priority over demo defaults.
     #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
     pub fn auto(&mut self, method: &mut RenderMethod, preset: u32) -> bool {
-        if self.source.is_some()
-            || self.field_hz.is_some()
-            || !matches!(method.key(), "vis-prepass" | "hybrid")
-        {
+        if self.source.is_some() || self.field_hz.is_some() || *method != RenderMethod::Hybrid {
             return false;
         }
         // Probe the actual model and keep the warmed worker. The automatic
@@ -210,8 +207,8 @@ impl Options {
         }
         if self.source.is_some() {
             ensure!(
-                !conflict && matches!(method.key(), "vis-prepass" | "hybrid"),
-                "weather needs GPU vis-prepass or hybrid without other field overrides"
+                !conflict && method == RenderMethod::Hybrid,
+                "weather needs GPU hybrid without other field overrides"
             );
         } else {
             ensure!(

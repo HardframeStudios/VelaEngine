@@ -11,7 +11,7 @@ default = [
     "events", "navigation", "gameplay", "gamepad", "crawler-view", "gpu-sand", "optics", "clouds",
     "lighting", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "area-lights", "npu",
     "surface-shader", "ssr", "motion-vectors", "dynamic-resolution",
-    "render-forward-plus", "render-visibility-true", "render-hybrid",
+    "render-forward-plus", "render-hybrid",
     "asset-scene", "animation-asset", "baked-light", "texture-rgba16f", "packed-vertices", "ktx2",
     "audio-voices", "audio-output", "audio-occlusion", "audio-wav", "audio-vorbis", "audio-opus", "audio-flac",
     "animation-demo", "audio-demo", "pelagia", "showcase", "streaming-demo",
@@ -68,13 +68,8 @@ pbr = ["vela/pbr"]
 pipeline-cache = ["vela/pipeline-cache"]
 post = ["vela/post"]
 preview = ["vela/preview"]
-render-deferred-tiled = ["vela/render-deferred-tiled"]
 render-forward-plus = ["vela/render-forward-plus"]
-render-hybrid = ["vela/render-hybrid", "render-vis-compute", "render-deferred-tiled", "render-vrs-coarse", "render-sw-raster"]
-render-sw-raster = ["vela/render-sw-raster"]
-render-vis-compute = ["vela/render-vis-compute"]
-render-visibility-true = ["vela/render-visibility-true"]
-render-vrs-coarse = ["vela/render-vrs-coarse"]
+render-hybrid = ["vela/render-hybrid"]
 resource-streaming = ["vela/resource-streaming"]
 software = ["vela/software"]
 ssr = ["vela/ssr"]

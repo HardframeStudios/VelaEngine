@@ -35,6 +35,7 @@ default = [
     "texture-rgba8", "software", "desktop", "hud", "diagnostics", "obj", "glsl", "clouds", "virtual-geometry",
     "devtools", "devtools-capture", "input", "events", "navigation", "ui-charts", "crawler-view",
     "lighting", "mesh-fade", "aerial-perspective", "mip-blur", "sunset-clouds", "taa", "optics", "gpu-sand",
+    "render-hybrid", "render-forward-plus",
 ]
 shader = ["dep:vela-shader"]
 shader-contracts = ["shader", "dep:vela-post", "vela-post/contracts", "dep:vela-lighting", "vela-lighting/contracts"]
@@ -219,12 +220,7 @@ sunset-clouds = ["hdr", "vela-lighting/sunset-clouds"]
 mesh-fade = []
 lighting = ["csm", "shadow-cache", "hdr", "gtao", "contact-shadows", "clustered-lights", "volumetric-fog"]
 render-forward-plus = ["gpu", "hdr", "vela-lighting/render-forward-plus"]
-render-deferred-tiled = ["gpu", "hdr", "vela-lighting/render-deferred-tiled"]
-render-vis-compute = ["gpu", "hdr", "vela-lighting/render-vis-compute"]
-render-vrs-coarse = ["gpu", "hdr", "vela-lighting/render-vrs-coarse"]
-render-sw-raster = ["gpu", "hdr", "vela-lighting/render-sw-raster"]
-render-visibility-true = ["gpu", "hdr", "vela-lighting/render-visibility-true"]
-render-hybrid = ["gpu", "hdr", "render-vis-compute", "render-deferred-tiled", "render-vrs-coarse", "render-sw-raster", "vela-lighting/render-hybrid"]
+render-hybrid = ["gpu", "hdr", "vela-lighting/render-hybrid"]
 
 [build-dependencies]
 vela-shader = { path = "crates/vela-shader", version = "0.1.8", optional = true, features = ["glsl"] }

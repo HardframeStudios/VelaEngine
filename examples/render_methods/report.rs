@@ -31,12 +31,16 @@ pub fn speedup(rows: &[VariantRow], row: &VariantRow) -> f64 {
     reference_ms(rows, row) / speed_metric_ms(row).max(1e-6)
 }
 
-/// Find the fastest non-legacy variant with every effect of the scene and minimum `(psnr_db, ssim)` thresholds.
-pub fn tier_winner(rows: &[VariantRow], min_psnr: f64, min_ssim: f64) -> Option<&VariantRow> {
+/// Find the fastest variant matching `without_screen_space` and minimum `(psnr_db, ssim)` thresholds.
+pub fn tier_winner(
+    rows: &[VariantRow],
+    without_screen_space: bool,
+    min_psnr: f64,
+    min_ssim: f64,
+) -> Option<&VariantRow> {
     rows.iter()
         .filter(|r| {
-            r.variant.tier != QualityTier::Legacy
-                && !r.variant.without_screen_space
+            r.variant.without_screen_space == without_screen_space
                 && r.quality.psnr_db >= min_psnr
                 && r.quality.ssim >= min_ssim
         })
@@ -130,10 +134,10 @@ pub fn print_slice_tables(slice: &SliceReport) {
     }
 
     println!();
-    if let Some(w) = tier_winner(&slice.rows, 45.0, 0.998) {
+    if let Some(w) = tier_winner(&slice.rows, false, 45.0, 0.998) {
         let ms = speed_metric_ms(w);
         println!(
-            "- **Exact Tier Winner** (PSNR >= 45 dB, SSIM >= 0.998): **{}** — GPU p50 {:.2} ms ({:.2}x vs VisPrepass, PSNR {:.2} dB, SSIM {:.4})",
+            "- **Exact Tier Winner** (PSNR >= 45 dB, SSIM >= 0.998): **{}** — GPU p50 {:.2} ms ({:.2}x vs Hybrid Fragment Ref, PSNR {:.2} dB, SSIM {:.4})",
             w.variant.label,
             ms,
             speedup(&slice.rows, w),
@@ -141,10 +145,10 @@ pub fn print_slice_tables(slice: &SliceReport) {
             w.quality.ssim
         );
     }
-    if let Some(w) = tier_winner(&slice.rows, 35.0, 0.985) {
+    if let Some(w) = tier_winner(&slice.rows, true, 45.0, 0.998) {
         let ms = speed_metric_ms(w);
         println!(
-            "- **Balanced Tier Winner** (PSNR >= 35 dB, SSIM >= 0.985): **{}** — GPU p50 {:.2} ms ({:.2}x vs VisPrepass, PSNR {:.2} dB, SSIM {:.4})",
+            "- **No-SS Exact Winner** (PSNR >= 45 dB, SSIM >= 0.998, no AO/contact): **{}** — GPU p50 {:.2} ms ({:.2}x vs Hybrid Fragment Ref plain, PSNR {:.2} dB, SSIM {:.4})",
             w.variant.label,
             ms,
             speedup(&slice.rows, w),
@@ -176,16 +180,18 @@ pub fn print_cross_scenario_summary(slices: &[SliceReport]) {
     }
     println!("## Cross-Scenario Pareto Summary");
     println!(
-        "| Scenario | Resolution | Exact Winner (PSNR>=45dB) | Speedup | Balanced Winner (PSNR>=35dB) | Speedup |"
+        "| Scenario | Resolution | Exact Winner (PSNR>=45dB) | Speedup | No-SS Exact Winner | Speedup |"
     );
     println!("| :--- | :---: | :--- | ---: | :--- | ---: |");
     for slice in slices {
-        let (ex_name, ex_sp) = tier_winner(&slice.rows, 45.0, 0.998).map_or(("--", 1.0), |r| {
-            (r.variant.label.as_str(), speedup(&slice.rows, r))
-        });
-        let (bl_name, bl_sp) = tier_winner(&slice.rows, 35.0, 0.985).map_or(("--", 1.0), |r| {
-            (r.variant.label.as_str(), speedup(&slice.rows, r))
-        });
+        let (ex_name, ex_sp) = tier_winner(&slice.rows, false, 45.0, 0.998)
+            .map_or(("--", 1.0), |r| {
+                (r.variant.label.as_str(), speedup(&slice.rows, r))
+            });
+        let (ns_name, ns_sp) = tier_winner(&slice.rows, true, 45.0, 0.998)
+            .map_or(("--", 1.0), |r| {
+                (r.variant.label.as_str(), speedup(&slice.rows, r))
+            });
         println!(
             "| {} | {}x{} | {} | {:.2}x | {} | {:.2}x |",
             slice.scenario.key(),
@@ -193,8 +199,8 @@ pub fn print_cross_scenario_summary(slices: &[SliceReport]) {
             slice.resolution[1],
             ex_name,
             ex_sp,
-            bl_name,
-            bl_sp,
+            ns_name,
+            ns_sp,
         );
     }
     println!();
@@ -221,6 +227,8 @@ pub fn write_json_report(path: &str, report: &SuiteReport) -> Result<()> {
                         "gpu_total_p50_ms": r.gpu_total_p50, "wall_fps": r.wall_fps,
                         "est_gbuffer_bytes_per_px": r.stats.gbuffer_bytes_per_px,
                         "msaa_samples": r.stats.msaa_samples,
+                        "used_tile_compute": r.stats.used_tile_compute,
+                        "used_solid_hsr": r.stats.used_solid_hsr,
                         "stages_ms": {
                             "shd": r.stages.shd, "pre": r.stages.pre, "grid": r.stages.grid,
                             "ao": r.stages.ao, "cnt": r.stages.cnt, "rays": r.stages.rays,

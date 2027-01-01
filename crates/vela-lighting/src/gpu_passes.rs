@@ -167,12 +167,8 @@ impl LitRenderer {
         self.render_stats = crate::RenderMethodStats {
             method: self.render_method,
             used_hdr_scratch: hdr_on && self.render_method.needs_hdr_scratch(),
-            used_25d_tiled_lights: false,
             used_tile_compute: false,
-            used_coarse_vrs: false,
-            used_sw_raster: false,
-            used_true_vis: false,
-            used_solid_hsr: false,
+            used_solid_hsr: hdr_on && self.split_cutouts_active,
             msaa_samples: 1,
             gbuffer_bytes_per_px: if !hdr_on {
                 8
@@ -301,9 +297,7 @@ impl LitRenderer {
         // Volume bind groups reference the shared pyramid, not the private fallback.
         self.occlusion = occlusion;
         #[cfg(feature = "clustered-lights")]
-        if !self.skips_clustered_light_grid() {
-            self.encode_light_grid(encoder);
-        }
+        self.encode_light_grid(encoder);
 
         #[cfg(feature = "gtao")]
         if hdr_on {

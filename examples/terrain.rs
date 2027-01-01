@@ -85,8 +85,6 @@ pub struct Options {
     pub compare: Option<String>,
     pub port: Option<u16>,
     pub render_method: vela::lighting::RenderMethod,
-    pub hybrid_quality: vela::lighting::HybridQuality,
-    pub sw_cluster_px: f32,
     pub msaa_samples: u32,
 }
 impl Default for Options {
@@ -120,8 +118,6 @@ impl Default for Options {
             compare: None,
             port: None,
             render_method: vela::lighting::RenderMethod::default(),
-            hybrid_quality: vela::lighting::HybridQuality::default(),
-            sw_cluster_px: 64.0,
             msaa_samples: 1,
         }
     }
@@ -162,16 +158,6 @@ pub fn parse_args() -> Result<Options> {
                 o.render_method = vela::lighting::RenderMethod::from_key(&raw)
                     .ok_or_else(|| anyhow::anyhow!("unknown render method `{raw}`"))?;
             }
-            "--hybrid-quality" => {
-                let raw = value("--hybrid-quality")?;
-                o.hybrid_quality = match raw.to_ascii_lowercase().as_str() {
-                    "exact" => vela::lighting::HybridQuality::Exact,
-                    "balanced" => vela::lighting::HybridQuality::Balanced,
-                    "performance" | "perf" => vela::lighting::HybridQuality::Performance,
-                    _ => anyhow::bail!("unknown --hybrid-quality `{raw}`"),
-                };
-            }
-            "--sw-cluster-px" => o.sw_cluster_px = value("--sw-cluster-px")?.parse()?,
             "--msaa" => o.msaa_samples = value("--msaa")?.parse()?,
             "--whole" | "--no-clusters" => o.clustered = false,
             "--clusters" => o.clustered = true,
@@ -392,9 +378,6 @@ impl TerrainDemo {
         let sky = Vec3::new(0.35, 0.41, 0.57);
         let earth = Vec3::new(0.13, 0.095, 0.07);
         pipeline.settings.render_method = opts.render_method;
-        pipeline.settings.render_config.hybrid.quality = opts.hybrid_quality;
-        pipeline.settings.render_config.hybrid.sw_cluster_px = opts.sw_cluster_px;
-        pipeline.settings.render_config.sw_raster.max_cluster_pixels = opts.sw_cluster_px;
         pipeline.settings.render_config.forward_plus.msaa_samples = opts.msaa_samples;
         pipeline
             .settings
@@ -862,8 +845,12 @@ impl vela::preview::WindowHost for TerrainHost {
                     }
                     "h" => self.demo.opts.hud = !self.demo.opts.hud,
                     "r" => {
-                        let next = self.demo.pipeline.settings.render_method.next();
-                        self.demo.pipeline.settings.render_method = next;
+                        let all = vela::lighting::RenderMethod::all_available();
+                        let idx = all
+                            .iter()
+                            .position(|&m| m == self.demo.pipeline.settings.render_method)
+                            .unwrap_or(0);
+                        self.demo.pipeline.settings.render_method = all[(idx + 1) % all.len()];
                     }
                     _ => {}
                 },

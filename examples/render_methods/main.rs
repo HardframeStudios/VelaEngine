@@ -26,7 +26,7 @@ use vela::{
     diagnostics::FrameTimes,
     gpu::{self, wgpu as w},
     hud::Hud,
-    lighting::{HybridQuality, LightingPipeline, RenderMethod, RenderMethodConfig},
+    lighting::{HybridResolve, LightingPipeline, RenderMethod, RenderMethodConfig},
     prelude::*,
     preview::{FrameTick, WindowConfig, WindowHost, run_window_with},
     time::Instant,
@@ -59,9 +59,6 @@ pub struct Options {
     pub frames_explicit: bool,
     pub warmup: u32,
     pub rounds: u32,
-    /// Largest cluster, in pixels, for the software rasterizer. The default of each method
-    /// when `None`.
-    pub sw_cluster_px: Option<f32>,
     pub moving: bool,
     pub output: Option<String>,
     pub json: Option<String>,
@@ -86,7 +83,6 @@ impl Default for Options {
             frames_explicit: false,
             warmup: DEFAULT_WARMUP,
             rounds: DEFAULT_ROUNDS,
-            sw_cluster_px: None,
             moving: false,
             output: None,
             json: None,
@@ -177,9 +173,6 @@ impl Options {
                 }
                 "--warmup" => opts.warmup = value("--warmup")?.parse()?,
                 "--rounds" => opts.rounds = value("--rounds")?.parse::<u32>()?.max(1),
-                "--sw-cluster-px" => {
-                    opts.sw_cluster_px = Some(value("--sw-cluster-px")?.parse()?);
-                }
                 "--moving" => opts.moving = true,
                 "--clouds" => opts.clouds = Some(value("--clouds")?),
                 "--output" => opts.output = Some(value("--output")?),
@@ -195,13 +188,10 @@ impl Options {
             ensure!(
                 opts.scenarios == [ScenarioId::OverdrawFoliage]
                     && !opts.switch_test
-                    && matches!(
-                        opts.method.unwrap_or_default().key(),
-                        "vis-prepass" | "hybrid"
-                    ),
-                "--clouds needs --scenario overdraw-foliage and --method vis-prepass or hybrid"
+                    && opts.method.unwrap_or_default() == RenderMethod::Hybrid,
+                "--clouds needs --scenario overdraw-foliage and --method hybrid"
             );
-            opts.method.get_or_insert(RenderMethod::VisibilityPrepass);
+            opts.method.get_or_insert(RenderMethod::Hybrid);
         }
         Ok(opts)
     }
@@ -228,7 +218,6 @@ pub fn print_help() {
            --frames <N>               Measured frames per variant (default 60)\n\
            --warmup <N>               Warmup frames per variant (default 15)\n\
            --rounds <N>               Turns the frames of a variant are split into (default 6)\n\
-           --sw-cluster-px <N>        Largest cluster drawn by the software rasterizer\n\
            --moving                   Orbit camera during benchmark\n\
            --output <path.ppm|.png>   Save headless rendered frame\n\
            --json <path.json>         Export structured benchmark JSON report\n\
@@ -236,24 +225,42 @@ pub fn print_help() {
            --port <N>                 DevTools HTTP/MCP port\n\
          \n\
          Interactive Keys:\n\
-           1..9 / M / N               Select or cycle RenderMethod\n\
+           1..2 / Tab / N             Select or cycle RenderMethod (Hybrid Exact / Forward+)\n\
            S                          Cycle benchmark scenario\n\
-           Q                          Cycle HybridQuality (Exact / Balanced / Performance)\n\
-           V                          Toggle Forward+ MSAA (1x / 4x)\n\
+           R                          Cycle HybridResolve (Auto / Fragment / Compute)\n\
+           H                          Toggle Hybrid solid HSR prepass\n\
+           M                          Toggle Forward+ MSAA (1x / 4x)\n\
            Space                      Pause / resume camera orbit\n\
-           H                          Toggle HUD overlay\n\
+           U                          Toggle HUD overlay\n\
            Esc                        Quit",
         keys.join(", ")
     );
 }
 
-/// Cycle `HybridQuality` for the `Q` interactive key.
-pub const fn next_hybrid_quality(q: HybridQuality) -> HybridQuality {
-    match q {
-        HybridQuality::Exact => HybridQuality::Balanced,
-        HybridQuality::Balanced => HybridQuality::Performance,
-        HybridQuality::Performance => HybridQuality::Exact,
+/// Cycle `HybridResolve` for the `R` interactive key.
+pub const fn next_hybrid_resolve(r: HybridResolve) -> HybridResolve {
+    match r {
+        HybridResolve::Auto => HybridResolve::Fragment,
+        HybridResolve::Fragment => HybridResolve::Compute,
+        HybridResolve::Compute => HybridResolve::Auto,
     }
+}
+
+/// Short display label for a [`HybridResolve`] setting.
+pub const fn hybrid_resolve_label(r: HybridResolve) -> &'static str {
+    match r {
+        HybridResolve::Auto => "auto",
+        HybridResolve::Fragment => "fragment",
+        HybridResolve::Compute => "compute",
+    }
+}
+
+/// Step through [`RenderMethod::all_available()`] by `delta` (`+1` or `-1`).
+pub fn cycle_method(current: RenderMethod, delta: isize) -> RenderMethod {
+    let all = RenderMethod::all_available();
+    let idx = all.iter().position(|&m| m == current).unwrap_or(0) as isize;
+    let next = (idx + delta).rem_euclid(all.len().max(1) as isize) as usize;
+    all[next]
 }
 
 /// Interactive window host wired with `Hud` and `LiveBridge` DevTools.
@@ -463,10 +470,15 @@ impl Demo {
                 hud_buf.clear();
                 let _ = write!(
                     hud_buf,
-                    "Est B/px: {} | MSAA: {}x | HybridQ: {} | Meshes: {} | Tris: {} | Lights: {} | Orbit: {}",
+                    "Est B/px: {} | Resolve: {} | HSR: {} | MSAA: {}x | Meshes: {} | Tris: {} | Lights: {} | Orbit: {}",
                     stats.gbuffer_bytes_per_px,
+                    hybrid_resolve_label(cfg.hybrid.resolve),
+                    if cfg.hybrid.enable_solid_hsr {
+                        "ON"
+                    } else {
+                        "OFF"
+                    },
                     cfg.forward_plus.msaa_samples,
-                    cfg.hybrid.quality.key(),
                     mesh_count,
                     tri_count,
                     light_count,
@@ -491,7 +503,7 @@ impl Demo {
                     [22.0, 90.0],
                     1.0,
                     [170, 176, 188, 255],
-                    "Keys: 1-9/M/N Method | S Scenario | Q HybridQuality | V MSAA 1x/4x | Space Orbit | H HUD | Esc Quit",
+                    "Keys: 1-2/Tab/N Method | S Scenario | R Resolve | H HSR | M MSAA 1x/4x | Space Orbit | U HUD | Esc Quit",
                 );
                 hud.render_overlay(encoder, device, queue, target);
             },
@@ -514,7 +526,16 @@ impl Demo {
                 .metric("Scenario", self.scenario.id.key())
                 .metric("Render method", self.method.label())
                 .metric("Render method key", self.method.key())
-                .metric("Hybrid quality", self.render_config.hybrid.quality.key())
+                .metric(
+                    "Hybrid resolve",
+                    hybrid_resolve_label(self.render_config.hybrid.resolve),
+                )
+                .metric(
+                    "Hybrid solid HSR",
+                    self.render_config.hybrid.enable_solid_hsr,
+                )
+                .metric("Used tile compute", stats.used_tile_compute)
+                .metric("Used solid HSR", stats.used_solid_hsr)
                 .metric(
                     "Forward+ MSAA",
                     self.render_config.forward_plus.msaa_samples,
@@ -568,20 +589,25 @@ impl WindowHost for Demo {
         match event.logical_key.as_ref() {
             Key::Named(NamedKey::Escape) => events.exit(),
             Key::Named(NamedKey::Space) => self.paused = !self.paused,
-            Key::Character("h" | "H") => self.show_hud = !self.show_hud,
+            Key::Named(NamedKey::Tab) => self.set_method(cycle_method(self.method, 1)),
+            Key::Character("u" | "U") => self.show_hud = !self.show_hud,
             Key::Character("b" | "B") if self.scenario.id == ScenarioId::OverdrawFoliage => {
                 std::mem::swap(&mut self.spare_clouds, &mut self.pipe.renderer.surface);
                 self.clouds_enabled = self.pipe.renderer.surface.is_some();
             }
-            Key::Character("m" | "M") => self.set_method(self.method.next()),
-            Key::Character("n" | "N") => self.set_method(self.method.prev()),
+            Key::Character("n" | "N") => self.set_method(cycle_method(self.method, 1)),
             Key::Character("s" | "S") => self.switch_scenario(self.scenario.id.next())?,
-            Key::Character("q" | "Q") => {
-                self.render_config.hybrid.quality =
-                    next_hybrid_quality(self.render_config.hybrid.quality);
+            Key::Character("r" | "R") => {
+                self.render_config.hybrid.resolve =
+                    next_hybrid_resolve(self.render_config.hybrid.resolve);
                 self.pipe.settings.render_config = self.render_config;
             }
-            Key::Character("v" | "V") => {
+            Key::Character("h" | "H") => {
+                self.render_config.hybrid.enable_solid_hsr =
+                    !self.render_config.hybrid.enable_solid_hsr;
+                self.pipe.settings.render_config = self.render_config;
+            }
+            Key::Character("m" | "M") => {
                 self.render_config.forward_plus.msaa_samples =
                     if self.render_config.forward_plus.msaa_samples == 4 {
                         1
@@ -734,7 +760,6 @@ pub fn main() -> Result<()> {
             warmup: opts.warmup,
             frames: opts.frames,
             rounds: opts.rounds,
-            sw_cluster_px: opts.sw_cluster_px,
             moving: opts.moving,
             run_switch_test: true,
             json_path: opts.json,

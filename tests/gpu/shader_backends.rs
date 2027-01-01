@@ -157,7 +157,7 @@ pub const POST_SWITCHES: &[Switch] = &[
 ];
 
 /// Shaders whose contract exists only with a feature: `(file stem, enabled)`.
-pub const OPTIONAL_SHADERS: [(&str, bool); 27] = [
+pub const OPTIONAL_SHADERS: [(&str, bool); 23] = [
     ("sand", cfg!(feature = "gpu-sand")),
     ("cloud_compute", cfg!(feature = "clouds")),
     ("cloud_render", cfg!(feature = "clouds")),
@@ -182,12 +182,8 @@ pub const OPTIONAL_SHADERS: [(&str, bool); 27] = [
     ("decals_hdr", cfg!(feature = "decals")),
     ("liquid_hdr", cfg!(feature = "hdr-liquid")),
     ("z_prepass", cfg!(feature = "render-forward-plus")),
-    ("deferred_tiled", cfg!(feature = "render-deferred-tiled")),
-    ("vis_classify", cfg!(feature = "render-vis-compute")),
-    ("vis_compute_shade", cfg!(feature = "render-vis-compute")),
-    ("vrs_coarse", cfg!(feature = "render-vrs-coarse")),
-    ("sw_raster", cfg!(feature = "render-sw-raster")),
-    ("true_vis", cfg!(feature = "render-visibility-true")),
+    ("vis_classify", cfg!(feature = "render-hybrid")),
+    ("vis_compute_shade", cfg!(feature = "render-hybrid")),
 ];
 
 /// Every form an `out` / `inout` argument can take. `values` receives what the calls left behind.

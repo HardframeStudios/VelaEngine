@@ -14,9 +14,6 @@ use vela_shader::{LazyPipeline, LazyRender, PipelineSet};
 #[cfg(feature = "hdr")]
 use wgpu as w;
 
-/// Set in the second word of a flat cluster job whose material samples textures,
-/// so compute SW raster routes it to HW.
-pub const CLUSTER_JOB_TEXTURED: u32 = 1 << 29;
 /// Set in the second word of a flat cluster job whose material may discard.
 pub const CLUSTER_JOB_CUTOUT: u32 = 1 << 30;
 /// Set in the last word of a DAG job whose material may discard.

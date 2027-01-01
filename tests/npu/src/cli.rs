@@ -219,7 +219,7 @@ pub struct Weather {
 
 #[derive(Args)]
 pub struct Demo {
-    #[arg(long, default_value = "hybrid", value_parser = ["hybrid", "vis-prepass"])]
+    #[arg(long, default_value = "hybrid", value_parser = ["hybrid", "forward-plus"])]
     pub method: String,
     /// Garden: auto (interactive default), native, or a pixel height. River defaults to native.
     #[arg(long)]

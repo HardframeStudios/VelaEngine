@@ -1,4 +1,4 @@
-//! Shader contracts for 8x8 Tile-Classified Compute Visibility Shading (`render-vis-compute`).
+//! Shader contracts for 8x8 Tile-Classified Compute Visibility Shading (`render-hybrid`).
 //!
 //! Zero `wgpu` dependency — shared between `build.rs` (GLSL -> Naga IR -> WGSL validation)
 //! and runtime layout creation in [`crate::gpu_vis_compute`].
@@ -79,7 +79,7 @@ pub fn vis_compute_shade_contract() -> ShaderContract {
     contract
 }
 
-/// All shader contracts owned by `render-vis-compute`.
+/// All shader contracts owned by `render-hybrid`.
 pub fn all_contracts() -> Vec<ShaderContract> {
     vec![vis_classify_contract(), vis_compute_shade_contract()]
 }

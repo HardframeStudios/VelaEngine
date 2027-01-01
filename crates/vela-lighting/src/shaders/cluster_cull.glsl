@@ -49,13 +49,12 @@ layout(std430, set = 0, binding = 1) readonly buffer InstancesBuf {
 layout(std430, set = 0, binding = 2) readonly buffer ClusterMetaBuf {
     GpuClusterMeta cluster_meta[];
 };
-// Each job: (packed_row, cluster_offset | drop_positive << 28 | textured << 29 | cutout << 30 | drop_negative << 31,
+// Each job: (packed_row, cluster_offset | drop_positive << 28 | cutout << 30 | drop_negative << 31,
 // cluster_count, prefix_end). The drops name the winding `cluster_compact.glsl` leaves out.
 layout(std430, set = 0, binding = 3) readonly buffer JobsBuf {
     uvec4 jobs[];
 };
-// Visible clusters: (packed row, vertex offset, triangle offset | drops | cutout << 29 | textured << 30, packed counts).
-// Bit 30 of a triangle offset marks DAG pages with UVs or textured flat clusters (routed to HW by `sw_raster`).
+// Visible clusters: (packed row, vertex offset, triangle offset | drops | cutout << 29, packed counts).
 layout(std430, set = 0, binding = 4) buffer VisClustersBuf {
     uvec4 vis_clusters[];
 };
@@ -353,8 +352,7 @@ void main() {
             cmeta.vert_offset,
             cmeta.tri_offset
                 | (job.y & 0x90000000u)
-                | ((job.y & 0x40000000u) >> 1u)
-                | ((job.y & 0x20000000u) << 1u),
+                | ((job.y & 0x40000000u) >> 1u),
             counts
         );
     }
@@ -395,8 +393,7 @@ void main() {
             cmeta.vert_offset,
             cmeta.tri_offset
                 | (job.y & 0x90000000u)
-                | ((job.y & 0x40000000u) >> 1u)
-                | ((job.y & 0x20000000u) << 1u),
+                | ((job.y & 0x40000000u) >> 1u),
             counts
         );
     }

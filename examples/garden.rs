@@ -172,7 +172,6 @@ impl GardenDemo {
         settings.clustered_shadows = opts.clustered_shadows;
         settings.set_stage(STAGE_CSM, opts.shadows);
         settings.render_method = opts.render_method;
-        settings.render_config.hybrid.quality = opts.hybrid_quality;
         settings.render_config.forward_plus.msaa_samples = opts.msaa_samples;
         let mut resolution = resolution::Resolution::new(opts.render_height.unwrap_or_default());
         if let Some(budget) = &mut resolution.budget {
@@ -873,8 +872,8 @@ fn main() -> Result<()> {
     )?;
     anyhow::ensure!(
         (opts.canopy.is_none() && opts.clouds.is_none())
-            || (!opts.software && matches!(opts.render_method.key(), "vis-prepass" | "hybrid")),
-        "outdoor fields require --method vis-prepass or hybrid on GPU"
+            || (!opts.software && opts.render_method == vela::lighting::RenderMethod::Hybrid),
+        "outdoor fields require --method hybrid on GPU"
     );
     if opts.software {
         return run_software(opts);

@@ -64,8 +64,6 @@ impl LightingPipeline {
         encoder: &mut w::CommandEncoder,
         worm_count: u32,
     ) {
-        #[cfg(feature = "clustered-lights")]
-        self.renderer.ensure_light_grid_untimed(encoder);
         pass.encode(
             encoder,
             &self.renderer.lit_bg,
@@ -96,8 +94,6 @@ impl LightingPipeline {
             list.far,
             if list.parallel().is_some() { 1. } else { 0. },
         ];
-        #[cfg(feature = "clustered-lights")]
-        self.renderer.ensure_light_grid_untimed(encoder);
         pass.encode(
             &self.renderer.device,
             queue,
@@ -117,8 +113,6 @@ impl LightingPipeline {
         encoder: &mut w::CommandEncoder,
         decal_count: u32,
     ) {
-        #[cfg(feature = "clustered-lights")]
-        self.renderer.ensure_light_grid_untimed(encoder);
         pass.encode(
             &self.renderer.device,
             encoder,
@@ -147,8 +141,6 @@ impl LightingPipeline {
         pass.resize(&self.renderer.device, size);
         pass.accumulate(encoder, &self.renderer.screen.depth_view);
         let p = list.projection_matrix();
-        #[cfg(feature = "clustered-lights")]
-        self.renderer.ensure_light_grid_untimed(encoder);
         resolve.encode(
             &self.renderer.device,
             queue,
@@ -351,7 +343,7 @@ impl LightingPipeline {
                 settings.hdr.linear_output = true;
                 settings.stages |= STAGE_HDR;
                 if !settings.render_method.uses_hdr_pipeline() {
-                    settings.render_method = RenderMethod::VisibilityPrepass;
+                    settings.render_method = RenderMethod::Hybrid;
                 }
             }
             settings
@@ -468,8 +460,6 @@ impl LightingPipeline {
                 if let Some(timers) = &mut self.renderer.timers {
                     timers.defer_finish = defer_post || defer_mip_blur;
                 }
-                #[cfg(feature = "clustered-lights")]
-                self.renderer.light_grid_encoded.set(false);
                 self.encode_opaque_into(&mut encoder, target, &mut extractor, scene.background);
                 #[cfg(feature = "clouds")]
                 self.draw_clouds_into(&mut encoder, target);

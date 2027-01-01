@@ -1,6 +1,6 @@
 #version 450
 // 8x8 Tile-Classified Split Compute Visibility Shading:
-// 1. `vis_shade_sky_cs`  — zero-PBR sky/volumetrics queue (optional 2x2 coarse cloud grid via s_sky[16])
+// 1. `vis_shade_sky_cs`  — zero-PBR exact sky/volumetrics queue
 // 2. `vis_shade_fast_cs` — lean low-register opaque PBR (no local lights, no foliage, no SSR, no sky/debug)
 // 3. `vis_shade_full_cs` — full PBR parity with `vis_resolve_fs` (all DebugView modes, local lights, foliage, SSR)
 
@@ -17,7 +17,7 @@
 
 layout(std140, set = 2, binding = 0) uniform ShadeUniform {
     vec4 clear_color; // rgb = linear clear color, a = clear alpha (0 if distance_blur else 1)
-    uvec4 opts;       // x = tile_stride, y = coarse_sky_clouds, zw = 0
+    uvec4 opts;       // x = tile_stride, yzw = 0
 } shade_u;
 
 layout(std430, set = 2, binding = 1) readonly buffer TileListsBuf {
@@ -57,8 +57,6 @@ vec3 sky_ray_dir(vec2 screen_uv) {
 #ifdef ENTRY_vis_shade_sky_cs
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-shared vec3 s_sky[16];
-
 vec3 finish_sky_fast(vec3 ray_dir, vec2 pixel) {
     vec2 screen_uv = pixel * frame.viewport.zw;
     vec3 hdr = vec3(0.0);
@@ -76,44 +74,13 @@ vec3 finish_sky_fast(vec3 ray_dir, vec2 pixel) {
 
 void main() {
     uint slot = gl_WorkGroupID.y * 65535u + gl_WorkGroupID.x;
-    // The final dispatch row may be padded. WebGPU cannot prove a count
-    // loaded from storage uniform: every lane must reach the coarse sky
-    // barrier, even in a padding group. Never read a padded tile index.
-    bool valid_tile = slot < tile_lists[0];
-    uint tile_id = 0u;
-    if (valid_tile) { tile_id = tile_lists[4u + slot]; }
-    ivec2 tile_origin = ivec2(int(tile_id & 0xFFFFu) * 8, int(tile_id >> 16u) * 8);
-    ivec2 px = tile_origin + ivec2(gl_LocalInvocationID.xy);
-    ivec2 sz = imageSize(hdr_out);
-
-    if (shade_u.opts.y != 0u) {
-        uint tid = gl_LocalInvocationIndex;
-        if (valid_tile && tid < 16u) {
-            uint cx = tid & 3u;
-            uint cy = tid >> 2u;
-            vec2 sample_px = min(
-                vec2(tile_origin) + vec2(float(cx) * 2.0 + 1.0, float(cy) * 2.0 + 1.0),
-                vec2(sz) - vec2(0.5)
-            );
-            vec3 ray = sky_ray_dir(sample_px * frame.viewport.zw);
-            s_sky[tid] = finish_sky_fast(ray, sample_px);
-        }
-        barrier();
-        if (valid_tile && px.x < sz.x && px.y < sz.y) {
-            vec2 g = clamp((vec2(gl_LocalInvocationID.xy) - vec2(0.5)) * 0.5, vec2(0.0), vec2(3.0));
-            uvec2 g0 = min(uvec2(floor(g)), uvec2(2u));
-            vec2 f = g - vec2(g0);
-            uint row0 = g0.y * 4u + g0.x;
-            uint row1 = row0 + 4u;
-            vec3 c0 = mix(s_sky[row0], s_sky[row0 + 1u], f.x);
-            vec3 c1 = mix(s_sky[row1], s_sky[row1 + 1u], f.x);
-            vec3 rad = mix(c0, c1, f.y);
-            imageStore(hdr_out, px, pack_output_color(rad, vec3(0.0), true));
-        }
+    if (slot >= tile_lists[0]) {
         return;
     }
-
-    if (!valid_tile || px.x >= sz.x || px.y >= sz.y) {
+    uint tile_id = tile_lists[4u + slot];
+    ivec2 px = ivec2(int(tile_id & 0xFFFFu) * 8, int(tile_id >> 16u) * 8) + ivec2(gl_LocalInvocationID.xy);
+    ivec2 sz = imageSize(hdr_out);
+    if (px.x >= sz.x || px.y >= sz.y) {
         return;
     }
     vec2 pixel = vec2(px) + vec2(0.5);

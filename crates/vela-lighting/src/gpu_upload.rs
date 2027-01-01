@@ -108,6 +108,7 @@ impl LitRenderer {
         let hdr_cfg_on = false;
         self.render_method = s.render_method;
         self.render_config = s.render_config;
+        self.split_cutouts_active = s.split_cutouts;
         let hdr_on = cfg!(feature = "hdr")
             && hdr_cfg_on
             && s.stage_enabled(STAGE_HDR)
@@ -131,7 +132,7 @@ impl LitRenderer {
             // culling cannot run (4x MSAA or disabled depth prepass).
             mask &= !(STAGE_GTAO | STAGE_BENT_NORMAL | STAGE_CONTACT_SHADOWS);
             let fp = s.render_config.forward_plus;
-            if (fp.msaa_samples >= 4 || !fp.depth_prepass)
+            if (fp.msaa_samples >= 4 || !fp.z_prepass)
                 && let Some(occ) = &mut self.occlusion
             {
                 occ.pyramid.valid = false;
@@ -279,17 +280,12 @@ impl LitRenderer {
             let distance_blur = self.vis_resolve.mips.is_some() && !self.vis_resolve.linear_output;
             #[cfg(not(feature = "mip-blur"))]
             let distance_blur = false;
-            #[cfg(feature = "clustered-lights")]
-            let n_lights = inputs.local_lights.len() as u32;
-            #[cfg(not(feature = "clustered-lights"))]
-            let n_lights = 0u32;
             #[cfg(feature = "render-hybrid")]
             let method_hdr = if s.render_method == crate::RenderMethod::Hybrid {
                 let uses = crate::gpu_hybrid::hybrid_uses_compute_resolve(
                     s,
                     inputs.width,
                     inputs.height,
-                    n_lights,
                     self.discrete_gpu,
                 );
                 self.hybrid_compute_resolve = uses;
@@ -299,10 +295,7 @@ impl LitRenderer {
                 s.render_method.needs_hdr_scratch()
             };
             #[cfg(not(feature = "render-hybrid"))]
-            let method_hdr = {
-                let _ = n_lights;
-                s.render_method.needs_hdr_scratch()
-            };
+            let method_hdr = s.render_method.needs_hdr_scratch();
             let raw_hdr_output = self.vis_resolve.linear_output
                 || (hdr_on && method_hdr && !self.vis_resolve.edge_aa && !distance_blur);
             if raw_hdr_output {

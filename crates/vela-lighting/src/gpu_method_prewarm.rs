@@ -14,7 +14,10 @@ impl LitRenderer {
     /// [`crate::LightingSettings::render_method`].
     pub fn prepare_method(&mut self, method: RenderMethod) -> PipelineSet {
         match method {
-            RenderMethod::ForwardLdr | RenderMethod::VisibilityPrepass => {}
+            RenderMethod::Hybrid => {
+                #[cfg(feature = "render-hybrid")]
+                self.prepare_vis_compute();
+            }
             #[cfg(feature = "render-forward-plus")]
             RenderMethod::ForwardPlus => {
                 if self.forward_plus.is_none() {
@@ -22,72 +25,29 @@ impl LitRenderer {
                     self.forward_plus = Some(state);
                 }
             }
-            #[cfg(feature = "render-deferred-tiled")]
-            RenderMethod::DeferredTiled => self.prepare_deferred_tiled(),
-            #[cfg(feature = "render-vis-compute")]
-            RenderMethod::VisTileCompute => self.prepare_vis_compute(),
-            #[cfg(feature = "render-vrs-coarse")]
-            RenderMethod::CoarseVrs => self.prepare_vrs_coarse(),
-            #[cfg(feature = "render-sw-raster")]
-            RenderMethod::HybridRaster => self.prepare_sw_raster(),
-            #[cfg(feature = "render-visibility-true")]
-            RenderMethod::TrueVisibility => {
-                let device = &self.device;
-                self.true_vis
-                    .get_or_insert_with(|| crate::gpu_true_vis::TrueVisState::new(device))
-                    .sync_map_wraps(device, &self.map_wraps);
-            }
-            // Picks between these by the frame.
-            #[cfg(feature = "render-hybrid")]
-            RenderMethod::Hybrid => {
-                self.prepare_deferred_tiled();
-                self.prepare_vis_compute();
-                self.prepare_vrs_coarse();
-                self.prepare_sw_raster();
-            }
         }
         let mut set = PipelineSet::with_capacity(MAX_METHOD_PIPELINES);
         self.add_method_pipelines(&mut set);
         set
     }
 
-    #[cfg(feature = "render-deferred-tiled")]
-    pub fn prepare_deferred_tiled(&mut self) {
-        self.deferred_tiled.get_or_insert_with(|| {
-            crate::gpu_deferred_tiled::DeferredTiledState::new(
+    /// Shared bind-group layouts and lazy pipelines for `render-hybrid` compute resolve.
+    #[cfg(feature = "render-hybrid")]
+    pub fn vis_compute_pipelines(&self) -> &crate::gpu_vis_compute::VisComputePipelines {
+        self.vis_compute_pipelines.get_or_init(|| {
+            crate::gpu_vis_compute::VisComputePipelines::new(
                 &self.device,
                 &self.lit_compute_bgl,
                 &self.instances_bgl,
             )
-        });
+        })
     }
 
-    #[cfg(feature = "render-vis-compute")]
+    #[cfg(feature = "render-hybrid")]
     pub fn prepare_vis_compute(&mut self) {
-        self.vis_compute.get_or_insert_with(|| {
-            crate::gpu_vis_compute::VisComputeState::new(
-                &self.device,
-                &self.lit_compute_bgl,
-                &self.instances_bgl,
-            )
-        });
-    }
-
-    #[cfg(feature = "render-vrs-coarse")]
-    pub fn prepare_vrs_coarse(&mut self) {
-        self.vrs_coarse.get_or_insert_with(|| {
-            crate::gpu_vrs_coarse::VrsCoarseState::new(
-                &self.device,
-                &self.lit_compute_bgl,
-                &self.instances_bgl,
-            )
-        });
-    }
-
-    #[cfg(feature = "render-sw-raster")]
-    pub fn prepare_sw_raster(&mut self) {
-        self.sw_raster
-            .get_or_insert_with(|| crate::gpu_sw_raster::SwRasterState::new(&self.device));
+        let _ = self.vis_compute_pipelines();
+        self.vis_compute
+            .get_or_insert_with(|| crate::gpu_vis_compute::VisComputeState::new(&self.device));
     }
 
     /// Pipelines of every method that was drawn with or prepared.
@@ -110,55 +70,9 @@ impl LitRenderer {
                 .add(&state.tonemap_raw)
                 .add(&state.msaa_composite);
         }
-        #[cfg(feature = "render-deferred-tiled")]
-        if let Some(state) = &self.deferred_tiled {
-            set.add(&state.pipeline);
-        }
-        #[cfg(feature = "render-vis-compute")]
-        if let Some(state) = &self.vis_compute {
-            set.add(&state.reset_pipeline)
-                .add(&state.classify_pipeline)
-                .add(&state.prepare_pipeline)
-                .add(&state.sky_pipeline)
-                .add(&state.fast_pipeline)
-                .add(&state.full_pipeline);
-        }
-        #[cfg(feature = "render-vrs-coarse")]
-        if let Some(state) = &self.vrs_coarse {
-            set.add(&state.pipeline);
-        }
-        #[cfg(feature = "render-sw-raster")]
-        if let Some(state) = &self.sw_raster {
-            set.add(&state.clear_pipeline)
-                .add(&state.reset_hw_pipeline)
-                .add(&state.depth_pipeline)
-                .add(&state.prepare_pipeline)
-                .add(&state.vis_pipeline)
-                .add(&state.merge_pipeline);
-        }
-        #[cfg(feature = "render-visibility-true")]
-        if let Some(state) = &self.true_vis {
-            for pipeline in &state.cs {
-                set.add(pipeline);
-            }
-            let render = &state.render;
-            for pipeline in render.whole.iter().chain(&render.virtual_p) {
-                set.add(pipeline);
-            }
-            set.add(&render.decode_fs);
-            #[cfg(feature = "materials")]
-            for pipeline in render.tex_whole.iter().chain(&render.tex_virtual) {
-                set.add(pipeline);
-            }
-        }
-        #[cfg(not(any(
-            feature = "render-forward-plus",
-            feature = "render-deferred-tiled",
-            feature = "render-vis-compute",
-            feature = "render-vrs-coarse",
-            feature = "render-sw-raster",
-            feature = "render-visibility-true"
-        )))]
+        #[cfg(feature = "render-hybrid")]
+        self.vis_compute_pipelines().add_to(set);
+        #[cfg(not(any(feature = "render-forward-plus", feature = "render-hybrid")))]
         let _ = set;
     }
 }

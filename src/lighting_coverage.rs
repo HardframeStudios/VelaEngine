@@ -1,6 +1,4 @@
 //! Which draws of a view or a shadow may discard pixels, see [`super::gpu_coverage`].
-#[cfg(feature = "advanced-lighting")]
-use super::gpu_coverage::CLUSTER_JOB_TEXTURED;
 use super::{
     LightingPipeline,
     gpu_coverage::{CLUSTER_JOB_CUTOUT, Coverage, DAG_JOB_CUTOUT},
@@ -122,81 +120,15 @@ pub struct ShadowCoverages {
     pub combined: [Coverage; super::csm::MAX_CASCADES],
 }
 
-/// Mark flat textured clusters (`CLUSTER_JOB_TEXTURED`) and, when `mark_cutouts` is true
-/// (`split_cutouts == false`), non-opaque flat/DAG clusters (`CLUSTER_JOB_CUTOUT` / `DAG_JOB_CUTOUT`)
-/// so compute SW rasterization routes them to hardware rasterization.
-#[cfg(feature = "advanced-lighting")]
-pub fn mark_sw_material_jobs(
-    stream: &mut Stream,
-    table: &InstanceTable,
-    materials: &crate::texture::MaterialTable,
-    mark_cutouts: bool,
-) {
-    if stream.cluster_jobs.is_empty() && stream.dag_jobs.is_empty() {
-        return;
-    }
-    let count = materials.entries.len() as u32;
-    let layers = materials.base.texture.depth_or_array_layers();
-    let classify = |packed_row: u32| -> (bool, bool) {
-        let row = (packed_row & ROW_MASK) as usize;
-        let key = table.kind_of(row).key;
-        match key.material_id {
-            Some(i) if i < count => {
-                let non_opaque = materials
-                    .entries
-                    .get(i as usize)
-                    .is_some_and(|m| m.alpha != crate::texture::AlphaMode::Opaque);
-                (true, non_opaque)
-            }
-            Some(_) => (false, false),
-            None => (key.base_map.is_some_and(|i| i < layers), false),
-        }
-    };
-    for job in &mut stream.cluster_jobs {
-        let (textured, non_opaque) = classify(job[0]);
-        if textured {
-            job[1] |= CLUSTER_JOB_TEXTURED;
-        }
-        if mark_cutouts && non_opaque {
-            job[1] |= CLUSTER_JOB_CUTOUT;
-        }
-    }
-    if mark_cutouts {
-        for [first, last] in stream.dag_jobs.as_chunks_mut::<2>().0 {
-            let (textured, non_opaque) = classify(first[0]);
-            if non_opaque || textured {
-                last[3] |= DAG_JOB_CUTOUT;
-            }
-        }
-    }
-}
-
 impl LightingPipeline {
-    /// Whether the active render method may run compute software rasterization in the prepass.
-    pub fn uses_sw_raster_prepass(&self, settings: &super::LightingSettings) -> bool {
-        #[cfg(feature = "render-sw-raster")]
-        if settings.render_method == super::RenderMethod::HybridRaster {
-            return settings.render_config.sw_raster.enable_sw_path;
-        }
-        #[cfg(feature = "render-hybrid")]
-        if settings.render_method == super::RenderMethod::Hybrid {
-            return settings.render_config.hybrid.enable_sw_raster;
-        }
-        let _ = settings;
-        false
-    }
-
     /// Leave `settings` to split only what has its pipelines, and remember it.
     pub fn settle_split(&mut self, settings: &mut super::LightingSettings) {
         #[cfg(feature = "hdr")]
         {
-            #[cfg(feature = "render-hybrid")]
-            let hybrid_hsr = settings.render_method == super::RenderMethod::Hybrid
-                && settings.render_config.hybrid.enable_solid_hsr;
-            #[cfg(not(feature = "render-hybrid"))]
-            let hybrid_hsr = false;
-            settings.split_cutouts =
-                (settings.split_cutouts || hybrid_hsr) && self.renderer.solid_ready();
+            settings.split_cutouts = (settings.split_cutouts
+                || (settings.render_method == super::RenderMethod::Hybrid
+                    && settings.render_config.hybrid.enable_solid_hsr))
+                && self.renderer.solid_ready();
         }
         #[cfg(feature = "csm")]
         {
@@ -234,13 +166,6 @@ impl LightingPipeline {
         let rows = self.row_coverages(view, prepass && settings.split_cutouts);
         let all_solid = rows.all_solid(StreamInput::from(view).rows);
         let coverage = rows.mark(&mut stream, lod_fade);
-        #[cfg(feature = "advanced-lighting")]
-        if prepass
-            && self.uses_sw_raster_prepass(settings)
-            && let Some(table) = self.materials.table.as_ref()
-        {
-            mark_sw_material_jobs(&mut stream, &view.table, table, !rows.split);
-        }
         self.color = stream;
         self.whole_batches.all_solid = all_solid;
         coverage

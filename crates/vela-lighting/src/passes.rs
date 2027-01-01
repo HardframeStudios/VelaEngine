@@ -93,32 +93,16 @@ pub fn all_pass_contracts() -> Vec<ShaderContract> {
             ]),
             #[cfg(feature = "render-forward-plus")]
             "z_prepass" => {}
-            #[cfg(feature = "render-deferred-tiled")]
-            "deferred_tiled" => {}
-            #[cfg(feature = "render-vis-compute")]
+            #[cfg(feature = "render-hybrid")]
             "vis_classify" | "vis_compute_shade" => {}
-            #[cfg(feature = "render-vrs-coarse")]
-            "vrs_coarse" => {}
-            #[cfg(feature = "render-sw-raster")]
-            "sw_raster" => {}
-            #[cfg(feature = "render-visibility-true")]
-            "true_vis" => {}
             _ => passes.push(contract),
         }
     }
     let extra: &[fn() -> Vec<ShaderContract>] = &[
         #[cfg(feature = "render-forward-plus")]
         crate::forward_plus_contracts::all_contracts,
-        #[cfg(feature = "render-deferred-tiled")]
-        crate::deferred_tiled_contracts::all_contracts,
-        #[cfg(feature = "render-vis-compute")]
+        #[cfg(feature = "render-hybrid")]
         crate::vis_compute_contracts::all_contracts,
-        #[cfg(feature = "render-vrs-coarse")]
-        crate::vrs_coarse_contracts::all_contracts,
-        #[cfg(feature = "render-sw-raster")]
-        crate::sw_raster_contracts::all_contracts,
-        #[cfg(feature = "render-visibility-true")]
-        crate::true_vis_contracts::all_contracts,
     ];
     for f in extra {
         passes.extend(f());

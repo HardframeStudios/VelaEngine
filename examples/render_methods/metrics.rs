@@ -51,7 +51,7 @@ pub fn median_opt(samples: &mut [f64]) -> Option<f64> {
     Some(Stats::compute(samples).p50)
 }
 
-/// Full-reference image parity metrics against the `VisibilityPrepass` baseline frame.
+/// Full-reference image parity metrics against the `Hybrid (Fragment Ref)` baseline frame.
 #[derive(Clone, Copy, Debug)]
 pub struct ImageQuality {
     /// Peak Signal-to-Noise Ratio across RGB channels in decibels (`100.0` = identical).

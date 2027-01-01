@@ -25,7 +25,7 @@ Conventions: RH, `+Y` up, cam `−Z`, reverse-Z (`near→1, far→0`, `GreaterEq
 ## Hard Invariants (Cross-Cutting)
 
 - `App::step` updates state/transforms only (no window/GPU/render — keeps fixed-step and headless runs deterministic). `#[cfg(feature = "...")]` in your binary checks *your* crate, not `vela-engine`.
-- `vela-engine` defaults omit `pbr`, `advanced-lighting`, `ibl`, `asset`, `animation`, `npu` and optional render methods. Desktop demos have their own defaults in `examples/Cargo.toml`: run `cargo run --release --example garden` without feature flags.
+- `vela-engine` defaults include `render-hybrid` + `render-forward-plus`, and omit `pbr`, `advanced-lighting`, `ibl`, `asset`, `animation`, and `npu`. Desktop demos have their own defaults in `examples/Cargo.toml`: run `cargo run --release --example garden` without feature flags.
 - `world_matrix` / `is_visible` stay stale until `scene.update_world()`; never mutate transforms between `capture_view` and `render_captured`.
 - `prelude::Sphere` is `CloudSphere`, not `physics::Sphere` (import `vela::physics::Sphere as PhysSphere`).
 - Input uses `Actions<A>` (no `Input` struct). `SpotLight` cone = half-angle radians; `Camera::perspective` FOV = vertical degrees.

@@ -429,13 +429,7 @@ pub fn create_instances_bgl(device: &w::Device) -> w::BindGroupLayout {
         label: Some("vela-lighting instances bgl"),
         entries: &[w::BindGroupLayoutEntry {
             binding: 0,
-            visibility: if cfg!(any(
-                feature = "render-deferred-tiled",
-                feature = "render-vis-compute",
-                feature = "render-vrs-coarse",
-                feature = "render-sw-raster",
-                feature = "render-visibility-true"
-            )) {
+            visibility: if cfg!(feature = "render-hybrid") {
                 w::ShaderStages::VERTEX_FRAGMENT | w::ShaderStages::COMPUTE
             } else {
                 w::ShaderStages::VERTEX_FRAGMENT
@@ -458,11 +452,7 @@ pub fn create_lit_bgl(device: &w::Device) -> w::BindGroupLayout {
     )
 }
 
-#[cfg(any(
-    feature = "render-deferred-tiled",
-    feature = "render-vis-compute",
-    feature = "render-vrs-coarse"
-))]
+#[cfg(feature = "render-hybrid")]
 pub fn create_lit_compute_bgl(device: &w::Device) -> w::BindGroupLayout {
     crate::contracts::lit_group0_compute_contract("lit_compute").create_bind_group_layout(
         device,

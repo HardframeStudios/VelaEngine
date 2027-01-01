@@ -288,8 +288,6 @@ impl LightingPipeline {
         if self.materials.group.is_none() || self.color.buffer.is_none() {
             return;
         }
-        #[cfg(feature = "clustered-lights")]
-        self.renderer.ensure_light_grid(encoder);
         #[cfg(feature = "ssr")]
         {
             let copy_hdr = self.settings.stage_enabled(vela_lighting::STAGE_SSR)

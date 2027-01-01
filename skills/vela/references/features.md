@@ -6,9 +6,9 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 
 ## Default-Feature Caveats
 
-- **Engine:** `default` includes `devtools`, `lighting`, `gpu-sand`, `clouds` and `virtual-geometry`. Use `default-features = false` for lean apps.
+- **Engine:** `default` includes `devtools`, `lighting`, `render-hybrid`, `render-forward-plus`, `gpu-sand`, `clouds` and `virtual-geometry`. Use `default-features = false` for lean apps.
 - **Desktop examples:** `vela-examples` in `examples/Cargo.toml` enables all demo targets, render methods and NPU support by default. From the workspace root use `cargo run --release --example garden`. For reduced builds select `-p vela-examples --no-default-features --features ...` including the target's `required-features`. Example presets are not engine features.
-- **OFF in engine `default` (must opt in):** `npu`, `render-*`, `advanced-lighting`, `surface-shader`, `textured-geometry`, `pbr`, `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `texture-render-target`, `ibl`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `hdr-transparency`, `parallax`, `baked-light`, `decals`, `hdr-water`, `hdr-liquid`, `gpu-crawlers`, `asset`, `asset-compress`, `asset-scene`, `asset-light`, `animation`, `time`, `replay`, `texture-buckets`, `texture-buckets-4`, `profile-bc`, `hud-images`, `ui-editor`.
+- **OFF in engine `default` (must opt in):** `npu`, `advanced-lighting`, `surface-shader`, `textured-geometry`, `pbr`, `pbr-parallax`, `pbr-glass`, `instance-uv-phase`, `texture-render-target`, `ibl`, `area-lights`, `local-shadows`, `spot-cookies`, `ssr`, `hdr-transparency`, `parallax`, `baked-light`, `decals`, `hdr-water`, `hdr-liquid`, `gpu-crawlers`, `asset`, `asset-compress`, `asset-scene`, `asset-light`, `animation`, `time`, `replay`, `texture-buckets`, `texture-buckets-4`, `profile-bc`, `hud-images`, `ui-editor`.
 
 ## Recipes (`default-features = false`)
 
@@ -33,7 +33,7 @@ Check effective gates: `cargo tree -e features -i vela-engine`; duplicates: `car
 | Build-time shader contracts (zero `wgpu`) / post serde | `shader-contracts` (`vela-post/contracts`, `vela-lighting/contracts`) · `post-serde` |
 | Audio EFX / strict physics serde | `audio-efx` (`vela-audio/efx`) · `physics-serde-strict` (`deny_unknown_fields`) |
 | Articulated ragdoll / 3D debug gizmos | `articulated` (`spatial`, opt-in) · `debug-draw` (`gpu`; included in `devtools`) |
-| Pluggable opaque render methods | `render-forward-plus`, `render-deferred-tiled`, `render-vis-compute`, `render-vrs-coarse`, `render-sw-raster`, `render-visibility-true`, `render-hybrid` (`gpu,hdr`, opt-in) |
+| Opaque render methods | `render-hybrid` (Hybrid Exact `8x8` compute resolve, in `default`), `render-forward-plus` (Z-prepass Forward+ with 1x/4x MSAA, in `default`); both require `gpu,hdr` |
 
 ## Implication Gotchas
 

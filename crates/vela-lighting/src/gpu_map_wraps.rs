@@ -45,7 +45,7 @@ impl MapWraps {
         }
     }
 
-    /// For surface fragment stages that invoke `parallax_uv` (prepass, forward lit, blend, true_vis decode/tex).
+    /// For surface fragment stages that invoke `parallax_uv` (prepass, forward lit, blend).
     pub fn surface_options(&self) -> w::PipelineCompilationOptions<'static> {
         map_surface_options(cfg!(feature = "materials") && self.get(), self.parallax())
     }

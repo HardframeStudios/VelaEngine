@@ -12,8 +12,8 @@ use anyhow::{Result, ensure};
 use vela::{
     gpu::wgpu as w,
     lighting::{
-        LightingPipeline, PassTimings, RenderMethod, RenderMethodConfig, RenderMethodStats,
-        STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS, STAGE_GTAO,
+        HybridResolve, LightingPipeline, PassTimings, RenderMethod, RenderMethodConfig,
+        RenderMethodStats, STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS, STAGE_GTAO,
     },
     time::Instant,
 };
@@ -26,8 +26,6 @@ pub const RES_SWEEP: [[u32; 2]; 3] = [[1280, 720], [1920, 1080], [2560, 1440]];
 pub enum QualityTier {
     Reference,
     Exact,
-    Balanced,
-    Legacy,
 }
 
 impl QualityTier {
@@ -35,8 +33,6 @@ impl QualityTier {
         match self {
             Self::Reference => "Ref",
             Self::Exact => "Exact",
-            Self::Balanced => "Bal",
-            Self::Legacy => "LDR",
         }
     }
 }
@@ -61,47 +57,85 @@ impl MethodVariant {
     }
 }
 
-/// Build the full ordered list of compiled benchmark variants, optionally filtered to `only`.
-/// Always keeps `VisibilityPrepass` first as the quality reference baseline.
+/// Build the ordered list of compiled benchmark variants, optionally filtered to `only`.
+/// Always keeps both `Hybrid (Fragment Ref)` baselines first (with and without screen-space AO/contact).
 pub fn build_variants(only: Option<RenderMethod>) -> Vec<MethodVariant> {
-    let mut all = Vec::with_capacity(14);
+    let mut all = Vec::with_capacity(7);
     let base = RenderMethodConfig::default();
-    let mut add = |key: &str, label: &str, tier, method, config| {
+    let mut add = |key: &str, label: &str, tier, method, config, without_screen_space| {
         all.push(MethodVariant {
             key: key.into(),
             label: label.into(),
             tier,
             method,
             config,
-            // Neither has the normals that the two effects read.
-            without_screen_space: match method {
-                RenderMethod::ForwardLdr => true,
-                #[cfg(feature = "render-forward-plus")]
-                RenderMethod::ForwardPlus => true,
-                _ => false,
-            },
+            without_screen_space,
         });
     };
 
+    let mut frag_ref = base;
+    frag_ref.hybrid.resolve = HybridResolve::Fragment;
+    frag_ref.hybrid.enable_solid_hsr = false;
     add(
-        "vis-prepass",
-        "VisPrepass (Ref)",
+        "hybrid-ref",
+        "Hybrid (Fragment Ref)",
         QualityTier::Reference,
-        RenderMethod::VisibilityPrepass,
-        base,
+        RenderMethod::Hybrid,
+        frag_ref,
+        false,
     );
     add(
-        "forward-ldr",
-        "ForwardLdr",
-        QualityTier::Legacy,
-        RenderMethod::ForwardLdr,
-        base,
+        "hybrid-ref-plain",
+        "Hybrid (Fragment Ref, no AO/contact)",
+        QualityTier::Reference,
+        RenderMethod::Hybrid,
+        frag_ref,
+        true,
     );
+
+    let mut auto_cfg = base;
+    auto_cfg.hybrid.resolve = HybridResolve::Auto;
+    auto_cfg.hybrid.enable_solid_hsr = false;
+    add(
+        "hybrid-auto",
+        "Hybrid Exact (Auto)",
+        QualityTier::Exact,
+        RenderMethod::Hybrid,
+        auto_cfg,
+        false,
+    );
+
+    let mut hsr_cfg = base;
+    hsr_cfg.hybrid.resolve = HybridResolve::Auto;
+    hsr_cfg.hybrid.enable_solid_hsr = true;
+    add(
+        "hybrid-hsr",
+        "Hybrid Exact (HSR)",
+        QualityTier::Exact,
+        RenderMethod::Hybrid,
+        hsr_cfg,
+        false,
+    );
+
+    #[cfg(feature = "render-hybrid")]
+    {
+        let mut compute_cfg = base;
+        compute_cfg.hybrid.resolve = HybridResolve::Compute;
+        compute_cfg.hybrid.enable_solid_hsr = false;
+        add(
+            "hybrid-compute",
+            "Hybrid Exact (Compute)",
+            QualityTier::Exact,
+            RenderMethod::Hybrid,
+            compute_cfg,
+            false,
+        );
+    }
 
     #[cfg(feature = "render-forward-plus")]
     {
         let mut c1 = base;
-        c1.forward_plus.depth_prepass = true;
+        c1.forward_plus.z_prepass = true;
         c1.forward_plus.msaa_samples = 1;
         add(
             "forward-plus-1x",
@@ -109,6 +143,7 @@ pub fn build_variants(only: Option<RenderMethod>) -> Vec<MethodVariant> {
             QualityTier::Exact,
             RenderMethod::ForwardPlus,
             c1,
+            true,
         );
         let mut c4 = c1;
         c4.forward_plus.msaa_samples = 4;
@@ -118,115 +153,12 @@ pub fn build_variants(only: Option<RenderMethod>) -> Vec<MethodVariant> {
             QualityTier::Exact,
             RenderMethod::ForwardPlus,
             c4,
+            true,
         );
-    }
-
-    #[cfg(feature = "render-deferred-tiled")]
-    {
-        let mut c = base;
-        c.deferred_tiled.use_25d_mask = true;
-        c.deferred_tiled.max_tile_lights = 256;
-        add(
-            "deferred-tiled",
-            "DeferredTiled (2.5D LDS)",
-            QualityTier::Exact,
-            RenderMethod::DeferredTiled,
-            c,
-        );
-    }
-
-    #[cfg(feature = "render-vis-compute")]
-    {
-        let mut ce = base;
-        ce.vis_compute.coarse_sky_clouds = false;
-        ce.vis_compute.split_fast_opaque = true;
-        add(
-            "vis-compute-exact",
-            "VisTileCompute (Exact)",
-            QualityTier::Exact,
-            RenderMethod::VisTileCompute,
-            ce,
-        );
-        let mut cs = ce;
-        cs.vis_compute.coarse_sky_clouds = true;
-        add(
-            "vis-compute-sky",
-            "VisTileCompute (CoarseSky)",
-            QualityTier::Balanced,
-            RenderMethod::VisTileCompute,
-            cs,
-        );
-    }
-
-    #[cfg(feature = "render-vrs-coarse")]
-    add(
-        "coarse-vrs",
-        "CoarseVrs (Balanced)",
-        QualityTier::Balanced,
-        RenderMethod::CoarseVrs,
-        base,
-    );
-
-    #[cfg(feature = "render-sw-raster")]
-    add(
-        "sw-raster",
-        "HybridRaster (SW+HW)",
-        QualityTier::Exact,
-        RenderMethod::HybridRaster,
-        base,
-    );
-
-    #[cfg(feature = "render-visibility-true")]
-    add(
-        "true-vis",
-        "TrueVisibility (Analytic)",
-        QualityTier::Exact,
-        RenderMethod::TrueVisibility,
-        base,
-    );
-
-    #[cfg(feature = "render-hybrid")]
-    {
-        use vela::lighting::HybridQuality;
-        for (k, l, t, q) in [
-            (
-                "hybrid-exact",
-                "Hybrid (Exact)",
-                QualityTier::Exact,
-                HybridQuality::Exact,
-            ),
-            (
-                "hybrid-balanced",
-                "Hybrid (Balanced)",
-                QualityTier::Balanced,
-                HybridQuality::Balanced,
-            ),
-            (
-                "hybrid-perf",
-                "Hybrid (Perf)",
-                QualityTier::Balanced,
-                HybridQuality::Performance,
-            ),
-        ] {
-            let mut c = base;
-            c.hybrid.quality = q;
-            add(k, l, t, RenderMethod::Hybrid, c);
-        }
     }
 
     if let Some(filter) = only {
         all.retain(|v| v.is_reference() || v.method == filter);
-    }
-    if let Some(reference) = all.first().cloned() {
-        all.insert(
-            1,
-            MethodVariant {
-                key: "vis-prepass-plain".into(),
-                label: "VisPrepass (Ref, no AO/contact)".into(),
-                without_screen_space: true,
-                ..reference
-            },
-        );
     }
     all
 }
@@ -244,7 +176,6 @@ pub struct BenchConfig {
     /// Turns the frames of a variant are split into. The variants alternate, so that a change
     /// of the GPU clock or another program on it meets all of them.
     pub rounds: u32,
-    pub sw_cluster_px: Option<f32>,
     pub moving: bool,
     pub run_switch_test: bool,
     pub json_path: Option<String>,
@@ -468,13 +399,7 @@ pub struct GpuCtx<'a> {
 /// Run the full multi-scenario x multi-method x multi-resolution benchmark suite.
 pub fn run_suite(adapter: &w::Adapter, gpu: GpuCtx<'_>, cfg: &BenchConfig) -> Result<SuiteReport> {
     let info = adapter.get_info();
-    let mut variants = build_variants(cfg.method_filter);
-    if let Some(px) = cfg.sw_cluster_px {
-        for variant in &mut variants {
-            variant.config.sw_raster.max_cluster_pixels = px;
-            variant.config.hybrid.sw_cluster_px = px;
-        }
-    }
+    let variants = build_variants(cfg.method_filter);
     ensure!(!variants.is_empty(), "no rendering variants selected");
 
     let mut scratch = BenchScratch::new();
@@ -776,11 +701,12 @@ pub fn run_switch_stress_test(
             pipe.settings.render_config = RenderMethodConfig::default();
             pipe.settings.render_config.forward_plus.msaa_samples =
                 if loop_idx % 2 == 1 { 4 } else { 1 };
-            pipe.settings.render_config.hybrid.quality = match loop_idx % 3 {
-                0 => vela::lighting::HybridQuality::Exact,
-                1 => vela::lighting::HybridQuality::Balanced,
-                _ => vela::lighting::HybridQuality::Performance,
+            pipe.settings.render_config.hybrid.resolve = match loop_idx % 3 {
+                0 => HybridResolve::Auto,
+                1 => HybridResolve::Fragment,
+                _ => HybridResolve::Compute,
             };
+            pipe.settings.render_config.hybrid.enable_solid_hsr = loop_idx % 2 == 1;
 
             let t0 = Instant::now();
             pipe.render(gpu.queue, &mut built.scene, built.camera, &view)?;

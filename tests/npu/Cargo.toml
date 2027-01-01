@@ -12,7 +12,7 @@ test = false
 staging = ["dep:vela"]
 # Reuse the branch's actual render_methods scenes and image metrics, not a proxy shader.
 render = [
-    "dep:vela", "dep:glam", "vela/lighting", "vela/render-forward-plus", "vela/render-visibility-true", "vela/render-hybrid", "vela/devtools", "vela/virtual-geometry",
+    "dep:vela", "dep:glam", "vela/lighting", "vela/render-forward-plus", "vela/render-hybrid", "vela/devtools", "vela/virtual-geometry",
     "vela/aerial-perspective", "vela/mip-blur", "vela/sunset-clouds", "vela/glsl", "advanced-lighting", "texture-rgba8",
     "vela/morph-targets", "vela/gpu-skinning", "vela/contact-filter",
 ]

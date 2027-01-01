@@ -1,11 +1,5 @@
 //! End-to-end GPU parity & real-time switching tests across all compiled `RenderMethod` variants.
-#![cfg(all(
-    feature = "render-forward-plus",
-    feature = "render-visibility-true",
-    feature = "render-hybrid",
-    feature = "lighting",
-    not(target_arch = "wasm32")
-))]
+#![cfg(all(feature = "gpu", feature = "lighting", not(target_arch = "wasm32")))]
 
 use crate::{
     forward_plus::{parity_scene, rgb_parity},
@@ -16,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use vela::{
     gpu::wgpu as w,
     lighting::{
-        HybridQuality, LightingPipeline, RenderMethod, STAGE_ALL, STAGE_HEIGHT_FOG, gpu::Occlusion,
+        HybridResolve, LightingPipeline, RenderMethod, STAGE_ALL, STAGE_HEIGHT_FOG, gpu::Occlusion,
     },
     prelude::*,
 };
@@ -55,36 +49,85 @@ fn all_render_methods_match_reference_and_switch_live_without_errors() -> Result
         read_pixels(&device, &queue, &target)
     };
 
-    pipe.settings.render_method = RenderMethod::VisibilityPrepass;
+    // Baseline: Hybrid Exact with fragment resolve and non-HSR prepass.
+    pipe.settings.render_method = RenderMethod::Hybrid;
+    pipe.settings.render_config.hybrid.resolve = HybridResolve::Fragment;
+    pipe.settings.render_config.hybrid.enable_solid_hsr = false;
     let ref_rgba = render_once(&mut pipe, &mut scene)?;
 
-    // Check every compiled rendering method against VisibilityPrepass reference.
-    let checks: &[(RenderMethod, Option<HybridQuality>, f64)] = &[
-        (RenderMethod::DeferredTiled, None, 55.0),
-        (RenderMethod::VisTileCompute, None, 55.0),
-        (RenderMethod::CoarseVrs, None, 34.0),
-        (RenderMethod::HybridRaster, None, 55.0),
-        (RenderMethod::TrueVisibility, None, 55.0),
-        (RenderMethod::Hybrid, Some(HybridQuality::Exact), 42.0),
-        (RenderMethod::Hybrid, Some(HybridQuality::Balanced), 38.0),
-        (RenderMethod::Hybrid, Some(HybridQuality::Performance), 33.5),
+    // Check Hybrid (Auto + HSR) and, when compiled, Hybrid (Compute + HSR).
+    let hybrid_checks: &[(&str, HybridResolve, bool, f64)] = &[
+        ("Hybrid (Auto + HSR)", HybridResolve::Auto, true, 42.0),
+        #[cfg(feature = "render-hybrid")]
+        ("Hybrid (Compute + HSR)", HybridResolve::Compute, true, 42.0),
     ];
 
-    for &(method, quality, min_psnr) in checks {
-        pipe.settings.render_method = method;
-        if let Some(q) = quality {
-            pipe.settings.render_config.hybrid.quality = q;
-        }
+    for &(label, resolve, hsr, min_psnr) in hybrid_checks {
+        pipe.settings.render_method = RenderMethod::Hybrid;
+        pipe.settings.render_config.hybrid.resolve = resolve;
+        pipe.settings.render_config.hybrid.enable_solid_hsr = hsr;
         let img = render_once(&mut pipe, &mut scene)?;
         let (psnr, mean) = rgb_parity(&ref_rgba, &img);
         ensure!(
             psnr >= min_psnr,
-            "{method:?} ({quality:?}) PSNR {psnr:.2} dB < {min_psnr:.1} dB (mean diff {mean:.2}/255)"
+            "{label} PSNR {psnr:.2} dB < {min_psnr:.1} dB (mean diff {mean:.2}/255)"
         );
     }
 
-    // Real-time frame-by-frame cycling across every compiled method (2 full loops).
+    // Check Forward+ (1x Z-prepass & 4x MSAA) against Hybrid (Fragment) without screen-space AO/contact.
+    #[cfg(feature = "render-forward-plus")]
+    {
+        use vela::lighting::{STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS, STAGE_GTAO};
+
+        let base_stages = (STAGE_ALL | STAGE_HEIGHT_FOG)
+            & !(STAGE_GTAO | STAGE_BENT_NORMAL | STAGE_CONTACT_SHADOWS);
+        pipe.settings.stages = base_stages;
+        pipe.settings.render_method = RenderMethod::Hybrid;
+        pipe.settings.render_config.hybrid.resolve = HybridResolve::Fragment;
+        pipe.settings.render_config.hybrid.enable_solid_hsr = false;
+        let base_ref = render_once(&mut pipe, &mut scene)?;
+
+        pipe.settings.stages = STAGE_ALL | STAGE_HEIGHT_FOG;
+        for (msaa, min_psnr) in [(1, 42.0), (4, 26.0)] {
+            pipe.settings.render_method = RenderMethod::ForwardPlus;
+            pipe.settings.render_config.forward_plus.z_prepass = true;
+            pipe.settings.render_config.forward_plus.msaa_samples = msaa;
+            let img = render_once(&mut pipe, &mut scene)?;
+            let (psnr, mean) = rgb_parity(&base_ref, &img);
+            ensure!(
+                psnr >= min_psnr,
+                "ForwardPlus {msaa}x PSNR {psnr:.2} dB < {min_psnr:.1} dB (mean diff {mean:.2}/255)"
+            );
+        }
+    }
+
+    // Real-time frame-by-frame live switching across Hybrid sub-paths and every compiled method.
+    pipe.settings.stages = STAGE_ALL | STAGE_HEIGHT_FOG;
     for _ in 0..2 {
+        pipe.settings.render_method = RenderMethod::Hybrid;
+        pipe.settings.render_config.hybrid.resolve = HybridResolve::Fragment;
+        pipe.settings.render_config.hybrid.enable_solid_hsr = false;
+        pipe.render(&queue, &mut scene, cam, &view)?;
+
+        pipe.settings.render_config.hybrid.resolve = HybridResolve::Auto;
+        pipe.settings.render_config.hybrid.enable_solid_hsr = true;
+        pipe.render(&queue, &mut scene, cam, &view)?;
+
+        #[cfg(feature = "render-hybrid")]
+        {
+            pipe.settings.render_config.hybrid.resolve = HybridResolve::Compute;
+            pipe.settings.render_config.hybrid.enable_solid_hsr = true;
+            pipe.render(&queue, &mut scene, cam, &view)?;
+        }
+
+        #[cfg(feature = "render-forward-plus")]
+        for msaa in [1, 4] {
+            pipe.settings.render_method = RenderMethod::ForwardPlus;
+            pipe.settings.render_config.forward_plus.z_prepass = true;
+            pipe.settings.render_config.forward_plus.msaa_samples = msaa;
+            pipe.render(&queue, &mut scene, cam, &view)?;
+        }
+
         for &method in RenderMethod::all_available() {
             pipe.settings.render_method = method;
             pipe.render(&queue, &mut scene, cam, &view)?;

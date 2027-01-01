@@ -497,3 +497,13 @@ fn clouds_are_ready() -> Result<()> {
     };
     check_with("clouds", false, setup, fill)
 }
+
+#[cfg(feature = "render-hybrid")]
+#[test]
+fn hybrid_compute_frame_is_ready() -> Result<()> {
+    check("hybrid compute", |pipe, _| {
+        pipe.settings.render_method = lighting::RenderMethod::Hybrid;
+        pipe.settings.render_config.hybrid.resolve = lighting::HybridResolve::Compute;
+        Ok(())
+    })
+}

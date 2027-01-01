@@ -67,55 +67,21 @@ pub use gpu_water::{HdrWaterConfig, HdrWaterPass, HdrWaterWave};
 pub use split::{HdrBlurMips, MipBlur};
 #[cfg(all(
     any(feature = "contracts", feature = "gpu"),
-    feature = "render-deferred-tiled"
-))]
-pub mod deferred_tiled_contracts;
-#[cfg(all(
-    any(feature = "contracts", feature = "gpu"),
     feature = "render-forward-plus"
 ))]
 pub mod forward_plus_contracts;
-#[cfg(feature = "render-deferred-tiled")]
-pub mod gpu_deferred_tiled;
 #[cfg(feature = "render-forward-plus")]
 pub mod gpu_forward_plus;
 #[cfg(feature = "render-hybrid")]
 pub mod gpu_hybrid;
-#[cfg(feature = "render-sw-raster")]
-pub mod gpu_sw_raster;
-#[cfg(feature = "render-visibility-true")]
-pub mod gpu_true_vis;
-#[cfg(feature = "render-visibility-true")]
-pub mod gpu_true_vis_types;
-#[cfg(feature = "render-vis-compute")]
+#[cfg(feature = "render-hybrid")]
 pub mod gpu_vis_compute;
-#[cfg(feature = "render-vrs-coarse")]
-pub mod gpu_vrs_coarse;
 pub mod render_method;
-#[cfg(all(
-    any(feature = "contracts", feature = "gpu"),
-    feature = "render-sw-raster"
-))]
-pub mod sw_raster_contracts;
-#[cfg(all(
-    any(feature = "contracts", feature = "gpu"),
-    feature = "render-visibility-true"
-))]
-pub mod true_vis_contracts;
-#[cfg(all(
-    any(feature = "contracts", feature = "gpu"),
-    feature = "render-vis-compute"
-))]
+#[cfg(all(any(feature = "contracts", feature = "gpu"), feature = "render-hybrid"))]
 pub mod vis_compute_contracts;
-#[cfg(all(
-    any(feature = "contracts", feature = "gpu"),
-    feature = "render-vrs-coarse"
-))]
-pub mod vrs_coarse_contracts;
 pub use render_method::{
-    CoarseVrsConfig, DeferredTiledConfig, ForwardPlusConfig, HybridConfig, HybridQuality,
-    HybridRasterConfig, HybridTuning, RenderMethod, RenderMethodConfig, RenderMethodStats,
-    TrueVisibilityConfig, VisTileComputeConfig,
+    ForwardPlusConfig, HybridConfig, HybridResolve, HybridTuning, RenderMethod, RenderMethodConfig,
+    RenderMethodStats,
 };
 pub mod volumetric;
 #[cfg(feature = "sunset-clouds")]

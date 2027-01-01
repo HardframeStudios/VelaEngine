@@ -1,6 +1,6 @@
 # Lighting: Sun, Fill, Local Lights, Area Lights, Local Shadows & HDR Cameras
 
-Features: `vela::lights` (base); `lighting` (`csm, shadow-cache, hdr, gtao, contact-shadows, clustered-lights, volumetric-fog`, no `gpu`); `area-lights`; `local-shadows`; `spot-cookies`; `parallax`; `ssr`; `height-fog`; `mip-blur`; `hdr-transparency`; `decals`; `gpu-crawlers`; `hdr-water`; `hdr-liquid`; `baked-light`; `surface-shader`.
+Features: `vela::lights` (base); `lighting` (`csm, shadow-cache, hdr, gtao, contact-shadows, clustered-lights, volumetric-fog`, no `gpu`); `render-hybrid`, `render-forward-plus` (in `default`, require `gpu,hdr`); `area-lights`; `local-shadows`; `spot-cookies`; `parallax`; `ssr`; `height-fog`; `mip-blur`; `hdr-transparency`; `decals`; `gpu-crawlers`; `hdr-water`; `hdr-liquid`; `baked-light`; `surface-shader`.
 
 ## Contents
 
@@ -10,7 +10,7 @@ Features: `vela::lights` (base); `lighting` (`csm, shadow-cache, hdr, gtao, cont
 - [Baked Light (`baked-light`)](#baked-light-baked-light)
 - [Offscreen Linear-HDR Camera (PiP Scopes / Monitors)](#offscreen-linear-hdr-camera-pip-scopes--monitors)
 - [Surface Shader (`surface-shader`)](#surface-shader-surface-shader)
-- [Render Methods (`render-*`)](#render-methods-render-)
+- [Render Methods (`render-hybrid`, `render-forward-plus`)](#render-methods-render-hybrid-render-forward-plus)
 
 ## Invariants & Formulas
 
@@ -147,9 +147,9 @@ Surface app_surface(Surface s, uint id) { // s.p world, s.object_p, s.n, s.base 
 ```
 
 - **Execution scope:** runs in visibility resolve (whole and virtual meshes, baked light, and SSR hits). Does not run on transparents, non-`STAGE_HDR` frames, shadows, GTAO, or depth. No UVs or derivatives (`textureLod` only).
-- **Optional resolve-wide hooks** in the same source (not gated by mesh `App(id)`): `#define VELA_APP_INDIRECT` with `vec3 app_indirect(Surface s, vec3 bent, vec3 hemi)` transforms diffuse environment light before AO and baked sky replacement. `#define VELA_APP_CLOUD_LIGHT` with `vec2 app_cloud_light(vec2 p, float bias)` returns cloud density including bias and light in 0..1 in place of sunset noise (`sunset-clouds`). See `examples/shared/outdoor_fields.glsl`. No extra bindings. A surface shader can force a visibility resolve instead of compute in Hybrid; compare `vis-prepass` as a control.
+- **Optional resolve-wide hooks** in the same source (not gated by mesh `App(id)`): `#define VELA_APP_INDIRECT` with `vec3 app_indirect(Surface s, vec3 bent, vec3 hemi)` transforms diffuse environment light before AO and baked sky replacement. `#define VELA_APP_CLOUD_LIGHT` with `vec2 app_cloud_light(vec2 p, float bias)` returns cloud density including bias and light in 0..1 in place of sunset noise (`sunset-clouds`). See `examples/shared/outdoor_fields.glsl`. No extra bindings. A surface shader forces fragment resolve in `RenderMethod::Hybrid`; set `HybridResolve::Fragment` as a control.
 - **Native runtime:** `cargo npu devices` lists local endpoints without downloading. Examples prefer `ORT_DYLIB_PATH`, a bundled library or the verified cache. On a cache miss, automatic NPU demos under `cargo run` only fetch the pinned Core ML runtime when an Apple Neural Engine is detected and the model is available. On other hosts supply a runtime with an appropriate provider. Explicit inference with CPU support (`cargo npu garden`, `--froxels cpu`) can also fetch the pinned Windows/Linux x64 or arm64 build. `CARGO_NET_OFFLINE=true` prohibits downloads. The engine never downloads. The launcher accepts `--offline`, `--runtime PATH` and `--timeout SECONDS` per discovery or model probe. For a trusted vendor EP use `--plugin NAME=PATH` (repeatable) on the launcher or directly on Garden, Terrain or Volumetrics. With a plugin, supply its compatible runtime via `ORT_DYLIB_PATH` or use the general verified archive where supported. `--ep` and `--option` configure accelerators, not `--target cpu`.
-- **Offline fields**: existing `.field` maps work without ORT. Canopy requires the matching planting preset and covers the starting grove only. Cloud and canopy maps require `vis-prepass` or `hybrid`. Terrain visibility goes in material AO. Static fields cannot replace dynamic contact or sun shadows.
+- **Offline fields**: existing `.field` maps work without ORT. Canopy requires the matching planting preset and covers the starting grove only. Cloud and canopy maps require `RenderMethod::Hybrid` (`--method hybrid`). Terrain visibility goes in material AO. Static fields cannot replace dynamic contact or sun shadows.
 - **Weather** (native): `cargo npu garden --quality high --hz 24` or `cargo npu terrain`. Rust builds inputs from the example's geometry and bundled noise planes. A scene-trained ONNX model predicts world-space maps (256² × 4 or 512² × 10 mist levels). N compares stock; J light, K water, U snow/moss, F mist, Y crown shade; X changes live climate. `--baked` uses a portable `--weather FILE` instead of a `--weather-live REQUEST.json` worker. Keep inputs and requests with `--out DIR`; `--prepare-only` skips opening the scene. Only use trusted requests: they name native libraries. Pass renderer flags after `--`.
 - **Live light transport:** `cargo npu garden --transport --target npu --quality high --hz 24` (or `cargo npu terrain --transport`). This needs a live view, not `--baked`. The worker gathers the first graph's volume without framebuffer readback. A second FP16 ONNX graph integrates the fog column above each surface to attenuate sunlight, computes lower/upper RGB irradiance, and integrates 32 samples into 16 prefixes of shadowed in-scatter and opacity along 128×32 or 256×64 directions. GPU resolve interpolates by normal, direction and hit distance. Surface shadows, local lights, base height fog and sky stay on GPU.
 - **Garden shafts:** `--replace-shafts` trades the extra GPU shaft pass for transport's approximate canopy/cloud visibility, not moving CSM occluders. `7` toggles the GPU pass; `N` and `F` restore it when disabling transport or mist.
@@ -163,23 +163,16 @@ Surface app_surface(Surface s, uint id) { // s.p world, s.object_p, s.n, s.base 
 - **Texture limit & zero-compiler builds:** 16 sampled textures hold all features together except `texture-buckets*` (up to 28 with `texture-buckets-4`; check `gpu::required_resources()`). For zero runtime compiler, run `SurfaceShader::compile` in `build.rs` with matching `vela-lighting` features and embed its public WGSL fields.
 
 
-## Render Methods (`render-*`)
+## Render Methods (`render-hybrid`, `render-forward-plus`)
 
-Switch opaque rendering architectures at compile time via additive Cargo features or at runtime per frame via `pipe.settings.render_method: RenderMethod` and `pipe.settings.render_config: RenderMethodConfig`. Read per-frame execution state from `pipe.renderer.render_stats: RenderMethodStats`.
+Switch opaque rendering architectures at compile time via additive Cargo features (both `render-hybrid` and `render-forward-plus` are in `default`) or at runtime per frame via `pipe.settings.render_method: RenderMethod` and `pipe.settings.render_config: RenderMethodConfig`. Read per-frame execution state from `pipe.renderer.render_stats: RenderMethodStats`.
 
 | Variant | Feature | Mechanism & Defaults |
 | --- | --- | --- |
-| `RenderMethod::ForwardLdr` | base | Single-pass forward LDR (bypasses `STAGE_HDR`). |
-| `RenderMethod::VisibilityPrepass` | base (default) | Reverse-Z visibility/surface prepass + fullscreen fragment resolve. |
-| `RenderMethod::ForwardPlus` | `render-forward-plus` | Depth-only Z-prepass (`fragment: None` for solids) + Equal-Z clustered forward; `ForwardPlusConfig { depth_prepass: true, msaa_samples: 1 }` (`1` or `4`; masks GTAO/contact shadows). |
-| `RenderMethod::DeferredTiled` | `render-deferred-tiled` | Single-pass `16x16` compute deferred shading with Harada 2.5D 32-bit depth-mask LDS light culling (skips 3D light grid); a tile in reach of more lights than its list holds evaluates all; `DeferredTiledConfig { use_25d_mask: true, max_tile_lights: 1024 }`. |
-| `RenderMethod::VisTileCompute` | `render-vis-compute` | `8x8` tile classifier + indirect compute queues (`sky`, lean `fast` opaque, `full` PBR); `VisTileComputeConfig { coarse_sky_clouds: false, split_fast_opaque: true, ssr_roughness_cutoff: 0.65 }`. |
-| `RenderMethod::CoarseVrs` | `render-vrs-coarse` | `8x8` adaptive software VRS with workgroup pixel compaction + bilateral reconstruction; `CoarseVrsConfig { normal_dot_threshold: 0.985, depth_rel_threshold: 0.015, roughness_min: 0.45, sky_coarse: true, checkerboard_temporal: false }`. |
-| `RenderMethod::HybridRaster` | `render-sw-raster` | Watertight 24.8 fixed-point compute SW rasterizer for small opaque clusters + HW raster for large/cutout/whole meshes; `HybridRasterConfig { max_cluster_pixels: 64.0, max_tri_area_px: 16.0, enable_sw_path: true }`. |
-| `RenderMethod::TrueVisibility` | `render-visibility-true` | 12 B/px triangle-ID visibility prepass + decoupled analytic barycentric decode (`eval_barycentrics_1rcp`); `TrueVisibilityConfig { analytic_derivatives: true }`. |
-| `RenderMethod::Hybrid` | `render-hybrid` | Adaptive combination of HSR solid prepass, SW+HW micro-cluster raster (`min_sw_dag_tiles: 64`, `min_sw_flat_clusters: 256`, `sw_cluster_px: 96.0`), adaptive 2.5D/3D light culling (`tiled_light_cutoff: 64`), and bandwidth-aware direct/tile-compute/VRS resolve (`HybridQuality::{Exact, Balanced, Performance}`, default `Balanced`). `tuning: HybridTuning::Auto` keeps only the split prepass on a discrete GPU, where the compute paths were slower; `Tiled` and `Discrete` force a choice. |
+| `RenderMethod::Hybrid` | base (default); `render-hybrid` adds `8x8` compute resolve (in `default`) | Hybrid Exact: reverse-Z visibility/surface prepass (optional `NO_DISCARD` solid HSR prepass) + exact fullscreen fragment resolve or `8x8` tile-classified split compute resolve (`sky`, lean `fast` opaque, `full` PBR). `HybridConfig { tuning: HybridTuning::Auto, resolve: HybridResolve::Auto, enable_solid_hsr: false, ssr_roughness_cutoff: 0.65 }` (`HybridTuning::{Auto, Tiled, Discrete}`, `HybridResolve::{Auto, Fragment, Compute}`). `Auto` uses fragment resolve on discrete GPUs or below 720p, and `8x8` compute resolve on tiled GPUs at `>= 720p` (when HDR scratch is active, or `>= 1080p` with fog) when `render-hybrid` is enabled. |
+| `RenderMethod::ForwardPlus` | `render-forward-plus` (in `default`) | Depth-only Z-prepass (`fragment: None` for solids) + Equal-Z clustered forward; `ForwardPlusConfig { msaa_samples: 1, z_prepass: true }` (`1` or `4`; bypasses GTAO/contact shadows). |
 
-- Helpers: `RenderMethod::all_available()`, `key()`, `label()`, `from_key(&str)`, `next()`, `prev()`.
-- `pipe.renderer.prepare_method(method)` compiles the pipelines of a method before the switch, which otherwise stalls a frame.
-- Desktop examples enable every method by default. Engine clients select individual `render-*` components; `render-hybrid` includes compute, tiled, VRS and software raster paths.
-- Compute resolve methods fall back to `VisibilityPrepass` automatically while `baked-light` or `surface-shader` is active.
+- Helpers: `RenderMethod::all_available()`, `key()` (`"hybrid"`, `"forward-plus"`), `label()`, `from_key(&str)`, `needs_hdr_scratch()`, `uses_hdr_pipeline()`.
+- `RenderMethodStats { method, used_hdr_scratch, used_tile_compute, used_solid_hsr, msaa_samples, gbuffer_bytes_per_px }`.
+- `pipe.renderer.prepare_method(method)` compiles a method's pipelines before switching to avoid a first-frame stall.
+- `RenderMethod::Hybrid` falls back from compute resolve to fragment resolve automatically when `render-hybrid` is disabled or while `baked-light` or `surface-shader` is active.

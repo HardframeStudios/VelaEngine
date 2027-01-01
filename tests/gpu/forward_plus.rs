@@ -1,20 +1,8 @@
 //! Visual parity regression tests for `RenderMethod::ForwardPlus` (1x Z-prepass & 4x MSAA).
-#![cfg(all(
-    feature = "render-forward-plus",
-    feature = "lighting",
-    not(target_arch = "wasm32")
-))]
+#![cfg(all(feature = "gpu", feature = "lighting", not(target_arch = "wasm32")))]
 
-use crate::support::{self, read_pixels};
-use anyhow::{Result, ensure};
-use vela::{
-    gpu::wgpu as w,
-    lighting::{
-        FogFalloffCurve, FogSettings, LightingPipeline, RenderMethod, STAGE_ALL, STAGE_BENT_NORMAL,
-        STAGE_CONTACT_SHADOWS, STAGE_GTAO, STAGE_HEIGHT_FOG, gpu::Occlusion,
-    },
-    prelude::*,
-};
+use anyhow::Result;
+use vela::prelude::*;
 
 /// Compute `(psnr_db, mean_abs_diff)` over RGB channels of two RGBA8 images.
 pub fn rgb_parity(a: &[u8], b: &[u8]) -> (f64, f64) {
@@ -101,8 +89,19 @@ pub fn parity_scene() -> Result<(Scene, Object)> {
     Ok((scene, camera))
 }
 
+#[cfg(feature = "render-forward-plus")]
 #[test]
-fn forward_plus_preserves_sun_and_matches_vis_prepass_across_modes() -> Result<()> {
+fn forward_plus_preserves_sun_and_matches_hybrid_fragment_across_modes() -> Result<()> {
+    use crate::support::{self, read_pixels};
+    use anyhow::ensure;
+    use vela::{
+        gpu::wgpu as w,
+        lighting::{
+            FogFalloffCurve, FogSettings, HybridResolve, LightingPipeline, RenderMethod, STAGE_ALL,
+            STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS, STAGE_GTAO, STAGE_HEIGHT_FOG, gpu::Occlusion,
+        },
+    };
+
     let Some(lease) = support::lease() else {
         return Ok(());
     };
@@ -131,9 +130,11 @@ fn forward_plus_preserves_sun_and_matches_vis_prepass_across_modes() -> Result<(
         pipe.settings.fog = fog;
         pipe.settings.hdr.edge_aa = edge_aa;
 
-        // Reference: VisibilityPrepass with screen-space GTAO/Contact disabled.
+        // Reference: Hybrid (Fragment resolve, non-HSR) with screen-space GTAO/Contact disabled.
         pipe.settings.stages = base_stages;
-        pipe.settings.render_method = RenderMethod::VisibilityPrepass;
+        pipe.settings.render_method = RenderMethod::Hybrid;
+        pipe.settings.render_config.hybrid.resolve = HybridResolve::Fragment;
+        pipe.settings.render_config.hybrid.enable_solid_hsr = false;
         for _ in 0..2 {
             pipe.render(&queue, &mut scene, camera, &view)?;
         }
@@ -143,7 +144,7 @@ fn forward_plus_preserves_sun_and_matches_vis_prepass_across_modes() -> Result<(
         // must clear those stage bits cleanly so sun_vis is never zeroed by 1x1 contact fallback.
         pipe.settings.stages = STAGE_ALL | STAGE_HEIGHT_FOG;
         pipe.settings.render_method = RenderMethod::ForwardPlus;
-        pipe.settings.render_config.forward_plus.depth_prepass = true;
+        pipe.settings.render_config.forward_plus.z_prepass = true;
         pipe.settings.render_config.forward_plus.msaa_samples = 1;
         for _ in 0..2 {
             pipe.render(&queue, &mut scene, camera, &view)?;

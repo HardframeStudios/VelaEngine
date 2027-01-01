@@ -10,7 +10,7 @@
     ),
     all(feature = "parallax", feature = "texture-rgba8"),
     all(
-        feature = "render-deferred-tiled",
+        feature = "render-hybrid",
         feature = "clustered-lights",
         feature = "hdr-transparency",
         feature = "texture-rgba8"
@@ -27,7 +27,7 @@ use anyhow::{Result, ensure};
     ),
     all(feature = "parallax", feature = "texture-rgba8"),
     all(
-        feature = "render-deferred-tiled",
+        feature = "render-hybrid",
         feature = "clustered-lights",
         feature = "hdr-transparency",
         feature = "texture-rgba8"
@@ -43,7 +43,7 @@ use std::sync::{Arc, Mutex, PoisonError};
     ),
     all(feature = "parallax", feature = "texture-rgba8"),
     all(
-        feature = "render-deferred-tiled",
+        feature = "render-hybrid",
         feature = "clustered-lights",
         feature = "hdr-transparency",
         feature = "texture-rgba8"
@@ -61,7 +61,7 @@ use vela::{gpu, prelude::*};
     ),
     all(feature = "parallax", feature = "texture-rgba8"),
     all(
-        feature = "render-deferred-tiled",
+        feature = "render-hybrid",
         feature = "clustered-lights",
         feature = "hdr-transparency",
         feature = "texture-rgba8"
@@ -82,13 +82,11 @@ pub fn record_uncaptured_errors(device: &w::Device) -> Arc<Mutex<Vec<String>>> {
     all(
         feature = "surface-shader",
         feature = "glsl",
-        feature = "render-vis-compute",
-        feature = "render-vrs-coarse",
         feature = "render-hybrid",
         feature = "texture-rgba8"
     ),
     all(
-        feature = "render-deferred-tiled",
+        feature = "render-hybrid",
         feature = "clustered-lights",
         feature = "hdr-transparency",
         feature = "texture-rgba8"
@@ -229,17 +227,18 @@ pub fn auto_shadow_bounds_ignore_non_casters() -> Result<()> {
     Ok(())
 }
 
-/// H1: `RenderMethod::ForwardLdr` with an active `PostProcessor` and `AlphaMode::Blend` material
-/// must not attach a 1x1 `hdr_view` to a full-size `depth_view` or overwrite output with black.
+/// H1: Disabling HDR (`hdr.enabled = false`) with an active `PostProcessor` and `AlphaMode::Blend`
+/// material must not attach a 1x1 `hdr_view` to a full-size `depth_view` or overwrite output with
+/// black.
 #[cfg(all(
     feature = "post",
     feature = "hdr-transparency",
     feature = "texture-rgba8"
 ))]
 #[test]
-pub fn forward_ldr_with_post_and_blend_renders_without_crash_or_black() -> Result<()> {
+pub fn ldr_disabled_hdr_with_post_and_blend_renders_without_crash_or_black() -> Result<()> {
     use vela::{
-        lighting::{LightingPipeline, RenderMethod, STAGE_HDR},
+        lighting::{LightingPipeline, STAGE_HDR},
         post::PostSettings,
         texture::{AlphaMode, MaterialTable, PbrMaterial, Texture, TextureLayout},
     };
@@ -276,8 +275,7 @@ pub fn forward_ldr_with_post_and_blend_renders_without_crash_or_black() -> Resul
 
     let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 64);
     pipe.settings.stages = STAGE_HDR;
-    pipe.settings.hdr.enabled = true;
-    pipe.settings.render_method = RenderMethod::ForwardLdr;
+    pipe.settings.hdr.enabled = false;
     pipe.enable_post(PostSettings::linear());
     pipe.set_materials(table)?;
 
@@ -310,7 +308,7 @@ pub fn forward_ldr_with_post_and_blend_renders_without_crash_or_black() -> Resul
     let center = (32 * 64 + 32) * 4;
     ensure!(
         px[center] > 40,
-        "ForwardLdr + Post + Blend rendered black/wrong at center: {:?}",
+        "LDR (hdr.enabled=false) + Post + Blend rendered black/wrong at center: {:?}",
         &px[center..center + 4]
     );
     let seen = errors.lock().unwrap_or_else(PoisonError::into_inner);
@@ -454,22 +452,21 @@ pub fn maps_parallax_toggles_flag_and_renders_relief() -> Result<()> {
     Ok(())
 }
 
-/// H4: `VisTileCompute`, `CoarseVrs`, and `Hybrid` falling back to `vis_resolve` with an active
-/// `SurfaceShader` on an SDR target must tonemap into the target rather than outputting raw HDR.
+/// H4: `RenderMethod::Hybrid` with `HybridResolve::Compute` falling back to `vis_resolve` with an
+/// active `SurfaceShader` on an SDR target must tonemap into the target rather than outputting raw
+/// HDR.
 #[cfg(all(
     feature = "surface-shader",
     feature = "glsl",
-    feature = "render-vis-compute",
-    feature = "render-vrs-coarse",
     feature = "render-hybrid",
     feature = "texture-rgba8"
 ))]
 #[test]
-pub fn vis_tile_compute_and_vrs_surface_shader_sdr_match_vis_prepass() -> Result<()> {
+pub fn hybrid_compute_surface_shader_sdr_matches_fragment_resolve() -> Result<()> {
     use vela::{
         lighting::{
-            HybridTuning, LightingPipeline, RenderMethod, STAGE_HDR, gpu_surface::SurfaceInputs,
-            surface_shader::SurfaceShader,
+            HybridResolve, HybridTuning, LightingPipeline, RenderMethod, STAGE_HDR,
+            gpu_surface::SurfaceInputs, surface_shader::SurfaceShader,
         },
         texture::{Texture, TextureLayout},
     };
@@ -514,6 +511,7 @@ pub fn vis_tile_compute_and_vrs_surface_shader_sdr_match_vis_prepass() -> Result
     pipe.settings.hdr.enabled = true;
     pipe.settings.hdr.linear_output = false;
     pipe.settings.hdr.edge_aa = false;
+    pipe.settings.render_method = RenderMethod::Hybrid;
     pipe.settings.render_config.hybrid.tuning = HybridTuning::Tiled;
     pipe.renderer.set_surface_shader(Some((&shader, inputs)));
 
@@ -537,22 +535,20 @@ pub fn vis_tile_compute_and_vrs_surface_shader_sdr_match_vis_prepass() -> Result
     let target = support::target(&device, format, [96, 64]);
     let view = target.create_view(&Default::default());
 
-    pipe.settings.render_method = RenderMethod::VisibilityPrepass;
+    pipe.settings.render_config.hybrid.resolve = HybridResolve::Fragment;
+    pipe.settings.render_config.hybrid.enable_solid_hsr = false;
     pipe.render(&queue, &mut scene, cam, &view)?;
     let ref_px = read_pixels(&device, &queue, &target)?;
 
-    for method in [
-        RenderMethod::VisTileCompute,
-        RenderMethod::CoarseVrs,
-        RenderMethod::Hybrid,
-    ] {
-        pipe.settings.render_method = method;
+    for resolve in [HybridResolve::Compute, HybridResolve::Auto] {
+        pipe.settings.render_config.hybrid.resolve = resolve;
+        pipe.settings.render_config.hybrid.enable_solid_hsr = true;
         pipe.render(&queue, &mut scene, cam, &view)?;
         let got = read_pixels(&device, &queue, &target)?;
         let psnr = psnr_rgb(&ref_px, &got);
         ensure!(
             psnr >= 40.0,
-            "{method:?} + surface-shader SDR PSNR {psnr:.2} dB < 40 dB (raw-HDR blowout)"
+            "Hybrid ({resolve:?}) + surface-shader SDR PSNR {psnr:.2} dB < 40 dB (raw-HDR blowout)"
         );
     }
     let seen = errors.lock().unwrap_or_else(PoisonError::into_inner);
@@ -560,18 +556,21 @@ pub fn vis_tile_compute_and_vrs_surface_shader_sdr_match_vis_prepass() -> Result
     Ok(())
 }
 
-/// H3: `DeferredTiled` skips the 3D light grid for opaque 2.5D shading, but must still populate
-/// the 3D light grid for late transparent surfaces that read `cell_headers` / `cell_indices`.
+/// H3: `RenderMethod::Hybrid` with `HybridResolve::Compute` must keep the 3D light grid populated
+/// so late transparent surfaces reading `cell_headers` / `cell_indices` receive local lights.
 #[cfg(all(
-    feature = "render-deferred-tiled",
+    feature = "render-hybrid",
     feature = "clustered-lights",
     feature = "hdr-transparency",
     feature = "texture-rgba8"
 ))]
 #[test]
-pub fn deferred_tiled_transparent_receives_local_light() -> Result<()> {
+pub fn hybrid_compute_transparent_receives_local_light() -> Result<()> {
     use vela::{
-        lighting::{LightingPipeline, RenderMethod, STAGE_CLUSTERED_LIGHTS, STAGE_HDR},
+        lighting::{
+            HybridResolve, HybridTuning, LightingPipeline, RenderMethod, STAGE_CLUSTERED_LIGHTS,
+            STAGE_HDR,
+        },
         texture::{AlphaMode, MaterialTable, PbrMaterial, Texture, TextureLayout},
     };
 
@@ -607,6 +606,8 @@ pub fn deferred_tiled_transparent_receives_local_light() -> Result<()> {
 
     let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 64);
     pipe.settings.stages = STAGE_HDR | STAGE_CLUSTERED_LIGHTS;
+    pipe.settings.render_method = RenderMethod::Hybrid;
+    pipe.settings.render_config.hybrid.tuning = HybridTuning::Tiled;
     pipe.set_materials(table)?;
 
     let mut scene = Scene::new();
@@ -630,20 +631,22 @@ pub fn deferred_tiled_transparent_receives_local_light() -> Result<()> {
     let target = support::target(&device, format, [64, 64]);
     let view = target.create_view(&Default::default());
 
-    pipe.settings.render_method = RenderMethod::VisibilityPrepass;
+    pipe.settings.render_config.hybrid.resolve = HybridResolve::Fragment;
+    pipe.settings.render_config.hybrid.enable_solid_hsr = false;
     pipe.render(&queue, &mut scene, cam, &view)?;
     let ref_px = read_pixels(&device, &queue, &target)?;
 
-    pipe.settings.render_method = RenderMethod::DeferredTiled;
+    pipe.settings.render_config.hybrid.resolve = HybridResolve::Compute;
+    pipe.settings.render_config.hybrid.enable_solid_hsr = true;
     pipe.render(&queue, &mut scene, cam, &view)?;
-    let dt_px = read_pixels(&device, &queue, &target)?;
+    let compute_px = read_pixels(&device, &queue, &target)?;
 
     let c = (32 * 64 + 32) * 4;
-    let psnr = psnr_rgb(&ref_px, &dt_px);
+    let psnr = psnr_rgb(&ref_px, &compute_px);
     ensure!(
-        dt_px[c] > 80 && psnr >= 45.0,
-        "DeferredTiled transparent missed local light: center={:?} vs ref={:?}, PSNR={psnr:.2}",
-        &dt_px[c..c + 4],
+        compute_px[c] > 80 && psnr >= 45.0,
+        "Hybrid (Compute) transparent missed local light: center={:?} vs ref={:?}, PSNR={psnr:.2}",
+        &compute_px[c..c + 4],
         &ref_px[c..c + 4]
     );
     let seen = errors.lock().unwrap_or_else(PoisonError::into_inner);

@@ -2,7 +2,6 @@
 //! (Sky-Only / Fast Low-Register Opaque / Full PBR queues).
 
 use crate::{
-    VisTileComputeConfig,
     gpu::{LitRenderer, MeshStreamRef},
     gpu_layouts::{create_trusted_shader_module, uniform_buffer},
     gpu_prewarm::lazy_compute,
@@ -45,7 +44,7 @@ pub struct VisClassifyUniform {
 pub struct VisShadeUniform {
     /// `rgb` = linear clear color, `w` = clear alpha (`0.0` if distance blur else `1.0`).
     pub clear_color: [f32; 4],
-    /// `[tile_stride, coarse_sky_clouds, 0, 0]`.
+    /// `[tile_stride, 0, 0, 0]`.
     pub opts: [u32; 4],
 }
 
@@ -77,8 +76,9 @@ pub fn upload_uniform_bytes<const N: usize>(
     *last = Some(next);
 }
 
-/// Persistent GPU pipelines, tile queues, and cached bind groups for `RenderMethod::VisTileCompute`.
-pub struct VisComputeState {
+/// Shared bind-group layouts and lazy compute pipelines for exact compute visibility shading (`render-hybrid`).
+#[derive(Clone)]
+pub struct VisComputePipelines {
     pub classify_bgl: w::BindGroupLayout,
     pub shade_bgl: w::BindGroupLayout,
     pub reset_pipeline: LazyCompute,
@@ -87,32 +87,9 @@ pub struct VisComputeState {
     pub sky_pipeline: LazyCompute,
     pub fast_pipeline: LazyCompute,
     pub full_pipeline: LazyCompute,
-    pub classify_uniform: w::Buffer,
-    pub shade_uniform: w::Buffer,
-    pub tile_ctrl: w::Buffer,
-    pub tile_lists: w::Buffer,
-    pub dispatch_args: w::Buffer,
-    pub tile_capacity: u32,
-    pub tile_lists_gen: u64,
-    pub last_classify_bytes: Option<[u8; size_of::<VisClassifyUniform>()]>,
-    pub last_shade_bytes: Option<[u8; size_of::<VisShadeUniform>()]>,
-    pub classify_bg: Option<w::BindGroup>,
-    pub classify_bg_key: (u64, u64, u64, u32),
-    pub shade_bg: Option<w::BindGroup>,
-    pub shade_bg_key: (u64, u64, u64),
 }
 
-impl VisComputeState {
-    pub fn create_tile_lists_buffer(device: &w::Device, tile_capacity: u32) -> w::Buffer {
-        let words = 4u64 + 3u64 * u64::from(tile_capacity.max(1));
-        device.create_buffer(&w::BufferDescriptor {
-            label: Some("vela-lighting vis compute tile lists"),
-            size: words * 4,
-            usage: w::BufferUsages::STORAGE,
-            mapped_at_creation: false,
-        })
-    }
-
+impl VisComputePipelines {
     pub fn new(
         device: &w::Device,
         lit_compute_bgl: &w::BindGroupLayout,
@@ -196,7 +173,68 @@ impl VisComputeState {
             &shade_mod,
             "vis_shade_full_cs",
         );
+        Self {
+            classify_bgl,
+            shade_bgl,
+            reset_pipeline,
+            classify_pipeline,
+            prepare_pipeline,
+            sky_pipeline,
+            fast_pipeline,
+            full_pipeline,
+        }
+    }
 
+    /// Add all 6 tile-classify and split compute shading pipelines to `set`.
+    pub fn add_to(&self, set: &mut vela_shader::PipelineSet) {
+        set.add(&self.reset_pipeline)
+            .add(&self.classify_pipeline)
+            .add(&self.prepare_pipeline)
+            .add(&self.sky_pipeline)
+            .add(&self.fast_pipeline)
+            .add(&self.full_pipeline);
+    }
+
+    /// Whether all 6 compute visibility shading pipelines are already compiled.
+    pub fn all_built(&self) -> bool {
+        self.reset_pipeline.is_built()
+            && self.classify_pipeline.is_built()
+            && self.prepare_pipeline.is_built()
+            && self.sky_pipeline.is_built()
+            && self.fast_pipeline.is_built()
+            && self.full_pipeline.is_built()
+    }
+}
+
+/// Persistent GPU tile queues and cached bind groups for exact compute visibility shading (`render-hybrid`).
+pub struct VisComputeState {
+    pub classify_uniform: w::Buffer,
+    pub shade_uniform: w::Buffer,
+    pub tile_ctrl: w::Buffer,
+    pub tile_lists: w::Buffer,
+    pub dispatch_args: w::Buffer,
+    pub tile_capacity: u32,
+    pub tile_lists_gen: u64,
+    pub last_classify_bytes: Option<[u8; size_of::<VisClassifyUniform>()]>,
+    pub last_shade_bytes: Option<[u8; size_of::<VisShadeUniform>()]>,
+    pub classify_bg: Option<w::BindGroup>,
+    pub classify_bg_key: (u64, u64, u64, u32),
+    pub shade_bg: Option<w::BindGroup>,
+    pub shade_bg_key: (u64, u64, u64),
+}
+
+impl VisComputeState {
+    pub fn create_tile_lists_buffer(device: &w::Device, tile_capacity: u32) -> w::Buffer {
+        let words = 4u64 + 3u64 * u64::from(tile_capacity.max(1));
+        device.create_buffer(&w::BufferDescriptor {
+            label: Some("vela-lighting vis compute tile lists"),
+            size: words * 4,
+            usage: w::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        })
+    }
+
+    pub fn new(device: &w::Device) -> Self {
         let classify_uniform = uniform_buffer(
             device,
             "vela-lighting vis classify uniform",
@@ -223,14 +261,6 @@ impl VisComputeState {
         let tile_lists = Self::create_tile_lists_buffer(device, tile_capacity);
 
         Self {
-            classify_bgl,
-            shade_bgl,
-            reset_pipeline,
-            classify_pipeline,
-            prepare_pipeline,
-            sky_pipeline,
-            fast_pipeline,
-            full_pipeline,
             classify_uniform,
             shade_uniform,
             tile_ctrl,
@@ -273,7 +303,12 @@ impl VisComputeState {
     }
 
     /// Build or reuse the Group 0 bind group for `vis_classify.glsl`.
-    pub fn ensure_classify_bg(&mut self, renderer: &LitRenderer, cell_cap: u32) {
+    pub fn ensure_classify_bg(
+        &mut self,
+        renderer: &LitRenderer,
+        pipelines: &VisComputePipelines,
+        cell_cap: u32,
+    ) {
         let key = (
             renderer.screen.generation,
             renderer.screen.hdr_generation,
@@ -333,7 +368,7 @@ impl VisComputeState {
         ];
         let bg = renderer.device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("vela-lighting vis classify bg"),
-            layout: &self.classify_bgl,
+            layout: &pipelines.classify_bgl,
             entries: &entries,
         });
         self.classify_bg_key = key;
@@ -341,7 +376,7 @@ impl VisComputeState {
     }
 
     /// Build or reuse the Group 2 bind group for `vis_compute_shade.glsl`.
-    pub fn ensure_shade_bg(&mut self, renderer: &LitRenderer) {
+    pub fn ensure_shade_bg(&mut self, renderer: &LitRenderer, pipelines: &VisComputePipelines) {
         let key = (
             renderer.screen.generation,
             renderer.screen.hdr_generation,
@@ -379,7 +414,7 @@ impl VisComputeState {
         ];
         let bg = renderer.device.create_bind_group(&w::BindGroupDescriptor {
             label: Some("vela-lighting vis compute shade bg"),
-            layout: &self.shade_bgl,
+            layout: &pipelines.shade_bgl,
             entries: &entries,
         });
         self.shade_bg_key = key;
@@ -388,30 +423,18 @@ impl VisComputeState {
 }
 
 impl LitRenderer {
-    /// Encode 8x8 tile-classified split compute visibility shading using `self.render_config.vis_compute`.
-    pub fn encode_vis_compute_into(
-        &mut self,
-        encoder: &mut w::CommandEncoder,
-        target: Option<&w::TextureView>,
-        main_stream: &MeshStreamRef<'_>,
-        clear: Vec3,
-    ) {
-        let cfg = self.render_config.vis_compute;
-        self.encode_vis_compute_with_config(encoder, target, main_stream, clear, cfg);
-    }
-
-    /// Encode 8x8 tile-classified split compute visibility shading with an explicit [`VisTileComputeConfig`].
+    /// Encode exact 8x8 tile-classified split compute visibility shading for [`crate::RenderMethod::Hybrid`].
     ///
-    /// Reusable by higher-level hybrid renderers (`render-hybrid`). Falls back automatically to
-    /// [`Self::encode_vis_resolve_into`] when baked lighting or a custom surface shader is active.
-    pub fn encode_vis_compute_with_config(
+    /// Falls back automatically to [`Self::encode_vis_resolve_into`] when baked lighting or a custom
+    /// surface shader is active. Returns `true` when tile-classified compute shading executed.
+    pub fn encode_vis_compute_exact(
         &mut self,
         encoder: &mut w::CommandEncoder,
         target: Option<&w::TextureView>,
         main_stream: &MeshStreamRef<'_>,
         clear: Vec3,
-        cfg: VisTileComputeConfig,
-    ) {
+        ssr_roughness_cutoff: f32,
+    ) -> bool {
         #[cfg(feature = "mip-blur")]
         let distance_blur = self.vis_resolve.mips.is_some() && !self.vis_resolve.linear_output;
         #[cfg(not(feature = "mip-blur"))]
@@ -442,7 +465,7 @@ impl LitRenderer {
             } else {
                 self.encode_vis_resolve_into(encoder, target, main_stream, clear);
             }
-            return;
+            return false;
         }
 
         if (self.screen.hdr_texture.width() != self.screen.width
@@ -458,9 +481,11 @@ impl LitRenderer {
         let tiles_y = height.div_ceil(8);
         let max_tiles = tiles_x.saturating_mul(tiles_y).max(1);
 
-        let mut state = self.vis_compute.take().unwrap_or_else(|| {
-            VisComputeState::new(&self.device, &self.lit_compute_bgl, &self.instances_bgl)
-        });
+        let pipelines = self.vis_compute_pipelines().clone();
+        let mut state = self
+            .vis_compute
+            .take()
+            .unwrap_or_else(|| VisComputeState::new(&self.device));
         state.ensure_tile_capacity(&self.device, max_tiles);
         let tile_stride = state.tile_capacity;
 
@@ -469,9 +494,9 @@ impl LitRenderer {
                 clear.x,
                 clear.y,
                 clear.z,
-                cfg.ssr_roughness_cutoff.clamp(0.0, 1.0),
+                ssr_roughness_cutoff.clamp(0.0, 1.0),
             ],
-            dims: [width, height, tile_stride, u32::from(cfg.split_fast_opaque)],
+            dims: [width, height, tile_stride, 1],
             opts: [u32::from(distance_blur), 0, 0, 0],
         };
         let shade_u = VisShadeUniform {
@@ -481,7 +506,7 @@ impl LitRenderer {
                 clear.z,
                 if distance_blur { 0.0 } else { 1.0 },
             ],
-            opts: [tile_stride, u32::from(cfg.coarse_sky_clouds), 0, 0],
+            opts: [tile_stride, 0, 0, 0],
         };
         upload_uniform_bytes(
             &self.device,
@@ -502,8 +527,8 @@ impl LitRenderer {
         let cell_cap = self.cell_capacity;
         #[cfg(not(feature = "clustered-lights"))]
         let cell_cap = 0u32;
-        state.ensure_classify_bg(self, cell_cap);
-        state.ensure_shade_bg(self);
+        state.ensure_classify_bg(self, &pipelines, cell_cap);
+        state.ensure_shade_bg(self, &pipelines);
 
         let inst_bg = main_stream
             .buffers
@@ -533,11 +558,11 @@ impl LitRenderer {
                 });
                 pass.set_bind_group(0, classify_bg, &[]);
                 pass.set_bind_group(1, inst_bg, &[]);
-                pass.set_pipeline(&state.reset_pipeline);
+                pass.set_pipeline(&pipelines.reset_pipeline);
                 pass.dispatch_workgroups(1, 1, 1);
-                pass.set_pipeline(&state.classify_pipeline);
+                pass.set_pipeline(&pipelines.classify_pipeline);
                 pass.dispatch_workgroups(tiles_x, tiles_y, 1);
-                pass.set_pipeline(&state.prepare_pipeline);
+                pass.set_pipeline(&pipelines.prepare_pipeline);
                 pass.dispatch_workgroups(1, 1, 1);
             }
 
@@ -554,11 +579,11 @@ impl LitRenderer {
                 pass.set_bind_group(0, &self.lit_compute_bg, &[]);
                 pass.set_bind_group(1, inst_bg, &[]);
                 pass.set_bind_group(2, shade_bg, &[]);
-                pass.set_pipeline(&state.sky_pipeline);
+                pass.set_pipeline(&pipelines.sky_pipeline);
                 pass.dispatch_workgroups_indirect(&state.dispatch_args, DISPATCH_SKY_OFFSET);
-                pass.set_pipeline(&state.fast_pipeline);
+                pass.set_pipeline(&pipelines.fast_pipeline);
                 pass.dispatch_workgroups_indirect(&state.dispatch_args, DISPATCH_FAST_OFFSET);
-                pass.set_pipeline(&state.full_pipeline);
+                pass.set_pipeline(&pipelines.full_pipeline);
                 pass.dispatch_workgroups_indirect(&state.dispatch_args, DISPATCH_FULL_OFFSET);
             }
         }
@@ -587,5 +612,6 @@ impl LitRenderer {
         {
             self.encode_tonemap(encoder, target);
         }
+        true
     }
 }

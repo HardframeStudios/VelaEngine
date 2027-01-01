@@ -60,7 +60,6 @@ pub struct Options {
     pub port: Option<u16>,
     pub shader_mode: shader_bench::ShaderMode,
     pub render_method: vela::lighting::RenderMethod,
-    pub hybrid_quality: vela::lighting::HybridQuality,
     pub msaa_samples: u32,
 }
 
@@ -122,7 +121,6 @@ impl Default for Options {
             port: None,
             shader_mode: shader_bench::ShaderMode::Lighting,
             render_method: vela::lighting::RenderMethod::default(),
-            hybrid_quality: vela::lighting::HybridQuality::default(),
             msaa_samples: 1,
         }
     }
@@ -255,17 +253,6 @@ pub fn parse_args() -> Result<Options> {
                 let raw = it.next().context("--method requires a render method key")?;
                 o.render_method = vela::lighting::RenderMethod::from_key(&raw)
                     .ok_or_else(|| anyhow::anyhow!("unknown render method `{raw}`"))?;
-            }
-            "--hybrid-quality" => {
-                let raw = it
-                    .next()
-                    .context("--hybrid-quality requires exact|balanced|performance")?;
-                o.hybrid_quality = match raw.to_ascii_lowercase().as_str() {
-                    "exact" => vela::lighting::HybridQuality::Exact,
-                    "balanced" => vela::lighting::HybridQuality::Balanced,
-                    "performance" | "perf" => vela::lighting::HybridQuality::Performance,
-                    _ => anyhow::bail!("unknown --hybrid-quality `{raw}`"),
-                };
             }
             "--msaa" => o.msaa_samples = it.next().context("--msaa requires 1 or 4")?.parse()?,
             "--show-clusters" => o.show_clusters = true,

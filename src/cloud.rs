@@ -355,6 +355,17 @@ impl CloudData {
         self.recompute_bounds();
         self
     }
+    /// The most that LOD enlarges the spheres behind the pinned ones. Grows with their number up
+    /// to 75 of them.
+    #[inline]
+    pub fn max_shell_boost(&self) -> f32 {
+        let shell_total = (self.spheres.len()).saturating_sub(self.pinned_prefix as usize);
+        if self.lod_density > 0.0 && shell_total > 12 {
+            (shell_total as f32 / 12.0).sqrt().clamp(1.0, 2.5)
+        } else {
+            1.0
+        }
+    }
     pub fn recompute_bounds(&mut self) -> Bounds {
         if self.spheres.is_empty() {
             self.bounds = Bounds {
@@ -365,12 +376,7 @@ impl CloudData {
             return self.bounds;
         }
         let pin = (self.pinned_prefix as usize).min(self.spheres.len());
-        let shell_total = self.spheres.len().saturating_sub(pin);
-        let max_shell_boost = if self.lod_density > 0.0 && shell_total > 12 {
-            (shell_total as f32 / 12.0).sqrt().clamp(1.0, 2.5)
-        } else {
-            1.0
-        };
+        let max_shell_boost = self.max_shell_boost();
         let mut lo = Vec3::splat(f32::INFINITY);
         let mut hi = Vec3::splat(f32::NEG_INFINITY);
         for (i, s) in self.spheres.iter().enumerate() {
@@ -469,23 +475,35 @@ impl SphereCloud {
     pub fn lod_density(&self) -> f32 {
         self.data.lod_density
     }
+    /// Add one sphere. The bounds grow with it, and may be looser than
+    /// [`Self::recompute_bounds`] makes them.
     pub fn push(&mut self, sphere: Sphere) -> &mut Self {
         let d = Arc::make_mut(&mut self.data);
-        let was_empty = d.spheres.is_empty();
+        let last = d.spheres.len();
+        let pin = d.pinned_prefix as usize;
+        let old_boost = d.max_shell_boost();
         d.spheres.push(sphere);
-        let c = sphere.center_vec();
-        let r = sphere.outer_radius();
-        let sb = Bounds {
-            center: c,
-            half_size: Vec3::splat(r),
-        };
-        if was_empty {
-            d.bounds = sb;
-            d.radius = r;
+        let boost = d.max_shell_boost();
+        // A larger boost reaches the older shell too, which has fewer than 75 spheres then.
+        let grown = &d.spheres[if boost > old_boost { pin } else { last }..];
+        let boost = if last < pin { 1.0 } else { boost };
+        let reach = |s: &Sphere| s.outer_radius() * boost;
+        let boxes = grown.iter().map(|s| Bounds {
+            center: s.center_vec(),
+            half_size: Vec3::splat(reach(s)),
+        });
+        if last == 0 {
+            d.bounds = Bounds {
+                center: sphere.center_vec(),
+                half_size: Vec3::splat(reach(&sphere)),
+            };
+            d.radius = reach(&sphere);
         } else {
-            let new_bounds = d.bounds.union(sb);
+            let new_bounds = boxes.fold(d.bounds, Bounds::union);
             let shift = (new_bounds.center - d.bounds.center).length();
-            d.radius = (d.radius + shift).max((c - new_bounds.center).length() + r);
+            d.radius = (grown.iter())
+                .map(|s| (s.center_vec() - new_bounds.center).length() + reach(s))
+                .fold(d.radius + shift, f32::max);
             d.bounds = new_bounds;
         }
         self

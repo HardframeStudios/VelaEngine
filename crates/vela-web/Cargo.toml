@@ -1,6 +1,6 @@
 [package]
 name = "vela-web"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 description = "Browser host for Vela: a canvas with WebGPU, the frame loop, files over the network"
 license-file.workspace = true

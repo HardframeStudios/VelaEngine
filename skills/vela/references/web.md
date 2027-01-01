@@ -1,6 +1,6 @@
 # Browser Host (`vela-web`)
 
-Crate `vela-web` (`0.1.0`, workspace crate; empty outside `wasm32`) runs Vela on an `<canvas>` with WebGPU: device & lost-device recovery, frame loop, resize, keyboard/mouse/touch input, async `fetch`, and DevTools panel.
+Crate `vela-web` (`0.1.1`, workspace crate; empty outside `wasm32`) runs Vela on an `<canvas>` with WebGPU: device & lost-device recovery, frame loop, resize, keyboard/mouse/touch input, async `fetch`, and DevTools panel.
 
 ```toml
 [lib]

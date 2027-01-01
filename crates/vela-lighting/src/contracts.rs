@@ -124,7 +124,13 @@ pub fn lit_group0_contract_with(
         .storage_ro(0, 7, "cell_headers", StageMask::FRAGMENT, Some(8))
         .storage_ro(0, 8, "cell_indices", StageMask::FRAGMENT, Some(4))
         .with_binding(blocker_array(16, "shadow_blockers"))
-        .uniform(0, 10, "fog_u", StageMask::FRAGMENT, Some(256))
+        .uniform(
+            0,
+            10,
+            "fog_u",
+            StageMask::FRAGMENT,
+            Some(flags.fog_uniform_size()),
+        )
         .storage_ro(0, 11, "lfv_instances", StageMask::FRAGMENT, Some(112))
         .storage_ro(0, 12, "lfv_tiles", StageMask::FRAGMENT, Some(4))
         .texture_3d(0, 13, "froxel_lut", StageMask::FRAGMENT, true)
@@ -169,6 +175,19 @@ pub fn lit_group0_contract_with(
 /// Shared Group 0 (`lit_bg`) contract bindings for any pass reusing `LightingPipeline`'s scene lighting.
 pub fn lit_group0_contract(name: &'static str) -> ShaderContract {
     lit_group0_contract_with(name, crate::LitGroup0Flags::compiled())
+}
+
+/// Group 0 (`lit_compute_bg`) contract bindings with `StageMask::COMPUTE` visibility for
+/// tile-classified compute visibility shading (`render-hybrid`).
+#[cfg(feature = "render-hybrid")]
+pub fn lit_group0_compute_contract(name: &'static str) -> ShaderContract {
+    let mut contract = lit_group0_contract(name);
+    for b in &mut contract.bindings {
+        if b.group == 0 {
+            b.visibility = StageMask::COMPUTE;
+        }
+    }
+    contract
 }
 
 /// Contract for `src/shaders/forward_lit.glsl` (Stages 1–6 Forward+ lit & Visibility Buffer resolve).
@@ -465,7 +484,13 @@ pub fn god_rays_contract() -> ShaderContract {
             StorageFormat::Rgba16Float,
             StorageTextureAccess::WriteOnly,
         )
-        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(256));
+        .uniform(
+            0,
+            13,
+            "fog_u",
+            StageMask::COMPUTE,
+            Some(crate::LitGroup0Flags::compiled().fog_uniform_size()),
+        );
     #[cfg(feature = "local-shadows")]
     let contract = contract
         .depth_texture_2d_array(0, 9, "local_shadow_array", StageMask::COMPUTE)
@@ -493,7 +518,13 @@ pub fn froxel_scatter_contract() -> ShaderContract {
             StorageFormat::Rgba16Float,
             StorageTextureAccess::WriteOnly,
         )
-        .uniform(0, 13, "fog_u", StageMask::COMPUTE, Some(256));
+        .uniform(
+            0,
+            13,
+            "fog_u",
+            StageMask::COMPUTE,
+            Some(crate::LitGroup0Flags::compiled().fog_uniform_size()),
+        );
     #[cfg(feature = "local-shadows")]
     let contract = contract
         .depth_texture_2d_array(0, 5, "local_shadow_array", StageMask::COMPUTE)
@@ -553,7 +584,7 @@ pub fn mip_blur_contract() -> ShaderContract {
 
 /// Return the lighting shader contracts for this feature set.
 pub fn all_lighting_contracts() -> Vec<ShaderContract> {
-    vec![
+    let base = vec![
         forward_lit_contract(),
         depth_pyramid_contract(),
         occlusion_contract(),
@@ -580,5 +611,16 @@ pub fn all_lighting_contracts() -> Vec<ShaderContract> {
         god_rays_contract(),
         froxel_scatter_contract(),
         froxel_integrate_contract(),
-    ]
+    ];
+    let extra: &[fn() -> Vec<ShaderContract>] = &[
+        #[cfg(feature = "render-forward-plus")]
+        crate::forward_plus_contracts::all_contracts,
+        #[cfg(feature = "render-hybrid")]
+        crate::vis_compute_contracts::all_contracts,
+    ];
+    let mut all = base;
+    for f in extra {
+        all.extend(f());
+    }
+    all
 }

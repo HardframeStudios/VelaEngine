@@ -330,6 +330,9 @@ pub struct RenderList {
     /// Per-worker scratch of [`RenderList::classify_parallel`]; holds no geometry between frames.
     pub kind_chunks: Vec<std::sync::Mutex<kinds::KindChunk>>,
     pub objects: Vec<Object>,
+    /// Optional per-instance layer masks populated on [`Self::snapshot`]; live extracted
+    /// lists resolve mesh layers zero-copy from `self.rows` + `self.table.kinds`.
+    pub layers: Vec<u32>,
     pub batches: Vec<Batch>,
     #[cfg(feature = "clouds")]
     pub cloud_batches: Vec<CloudBatch>,
@@ -337,6 +340,8 @@ pub struct RenderList {
     pub cloud_instances: Vec<CloudInstance>,
     #[cfg(feature = "clouds")]
     pub cloud_objects: Vec<Object>,
+    #[cfg(feature = "clouds")]
+    pub cloud_layers: Vec<u32>,
     /// Geometry key to batch index.
     pub groups: KeyMap<usize>,
     /// (batch, mesh column row) of every accepted mesh.
@@ -434,6 +439,7 @@ impl RenderList {
             parallel: self.parallel,
             instances,
             objects: self.objects.clone(),
+            layers: self.snapshot_layers(),
             batches: self.batches.clone(),
             clusters: self.clusters.clone(),
             #[cfg(feature = "clouds")]
@@ -442,6 +448,8 @@ impl RenderList {
             cloud_instances: self.cloud_instances.clone(),
             #[cfg(feature = "clouds")]
             cloud_objects: self.cloud_objects.clone(),
+            #[cfg(feature = "clouds")]
+            cloud_layers: self.cloud_layers.clone(),
             stats: self.stats,
             extract_ms: self.extract_ms,
             ..Self::default()
@@ -644,6 +652,7 @@ impl RenderList {
         self.eye = world.translation.into();
         self.parallel = (!perspective).then(|| Vec3::from(world.matrix3.z_axis).normalize());
         self.groups.clear();
+        self.layers.clear();
         self.batches.clear();
         self.visible.clear();
         self.lod_rows.clear();
@@ -796,7 +805,11 @@ impl RenderList {
             self.instances.clear();
         }
         #[cfg(feature = "clouds")]
-        let res = self.extract_clouds(scene, camera, cam.layers, &planes);
+        let res = {
+            let r = self.extract_clouds(scene, camera, cam.layers, &planes);
+            self.sync_cloud_layers(scene);
+            r
+        };
         #[cfg(not(feature = "clouds"))]
         let res = Ok(());
         self.extract_ms = extract_start.elapsed().as_secs_f64() * 1000.0;

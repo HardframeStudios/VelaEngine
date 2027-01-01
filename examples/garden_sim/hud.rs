@@ -46,6 +46,8 @@ pub enum Command {
     Occlusion,
     /// M: lighting, GLSL or TSL woodland shader.
     Shader,
+    /// L: bypass the SCI low-light pass.
+    Exposure,
     /// V: present mode.
     Vsync,
     /// I: detailed telemetry.
@@ -91,7 +93,7 @@ pub struct Overlay {
     pub dock: Ui<Command>,
     pub panels: Ui<Command>,
     pub nav: [String; 6],
-    pub telemetry: [String; 6],
+    pub telemetry: [String; 7],
     pub stats: [String; 8],
     pub passes: [String; 8],
     pub shader_tab: String,
@@ -246,13 +248,26 @@ impl GardenDemo {
         let st = self.view.stats();
         let o = &mut self.overlay;
         o.telemetry.iter_mut().for_each(String::clear);
-        let [fps, present, ms, gpu, vis, shader] = &mut o.telemetry;
+        let [fps, present, ms, gpu, resources, vis, shader] = &mut o.telemetry;
         write!(fps, "{:>4.0}", sum.fps)?;
         chrome::fmt_upper(present, &self.present_label);
+        let height = self.pipeline.renderer.screen.height;
+        if readout.shader.is_none() && height < l.screen[1] as u32 {
+            write!(present, " {height}P")?;
+        }
         write!(ms, "MS  {:5.2}  P95 {:5.2}", sum.mean_ms, sum.p95_ms)?;
         gpu.push_str("GPU ");
         chrome::fmt_millis(gpu, readout.gpu_ms)?;
         write!(gpu, "  CPU {:5.2}", readout.cpu_ms)?;
+        let diagnostics = &self.dt_bridge.inspector.diagnostics;
+        if let Some(game) = diagnostics.hardware.latest.as_ref().and_then(|s| s.process) {
+            write!(resources, "RAM {} MIB", game.resident_bytes / (1024 * 1024))?;
+            if let Some(cpu) = game.cpu_percent {
+                write!(resources, "  CPU {cpu:.0}%")?;
+            }
+        } else {
+            resources.push_str("RAM --  CPU --");
+        }
         write!(
             vis,
             "VIS {}/{}  LOD {}",
@@ -260,14 +275,23 @@ impl GardenDemo {
             st.considered,
             self.world.crown_levels(&self.view)
         )?;
-        let shown = if let Some((us, bytes)) = readout.shader {
+        if let Some((us, bytes)) = readout.shader {
             write!(shader, "CMPL {us:.0} US  WGSL {bytes} B")?;
-            6
-        } else {
-            5
-        };
+        }
+        if shader.is_empty()
+            && let Some(weather) = &self.weather
+        {
+            shader.push_str(weather.readout());
+        }
+        #[cfg(feature = "npu")]
+        if shader.is_empty()
+            && let Some(pass) = &self.pipeline.neural
+        {
+            crate::neural_lighting::readout(shader, pass)?;
+        }
+        let shown = if shader.is_empty() { 6 } else { 7 };
         let cells = spark::<Command, 120>(
-            &self.frames,
+            &diagnostics.frames,
             Spark {
                 size: [240. * k, 26. * k],
                 ceiling: 2. * FRAME_BUDGET_MS as f32,
@@ -289,6 +313,7 @@ impl GardenDemo {
             row(&graph).gap(0.),
             chrome::value(ms, k),
             chrome::value(gpu, k).color(if over { chrome::AMBER } else { chrome::INK }),
+            chrome::label(resources, k),
             chrome::label(vis, k),
             chrome::value(shader, k),
         ];
@@ -479,6 +504,20 @@ impl GardenDemo {
         let [f0, f1] = hint("SPC", "FLY");
         let [q0, q1] = hint("Q/E", "SUN");
         let [h0, h1] = hint("H", "HUD");
+        let shader = tab(&o.shader_tab, Command::Shader);
+        let shader = match &self.exposure {
+            Some(effect) if self.opts.shader_mode == ShaderMode::Lighting => tab(
+                match (effect.mode(), effect.enabled) {
+                    ("lut", true) => "L LUT ON",
+                    ("lut", false) => "L LUT OFF",
+                    (_, true) => "L SCI ON",
+                    (_, false) => "L SCI OFF",
+                },
+                Command::Exposure,
+            )
+            .color(chrome::lit(effect.enabled)),
+            _ => shader,
+        };
         let main = [
             tab(if self.paused { "RESUME" } else { "PAUSE" }, Command::Pause).color(
                 if self.paused {
@@ -495,7 +534,7 @@ impl GardenDemo {
             )),
             tab("HI-Z", Command::Occlusion)
                 .color(chrome::lit(self.pipeline.renderer.occlusion.is_some())),
-            tab(&o.shader_tab, Command::Shader),
+            shader,
             tab("VSYNC", Command::Vsync).color(chrome::lit(self.opts.vsync)),
             tab("STATS", Command::Stats).color(chrome::lit(self.detailed_hud)),
             space(6. * k, 1.),
@@ -510,8 +549,15 @@ impl GardenDemo {
         ];
         let toggles: [Element<'_, Command>; 7] = std::array::from_fn(|i| {
             let (stage, label) = STAGES[i];
-            tab(label, Command::Stage(i as u8 + 1))
-                .color(chrome::lit(self.settings.stage_enabled(stage)))
+            let enabled = self.settings.stage_enabled(stage);
+            if stage == STAGE_GTAO
+                && !enabled
+                && self.opts.weather.ambient
+                && self.pipeline.renderer.surface.is_some()
+            {
+                return tab("4 WX AO", Command::Stage(4)).color(chrome::LIT);
+            }
+            tab(label, Command::Stage(i as u8 + 1)).color(chrome::lit(enabled))
         });
         let [t0, t1, t2, t3, t4, t5, t6] = toggles;
         let [l0, l1] = hint("[ ]", "LIGHTS");

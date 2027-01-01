@@ -80,6 +80,20 @@ pub mod relief {
         size: usize,
         sample: impl Fn(f32, f32) -> Sample,
     ) -> Result<()> {
+        let table = material(pipe, queue, size, sample, |_| 1.)?;
+        pipe.set_materials(table)?;
+        Ok(())
+    }
+
+    /// Combine local cavities and longer range sky visibility in the same
+    /// ORM channel, before mip generation. No extra texture read at draw time.
+    pub fn material(
+        pipe: &LightingPipeline,
+        queue: &w::Queue,
+        size: usize,
+        sample: impl Fn(f32, f32) -> Sample,
+        visibility: impl Fn(usize) -> f32,
+    ) -> Result<MaterialTable> {
         anyhow::ensure!(size.is_power_of_two());
         let area = size * size;
         let mut field = Vec::with_capacity(area);
@@ -101,7 +115,7 @@ pub mod relief {
             let cavity = ((l + r + t + b) * 0.25 - texel.height).clamp(0., 0.55);
             pixels[i] = texel.color;
             pixels[i + area] = normal * 0.5 + Vec3::splat(0.5);
-            pixels[i + area * 2] = Vec3::new(1. - cavity, texel.roughness, 1.);
+            pixels[i + area * 2] = Vec3::new((1. - cavity) * visibility(i), texel.roughness, 1.);
         }
         drop(field);
         let mip_count = size.ilog2() + 1;
@@ -149,7 +163,6 @@ pub mod relief {
         );
         table.normal = Some(maps.clone());
         table.orm = Some(maps);
-        pipe.set_materials(table)?;
-        Ok(())
+        Ok(table)
     }
 }

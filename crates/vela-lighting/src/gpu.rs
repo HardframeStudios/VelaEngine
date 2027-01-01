@@ -42,6 +42,11 @@ pub struct OpticalShadows {
     pub casters: [[[f32; 4]; 4]; 16],
 }
 
+/// Optional in-frame filter. Read the current contact mask, and publish the result
+/// back to `screen.contact_view` in a separate pass before lighting samples it.
+#[cfg(feature = "contact-filter")]
+pub type ContactFilter = dyn FnMut(&mut w::CommandEncoder, &ScreenTargets) + Send + Sync;
+
 /// Multi-stage GPU renderer implementing Stages 1-6 via additive Cargo features.
 pub struct LitRenderer {
     pub device: w::Device,
@@ -152,6 +157,8 @@ pub struct LitRenderer {
     pub contact_bg: w::BindGroup,
     #[cfg(feature = "contact-shadows")]
     pub contact_pipeline: LazyCompute,
+    #[cfg(feature = "contact-filter")]
+    pub contact_filter: Option<Box<ContactFilter>>,
     #[cfg(feature = "clustered-lights")]
     pub grid_uniform: w::Buffer,
     #[cfg(feature = "clustered-lights")]
@@ -169,6 +176,8 @@ pub struct LitRenderer {
     #[cfg(feature = "clustered-lights")]
     pub grid_allocator: w::Buffer,
     #[cfg(feature = "clustered-lights")]
+    pub grid_demand: crate::gpu_grid_demand::GridDemand,
+    #[cfg(feature = "clustered-lights")]
     pub grid_bgl: w::BindGroupLayout,
     #[cfg(feature = "clustered-lights")]
     pub grid_bg: w::BindGroup,
@@ -183,6 +192,24 @@ pub struct LitRenderer {
     #[cfg(feature = "clustered-lights")]
     pub uploaded_lights: Vec<GpuLocalLight>,
     pub active_stages: u32,
+    pub render_method: crate::RenderMethod,
+    pub render_config: crate::RenderMethodConfig,
+    pub render_stats: crate::RenderMethodStats,
+    pub split_cutouts_active: bool,
+    #[cfg(feature = "render-hybrid")]
+    pub hybrid_compute_resolve: bool,
+    #[cfg(feature = "render-hybrid")]
+    pub discrete_gpu: bool,
+    #[cfg(feature = "render-hybrid")]
+    pub lit_compute_bgl: w::BindGroupLayout,
+    #[cfg(feature = "render-hybrid")]
+    pub lit_compute_bg: w::BindGroup,
+    #[cfg(feature = "render-forward-plus")]
+    pub forward_plus: Option<crate::gpu_forward_plus::ForwardPlusState>,
+    #[cfg(feature = "render-hybrid")]
+    pub vis_compute_pipelines: std::sync::OnceLock<crate::gpu_vis_compute::VisComputePipelines>,
+    #[cfg(feature = "render-hybrid")]
+    pub vis_compute: Option<crate::gpu_vis_compute::VisComputeState>,
     pub frame_index: u32,
     /// Rotate GTAO, contact and shaft samples only when the caller accumulates frames.
     /// Without temporal filtering this makes stationary foliage shimmer.
@@ -251,6 +278,8 @@ impl LitRenderer {
             size_of::<LitFrameUniform>() as u64,
         );
         let lit_bgl = create_lit_bgl(device);
+        #[cfg(feature = "render-hybrid")]
+        let lit_compute_bgl = create_lit_compute_bgl(device);
         let row_bgl = create_instances_bgl(device);
         #[cfg(feature = "materials")]
         let instances_bgl = crate::contracts::prepass_contract().create_bind_group_layout(
@@ -288,7 +317,7 @@ impl LitRenderer {
                         depth_write,
                         depth_compare,
                         blend: None,
-                        options: wraps.options(),
+                        options: wraps.surface_options(),
                     },
                 )
             })
@@ -320,7 +349,7 @@ impl LitRenderer {
                         depth_write: false,
                         depth_compare: w::CompareFunction::Greater,
                         blend: Some(crate::gpu_layouts::TRANSPARENT_BLEND),
-                        options: wraps.options(),
+                        options: wraps.surface_options(),
                     },
                 )
             })
@@ -568,7 +597,12 @@ impl LitRenderer {
             );
             let hb = storage_buffer(device, "vela-lighting cell headers", (ccap as u64) * 8);
             let ib = storage_buffer(device, "vela-lighting cell indices", (icap as u64) * 4);
-            let ab = storage_buffer(device, "vela-lighting grid allocator", 16);
+            let ab = device.create_buffer(&w::BufferDescriptor {
+                label: Some("vela-lighting grid allocator"),
+                size: 16,
+                usage: w::BufferUsages::STORAGE | w::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
             let bgl = create_grid_bgl(device);
             // SAFETY: Build-time Naga-validated GLSL shader matching crate::contracts::light_grid_contract().
             let sm = unsafe {
@@ -641,7 +675,7 @@ impl LitRenderer {
 
         let volumetric = VolumetricGpuState::new(device);
 
-        let lit_bg = {
+        let mk_lit_bg = |layout: &w::BindGroupLayout| {
             #[cfg(feature = "gtao")]
             let gtao_v = &screen.gtao_filtered_view;
             #[cfg(not(feature = "gtao"))]
@@ -663,7 +697,7 @@ impl LitRenderer {
 
             build_lit_bg(LitBindInputs {
                 device,
-                layout: &lit_bgl,
+                layout,
                 uniform: &lit_uniform,
                 shadow_array: &shadow_targets.array_view,
                 shadow_sampler: &shadow_sampler,
@@ -687,6 +721,9 @@ impl LitRenderer {
                 half_depth_view: volumetric.half_depth_view(),
             })
         };
+        let lit_bg = mk_lit_bg(&lit_bgl);
+        #[cfg(feature = "render-hybrid")]
+        let lit_compute_bg = mk_lit_bg(&lit_compute_bgl);
 
         #[cfg(feature = "hdr")]
         let resolve_bg = {
@@ -820,6 +857,8 @@ impl LitRenderer {
             contact_bg,
             #[cfg(feature = "contact-shadows")]
             contact_pipeline,
+            #[cfg(feature = "contact-filter")]
+            contact_filter: None,
             #[cfg(feature = "clustered-lights")]
             grid_uniform,
             #[cfg(feature = "clustered-lights")]
@@ -837,6 +876,8 @@ impl LitRenderer {
             #[cfg(feature = "clustered-lights")]
             grid_allocator,
             #[cfg(feature = "clustered-lights")]
+            grid_demand: crate::gpu_grid_demand::GridDemand::new(device),
+            #[cfg(feature = "clustered-lights")]
             grid_bgl,
             #[cfg(feature = "clustered-lights")]
             grid_bg,
@@ -851,6 +892,24 @@ impl LitRenderer {
             #[cfg(feature = "clustered-lights")]
             uploaded_lights: Vec::with_capacity(lights_capacity as usize),
             active_stages: LightingSettings::compiled_stage_mask(),
+            render_method: crate::RenderMethod::default(),
+            render_config: crate::RenderMethodConfig::default(),
+            render_stats: crate::RenderMethodStats::default(),
+            split_cutouts_active: false,
+            #[cfg(feature = "render-hybrid")]
+            hybrid_compute_resolve: false,
+            #[cfg(feature = "render-hybrid")]
+            discrete_gpu: device.adapter_info().device_type == w::DeviceType::DiscreteGpu,
+            #[cfg(feature = "render-hybrid")]
+            lit_compute_bgl,
+            #[cfg(feature = "render-hybrid")]
+            lit_compute_bg,
+            #[cfg(feature = "render-forward-plus")]
+            forward_plus: None,
+            #[cfg(feature = "render-hybrid")]
+            vis_compute_pipelines: std::sync::OnceLock::new(),
+            #[cfg(feature = "render-hybrid")]
+            vis_compute: None,
             frame_index: 0,
             temporal_jitter: false,
             volumetric,

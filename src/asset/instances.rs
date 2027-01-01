@@ -23,6 +23,8 @@ pub struct InstanceStream {
     pub victims: Vec<(Reverse<u64>, usize)>,
     /// Physical page indices for this view. Partial and cold pages never appear.
     pub active: Vec<u32>,
+    /// Quarantined per-page read errors (`offset -> ErrorKind`) isolated from healthy slots.
+    pub failed: HashMap<usize, io::ErrorKind>,
     pub evictions: u64,
 }
 
@@ -60,6 +62,7 @@ impl InstanceStream {
             order: Vec::with_capacity(n),
             victims: Vec::with_capacity(n),
             active: Vec::with_capacity(n),
+            failed: HashMap::with_capacity(4),
             evictions: 0,
         })
     }
@@ -97,6 +100,7 @@ impl ResidencyManager {
             order,
             victims,
             active,
+            failed,
             evictions,
         } = stream;
         let size = *page_bytes;
@@ -108,7 +112,11 @@ impl ResidencyManager {
         order.reserve(*requested);
         let capacity = free.len() + slots.len();
         let pressure = *requested > capacity;
-        order.extend(requests.drain().map(|(offset, priority)| {
+        for (offset, priority) in requests.drain() {
+            if failed.contains_key(&offset) {
+                self.stats.failed += 1;
+                continue;
+            }
             // Keep a 12.5% margin around the capacity cutoff, including for
             // partially written slots. Bit 31 is a separate visibility tier.
             let rank = if pressure && slots.contains_key(&offset) {
@@ -118,12 +126,13 @@ impl ResidencyManager {
             } else {
                 priority
             };
-            (Reverse(rank), offset)
-        }));
-        if pressure {
+            order.push((Reverse(rank), offset));
+        }
+        if order.len() > capacity {
             order.select_nth_unstable(capacity);
         }
-        let (admitted, waiting) = order.split_at_mut(capacity.min(*requested));
+        let keep = capacity.min(order.len());
+        let (admitted, waiting) = order.split_at_mut(keep);
         admitted.sort_unstable();
         for &(_, offset) in admitted.iter() {
             if let Some(slot) = slots.get_mut(&offset) {
@@ -135,6 +144,7 @@ impl ResidencyManager {
         // the reads that just completed. Then queue a bounded read-ahead batch.
         let window = self.pages.budget.min(super::ranges::PageCache::WINDOW) & !15;
         let mut queued = 0;
+        let mut fatal: Option<io::Error> = None;
         // A sub-block CPU budget pauses reads, not already resident draws.
         let batch = if window == 0 {
             0
@@ -148,17 +158,47 @@ impl ResidencyManager {
             if written == size || remaining < 4 {
                 continue;
             }
-            let Some(key) = self
+            let key = match self
                 .pages
-                .window_key(source, offset..offset + size, written)?
-            else {
-                continue;
+                .window_key(source, offset..offset + size, written)
+            {
+                Ok(Some(key)) => key,
+                Ok(None) => continue,
+                Err(err) => {
+                    failed.insert(offset, err.kind());
+                    if let Some(bad) = slots.remove(&offset) {
+                        free.push(bad.index);
+                    }
+                    self.stats.failed += 1;
+                    continue;
+                }
             };
+            if let Some(kind) = self.pages.failed_kind(key) {
+                failed.insert(offset, kind);
+                if let Some(bad) = slots.remove(&offset) {
+                    free.push(bad.index);
+                }
+                self.stats.failed += 1;
+                continue;
+            }
             if !self.pages.pages.contains_key(&key) {
                 continue;
             }
-            let Some(bytes) = self.pages.window(source, offset..offset + size, written)? else {
-                continue;
+            let bytes = match self.pages.window(source, offset..offset + size, written) {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => continue,
+                Err(err) => {
+                    if err.kind() == io::ErrorKind::Unsupported {
+                        fatal.get_or_insert(err);
+                    } else {
+                        failed.insert(offset, err.kind());
+                        if let Some(bad) = slots.remove(&offset) {
+                            free.push(bad.index);
+                        }
+                        self.stats.failed += 1;
+                    }
+                    continue;
+                }
             };
             if !slots.contains_key(&offset) {
                 if free.is_empty() {
@@ -195,13 +235,28 @@ impl ResidencyManager {
             remaining -= len;
         }
         for &(_, offset) in admitted.iter() {
+            if failed.contains_key(&offset) {
+                continue;
+            }
             let written = slots.get(&offset).map_or(0, |s| s.written);
             if written == size {
                 active.push(slots[&offset].index);
             } else if queued < batch {
                 let pending = self.pages.stats.pending;
-                self.pages.window(source, offset..offset + size, written)?;
-                queued += self.pages.stats.pending - pending;
+                match self.pages.window(source, offset..offset + size, written) {
+                    Ok(_) => queued += self.pages.stats.pending - pending,
+                    Err(err) => {
+                        if err.kind() == io::ErrorKind::Unsupported {
+                            fatal.get_or_insert(err);
+                        } else {
+                            failed.insert(offset, err.kind());
+                            if let Some(bad) = slots.remove(&offset) {
+                                free.push(bad.index);
+                            }
+                            self.stats.failed += 1;
+                        }
+                    }
+                }
             }
         }
         // Keep still-visible, complete pages while their replacements fault.
@@ -216,6 +271,6 @@ impl ResidencyManager {
         }
         order.truncate(capacity);
         self.stats.instance_uploaded += limit - remaining;
-        Ok(())
+        fatal.map_or(Ok(()), Err)
     }
 }

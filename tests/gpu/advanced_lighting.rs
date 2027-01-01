@@ -109,12 +109,6 @@ fn translucent_layers_composite_in_linear_hdr_before_post() -> Result<()> {
             .with(Mesh::new(quad.clone(), Material::glow(color)).with_material_id(id));
     }
     let target = crate::support::target(&device, format, [32, 32]);
-    let sample = |tex: &w::Texture, x: u32| -> Result<[u16; 3]> {
-        let texel: [u8; 8] = crate::support::read_texel(&device, &queue, tex, [x, 16])?;
-        Ok(std::array::from_fn(|i| {
-            u16::from_le_bytes([texel[2 * i], texel[2 * i + 1]])
-        }))
-    };
     for opaque in [false, true] {
         if opaque {
             scene
@@ -128,7 +122,12 @@ fn translucent_layers_composite_in_linear_hdr_before_post() -> Result<()> {
             camera,
             &target.create_view(&Default::default()),
         )?;
-        let rgb = sample(&pipe.renderer.screen.hdr_texture, 16)?;
+        let rgb = crate::support::read_f16_rgb(
+            &device,
+            &queue,
+            &pipe.renderer.screen.hdr_texture,
+            [16, 16],
+        )?;
         let expected = if opaque {
             [0, 0x3c00, 0]
         } else {
@@ -184,8 +183,18 @@ fn translucent_layers_composite_in_linear_hdr_before_post() -> Result<()> {
                 camera,
                 &target.create_view(&Default::default()),
             )?;
-            let left = sample(&pipe.renderer.screen.hdr_texture, 10)?;
-            let right = sample(&pipe.renderer.screen.hdr_texture, 22)?;
+            let left = crate::support::read_f16_rgb(
+                &device,
+                &queue,
+                &pipe.renderer.screen.hdr_texture,
+                [10, 16],
+            )?;
+            let right = crate::support::read_f16_rgb(
+                &device,
+                &queue,
+                &pipe.renderer.screen.hdr_texture,
+                [22, 16],
+            )?;
             assert!(
                 left[0] > left[1] && right[1] > right[0],
                 "left={left:?}, right={right:?}"
@@ -198,10 +207,7 @@ fn translucent_layers_composite_in_linear_hdr_before_post() -> Result<()> {
 #[cfg(all(feature = "gpu", feature = "hdr", not(target_arch = "wasm32")))]
 #[test]
 fn offscreen_hdr_camera_prepares_without_display_target_and_tracks_generation() -> Result<()> {
-    use vela::{
-        gpu::{GpuScene, wgpu as w},
-        lighting::LightingPipeline,
-    };
+    use vela::{gpu::GpuScene, lighting::LightingPipeline};
     let Some(lease) = crate::support::lease() else {
         return Ok(());
     };
@@ -224,16 +230,11 @@ fn offscreen_hdr_camera_prepares_without_display_target_and_tracks_generation() 
     scene
         .add("target")
         .with(Mesh::new(quad, Material::glow(Vec3::new(4.0, 1.0, 0.25))));
-    let sample = |tex: &w::Texture, xy: [u32; 2]| -> Result<[u16; 3]> {
-        let texel: [u8; 8] = crate::support::read_texel(&device, &queue, tex, xy)?;
-        Ok(std::array::from_fn(|i| {
-            u16::from_le_bytes([texel[2 * i], texel[2 * i + 1]])
-        }))
-    };
     let first = pipe.render_hdr(&queue, &mut scene, camera, [48, 32])?;
     assert_eq!(first.extent, [48, 32]);
     assert_eq!(first.generation, initial_gen);
-    let center = sample(&pipe.renderer.screen.hdr_texture, [24, 16])?;
+    let center =
+        crate::support::read_f16_rgb(&device, &queue, &pipe.renderer.screen.hdr_texture, [24, 16])?;
     // Linear HDR radiance (4.0 = 0x4400, 1.0 = 0x3c00, 0.25 = 0x3400) — untonemapped.
     assert!(
         center[0].abs_diff(0x4400) < 4
@@ -252,7 +253,8 @@ fn offscreen_hdr_camera_prepares_without_display_target_and_tracks_generation() 
     )?;
     assert_eq!(resized.extent, [64, 48]);
     assert!(resized.generation > initial_gen);
-    let center2 = sample(&pipe.renderer.screen.hdr_texture, [32, 24])?;
+    let center2 =
+        crate::support::read_f16_rgb(&device, &queue, &pipe.renderer.screen.hdr_texture, [32, 24])?;
     assert!(center2[0].abs_diff(0x4400) < 4, "center2={center2:x?}");
     Ok(())
 }
@@ -459,30 +461,18 @@ fn extra_bc7_layers_append_into_two_bucket_asset_preserving_mips() -> Result<()>
         );
     }
     let _hdr = pipe.render_hdr(&queue, &mut scene, camera, [64, 32])?;
-    let sample = |tex: &w::Texture, x: u32| -> Result<[f32; 3]> {
-        let texel: [u8; 8] = crate::support::read_texel(&device, &queue, tex, [x, 16])?;
-        let f16 = |b: [u8; 2]| -> f32 {
-            let bits = u16::from_le_bytes(b);
-            let sign = f32::from_bits(u32::from(bits & 0x8000) << 16);
-            let exp = i32::from((bits >> 10) & 0x1f);
-            let mant = u32::from(bits & 0x03ff);
-            let mag = if exp == 0 {
-                (mant as f32) * 2f32.powi(-24)
-            } else {
-                (1.0 + mant as f32 / 1024.0) * 2f32.powi(exp - 15)
-            };
-            if sign.is_sign_negative() { -mag } else { mag }
-        };
-        Ok([
-            f16([texel[0], texel[1]]),
-            f16([texel[2], texel[3]]),
-            f16([texel[4], texel[5]]),
-        ])
-    };
-    let p_red = sample(&pipe.renderer.screen.hdr_texture, 12)?;
-    let p_green = sample(&pipe.renderer.screen.hdr_texture, 25)?;
-    let p_blue = sample(&pipe.renderer.screen.hdr_texture, 38)?;
-    let p_yellow = sample(&pipe.renderer.screen.hdr_texture, 51)?;
+    let p_red =
+        crate::support::read_f16_rgb(&device, &queue, &pipe.renderer.screen.hdr_texture, [12, 16])?
+            .map(vela::simd::f16_to_f32);
+    let p_green =
+        crate::support::read_f16_rgb(&device, &queue, &pipe.renderer.screen.hdr_texture, [25, 16])?
+            .map(vela::simd::f16_to_f32);
+    let p_blue =
+        crate::support::read_f16_rgb(&device, &queue, &pipe.renderer.screen.hdr_texture, [38, 16])?
+            .map(vela::simd::f16_to_f32);
+    let p_yellow =
+        crate::support::read_f16_rgb(&device, &queue, &pipe.renderer.screen.hdr_texture, [51, 16])?
+            .map(vela::simd::f16_to_f32);
     assert!(
         p_red[0] > 0.2 && p_red[1] < 0.02 && p_red[2] < 0.02,
         "red={p_red:?}"
@@ -535,7 +525,9 @@ fn extra_bc7_layers_append_into_two_bucket_asset_preserving_mips() -> Result<()>
         .with_material_id(1),
     );
     let _hdr = pipe.render_hdr(&queue, &mut mip_scene, mip_cam, [64, 32])?;
-    let p_cyan = sample(&pipe.renderer.screen.hdr_texture, 32)?;
+    let p_cyan =
+        crate::support::read_f16_rgb(&device, &queue, &pipe.renderer.screen.hdr_texture, [32, 16])?
+            .map(vela::simd::f16_to_f32);
     assert!(
         p_cyan[1] > 0.2 && p_cyan[2] > 0.2 && p_cyan[0] < 0.02,
         "1x1 mip should sample cyan, got {p_cyan:?}"

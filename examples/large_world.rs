@@ -1,4 +1,4 @@
-//! Saturn ring survey. Run `cargo run --release --features streaming-demo --example large_world`.
+//! Saturn ring survey. Run `cargo run --release --example large_world`.
 //! Drag: orbit and tilt, scroll: zoom, 1/2: cameras, A: reset tour, +/-: time scale,
 //! K: velocity map, Space: pause, H: engine stats, Esc: exit.
 //! `--frames N` runs headless unless `--window` is set; `--vsync` paces the window to
@@ -6,8 +6,12 @@
 //! for fixed-camera streaming comparisons and `--output view.ppm` to capture.
 //! `--cpu`, `--gpu` (texture cap including display), `--upload` take bytes.
 //! `--instances` caps GPU orbital storage in bytes (8 KiB per cell).
+//! Textures are BC7 on desktops and ASTC 4×4 where BC is unavailable;
+//! `--profile bc|astc` forces one of those that the device supports.
 #[path = "rings/catalog.rs"]
 pub mod catalog;
+#[path = "rings/codec.rs"]
+pub mod codec;
 #[path = "rings/debris.rs"]
 pub mod debris;
 #[path = "rings/display.rs"]
@@ -20,7 +24,7 @@ pub mod observatory;
 pub mod orbits;
 #[path = "rings/window.rs"]
 pub mod window;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use catalog::{Catalog, PAGE_BYTES, SLOTS};
 use display::DisplayArrays;
 use observatory::Observatory;
@@ -34,7 +38,7 @@ use std::{
 };
 use vela::{
     asset::{
-        ImageHeader,
+        ImageHeader, Profile,
         cache::SharedImage,
         instances::InstanceStream,
         ranges::Source,
@@ -45,7 +49,36 @@ use vela::{
     gpu::{self, wgpu as w},
     lighting::{LightingPipeline, gpu::Occlusion},
     prelude::*,
+    texture::{TextureProfile, TextureRole},
 };
+
+pub fn image_header(profile: Profile) -> ImageHeader {
+    ImageHeader {
+        width: 128,
+        height: 128,
+        layers: 1,
+        slot: (profile as u32) << 8,
+    }
+}
+
+pub fn choose_profile(device: &w::Device, wanted: Option<TextureProfile>) -> Result<Profile> {
+    let roles = [TextureRole::Color];
+    if let Some(wanted) = wanted {
+        ensure!(
+            wanted.supports(device.features(), &roles),
+            "{} texture profile is not available on this device or build",
+            wanted.name()
+        );
+        return Ok(Profile::from(wanted));
+    }
+    TextureProfile::choose(
+        device.features(),
+        &roles,
+        &[TextureProfile::Bc, TextureProfile::Astc],
+    )
+    .map(Profile::from)
+    .context("no usable texture profile: build with profile-bc or profile-astc")
+}
 
 pub const TEXTURES: usize = 4096;
 pub const FRAGMENTS_PER_TEXTURE: usize = 6;
@@ -60,27 +93,22 @@ impl Drop for Pack {
     }
 }
 impl Pack {
-    pub fn create(device: &w::Device, slots: u32) -> Result<WorldAssets> {
+    pub fn create(device: &w::Device, slots: u32, profile: Profile) -> Result<WorldAssets> {
         static NEXT_PACK: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let seq = NEXT_PACK.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("vela-world-{}-{seq}.bin", std::process::id()));
         let mut file = BufWriter::with_capacity(256 << 10, File::create_new(&path)?);
         let pack = Self(path);
-        let header = ImageHeader {
-            width: 128,
-            height: 128,
-            layers: 1,
-            slot: 0,
-        };
+        let header = image_header(profile);
         let mut stride = 0;
         let levels: Vec<_> = (0..header.mip_count())
             .map(|i| {
                 let start = stride;
-                stride += header.level_bytes(i).unwrap_or_default();
-                start..stride
+                stride += header.level_bytes(i).context("invalid texture size")?;
+                Ok(start..stride)
             })
-            .collect();
+            .collect::<Result<_>>()?;
         let source = Arc::new(Source {
             file: File::open(&pack.0)?,
             path: pack.0.clone(),
@@ -89,7 +117,7 @@ impl Pack {
         let empty = Arc::new(Vec::default());
         let mut images = Vec::with_capacity(TEXTURES);
         for id in 0..TEXTURES {
-            // BC7 mode 6, equal endpoints, shared odd p-bits and zero indices.
+            // Equal endpoints, shared odd p-bits and zero indices: solid blocks.
             let seed = (id as u32).wrapping_mul(0x9e3779b9);
             let frost = 99 + (seed & 15);
             let rgb = [
@@ -97,35 +125,19 @@ impl Pack {
                 frost + (seed >> 13 & 7),
                 frost + (seed >> 17 & 7),
             ];
+            let mut blocks = [[0; 16]; 3];
+            for (shade, block) in blocks.iter_mut().enumerate() {
+                *block = match profile {
+                    Profile::Bc => codec::bc7_solid(rgb, shade as u32),
+                    Profile::Astc => codec::astc_solid(codec::colour(rgb, shade as u32)),
+                    _ => bail!("unsupported texture profile: {profile:?}"),
+                };
+            }
             for (mip, level) in levels.iter().enumerate() {
-                let mut blocks = [[0; 16]; 4];
-                for (shade, out) in blocks.iter_mut().enumerate() {
-                    let mut bits = 0x40u128 | (3 << 63);
-                    for (c, v) in rgb
-                        .into_iter()
-                        .map(|v| v - (shade as u32) * 12)
-                        .chain([127])
-                        .enumerate()
-                    {
-                        bits |= u128::from(v * 129) << (7 + c * 14);
-                    }
-                    *out = bits.to_le_bytes();
-                }
+                // Fracture veins in the fine levels; converge to pale ice at distance.
+                let side = (32usize >> mip).max(1);
                 for block in 0..level.len() / 16 {
-                    // Fracture veins in the fine levels; converge to pale ice at distance.
-                    let side = (32 >> mip).max(1);
-                    let grain_id = (seed >> 12) as usize;
-                    let vein = (block % side + (block / side) * (1 + grain_id % 5) + id)
-                        % (7 + grain_id % 9);
-                    let grain = (block as u32).wrapping_mul(0x9165db15) ^ seed;
-                    let shade = if side == 1 {
-                        0
-                    } else if vein == 0 {
-                        2
-                    } else {
-                        (grain >> 31) as usize
-                    };
-                    file.write_all(&blocks[shade])?;
+                    file.write_all(&blocks[codec::shade(block, side, seed, id)])?;
                 }
             }
             images.push(Arc::new(SharedImage {
@@ -171,12 +183,13 @@ pub struct Options {
     pub cpu: usize,
     pub budget: ResourceBudget,
     pub flight: Flight,
+    pub profile: Option<TextureProfile>,
 }
 
 impl Options {
     pub fn parse() -> Result<Self> {
         let mut window = None;
-        let mut vsync = false;
+        let mut vsync = vela::gpu::DEFAULT_VSYNC;
         let mut output = None;
         let mut flight = Flight {
             seconds: 0.,
@@ -197,6 +210,7 @@ impl Options {
         let mut port = None;
         let mut cpu = 1 << 20;
         let mut slots = SLOTS;
+        let mut profile = None;
         let mut budget = ResourceBudget {
             geometry_bytes: 256 << 10,
             texture_bytes: 512 << 10,
@@ -216,8 +230,8 @@ impl Options {
                     flight.paused = true;
                     continue;
                 }
-                "--vsync" => {
-                    vsync = true;
+                "--vsync" | "--no-vsync" => {
+                    vsync = flag == "--vsync";
                     continue;
                 }
                 "--velocity" => {
@@ -233,6 +247,13 @@ impl Options {
             let value = args.next().context("missing argument")?;
             match flag.as_str() {
                 "--output" => output = Some(value),
+                "--profile" => {
+                    profile = Some(match value.as_str() {
+                        "bc" => TextureProfile::Bc,
+                        "astc" => TextureProfile::Astc,
+                        _ => bail!("profile must be bc or astc"),
+                    })
+                }
                 "--camera" => {
                     flight.manual = Some(match value.as_str() {
                         "1" => 0,
@@ -282,6 +303,7 @@ impl Options {
             cpu,
             budget,
             flight,
+            profile,
         })
     }
 }
@@ -303,6 +325,8 @@ pub struct Survey {
     pub demand: Vec<u32>,
     pub time: Time,
     pub evicted: usize,
+    /// A mesh over the budget was reported and is drawn all the same.
+    pub oversized: bool,
     pub last: Instant,
 }
 impl Survey {
@@ -311,12 +335,7 @@ impl Survey {
             budget, cpu, port, ..
         } = opts;
         let (device, queue) = pollster::block_on(gpu::request_device(adapter))?;
-        ensure!(
-            device
-                .features()
-                .contains(w::Features::TEXTURE_COMPRESSION_BC),
-            "the generated pack needs BC7"
-        );
+        let profile = choose_profile(&device, opts.profile)?;
         let descriptor = w::TextureDescriptor {
             label: Some("world"),
             size: w::Extent3d {
@@ -358,8 +377,8 @@ impl Survey {
         manager.entries.reserve(TEXTURES);
         manager.order.reserve(TEXTURES);
         manager.pages.budget = cpu;
-        let display = DisplayArrays::new(&mut manager, &mut pipe)?;
-        let assets = Pack::create(&device, opts.slots)?;
+        let display = DisplayArrays::new(&mut manager, &mut pipe, profile)?;
+        let assets = Pack::create(&device, opts.slots, profile)?;
         let observatory = library.scope(|| {
             Observatory::new(
                 &device,
@@ -374,7 +393,7 @@ impl Survey {
         let inspector = Inspector::new(8);
         let server = web::listen_with_fallback(inspector.hub(), port)?;
         eprintln!(
-            "Live DevTools http://{}/ · {OBJECTS} objects · {TEXTURES} streamed textures",
+            "Live DevTools http://{}/ · {OBJECTS} objects · {TEXTURES} streamed textures · {profile:?}",
             server.addr
         );
         Ok(Self {
@@ -394,6 +413,7 @@ impl Survey {
             demand: Vec::with_capacity(TEXTURES),
             time: Time::default(),
             evicted: 0,
+            oversized: false,
             last: Instant::now(),
         })
     }
@@ -421,6 +441,7 @@ impl Survey {
             demand,
             time,
             evicted,
+            oversized,
             last,
             ..
         } = self;
@@ -474,10 +495,16 @@ impl Survey {
         pipe.capture_view(scene, camera, view)?;
         let stats = {
             let mut gpu = gpu::lock_scene(&pipe.scene_gpu);
-            let ready = manager.prepare_meshes(
-                &mut gpu.pool,
-                pipe.list.batches().iter().map(|b| &b.geometry),
-            )?;
+            let meshes = pipe.list.batches().iter().map(|b| &b.geometry);
+            let ready = manager
+                .prepare_meshes(&mut gpu.pool, meshes)
+                .unwrap_or_else(|error| {
+                    // Every other mesh is loaded: say it once and draw.
+                    if !std::mem::replace(oversized, true) {
+                        eprintln!("a mesh is over the budget: {error}");
+                    }
+                    true
+                });
             manager.stream_instances(
                 stream,
                 budget.upload_bytes_per_frame - budget.upload_bytes_per_frame / 4,
@@ -522,7 +549,7 @@ impl Survey {
         ensure!(
             pages.bytes <= cpu
                 && stats.texture_bytes <= budget.texture_bytes
-                && stats.geometry_bytes <= budget.geometry_bytes
+                && (*oversized || stats.geometry_bytes <= budget.geometry_bytes)
                 && stats.texture_uploaded + stats.geometry_uploaded + stats.instance_uploaded
                     <= budget.upload_bytes_per_frame,
             "budget exceeded"

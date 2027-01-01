@@ -20,11 +20,16 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 /// Package and features, without the default ones. Each set has broken before. One costs
 /// a few seconds: add the one that breaks next.
-const REDUCED: [(&str, &str); 8] = [
+const REDUCED: [(&str, &str); 11] = [
+    ("vela-engine", ""),
+    // Compile only the base lighting passes, without optional shader features.
+    ("vela-lighting", "gpu"),
     // Shadows without HDR: no visibility buffer, no prepass, no resolve.
     ("vela-engine", "gpu csm clouds"),
     // HDR without any of the passes that ask whether it is on.
     ("vela-engine", "gpu hdr"),
+    // Motion tracking without clouds, also used by dynamic resolution.
+    ("vela-engine", "post"),
     // Transparency without baked light: its own branch of the blended pass.
     ("vela-engine", "hdr-transparency"),
     // Forward PBR parallax, thin glass, and per-instance UV phase without HDR or vela-lighting.
@@ -106,7 +111,7 @@ fn sets(sets: impl IntoIterator<Item = (&'static str, String)>) -> Result<(), St
         let start = Instant::now();
         let library = ["-p", package, "--lib", "--no-default-features"];
         let examples: &[&str] = if features.split_whitespace().any(|f| f == "preview") {
-            &["--examples"]
+            &["-p", "vela-examples", "--examples"]
         } else {
             &[]
         };

@@ -30,7 +30,40 @@ impl Music {
     }
     pub fn mix(&mut self, output: &mut [Frame], master: f32) {
         let volume = master * self.gain;
-        if self.paused || !volume.is_finite() {
+        if output.is_empty() || !volume.is_finite() {
+            return;
+        }
+        if self.paused {
+            let zero = [0.; 2];
+            match self.previous {
+                None => {
+                    self.previous = Some(zero);
+                    return;
+                }
+                Some(last) => {
+                    if last != zero {
+                        self.ramps.retarget((last, 0.), zero, 0.);
+                        self.previous = Some(zero);
+                    }
+                }
+            }
+            let want = output.len().min(self.ramps.gain_left as usize);
+            if want == 0 {
+                return;
+            }
+            let available = self.reader.slots().min(want);
+            if available > 0
+                && let Ok(chunk) = self.reader.read_chunk(available)
+            {
+                let (a, b) = chunk.as_slices();
+                self.ramps.mix_gain(&mut output[..a.len()], a, zero, false);
+                self.ramps
+                    .mix_gain(&mut output[a.len()..available], b, zero, false);
+                chunk.commit_all();
+            }
+            if available < want {
+                self.ramps.gain_left = 0;
+            }
             return;
         }
         let gain = [volume; 2];
@@ -49,7 +82,8 @@ impl Music {
                 self.ramps.retarget((last, 0.), gain, 0.);
             }
             self.ramps.mix_gain(&mut output[..a.len()], a, gain, false);
-            self.ramps.mix_gain(&mut output[a.len()..], b, gain, false);
+            self.ramps
+                .mix_gain(&mut output[a.len()..available], b, gain, false);
             chunk.commit_all();
         }
     }

@@ -1,8 +1,8 @@
-//! cargo run --release --example animation --features animation-demo
+//! cargo run --release --example animation
 //! LUNA: a fictional Soviet cosmonaut expedition to Mare Imbrium.
 //! Drag to orbit, scroll to zoom, 1/2/3 idle/walk/run, Space jump, A auto, P pause, H HUD.
 //! --output luna.png captures the live scene. --reef selects the skin-sharing demo.
-//! With the additional `animation-asset` feature, --asset FILE.vanim previews
+//! --asset FILE.vanim previews
 //! the first primitive and transitions between the first two clips.
 //! --benchmark --save measures the live scene headlessly plus spatial queries.
 //! Use --reef --benchmark --save for full-rate, throttled and hidden playback.
@@ -237,7 +237,7 @@ pub fn main() -> Result<()> {
     }
     #[cfg(not(feature = "animation-demo"))]
     eprintln!(
-        "Headless reef mode. Launch the lunar EVA window with: cargo run --release --example animation --features animation-demo"
+        "Headless reef mode. Launch the lunar EVA window with: cargo run --release --example animation"
     );
     let mut args = std::env::args().skip(1);
     let (mut benchmark, mut save) = (false, false);

@@ -339,3 +339,39 @@ pub fn follow_links_but_never_replace_dangling_ones() -> Result<()> {
     assert!(save(&record, &dir.path("same")).is_err());
     Ok(())
 }
+
+#[test]
+pub fn compare_and_merge_require_matching_features() -> Result<()> {
+    let dir = Scratch::new("features")?;
+    let record = dir.path("00.json");
+    let run = RunMeta {
+        features: vec!["showcase".into(), "ibl".into()],
+        ..Default::default()
+    };
+    let save = |path: &str, name: &str| save_merged(path, None, &run, name, &json!(1));
+    save(&record, "first")?;
+    save(&record, "second")?;
+    let compare = |path: &str| report::resolve_comparison(path, &run.features);
+    let (_, merged) = compare(&record)?;
+    assert_eq!(merged["metadata"]["features"], json!(["ibl", "showcase"]));
+    assert_eq!(merged["first"], 1);
+    assert_eq!(merged["second"], 1);
+
+    // A later record with different or missing features must be skipped, never overwritten.
+    for (name, metadata) in [
+        ("01.json", json!({"features":["ibl"]})),
+        ("02.json", json!({})),
+    ] {
+        let path = dir.path(name);
+        let original = serde_json::to_vec(&json!({"metadata":metadata, "old":1}))?;
+        fs::write(&path, &original)?;
+        assert!(compare(&path).is_err());
+        assert!(save(&path, "new").is_err());
+        assert_eq!(fs::read(path)?, original);
+    }
+    let directory = dir.0.to_str().context("directory path")?;
+    assert_eq!(compare(directory)?.0, record);
+    fs::remove_file(record)?;
+    assert!(compare(directory).is_err());
+    Ok(())
+}

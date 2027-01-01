@@ -242,7 +242,7 @@ impl TerrainDemo {
 
         // Telemetry MFD: frame pacing and the drawn triangle count.
         let cells = spark::<Command, 120>(
-            &self.frames,
+            &self.devtools.inspector.diagnostics.frames,
             Spark {
                 size: [240. * k, 26. * k],
                 ceiling: 2. * FRAME_BUDGET_MS as f32,
@@ -265,6 +265,10 @@ impl TerrainDemo {
             if over { chrome::AMBER } else { chrome::INK },
             chrome::OFF,
         );
+        let weather = self
+            .weather
+            .as_ref()
+            .map_or("", crate::weather::Weather::readout);
         let body = [
             row(&header).gap(8. * k),
             row(&graph).gap(0.),
@@ -273,8 +277,10 @@ impl TerrainDemo {
             row(&total_meter).gap(2. * k),
             chrome::value(cpu, k),
             row(&total_row),
+            chrome::value(weather, k),
         ];
-        let telemetry = column(&body)
+        let shown = body.len() - usize::from(weather.is_empty());
+        let telemetry = column(&body[..shown])
             .gap(6. * k)
             .padding(9. * k)
             .background(chrome::GLASS);

@@ -38,11 +38,19 @@ vec3 sunset_sky(vec3 ray, vec3 solar, vec4 deck) {
     // chain toward the light to separate glowing edges from deep interiors.
     vec2 p = ray.xz * (2.05 / (y + 0.14)) + deck.xy;
     float bias = 0.75 * (deck.z - 0.5);
+#ifdef VELA_APP_CLOUD_LIGHT
+    vec2 field = app_cloud_light(p, bias);
+    float density = field.x;
+    float light = field.y;
+#else
     float density = cloud_bank(p, 7) + bias;
+#endif
     float alpha = smoothstep(0.43, 0.565, density) * smoothstep(0.008, 0.139, y);
     if (alpha <= 0.0) return sky + solar;
+#ifndef VELA_APP_CLOUD_LIGHT
     float shadow = cloud_bank(p + frame.sun.xz * 0.18, 5) + bias;
     float light = smoothstep(-0.1, 0.24, density - shadow + 0.33 * (0.54 - density));
+#endif
     float heat = 1.0 - smoothstep(0.1, 0.51, y);
     vec3 shade = mix(vec3(0.064, 0.056, 0.155), vec3(0.33, 0.04, 0.057), heat);
     vec3 ember = mix(vec3(0.58, 0.16, 0.27), vec3(2.3, 0.22, 0.036), heat);

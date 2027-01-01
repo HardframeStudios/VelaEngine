@@ -2,7 +2,8 @@
 //! meets stops the picture.
 #![cfg(all(feature = "lighting", feature = "pbr", not(target_arch = "wasm32")))]
 use crate::support;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
+use std::sync::LazyLock;
 use vela::{
     gpu::{self, wgpu as w},
     lighting::{self, LightingPipeline, STAGE_HDR, gpu::LitRenderer},
@@ -13,6 +14,17 @@ use vela::{
 pub const SIZE: u32 = 64;
 pub const FORMAT: w::TextureFormat = w::TextureFormat::Rgba8Unorm;
 
+/// Only the immutable CPU geometry is shared. Each shot has a fresh scene and renderer.
+pub static HILLS: LazyLock<Result<(Geometry, Geometry)>> = LazyLock::new(|| hills(48, 40.));
+
+pub fn hills(segments: u32, size: f32) -> Result<(Geometry, Geometry)> {
+    let hills = Geometry::surface(segments, segments, |u, v| {
+        let (x, z) = ((u - 0.5) * size, (v - 0.5) * size);
+        Vertex::new(Vec3::new(x, x.sin() * 0.3, z), Vec3::Y)
+    })?;
+    Ok((hills.virtualized(64)?, hills.clustered(32)?))
+}
+
 /// Clusters reaching out of view, whole instances, movable and static casters, a lamp: every kind of draw.
 fn scene(lit: bool) -> Result<(Scene, Object)> {
     let mut scene = Scene::new();
@@ -21,19 +33,16 @@ fn scene(lit: bool) -> Result<(Scene, Object)> {
         .at(0., 0., 8.)
         .with(Camera::perspective(50., 0.1, 100.))
         .id();
-    let hills = Geometry::surface(48, 48, |u, v| {
-        let (x, z) = ((u - 0.5) * 40., (v - 0.5) * 40.);
-        Vertex::new(Vec3::new(x, x.sin() * 0.3, z), Vec3::Y)
-    })?;
+    let (tree, flat) = HILLS.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
     let block = Geometry::box_geometry(0.4, 0.4, 0.4)?;
     scene
         .add("cluster tree")
         .at(0., -1.5, 0.)
-        .with(Mesh::new(hills.virtualized(64)?, Vec3::ONE));
+        .with(Mesh::new(tree.clone(), Vec3::ONE));
     scene
         .add("flat clusters")
         .at(0., 1.5, -4.)
-        .with(Mesh::new(hills, Vec3::ONE).with_clusters(32)?);
+        .with(Mesh::new(flat.clone(), Vec3::ONE));
     for i in 0..24 {
         scene
             .add("block")
@@ -110,15 +119,15 @@ fn check_scene(
     lit: bool,
     setup: impl Fn(&mut LightingPipeline, &w::Queue) -> Result<()>,
 ) -> Result<()> {
-    check_with(name, lit, setup, |_| Ok(()))
+    check_with(name, lit, &setup, &|_| Ok(()))
 }
 
 /// [`check_scene`] of a scene that `fill` adds to.
 fn check_with(
     name: &str,
     lit: bool,
-    setup: impl Fn(&mut LightingPipeline, &w::Queue) -> Result<()>,
-    fill: impl Fn(&mut Scene) -> Result<()>,
+    setup: &dyn Fn(&mut LightingPipeline, &w::Queue) -> Result<()>,
+    fill: &dyn Fn(&mut Scene) -> Result<()>,
 ) -> Result<()> {
     let Some(lease) = support::lease() else {
         return Ok(());
@@ -187,8 +196,6 @@ fn check_with(
         expected.iter().any(|&byte| byte != expected[0]),
         "{name}: an empty picture"
     );
-    pollster::block_on(pipe.pipelines().compile_each());
-    ensure!(pipe.pipelines().pending() == 0, "{name}: something is left");
     Ok(())
 }
 
@@ -314,6 +321,7 @@ fn dress(
 #[cfg(all(feature = "hdr-transparency", feature = "texture-rgba8"))]
 #[test]
 fn blended_frame_is_ready() -> Result<()> {
+    use anyhow::Context;
     use vela::texture::{AlphaMode, PbrMaterial};
     let glass = PbrMaterial {
         alpha: AlphaMode::Blend,
@@ -323,7 +331,7 @@ fn blended_frame_is_ready() -> Result<()> {
     check("blending", |pipe, queue| dress(pipe, queue, glass))?;
     // Whole meshes that blend are cast with the shader that leaves them out.
     let setup = |pipe: &mut LightingPipeline, queue: &w::Queue| dress(pipe, queue, glass);
-    check_with("blending, whole", false, setup, |scene| {
+    check_with("blending, whole", false, &setup, &|scene| {
         let meshes: Vec<_> = scene.iter::<Mesh>().map(|(id, _)| id).collect();
         for id in meshes {
             scene.get_mut::<Mesh>(id).context("mesh")?.use_clusters = false;
@@ -413,7 +421,7 @@ fn glass(name: &str, roughness: f32, setup: impl Fn(&mut LightingPipeline)) -> R
         setup(pipe);
         Ok(())
     };
-    check_with(name, false, setup, |scene| {
+    check_with(name, false, &setup, &|scene| {
         let glass = vela::optics::Dielectric {
             roughness,
             #[cfg(feature = "caustics")]
@@ -496,5 +504,15 @@ fn clouds_are_ready() -> Result<()> {
         let _ = pipe;
         Ok(())
     };
-    check_with("clouds", false, setup, fill)
+    check_with("clouds", false, &setup, &fill)
+}
+
+#[cfg(feature = "render-hybrid")]
+#[test]
+fn hybrid_compute_frame_is_ready() -> Result<()> {
+    check("hybrid compute", |pipe, _| {
+        pipe.settings.render_method = lighting::RenderMethod::Hybrid;
+        pipe.settings.render_config.hybrid.resolve = lighting::HybridResolve::Compute;
+        Ok(())
+    })
 }

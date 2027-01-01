@@ -68,4 +68,5 @@ if (vis.x != 0u) {
 }
 ```
 
-- **Standalone `wgpu`:** reuse `Scene`/`RenderList`, `ShaderContract`, `PostProcessor`, `Hud`, `Inspector`, `FramePacer`, `physics`, and `audio` independently. Camera matrices (`glam 0.34`): `vela::glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y)` (or `let mut t = Transform::from_xyz(x, y, z); t.look_at(target, Vec3::Y); let view = t.affine().inverse();`) + reverse-Z `Camera::perspective(fov, n, f).projection_matrix(aspect)?`.
+- **Standalone `wgpu`:** reuse `Scene`/`RenderList`, `ShaderContract`, `PostProcessor`, `Hud`, `Inspector`, `FramePacer`, `physics`, and `audio` independently.
+  Camera matrices (`glam 0.34`): `vela::glam::camera::rh::view::look_at_mat4(eye, target, Vec3::Y)` (or `let mut t = Transform::from_xyz(x, y, z); t.look_at(target, Vec3::Y); let view = t.affine().inverse();`) + reverse-Z `Camera::perspective(fov, n, f).projection_matrix(aspect)?`.

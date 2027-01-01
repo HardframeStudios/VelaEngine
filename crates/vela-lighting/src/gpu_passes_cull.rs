@@ -171,6 +171,13 @@ impl LitRenderer {
             }
         }
 
+        #[cfg(feature = "render-forward-plus")]
+        if hdr_on && self.render_method == crate::RenderMethod::ForwardPlus {
+            self.encode_forward_plus_into(encoder, target, main_stream, clear);
+            self.culler.finish_stats(encoder);
+            return;
+        }
+
         #[cfg(feature = "hdr")]
         if hdr_on {
             self.encode_prepass_gpu_cull(encoder, main_stream, flags, false);
@@ -249,7 +256,7 @@ impl LitRenderer {
 
         #[cfg(feature = "hdr")]
         if hdr_on {
-            self.encode_vis_resolve_into(encoder, target, main_stream, clear);
+            self.encode_hdr_resolve_dispatch(encoder, target, main_stream, clear);
         } else if let Some(target) = target {
             self.encode_forward_lit_gpu_cull(encoder, target, main_stream, flags, clear, false);
         }
@@ -428,5 +435,21 @@ impl LitRenderer {
                 GpuClusterCuller::draw_virtual_slot(&mut pass, &self.culler.main_clusters, true);
             }
         }
+    }
+
+    #[cfg(feature = "hdr")]
+    pub fn encode_hdr_resolve_dispatch(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        target: Option<&w::TextureView>,
+        stream: &MeshStreamRef<'_>,
+        clear: Vec3,
+    ) {
+        #[cfg(feature = "render-hybrid")]
+        if self.render_method == crate::RenderMethod::Hybrid {
+            self.encode_hybrid_resolve_into(encoder, target, stream, clear);
+            return;
+        }
+        self.encode_vis_resolve_into(encoder, target, stream, clear);
     }
 }

@@ -42,6 +42,7 @@ impl Options {
     fn parse() -> Result<Self> {
         let mut o = Self {
             throws: Vec::with_capacity(asteroid::CAPACITY),
+            vsync: vela::gpu::DEFAULT_VSYNC,
             ..Self::default()
         };
         let mut args = std::env::args().skip(1);
@@ -62,6 +63,7 @@ impl Options {
                 }
                 "--frames" => o.frames = Some(value()?.parse()?),
                 "--vsync" => o.vsync = true,
+                "--no-vsync" => o.vsync = false,
                 "--headless" => o.headless = true,
                 "--benchmark" => o.benchmark = true,
                 "--save" => o.save = true,

@@ -1,4 +1,4 @@
-//! cargo run --release --example gameplay --features gameplay,gamepad
+//! cargo run --release --example gameplay
 //! Walk to the gold relays with WASD (or left stick), use E or south button.
 //! Navigate the dock with arrows and Enter, D-pad and Start, or the mouse;
 //! P pauses, T toggles the scout trail, B remaps the use key.
@@ -453,13 +453,17 @@ fn tap_ns<const N: usize>(actions: &mut Actions<i32>) -> f64 {
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let mut opts = Options::default();
+    let mut opts = Options {
+        vsync: vela::gpu::DEFAULT_VSYNC,
+        ..Default::default()
+    };
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--headless" => opts.headless = true,
             "--benchmark" => opts.benchmark = true,
             "--save" => opts.save = true,
             "--vsync" => opts.vsync = true,
+            "--no-vsync" => opts.vsync = false,
             "--output" => opts.output = Some(args.next().context("output")?),
             "--frames" => opts.frames = Some(args.next().context("frames")?.parse()?),
             _ => bail!("unknown argument {arg}"),

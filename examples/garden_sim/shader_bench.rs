@@ -286,7 +286,9 @@ pub fn draw_shader_mode(
         lab.last_gpu_ms = Some(ms);
     }
     let gpu_ms = lab.last_gpu_ms;
-    let (sum, st) = (demo.frames.summary(), demo.view.stats());
+    demo.dt_bridge.inspector.diagnostics.work.gpu_ms = gpu_ms;
+    let sum = demo.dt_bridge.inspector.diagnostics.frames.summary();
+    let st = demo.view.stats();
     let vis = st.considered.saturating_sub(st.culled);
     let (preset, lbl) = (
         PRESETS[demo.world.preset_index].name,
@@ -313,7 +315,7 @@ pub fn draw_shader_mode(
             width,
             height,
             Readout {
-                summary: demo.frames.summary(),
+                summary: sum,
                 cpu_ms: extract_ms,
                 gpu_ms,
                 shader: Some((us, bytes)),

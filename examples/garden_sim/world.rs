@@ -98,7 +98,12 @@ pub fn maybe_cluster(geom: Geometry, cluster_triangles: Option<u32>) -> Result<G
 }
 
 pub fn build_world(preset_index: usize, light_count: usize) -> Result<GardenWorld> {
-    build_world_with(preset_index, light_count, None)
+    build_world_with(
+        preset_index,
+        light_count,
+        None,
+        Camera::default().lod_pixels,
+    )
 }
 
 /// Move the scene's sun object to where `sun` shines from.
@@ -383,10 +388,68 @@ pub fn tree_library(rng: &mut Rng, cluster: Option<u32>) -> Result<Vec<Vec<Mesh>
     }
     Ok(trees)
 }
+/// Grounded objects for the optional ambient transport head. One little-endian
+/// (x, z, footprint radius, height) record per patch, rock or tree trunk.
+/// The crown is separate: the weather graph already predicts its sky coverage.
+pub fn dump_occluders(path: &str, scale: usize) -> Result<()> {
+    use std::io::Write;
+    let world = build_world(scale, 0)?;
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for plot in &world.plots {
+        let roots = plot.plants.iter().filter_map(|plant| plant.parts.first());
+        for &id in std::iter::once(&plot.rock).chain(roots) {
+            let Some(mesh) = world.scene.get::<Mesh>(id) else {
+                anyhow::bail!("missing occluder mesh");
+            };
+            let t = world.scene.transform(id)?;
+            let bounds = mesh.geometry.bounds();
+            let center = t.position + t.rotation * (t.scale * bounds.center);
+            let half = t.scale * bounds.half_size;
+            let radius = (half.x * half.z).sqrt();
+            let top = center.y + half.y - height(center.x, center.z);
+            let record = [center.x, center.z, radius, top].map(f32::to_le_bytes);
+            file.write_all(record.as_flattened())?;
+        }
+    }
+    file.flush()?;
+    Ok(())
+}
+
+/// Static crown footprint in world metres. Use the same tree geometry and
+/// seeded placements as the demo, not a second generator in the NPU lab.
+pub fn dump_crowns(path: &str, scale: usize) -> Result<()> {
+    use std::io::Write;
+    let world = build_world(scale, 0)?;
+    let mut file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    for plot in &world.plots {
+        for tree in plot.plants.iter().take_while(|p| p.sway > 0.) {
+            let Some(&id) = tree.parts.get(1) else {
+                anyhow::bail!("missing crown");
+            };
+            let Some(mesh) = world.scene.get::<Mesh>(id) else {
+                anyhow::bail!("missing crown mesh");
+            };
+            let t = world.scene.transform(id)?;
+            let bounds = mesh.geometry.bounds();
+            let center = t.position + t.rotation * (t.scale * bounds.center);
+            let half = t.scale * bounds.half_size;
+            let radius = (half.x * half.z).sqrt();
+            writeln!(
+                file,
+                "{} {} {} {} {}",
+                center.x, center.z, radius, t.position.x, t.position.z
+            )?;
+        }
+    }
+    file.flush()?;
+    Ok(())
+}
+
 pub fn build_world_with(
     preset_index: usize,
     light_count: usize,
     cluster: Option<u32>,
+    lod_pixels: f32,
 ) -> Result<GardenWorld> {
     let preset_index = preset_index.min(2);
     let patches = PRESETS[preset_index].patches;
@@ -613,7 +676,10 @@ pub fn build_world_with(
     let camera = scene
         .add("camera")
         .at(0., START.y, 0.)
-        .with(Camera::perspective(61., 0.055, HORIZON))
+        .with(Camera {
+            lod_pixels,
+            ..Camera::perspective(61., 0.055, HORIZON)
+        })
         .id();
     let sun_azimuth = SUN_AZIMUTH;
     let sun_elevation = SUN_ELEVATION;

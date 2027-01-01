@@ -101,8 +101,8 @@ pub struct Var<T: TslValue> {
 impl<T: TslValue> Var<T> {
     #[inline]
     pub fn get(self) -> T {
-        let id = with_arena(|a| a.intern(T::TY, NodeOp::ReadVar(self.var_id), false));
-        T::from_id(id)
+        let read = with_arena(|a| a.intern(T::TY, NodeOp::ReadVar(self.var_id), false));
+        crate::tsl_ctrl::snapshot_named("snap", read)
     }
 
     #[inline]
@@ -166,8 +166,29 @@ pub fn call_pure<R: TslValue>(name: &'static str, args: &[NodeId]) -> R {
 }
 
 /// Invoke a raw WGSL helper function registered via [`crate::tsl::TslProgram::wgsl_decl`] (`wgslFn`).
+///
+/// Runs exactly once at the current statement position so side effects are never merged by CSE,
+/// dropped by dead-code elimination, or hoisted across branches. Use [`wgsl_call_pure`] for
+/// side-effect-free helpers that should participate in CSE and dead-code elimination.
 #[inline]
 pub fn wgsl_call<R: TslValue>(name: impl Into<Cow<'static, str>>, args: &[NodeId]) -> R {
+    let id = with_arena(|a| {
+        a.intern(
+            R::TY,
+            NodeOp::Call {
+                name: name.into(),
+                args: args.to_vec(),
+            },
+            false,
+        )
+    });
+    crate::tsl_ctrl::snapshot_named("call", id)
+}
+
+/// Invoke a side-effect-free raw WGSL helper function eligible for O(1) CSE, tree shaking,
+/// and `let` hoisting.
+#[inline]
+pub fn wgsl_call_pure<R: TslValue>(name: impl Into<Cow<'static, str>>, args: &[NodeId]) -> R {
     let id = with_arena(|a| {
         a.intern(
             R::TY,

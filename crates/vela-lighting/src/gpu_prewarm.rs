@@ -12,7 +12,7 @@ use vela_shader::{LazyCompute, LazyPipeline, LazyRender, PipelineSet};
 use wgpu as w;
 
 /// Room for every pipeline of [`LitRenderer`].
-pub const MAX_PIPELINES: usize = 56;
+pub const MAX_PIPELINES: usize = 64;
 
 /// [`make_compute`] at the first use.
 pub fn lazy_compute(
@@ -180,9 +180,10 @@ impl LitRenderer {
         let settings = &needs.settings;
         let on = |stage| settings.stage_enabled(stage);
         #[cfg(feature = "hdr")]
-        let hdr = settings.hdr.enabled && on(STAGE_HDR);
+        let hdr =
+            settings.hdr.enabled && on(STAGE_HDR) && settings.render_method.uses_hdr_pipeline();
         #[cfg(not(feature = "hdr"))]
-        let hdr = on(STAGE_HDR);
+        let hdr = on(STAGE_HDR) && settings.render_method.uses_hdr_pipeline();
         let cull = self.supports_gpu_cull;
         let virtual_draws = cull && needs.virtual_geometry();
         let mut set = PipelineSet::with_capacity(MAX_PIPELINES);
@@ -310,13 +311,53 @@ impl LitRenderer {
         // Transparent surfaces in view ask for the intermediate, a frame without them does not.
         let through = linear || filtered || needs.blend;
         let straight = !linear && !filtered;
-        if through && !tonemapped {
-            set.add(&self.resolve_pipeline);
-        }
         #[cfg(feature = "surface-shader")]
         let surface = self.surface.as_ref();
-        for (needed, intermediate) in [(through, true), (straight, false)] {
-            if !needed {
+        #[cfg(feature = "render-hybrid")]
+        let (compute_through, compute_straight) = {
+            #[cfg(feature = "baked-light")]
+            let has_baked = baked.is_some();
+            #[cfg(not(feature = "baked-light"))]
+            let has_baked = false;
+            #[cfg(feature = "surface-shader")]
+            let has_surface = surface.is_some();
+            #[cfg(not(feature = "surface-shader"))]
+            let has_surface = false;
+            if settings.render_method == crate::RenderMethod::Hybrid && !has_baked && !has_surface {
+                let mut through_s = settings;
+                through_s.hdr.linear_output |= needs.blend;
+                (
+                    crate::gpu_hybrid::hybrid_uses_compute_resolve(
+                        &through_s,
+                        self.screen.width,
+                        self.screen.height,
+                        self.discrete_gpu,
+                    ),
+                    crate::gpu_hybrid::hybrid_uses_compute_resolve(
+                        &settings,
+                        self.screen.width,
+                        self.screen.height,
+                        self.discrete_gpu,
+                    ),
+                )
+            } else {
+                (false, false)
+            }
+        };
+        #[cfg(not(feature = "render-hybrid"))]
+        let (compute_through, compute_straight) = (false, false);
+        if (through || (straight && compute_straight)) && !tonemapped {
+            set.add(&self.resolve_pipeline);
+        }
+        #[cfg(feature = "render-hybrid")]
+        if (through && compute_through) || (straight && compute_straight) {
+            self.vis_compute_pipelines().add_to(set);
+        }
+        for (needed, intermediate, use_compute) in [
+            (through, true, compute_through),
+            (straight, false, compute_straight),
+        ] {
+            if !needed || use_compute {
                 continue;
             }
             #[cfg(feature = "surface-shader")]
@@ -367,10 +408,33 @@ impl LitRenderer {
         let blend = self.blend_pipeline.is_built() || !baked.blend.pipeline.is_built();
         #[cfg(not(feature = "hdr-transparency"))]
         let blend = true;
+        #[cfg(feature = "render-hybrid")]
+        let unbaked_resolve_ready = {
+            #[cfg(feature = "surface-shader")]
+            let has_surface = self.surface.is_some();
+            #[cfg(not(feature = "surface-shader"))]
+            let has_surface = false;
+            let uses_compute = self.render_method == crate::RenderMethod::Hybrid
+                && !has_surface
+                && match self.render_config.hybrid.resolve {
+                    crate::HybridResolve::Compute => true,
+                    crate::HybridResolve::Fragment => false,
+                    crate::HybridResolve::Auto => self.hybrid_compute_resolve,
+                };
+            if uses_compute {
+                self.vis_compute_pipelines
+                    .get()
+                    .is_some_and(crate::gpu_vis_compute::VisComputePipelines::all_built)
+            } else {
+                resolve(false).is_built()
+            }
+        };
+        #[cfg(not(feature = "render-hybrid"))]
+        let unbaked_resolve_ready = resolve(false).is_built();
         // Nothing is gained by staying unless the pipelines for baked light are there.
         !resolve(true).is_built()
             || blend
-                && resolve(false).is_built()
+                && unbaked_resolve_ready
                 && self.prepass_pipeline.is_built_as(&baked.prepass_pipeline)
                 && (self.culler.prepass_virtual).is_built_as(&baked.prepass_virtual)
     }
@@ -411,6 +475,7 @@ impl LitRenderer {
         let set = {
             let mut set = set;
             set.add(&self.vis_resolve.filtered_pipeline);
+            self.add_method_pipelines(&mut set);
             #[cfg(feature = "baked-light")]
             if let Some(baked) = self.baked.get() {
                 baked.add_pipelines(&mut set);

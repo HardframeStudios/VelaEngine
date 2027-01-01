@@ -196,6 +196,7 @@ impl LightingMaterials {
             self.has_blend
                 && settings.hdr.enabled
                 && settings.stage_enabled(super::STAGE_HDR)
+                && settings.render_method.uses_hdr_pipeline()
                 && settings.debug_view == super::DebugView::Lit
         }) else {
             return Ok(settings);
@@ -259,7 +260,8 @@ impl LightingPipeline {
         }
         self.materials.has_cutouts =
             (table.entries.iter()).any(|m| m.alpha != crate::texture::AlphaMode::Opaque);
-        self.renderer.set_map_wraps(table.wraps());
+        self.renderer
+            .set_map_options(table.wraps(), table.has_parallax());
         self.materials.table = Some(table);
         self.materials.stamp = None;
         self.materials.bound = None;

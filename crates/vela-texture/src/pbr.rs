@@ -53,6 +53,11 @@ impl PbrMaterial {
         self
     }
 
+    /// Whether parallax occlusion mapping is enabled on this material (`parallax_scale > 0`).
+    pub fn has_parallax(&self) -> bool {
+        self.parallax_scale > 0.
+    }
+
     /// Whether it does anything but repeat.
     pub fn wraps(&self) -> bool {
         self.wrap != [Wrap::Repeat; 2]
@@ -99,6 +104,12 @@ impl MaterialTable {
     /// it only then.
     pub fn wraps(&self) -> bool {
         self.entries.iter().any(PbrMaterial::wraps)
+    }
+
+    /// Whether any material enables parallax occlusion mapping (`parallax_scale > 0`).
+    /// Pipelines compile the parallax loop only when this is true.
+    pub fn has_parallax(&self) -> bool {
+        cfg!(feature = "parallax") && self.entries.iter().any(PbrMaterial::has_parallax)
     }
 
     /// Configure the shared material sampler (e.g. anisotropy clamp or wrap mode).

@@ -2,24 +2,24 @@
 //! persistence (`benchmarks/<date>_<commit>_<hardware>.{json,md}`), Markdown
 //! table rendering, and directory-aware `--compare` path resolution.
 
-use anyhow::{Context, Result};
 use std::{
     fmt::Write,
     fs,
-    path::Path,
     process::Command,
     time::{SystemTime, UNIX_EPOCH},
 };
 use vela::{
-    devtools::{Value, json, serde_json},
+    devtools::{Value, json},
     gpu::wgpu as w,
     simd,
 };
 
+pub mod report_features;
 pub mod report_fields;
 pub mod report_file;
 pub mod report_pair;
 pub mod report_sections;
+pub use report_features::*;
 pub use report_fields::*;
 pub use report_file::*;
 pub use report_sections::*;
@@ -42,6 +42,8 @@ pub struct RunMeta {
     pub simd: String,
     pub resolution: [u32; 2],
     pub hardware_slug: String,
+    /// Sorted example and engine feature names for this build.
+    pub features: Vec<String>,
 }
 
 impl RunMeta {
@@ -58,6 +60,7 @@ impl RunMeta {
             "commit": self.commit_full,
             "commit_short": self.commit_short,
             "dirty": self.dirty,
+            "features": canonical_features(self.features.iter().cloned()),
             "hardware": {
                 "adapter": self.adapter,
                 "backend": self.backend,
@@ -201,28 +204,8 @@ pub fn probe_meta(info: &w::AdapterInfo, resolution: [u32; 2]) -> RunMeta {
         simd: simd::level().name().to_string(),
         resolution,
         hardware_slug,
+        features: enabled_features(),
     }
-}
-
-pub fn resolve_compare_path(path: &str) -> Result<String> {
-    let p = Path::new(path);
-    if !p.is_dir() {
-        return Ok(path.to_string());
-    }
-    let mut files = Vec::with_capacity(32);
-    for entry in fs::read_dir(p).with_context(|| format!("read directory {path}"))? {
-        let entry = entry?;
-        let ep = entry.path();
-        if ep.extension().and_then(|e| e.to_str()) == Some("json")
-            && let Some(s) = ep.to_str()
-        {
-            files.push(s.to_string());
-        }
-    }
-    files.sort();
-    files
-        .pop()
-        .with_context(|| format!("no .json benchmark files in {path}"))
 }
 
 pub fn sum_opt(gpu: &Field<'_>, keys: &[&str]) -> Option<f64> {
@@ -608,6 +591,17 @@ pub fn render_markdown(root: &Value) -> String {
     let _ = writeln!(out, "| GPU / Backend | {adapter} ({backend}) |");
     let _ = writeln!(out, "| CPU / OS | {cpu} ({cores} cores, `{arch}-{os}`) |");
     let _ = writeln!(out, "| SIMD Kernel | `{simd}` |");
+    if let Some(names) = meta.get("features").and_then(Field::strings) {
+        let _ = writeln!(
+            out,
+            "| Features | {} |",
+            if names.is_empty() {
+                "none".to_owned()
+            } else {
+                code(&names.join(", "))
+            }
+        );
+    }
     if root
         .as_object()
         .is_some_and(|sections| sections.values().any(|v| size(v).is_some_and(|s| s != res)))
@@ -953,47 +947,4 @@ pub fn render_markdown(root: &Value) -> String {
         }
     }
     out
-}
-
-/// Puts one section into the record at `path`, and the page next to it when `page` is named.
-pub fn save_merged(
-    path: &str,
-    page: Option<&str>,
-    meta: &RunMeta,
-    key: &str,
-    payload: &Value,
-) -> Result<()> {
-    publish(path, page, |record| {
-        let mut root = read_record(record)?;
-        root["metadata"] = meta.to_json();
-        root[key] = payload.clone();
-        let text = serde_json::to_string_pretty(&root)? + "\n";
-        Ok((text, page.map(|_| render_markdown(&root))))
-    })
-}
-
-pub fn save_section(req: SaveRequest<'_>) -> Result<()> {
-    let meta = probe_meta(req.info, req.resolution);
-    if req.save_auto {
-        let stem = meta.default_stem();
-        let (json_path, md_path) = (format!("{stem}.json"), format!("{stem}.md"));
-        save_merged(&json_path, Some(&md_path), &meta, req.key, &req.payload)?;
-        println!("\nSaved {} results to {json_path} and {md_path}", req.key);
-    }
-    match req.explicit_path {
-        Some("-") => {
-            let root = json!({"metadata": meta.to_json(), req.key: req.payload});
-            println!("{}", serde_json::to_string_pretty(&root)?);
-        }
-        Some(path) => {
-            let page = path
-                .strip_suffix(".json")
-                .filter(|_| Path::new(path).starts_with("benchmarks"))
-                .map(|stem| format!("{stem}.md"));
-            save_merged(path, page.as_deref(), &meta, req.key, &req.payload)?;
-            println!("\nSaved {} JSON to {path}", req.key);
-        }
-        None => {}
-    }
-    Ok(())
 }

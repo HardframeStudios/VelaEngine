@@ -1,55 +1,35 @@
-# Geometry, Primitives, `Mesh`, Instancing, LOD & DAG
+# Geometry and meshes
 
-`use vela::prelude::*;` · Base; optional `packed-vertices`, `textured-geometry`, `mesh-fade`, `textures`, `pbr`, `asset-light`, `virtual-geometry`.
+`use vela::prelude::*;` All constructors below return `Result<Geometry, vela::geometry::GeometryError>`.
 
-## Invariants
+- `Geometry::box_geometry(w,h,d)`, `plane_geometry(w,h)`, `cylinder_geometry(r_top,r_bottom,h,segments)` (Y axis, ≥3 segments), `sphere_geometry(r,width_segments,height_segments)` (≥3 × 2), `beveled_box(w,h,d,bevel)` include UVs.
+- `Geometry::new(vertices, indices)?.with_uvs(uvs)?` takes `Vec<Vertex>`, `Vec<u32>` triangle indices and `Vec<[f32; 2]>`. Split vertices at hard normals and seams. Built-in GPU materials do not use `with_colors` or `with_tangents`. `with_light_uvs` (`asset-light`) supplies lightmap coordinates.
+- Supply attributes before creating a deformable mesh. Adding streams, clustering or virtualizing deformable geometry returns `GeometryError::Deformable`.
 
-- **Built-in GPU shaders (`LightingPipeline`, `gpu::Renderer`) ignore `with_colors` & `with_tangents`** — they read `Vertex { position, normal }` + `uvs` only (tangents come from screen-space derivatives).
-- `with_light_uvs` (`asset-light`) holds the second UV set for lightmaps; `virtualized*` keeps it, `virtualized_lit` carries light by vertex.
-- `with_uvs`, `with_colors`, `with_tangents`, `with_light_uvs`, `clustered`, `virtualized`, and `virtualized_lit` fail with `GeometryError::Deformable` on a deformable `Geometry` (such as `GpuSkin.geometry`) — attach UVs **before** `SkinMesh::new`/`GpuSkin::new`.
-- `Mesh::new` defaults `double_sided: true` and `cast_shadows: true` (set `.with_double_sided(false)` on closed solids; `.as_static()` only on immobile casters). Linear RGB (`0xRRGGBB` converts sRGB → linear).
-- `LodGroup::update_all(&mut scene, cam, h)?` fails with `ViewError::DirtyScene` if `scene.is_dirty()` (call `scene.update_world()` first) and initializes visibility even when the first evaluation is culled (`active == None`). Use `Scene::set_visible` to toggle visibility without invalidating unchanged rows.
+## Procedural terrain
 
-## Structs, Defaults & Primitives
+`Geometry::surface(u,v,sample)` generates `(u+1)(v+1)` vertices, normalized UVs and `2uv` triangles. Use `surface_with_uvs` and return `(Vertex, [u,v])` for custom UVs. Winding is `du × dv`: advance along +X and −Z for an upward normal.
 
 ```rust
-Vertex   { pub position: [f32; 3], pub normal: [f32; 3] } // #[repr(C)], 24 B, Pod; Vertex::new(Vec3, Vec3)
-Bounds   { pub center: Vec3, pub half_size: Vec3 }        // from_min_max, union, transformed(Affine3A)
-Material { color: ONE, roughness: 0.55, metalness: 0., emissive: ZERO } // Material::metal(c,r), Material::glow(e)
-Mesh::new(g, mat)
-// defaults: layers=1, cast_shadows=true, cast_contact_shadows=true, static_caster=false,
-//   use_clusters=true, double_sided=true, environment=0, max_distance=0.0, min_screen_pixels=0.0,
-//   lod_bias=1.0, base_map=None, material_id=None, surface_detail=Standard
-// Builders: with_environment(u8) [0..MAX_ENVIRONMENTS=16], with_double_sided, as_static,
-//           with_lod, with_max_distance, with_min_screen_pixels, with_lod_bias
+use vela::prelude::*;
 
-// Primitives (Result<Geometry, GeometryError>, all include UVs):
-Geometry::box_geometry(w, h, d)?;
-Geometry::plane_geometry(w, h)?;                              // XY plane facing +Z
-Geometry::cylinder_geometry(r_top, r_bottom, h, radial_segs)?; // Y-axis, segs >= 3
-Geometry::sphere_geometry(r, width_segs, height_segs)?;       // w >= 3, h >= 2
-Geometry::surface(u_segs, v_segs, |u, v| Vertex::new(p, n))?;
-Geometry::surface_with_uvs(u_segs, v_segs, |u, v| (Vertex::new(p, n), [u, v]))?; // single-alloc custom UVs, keeps seam verts
-Geometry::beveled_box(w, h, d, bevel)?; // watertight beveled solid (default segments=1: 96 verts, 108 tris)
-Geometry::beveled_box_with_uvs(w, h, d, BeveledBoxOptions { bevel, segments }, |face: BoxFace, pos| [u, v])?;
-Geometry::new(verts, indices)?.with_uvs(uvs)?;
+fn patch(origin: Vec3) -> Result<Geometry, vela::geometry::GeometryError> {
+    Geometry::surface(32, 32, |u, v| {
+        let (x, z) = (16. * u, -16. * v);
+        let (sx, cx) = ((origin.x + x) * 0.5).sin_cos();
+        let (sz, cz) = ((origin.z + z) * 0.5).sin_cos();
+        let normal = Vec3::new(-0.5 * cx * cz, 1., 0.5 * sx * sz).normalize();
+        Vertex::new(Vec3::new(x, sx * cz, z), normal)
+    })
+}
 ```
 
-## Instancing, LOD, Clusters, Virtual DAG & Packed Streams
+Sample height and derivatives in world XZ across patch boundaries, store local positions and place the root at `origin`. Move the root for rigid changes. `mesh.set_geometry(patch(origin)?)` updates bounds; keep LODs consistent. A hidden replacement subtree does not preload GPU buffers.
 
-```rust
-let mut inst = InstancedMesh::new(g.clone(), Material::metal(Vec3::splat(0.8), 0.35), 64);
-inst.set_matrix_at(0, Affine3A::from_translation(Vec3::X)); // returns bool (false if out of range)
-inst.set_color_at(0, Vec3::ONE);                            // returns bool; renders in Canvas, gpu::Renderer, LightingPipeline, Raycaster
-// Feature `instance-uv-phase`: per-instance UV offset (CPU + forward `PbrBindings`, zero SSBO when unused):
-inst.set_uv_phase_at(0, Vec2::new(0.25, 0.5));              // wraps to [0, 1); read via uv_phase_at / effective_uv_phase_at / packed_uv_phase_at
-let mesh = Mesh::new(fine, mat).with_lod(coarse, 0.05)?.with_max_distance(120.).with_min_screen_pixels(4.).with_lod_bias(1.0);
-let dag = terrain.virtualized_fast(128)?; // fast QEM-only, or .virtualized(128)? (FEM+Hausdorff), or .clustered(128)?
-// Node-switching LODs with distinct materials/lights/cull-out:
-// LodGroup::new(r).add_level(0., vec![hi]).add_level(25., vec![lo]).with_max_distance(100.);
-// LodGroup::update_all(&mut scene, cam, h)?;
-// Pre-size GPU pool from baked asset: gpu.pool.reserve(&device, &queue, asset.pool_reserve_hint())?;
-```
+## Sharing, instancing and LOD
 
-- **Hi-Z occlusion culling:** enabled by default on GPU-cull adapters; manually opt in with `pipe.renderer.occlusion = Some(vela::lighting::gpu::Occlusion::new(&device))` (needs HDR prepass; shares the Hi-Z depth pyramid with volumetrics).
-- **Packed streams (`packed-vertices`):** `vela::geometry::packed::{pack_positions /*Uint16x4 8B*/, pack_normals /*Snorm8x4 4B*/, pack_uvs /*Float16x2 4B*/}`. `SphereCloud`/`CloudSphere` (`prelude::Sphere`) = analytic sphere clouds.
+- `Mesh::new(geometry, 0x719451_u32)` converts sRGB to linear; `Vec3` colors are already linear. Meshes default to double-sided shadow casters. Use `.with_double_sided(false)` on closed solids and `.as_static()` only on immobile casters.
+- Clone `Geometry` to share buffers across independently pickable objects. For one object use `InstancedMesh::new(geometry, material, count)`; `set_matrix_at(i, affine)` and `set_color_at(i, rgb)` return `false` out of range. `set_uv_phase_at(i, offset)` (`instance-uv-phase`) wraps offsets to `[0,1)`.
+- `Mesh::new(fine, mat).with_lod(coarse, 0.05)?.with_lod_bias(1.0)` uses geometric error and a pixel budget multiplier (`<1` finer). `with_max_distance` measures from the bounding sphere surface, `with_min_screen_pixels` tests projected diameter. Zero disables either cutoff.
+- For distinct objects use `LodGroup::new(radius).add_level(0., vec![hi]).add_level(25., vec![lo])`. Sync transforms before `LodGroup::update_all(&mut scene, camera, height)?`.
+- `virtual-geometry`: `geometry.clustered(128)?` creates flat clusters; `virtualized(128)?` builds a multiresolution DAG, `virtualized_fast(128)?` uses a cheaper error estimate. The argument limits triangles per cluster.

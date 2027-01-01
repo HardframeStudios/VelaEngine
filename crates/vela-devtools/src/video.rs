@@ -1,10 +1,14 @@
 //! Fixed-rate, silent H.264 clips. No local paths or shell arguments from clients.
 use crate::Hub;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use serde::Deserialize;
-use std::{
-    io::{Read, Write},
-    process::{Command, Stdio},
+#[cfg(not(target_arch = "wasm32"))]
+use {
+    anyhow::Context,
+    std::{
+        io::{Read, Write},
+        process::{Command, Stdio},
+    },
 };
 
 #[derive(Deserialize)]
@@ -16,6 +20,7 @@ pub struct Video {
     pub skip: usize,
 }
 impl Hub {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn video(&self, spec: Video) -> Result<Vec<u8>> {
         let Video { frames, fps, skip } = spec;
         ensure!((1..=120).contains(&fps), "fps must be 1..120");
@@ -105,5 +110,13 @@ impl Hub {
             "ffmpeg failed: {status}"
         );
         Ok(bytes)
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    pub fn video(&self, spec: Video) -> Result<Vec<u8>> {
+        let Video { frames, fps, skip } = spec;
+        ensure!((1..=120).contains(&fps), "fps must be 1..120");
+        let _ = (frames, skip);
+        anyhow::bail!("video encoding requires a native host with ffmpeg")
     }
 }

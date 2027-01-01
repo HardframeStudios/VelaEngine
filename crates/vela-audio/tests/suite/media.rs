@@ -396,7 +396,6 @@ fn chained_opus_resets_codec_and_pre_skip_for_each_link() -> std::io::Result<()>
 #[cfg(all(feature = "archive", feature = "archive-qoa"))]
 #[test]
 fn vaud_v2_i16_qoa_roundtrip_simd_parity_and_bench() -> std::io::Result<()> {
-    use std::time::Instant;
     use vela_audio::{
         Clip,
         archive::{
@@ -522,54 +521,6 @@ fn vaud_v2_i16_qoa_roundtrip_simd_parity_and_bench() -> std::io::Result<()> {
     assert!(Clip::from_archive(&v2_i16[..v2_i16.len() - 1]).is_err());
     assert!(Clip::from_archive(&v2_qoa[..v2_qoa.len() - 1]).is_err());
 
-    let bench_iters = 100usize;
-    let mut out = vec![[0.; 2]; n];
-    let i16_slice: Vec<i16> = (0..n).map(|i| (i * 193) as i16).collect();
-
-    let t0 = Instant::now();
-    for _ in 0..bench_iters {
-        decode_i16_to_frames_scalar(&i16_slice, 1, &mut out);
-        std::hint::black_box(&out);
-    }
-    let dt_i16_scalar = t0.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
-
-    let t1 = Instant::now();
-    for _ in 0..bench_iters {
-        decode_i16_le_bytes_to_frames(&v2_i16[16..], 1, &mut out);
-        std::hint::black_box(&out);
-    }
-    let dt_i16_simd = t1.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
-
-    let t2 = Instant::now();
-    for _ in 0..bench_iters {
-        decode_qoa_payload_scalar(&v2_qoa[16..], n, 1, &mut out)?;
-        std::hint::black_box(&out);
-    }
-    let dt_qoa_scalar = t2.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
-
-    let t3 = Instant::now();
-    for _ in 0..bench_iters {
-        decode_qoa_payload(&v2_qoa[16..], n, 1, &mut out)?;
-        std::hint::black_box(&out);
-    }
-    let dt_qoa_simd = t3.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
-
-    println!(
-        "VAUD v2 POC (48k mono frames = 2.0s @ 24kHz):\n         - Size: v1_f32={} B | v2_i16={} B ({:.2}x smaller) | v2_qoa={} B ({:.2}x smaller vs v1, {:.2}x vs i16, SNR={:.1} dB)\n         - i16->f32 decode: scalar={:.4} ms | SIMD={:.4} ms ({:.2}x speedup)\n         - QOA decode     : scalar={:.4} ms | SIMD={:.4} ms ({:.2}x speedup)",
-        v1.len(),
-        v2_i16.len(),
-        v1.len() as f64 / v2_i16.len() as f64,
-        v2_qoa.len(),
-        v1.len() as f64 / v2_qoa.len() as f64,
-        v2_i16.len() as f64 / v2_qoa.len() as f64,
-        snr_db,
-        dt_i16_scalar,
-        dt_i16_simd,
-        dt_i16_scalar / dt_i16_simd.max(1e-9),
-        dt_qoa_scalar,
-        dt_qoa_simd,
-        dt_qoa_scalar / dt_qoa_simd.max(1e-9),
-    );
     Ok(())
 }
 
@@ -719,4 +670,134 @@ fn efx_limiter_biquad_sends_stop_fade_hrtf_toggle_compact_mono_and_qoa_stream()
     assert!(out[0][0] > out[64][0] && out[255][0].abs() < 1e-6);
     assert!(renderer.voice(dry_h).is_none());
     Ok(())
+}
+
+#[cfg(feature = "stream")]
+#[test]
+fn music_pause_and_resume_declick_smoothly_without_allocating() {
+    use super::render::CALLS;
+    use vela_audio::{Ramps, stream::Music};
+
+    let (mut tx, mut music) = Music::channel(2048);
+    assert!(tx.push_entire_slice(&[[0.5, -0.5]; 1536]).is_ok());
+
+    let mut warm = [[0.; 2]; 64];
+    let before = CALLS.get();
+    music.mix(&mut warm, 1.);
+    assert_eq!(warm[63], [0.5, -0.5]);
+
+    // Pause while playing at full amplitude: must fade smoothly to 0 over Ramps::FRAMES (128).
+    music.paused = true;
+    let mut paused_out = [[0.; 2]; 256];
+    for chunk in paused_out.chunks_mut(64) {
+        music.mix(chunk, 1.);
+    }
+    let mut prev = warm[63];
+    let max_step = 0.5 / Ramps::FRAMES as f32 + 1e-5;
+    for &frame in &paused_out {
+        assert!((frame[0] - prev[0]).abs() <= max_step);
+        assert!((frame[1] - prev[1]).abs() <= max_step);
+        prev = frame;
+    }
+    assert_eq!(paused_out[127], [0.; 2]);
+    assert_eq!(paused_out[255], [0.; 2]);
+    assert_eq!(music.underruns, 0);
+    let slots_while_paused = music.reader.slots();
+    let mut extra_paused = [[0.; 2]; 64];
+    music.mix(&mut extra_paused, 1.);
+    assert_eq!(extra_paused, [[0.; 2]; 64]);
+    assert_eq!(
+        music.reader.slots(),
+        slots_while_paused,
+        "fully faded paused music must stop draining PCM"
+    );
+
+    // Resume: must ramp smoothly back up from 0 to [0.5, -0.5] with bounded step.
+    music.paused = false;
+    let mut resumed = [[0.; 2]; 192];
+    for chunk in resumed.chunks_mut(48) {
+        music.mix(chunk, 1.);
+    }
+    prev = [0.; 2];
+    for &frame in &resumed {
+        assert!((frame[0] - prev[0]).abs() <= max_step);
+        assert!((frame[1] - prev[1]).abs() <= max_step);
+        prev = frame;
+    }
+    assert_eq!(resumed[127], [0.5, -0.5]);
+    assert_eq!(resumed[191], [0.5, -0.5]);
+
+    // Mid-ramp pause interrupted by immediate resume must also stay click-free.
+    music.paused = true;
+    let mut mid = [[0.; 2]; 32];
+    music.mix(&mut mid, 1.);
+    music.paused = false;
+    let mut recover = [[0.; 2]; 160];
+    music.mix(&mut recover, 1.);
+    prev = resumed[191];
+    for &frame in mid.iter().chain(&recover) {
+        assert!((frame[0] - prev[0]).abs() <= max_step);
+        assert!((frame[1] - prev[1]).abs() <= max_step);
+        prev = frame;
+    }
+    assert_eq!(recover[159], [0.5, -0.5]);
+    assert_eq!(before, CALLS.get());
+}
+
+#[test]
+fn send_gain_changes_declick_smoothly_without_allocating() {
+    use super::render::CALLS;
+    use vela_audio::{Clip, Mixer, Ramps, SendGain, Voice};
+
+    let clip = Clip::mono(48_000, &[1.; 512]);
+    let render = |chunk_size: usize| {
+        let mut mix = Mixer::new(48_000, 1);
+        let mut voice = Voice::new(clip.clone()).repeat();
+        voice.send = SendGain::new(1., 0.);
+        mix.voices.push(voice);
+
+        let mut warm_dry = [[0.; 2]; 32];
+        let mut warm_wet = [[0.; 2]; 32];
+        mix.render_with_sends(&mut warm_dry, &mut warm_wet);
+        assert_eq!(warm_dry[31], [1.; 2]);
+        assert_eq!(warm_wet[31], [0.; 2]);
+
+        mix.voices[0].send = SendGain::new(0., 1.);
+        let mut dry = [[0.; 2]; 256];
+        let mut wet = [[0.; 2]; 256];
+        let before = CALLS.get();
+        for (d, w) in dry[..40]
+            .chunks_mut(chunk_size)
+            .zip(wet[..40].chunks_mut(chunk_size))
+        {
+            mix.render_with_sends(d, w);
+        }
+        // Interrupt the send ramp mid-flight and steer to a new split.
+        mix.voices[0].send = SendGain::new(0.75, 0.25);
+        for (d, w) in dry[40..]
+            .chunks_mut(chunk_size)
+            .zip(wet[40..].chunks_mut(chunk_size))
+        {
+            mix.render_with_sends(d, w);
+        }
+        assert_eq!(before, CALLS.get());
+        (dry, wet)
+    };
+
+    let reference = render(256);
+    for size in [64, 17, 1] {
+        assert_eq!(render(size), reference);
+    }
+    let (dry, wet) = reference;
+    let max_step = 1. / Ramps::FRAMES as f32 + 1e-5;
+    let mut prev_d = [1.; 2];
+    let mut prev_w = [0.; 2];
+    for (&d, &w) in dry.iter().zip(&wet) {
+        assert!((d[0] - prev_d[0]).abs() <= max_step);
+        assert!((w[0] - prev_w[0]).abs() <= max_step);
+        prev_d = d;
+        prev_w = w;
+    }
+    assert_eq!(dry[255], [0.75; 2]);
+    assert_eq!(wet[255], [0.25; 2]);
 }

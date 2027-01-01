@@ -55,7 +55,10 @@ struct Options {
 }
 impl Options {
     fn parse() -> Result<Self> {
-        let mut opt = Self::default();
+        let mut opt = Self {
+            vsync: vela::gpu::DEFAULT_VSYNC,
+            ..Self::default()
+        };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -69,6 +72,7 @@ impl Options {
                 "--no-hawking" => opt.no_hawking = true,
                 "--sky-only" => opt.sky_only = true,
                 "--vsync" => opt.vsync = true,
+                "--no-vsync" => opt.vsync = false,
                 "--time" => {
                     opt.time = Duration::try_from_secs_f64(
                         args.next().context("simulation seconds")?.parse()?,

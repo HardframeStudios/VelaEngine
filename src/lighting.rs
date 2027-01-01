@@ -1,6 +1,10 @@
 //! Feature-gated bridge connecting [`vela_lighting`] Stages 1-6 to Vela's
 //! [`crate::scene::Scene`], [`crate::view::RenderList`], and shared [`crate::gpu::GpuScene`].
 pub use vela_lighting::*;
+#[cfg(feature = "npu")]
+pub mod neural;
+#[cfg(feature = "npu")]
+pub use neural::{NeuralLighting, NeuralStatus};
 #[cfg(feature = "baked-light")]
 #[path = "lighting_baked.rs"]
 pub mod baked;
@@ -55,6 +59,8 @@ const _: () = assert!(
 #[cfg(feature = "gpu")]
 pub struct LightingPipeline {
     pub renderer: gpu::LitRenderer,
+    #[cfg(feature = "npu")]
+    pub neural: Option<Box<neural::Lighting>>,
     #[cfg(feature = "advanced-lighting")]
     pub materials: materials::LightingMaterials,
     #[cfg(feature = "baked-light")]
@@ -241,6 +247,8 @@ impl LightingPipeline {
             },
             extractor: SceneLightingExtractor::new(),
             settings: LightingSettings::default(),
+            #[cfg(feature = "npu")]
+            neural: None,
             #[cfg(feature = "post")]
             post: None,
             #[cfg(feature = "post")]
@@ -387,9 +395,9 @@ impl LightingPipeline {
         let shared = self.scene_gpu.clone();
         let mut gpu = lock_scene(&shared);
         gpu.pool.release_dead();
+        // Without room for light in the pages the frame goes on: `pages_full` keeps the error.
         #[cfg(feature = "baked-light")]
-        self.baked
-            .prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked)?;
+        let _ = (self.baked).prepare_pages(&device, queue, &mut gpu.pool, &extracted.baked);
         gpu.pool.tick_streaming(&device, queue);
         gpu.instances
             .upload_scattered(&device, queue, &view.table)?;
@@ -571,6 +579,8 @@ impl LightingPipeline {
             #[cfg(feature = "clustered-lights")]
             local_lights: &extracted.local_lights,
         };
+        #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+        let inputs = self.prepare_neural(queue, inputs, extracted);
         self.renderer.upload_frame(queue, &inputs);
         #[cfg(feature = "baked-light")]
         self.baked.prepare(
@@ -809,7 +819,7 @@ impl LightingPipeline {
                 #[cfg(feature = "shadow-cache")]
                 let (caching_active, rebuild_static_mask, composite_clean_mask, hit_mask) = (
                     extracted.cache_plan.caching_active,
-                    extracted.cache_plan.rebuild_static_mask,
+                    extracted.cache_plan.raster_static_mask(),
                     extracted.cache_plan.composite_clean_mask,
                     extracted.cache_plan.hit_mask,
                 );

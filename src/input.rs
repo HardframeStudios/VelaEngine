@@ -332,11 +332,12 @@ impl<A: Copy + Eq> Actions<A> {
 
 #[cfg(all(
     feature = "desktop",
-    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    not(any(target_arch = "wasm32", target_os = "ios")),
+    any(not(target_os = "android"), feature = "android-preview")
 ))]
 pub mod desktop {
     use super::*;
-    use winit::{
+    use crate::winit::{
         event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
         keyboard::{KeyCode, PhysicalKey},
     };
@@ -424,7 +425,8 @@ pub mod desktop {
 
 #[cfg(all(
     feature = "gamepad",
-    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    not(any(target_arch = "wasm32", target_os = "ios")),
+    any(not(target_os = "android"), feature = "android-preview")
 ))]
 pub mod gamepad {
     use super::*;
@@ -492,33 +494,40 @@ impl OrbitRig {
 /// Reusable mouse-orbit + wheel-zoom + keyboard router for desktop previews.
 #[cfg(all(
     feature = "desktop",
-    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    not(any(target_arch = "wasm32", target_os = "ios")),
+    any(not(target_os = "android"), feature = "android-preview")
 ))]
 #[derive(Default)]
 pub struct OrbitInput {
     pub cursor: Option<glam::Vec2>,
-    pub drag: Option<winit::event::MouseButton>,
+    pub drag: Option<crate::winit::event::MouseButton>,
 }
 
 #[cfg(all(
     feature = "desktop",
-    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    not(any(target_arch = "wasm32", target_os = "ios")),
+    any(not(target_os = "android"), feature = "android-preview")
 ))]
 #[derive(Clone, Copy, Debug)]
 pub enum OrbitEvent {
     Orbit { angles: glam::Vec3, zoom: f32 },
-    Key(winit::keyboard::KeyCode),
+    Key(crate::winit::keyboard::KeyCode),
     Exit,
 }
 
 #[cfg(all(
     feature = "desktop",
-    not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
+    not(any(target_arch = "wasm32", target_os = "ios")),
+    any(not(target_os = "android"), feature = "android-preview")
 ))]
 impl OrbitInput {
     /// Consume a `winit::event::WindowEvent` and emit at most one high-level [`OrbitEvent`].
-    pub fn handle(&mut self, event: &winit::event::WindowEvent, height: u32) -> Option<OrbitEvent> {
-        use winit::{
+    pub fn handle(
+        &mut self,
+        event: &crate::winit::event::WindowEvent,
+        height: u32,
+    ) -> Option<OrbitEvent> {
+        use crate::winit::{
             event::{MouseButton, MouseScrollDelta, WindowEvent},
             keyboard::{KeyCode, PhysicalKey},
         };

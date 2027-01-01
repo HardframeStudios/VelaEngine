@@ -8,12 +8,12 @@
 //! compositor throttles. An occluded or minimized window parks on [`ControlFlow::Wait`]
 //! (0% CPU) instead of spinning.
 
-use std::time::{Duration, Instant};
-use winit::{
+use crate::winit::{
     event::WindowEvent,
     event_loop::{ActiveEventLoop, ControlFlow},
     window::Window,
 };
+use std::time::{Duration, Instant};
 
 /// Chooses between display-paced and free-running redraws for one window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

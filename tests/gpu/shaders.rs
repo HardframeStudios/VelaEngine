@@ -308,6 +308,21 @@ fn engine_contracts_validate_compiled_wgsl() -> TestResult {
             ("god_rays", lg::GOD_RAYS_SHADER),
             ("froxel_scatter", lg::FROXEL_SCATTER_SHADER),
             ("froxel_integrate", lg::FROXEL_INTEGRATE_SHADER),
+            #[cfg(feature = "render-forward-plus")]
+            (
+                "z_prepass",
+                vela::lighting::gpu_forward_plus::Z_PREPASS_SHADER,
+            ),
+            #[cfg(feature = "render-hybrid")]
+            (
+                "vis_classify",
+                vela::lighting::gpu_vis_compute::VIS_CLASSIFY_SHADER,
+            ),
+            #[cfg(feature = "render-hybrid")]
+            (
+                "vis_compute_shade",
+                vela::lighting::gpu_vis_compute::VIS_COMPUTE_SHADE_SHADER,
+            ),
         ];
         let lighting = all_lighting_contracts();
         assert_eq!(lighting.len(), table.len());

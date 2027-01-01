@@ -13,20 +13,31 @@ pub enum Background<T> {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl<T: Send + 'static> Background<T> {
-    /// Start `build` on a new thread. It sees the [`crate::cache::PipelineLibrary`] that is
-    /// current on the calling thread, so its pipelines land in the same cache. A `wgpu`
-    /// error scope belongs to the thread that pushed it: one around the caller does not
-    /// collect what `build` raises.
-    pub fn spawn(build: impl FnOnce() -> T + Send + 'static) -> Self {
+    /// Start `build` on a new thread, falling back to the current thread if spawning fails.
+    /// It sees the [`crate::cache::PipelineLibrary`] that is current on the calling thread,
+    /// so its pipelines land in the same cache. A `wgpu` error scope belongs to the thread
+    /// that pushed it: one around the caller does not collect what `build` raises.
+    pub fn spawn<F: FnOnce() -> T + Send + 'static>(build: F) -> Self {
         #[cfg(feature = "pipeline-cache")]
         let library = crate::cache::CURRENT.with_borrow(Clone::clone);
-        Self::Thread(std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<F>(1);
+        let spawned = std::thread::Builder::new().spawn(move || {
+            let Ok(build) = rx.recv() else {
+                unreachable!("sender delivers the builder before dropping");
+            };
             #[cfg(feature = "pipeline-cache")]
             if let Some(library) = library {
                 return library.scope(build);
             }
             build()
-        }))
+        });
+        match spawned {
+            Ok(handle) => match tx.send(build) {
+                Ok(()) => Self::Thread(handle),
+                Err(err) => Self::Ready((err.0)()),
+            },
+            Err(_) => Self::Ready(build()),
+        }
     }
 }
 

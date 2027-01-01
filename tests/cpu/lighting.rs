@@ -23,6 +23,52 @@ use vela::{
 };
 
 #[test]
+fn light_rows_follow_visibility_across_shrink_and_regrowth() -> Result<()> {
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("eye")
+        .with(Camera::perspective(60., 0.05, 300.))
+        .id();
+    let lamps = [-1., 0., 1.].map(|x| {
+        scene
+            .add("lamp")
+            .at(x, 0., -5.)
+            .with(PointLight::new(Vec3::ONE, 1., 2.).with_shadows(true))
+            .id()
+    });
+    scene
+        .add("off")
+        .at(0., 0., -5.)
+        .with(PointLight::new(Vec3::ONE, 0., 2.));
+    let mut view = RenderList::new();
+    let mut extractor = SceneLightingExtractor::new();
+    let settings = LightingSettings {
+        stages: vela::lighting::STAGE_CLUSTERED_LIGHTS,
+        ..Default::default()
+    };
+    for (mask, expected) in [
+        (7, &[-1., 0., 1.][..]),
+        (4, &[1.]),
+        (0, &[]),
+        (3, &[-1., 0.]),
+    ] {
+        for (i, id) in lamps.into_iter().enumerate() {
+            scene.set_visible(id, mask & (1 << i) != 0)?;
+        }
+        view.capture(&mut scene, cam, 640, 360)?;
+        extractor.extract_local_lights(&scene, &view, &settings, 640, 360);
+        assert_eq!(extractor.light_cx, expected);
+        assert_eq!(extractor.local_lights.len(), expected.len());
+        for (light, &x) in extractor.local_lights.iter().zip(expected) {
+            assert_eq!(light.world_pos_radius, [x, 0., -5., 2.]);
+        }
+        #[cfg(feature = "local-shadows")]
+        assert_eq!(extractor.local_shadow_candidates.len(), expected.len());
+    }
+    Ok(())
+}
+
+#[test]
 fn csm_closed_form_splits_circumsphere_and_texel_snapping() -> Result<()> {
     // Linear ratio = 1.0 gives exact uniform fractions.
     for i in 0..=4 {
@@ -417,6 +463,45 @@ fn camera_motion_reuses_only_pages_covering_the_filtered_slice() -> Result<()> {
             .frame_hits,
         0
     );
+    Ok(())
+}
+
+#[test]
+fn staggered_shadow_fills_never_hit_or_promote_a_transient_layer() -> Result<()> {
+    let proj = Camera::perspective(55., 0.1, 400.).projection_matrix(1.6)?;
+    let input =
+        CameraSliceInput::from_matrices(Affine3A::IDENTITY, proj, Vec3::ZERO, 0.1, 400., false);
+    let cfg = CascadeConfig::default();
+    let budget = CascadeCacheConfig {
+        static_fill_budget: 1,
+        ..Default::default()
+    };
+    let mut cache = ShadowCache::new();
+    let sun = Vec3::new(0.4, 0.85, 0.35).normalize();
+    // Drop the first submission; then advance one page per frame. A scene
+    // revision must restart the cycle even if all pages covered this camera.
+    for (revision, sequence) in [(1, &[8, 8, 4, 2, 1, 0][..]), (2, &[8, 4, 2, 1, 0][..])] {
+        for (step, &page) in sequence.iter().enumerate() {
+            let mut set = build_cascades(&input, sun, &cfg);
+            let plan = cache.evaluate_view(&budget, &cfg, sun, revision, &mut set, Some(&input));
+            assert_eq!(plan.rebuild_static_mask, page);
+            assert_eq!(plan.transient_static_mask, page.saturating_sub(1));
+            assert_eq!(plan.hit_mask ^ plan.raster_static_mask(), 0xf);
+            assert_eq!(plan.frame_misses, plan.raster_static_mask().count_ones());
+            for (i, entry) in cache.entries.iter().enumerate() {
+                if plan.transient_static_mask & (1 << i) != 0 {
+                    assert!(!entry.static_valid && !entry.pending_valid);
+                    assert_eq!(
+                        set.slices[i].view_projection,
+                        set.movable_slices[i].view_projection
+                    );
+                }
+            }
+            if revision != 1 || step != 0 {
+                cache.confirm_rendered(plan.raster_static_mask(), 1);
+            }
+        }
+    }
     Ok(())
 }
 

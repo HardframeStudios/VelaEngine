@@ -424,6 +424,10 @@ pub fn run(
     walls: Walls,
     mode: Monitor,
 ) -> Result<()> {
+    anyhow::ensure!(
+        !cfg!(target_os = "android"),
+        "use --output FILE.ppm or --benchmark from adb; a window requires an AndroidApp"
+    );
     let (lab, _stream) = match listen(music.as_deref(), gates, walls, mode) {
         Ok((lab, s)) => (lab, Some(s)),
         Err(e) if music.is_none() => {

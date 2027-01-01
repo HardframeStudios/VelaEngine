@@ -74,7 +74,7 @@ impl PrepassPipelines {
             let (layout, shader, wraps) = (layout.clone(), shader.clone(), wraps.clone());
             LazyPipeline::new(device, move |device| {
                 let kind = PrepassKind { cutout, ..kind };
-                create_prepass_pipeline(device, &layout, &shader, kind, wraps.options())
+                create_prepass_pipeline(device, &layout, &shader, kind, wraps.surface_options())
             })
         };
         Self {

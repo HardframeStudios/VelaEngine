@@ -1,0 +1,22 @@
+[package]
+name = "vela-onnx"
+version = "0.1.0"
+edition.workspace = true
+description = "Device selection and bounded native ONNX inference for Vela"
+license-file.workspace = true
+repository.workspace = true
+
+[lib]
+test = false
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"], optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+half = { version = "2.7", features = ["bytemuck"] }
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["api-22", "load-dynamic", "half"] }
+vela-time = { path = "../vela-time", version = "0.1.2", default-features = false }

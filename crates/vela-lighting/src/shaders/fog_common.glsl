@@ -55,6 +55,9 @@ uniform FogUniform {
     uvec4 vol_flags;
     vec4 god_ray_params;
     vec4 camera_depth;
+#ifdef VELA_EXTERNAL_FROXELS
+    mat4 froxel_from_eye;
+#endif
 } fog_u;
 #endif
 

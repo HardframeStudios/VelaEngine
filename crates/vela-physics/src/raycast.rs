@@ -68,21 +68,77 @@ impl Ray {
         }
         Some((near, normal))
     }
+    /// Watertight two-sided ray-triangle intersection (Woop–Benthin–Wald 2013).
     pub fn triangle(self, [a, b, c]: [Vec3; 3]) -> Option<(f32, Vec3)> {
-        let (u, v) = (b - a, c - a);
-        let p = self.direction.cross(v);
-        let det = u.dot(p);
-        if det == 0. {
+        if !self.origin.is_finite() || !self.direction.is_finite() {
             return None;
         }
-        let t = self.origin - a;
-        let x = t.dot(p) / det;
-        let q = t.cross(u);
-        let y = self.direction.dot(q) / det;
-        if x < 0. || y < 0. || x + y > 1. {
+        let d = self.direction.to_array();
+        let ad = d.map(f32::abs);
+        let kz = if ad[0] >= ad[1] && ad[0] >= ad[2] {
+            0
+        } else if ad[1] >= ad[2] {
+            1
+        } else {
+            2
+        };
+        let dz = d[kz];
+        if dz == 0. {
             return None;
         }
-        Some((q.dot(v) / det, u.cross(v).try_normalize()? * det.signum()))
+        let sz = dz.recip();
+        if !sz.is_finite() {
+            return None;
+        }
+        let (mut kx, mut ky) = ((kz + 1) % 3, (kz + 2) % 3);
+        if dz < 0. {
+            core::mem::swap(&mut kx, &mut ky);
+        }
+        let sx = d[kx] * sz;
+        let sy = d[ky] * sz;
+        let pa = (a - self.origin).to_array();
+        let pb = (b - self.origin).to_array();
+        let pc = (c - self.origin).to_array();
+        let (ax, ay) = (pa[kx] - sx * pa[kz], pa[ky] - sy * pa[kz]);
+        let (bx, by) = (pb[kx] - sx * pb[kz], pb[ky] - sy * pb[kz]);
+        let (cx, cy) = (pc[kx] - sx * pc[kz], pc[ky] - sy * pc[kz]);
+        let (u, v, w) = (cx * by - cy * bx, ax * cy - ay * cx, bx * ay - by * ax);
+        if (u < 0. || v < 0. || w < 0.) && (u > 0. || v > 0. || w > 0.) {
+            return None;
+        }
+        let det = u + v + w;
+        let inv_det = det.recip();
+        if u == 0. || v == 0. || w == 0. || !det.is_finite() || !inv_det.is_finite() {
+            let (ax, ay) = (f64::from(ax), f64::from(ay));
+            let (bx, by) = (f64::from(bx), f64::from(by));
+            let (cx, cy) = (f64::from(cx), f64::from(cy));
+            let (u64, v64, w64) = (cx * by - cy * bx, ax * cy - ay * cx, bx * ay - by * ax);
+            if (u64 < 0. || v64 < 0. || w64 < 0.) && (u64 > 0. || v64 > 0. || w64 > 0.) {
+                return None;
+            }
+            let det64 = u64 + v64 + w64;
+            if det64 == 0. || !det64.is_finite() {
+                return None;
+            }
+            let inv64 = det64.recip();
+            let t = ((u64 * inv64 * f64::from(pa[kz])
+                + v64 * inv64 * f64::from(pb[kz])
+                + w64 * inv64 * f64::from(pc[kz]))
+                * f64::from(sz)) as f32;
+            if !t.is_finite() || t < 0. {
+                return None;
+            }
+            let normal = (b - a).cross(c - a).try_normalize()? * (det64.signum() as f32);
+            return Some((t.max(0.), normal));
+        }
+        let t = (u * inv_det * pa[kz] + v * inv_det * pb[kz] + w * inv_det * pc[kz]) * sz;
+        if !t.is_finite() || t < 0. {
+            return None;
+        }
+        Some((
+            t.max(0.),
+            (b - a).cross(c - a).try_normalize()? * det.signum(),
+        ))
     }
     pub fn capsule(self, c: Capsule) -> Option<(f32, Vec3)> {
         let p = self.origin - c.center;

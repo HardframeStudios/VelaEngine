@@ -1,7 +1,7 @@
 //! GPU setup and read-back used by the `gpu` and the `threads` binary.
 //! Set VELA_REQUIRE_GPU=1 to fail when no adapter is available.
 use anyhow::Result;
-use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, PoisonError};
 use vela::gpu::{self, wgpu as w};
 
 /// Tests that hold a device at the same time. More only queue up in the driver
@@ -13,6 +13,42 @@ pub static SLOT_FREED: Condvar = Condvar::new();
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+pub fn record_uncaptured_errors(device: &w::Device) -> Arc<Mutex<Vec<String>>> {
+    let errors = Arc::new(Mutex::new(Vec::with_capacity(1)));
+    let sink = errors.clone();
+    device.on_uncaptured_error(Arc::new(move |error| lock(&sink).push(error.to_string())));
+    errors
+}
+
+pub fn check_errors(errors: &Mutex<Vec<String>>) -> Result<()> {
+    let seen = lock(errors);
+    anyhow::ensure!(seen.is_empty(), "uncaptured wgpu errors: {seen:?}");
+    Ok(())
+}
+
+/// Compute `(psnr_db, mean_abs_diff)` over RGB channels of two RGBA8 images.
+pub fn rgb_parity(a: &[u8], b: &[u8]) -> (f64, f64) {
+    let mut sq = 0.0_f64;
+    let mut abs = 0.0_f64;
+    let mut count = 0_u64;
+    for (pa, pb) in a.as_chunks::<4>().0.iter().zip(b.as_chunks::<4>().0) {
+        for c in 0..3 {
+            let d = f64::from(pa[c]) - f64::from(pb[c]);
+            sq += d * d;
+            abs += d.abs();
+            count += 1;
+        }
+    }
+    let mean = abs / count.max(1) as f64;
+    let mse = sq / count.max(1) as f64;
+    let psnr = if mse <= 1e-12 {
+        100.0
+    } else {
+        10.0 * (255.0_f64 * 255.0 / mse).log10()
+    };
+    (psnr, mean)
 }
 
 /// The adapter and the right to open devices on it, for the length of one test.
@@ -266,4 +302,15 @@ pub fn read_texel<const N: usize>(
     let mut source = texture.as_image_copy();
     source.origin = w::Origin3d { x, y, z: 0 };
     Ok(read_rect(device, queue, source, [1, 1])?[..].try_into()?)
+}
+
+/// RGB lanes of a single RGBA16F texel, as binary16 bit patterns.
+pub fn read_f16_rgb(
+    device: &w::Device,
+    queue: &w::Queue,
+    texture: &w::Texture,
+    xy: [u32; 2],
+) -> Result<[u16; 3]> {
+    let [r0, r1, g0, g1, b0, b1, _, _] = read_texel(device, queue, texture, xy)?;
+    Ok([[r0, r1], [g0, g1], [b0, b1]].map(u16::from_le_bytes))
 }

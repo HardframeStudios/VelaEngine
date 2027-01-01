@@ -67,7 +67,7 @@ impl Default for WindowConfig {
         Self {
             title: "Vela".into(),
             size: [1600, 900],
-            vsync: false,
+            vsync: gpu::DEFAULT_VSYNC,
             frames: None,
             power: w::PowerPreference::HighPerformance,
             maximized: false,
@@ -149,7 +149,15 @@ pub type HostFactory =
 
 pub struct WindowSession {
     pub window: Arc<Window>,
+    #[cfg(not(target_os = "android"))]
     pub surface: w::Surface<'static>,
+    /// Android destroys its native surface on suspend, not the host or device.
+    #[cfg(target_os = "android")]
+    pub surface: Option<w::Surface<'static>>,
+    #[cfg(target_os = "android")]
+    pub instance: w::Instance,
+    #[cfg(target_os = "android")]
+    pub adapter: w::Adapter,
     pub config: w::SurfaceConfiguration,
     pub present_modes: Vec<w::PresentMode>,
     pub device: w::Device,
@@ -211,7 +219,14 @@ impl WindowSession {
         window.request_redraw();
         Ok(Self {
             window,
+            #[cfg(not(target_os = "android"))]
             surface,
+            #[cfg(target_os = "android")]
+            surface: Some(surface),
+            #[cfg(target_os = "android")]
+            instance,
+            #[cfg(target_os = "android")]
+            adapter,
             config,
             present_modes,
             device,
@@ -224,6 +239,53 @@ impl WindowSession {
             vsync: cfg.vsync,
             pacer: FramePacer::default(),
         })
+    }
+
+    pub fn active_surface(&self) -> Option<&w::Surface<'static>> {
+        #[cfg(target_os = "android")]
+        {
+            self.surface.as_ref()
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            Some(&self.surface)
+        }
+    }
+
+    pub fn configure_surface(&self) {
+        if let Some(surface) = self.active_surface() {
+            surface.configure(&self.device, &self.config);
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    pub fn resume_surface(&mut self) -> Result<()> {
+        if self.surface.is_some() {
+            return Ok(());
+        }
+        let surface = self.instance.create_surface(self.window.clone())?;
+        let caps = surface.get_capabilities(&self.adapter);
+        if !caps.formats.contains(&self.config.format)
+            || !caps.usages.contains(self.config.usage)
+            || (self.config.alpha_mode != w::CompositeAlphaMode::Auto
+                && !caps.alpha_modes.contains(&self.config.alpha_mode))
+        {
+            bail!("resumed Android surface is incompatible with the active renderer");
+        }
+        self.present_modes = caps.present_modes;
+        self.config.present_mode = gpu::pick_present_mode(&self.present_modes, self.vsync);
+        let size = self.window.inner_size();
+        self.config.width = size.width.max(1);
+        self.config.height = size.height.max(1);
+        surface.configure(&self.device, &self.config);
+        self.surface = Some(surface);
+        self.host.on_present_mode(self.config.present_mode);
+        self.host.on_scale_factor(self.window.scale_factor());
+        self.host.resize([self.config.width, self.config.height]);
+        self.pacer = FramePacer::default();
+        self.last = Instant::now();
+        self.window.request_redraw();
+        Ok(())
     }
 
     pub fn fallback_view(&mut self) -> w::TextureView {
@@ -259,7 +321,7 @@ impl WindowSession {
             self.vsync = vsync;
             self.config.present_mode = gpu::pick_present_mode(&self.present_modes, vsync);
             self.host.on_present_mode(self.config.present_mode);
-            self.surface.configure(&self.device, &self.config);
+            self.configure_surface();
         }
     }
 
@@ -297,7 +359,10 @@ impl WindowSession {
             self.pacer.park();
             return Ok(());
         }
-        match self.surface.get_current_texture() {
+        let Some(surface) = self.active_surface() else {
+            return Ok(());
+        };
+        match surface.get_current_texture() {
             Success(frame) | Suboptimal(frame) => {
                 self.pacer.hidden = false;
                 self.pacer.retry_at = None;
@@ -327,7 +392,7 @@ impl WindowSession {
                 self.pacer.presented(&self.window, self.vsync);
             }
             Lost | Outdated => {
-                self.surface.configure(&self.device, &self.config);
+                self.configure_surface();
                 if (self.pacer.occluded || self.pacer.hidden) && self.frame_limit.is_none() {
                     self.pacer.park();
                 } else {
@@ -383,7 +448,7 @@ impl WindowSession {
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 self.config.width = size.width;
                 self.config.height = size.height;
-                self.surface.configure(&self.device, &self.config);
+                self.configure_surface();
                 self.host.resize([size.width, size.height]);
                 self.window.request_redraw();
             }
@@ -417,7 +482,24 @@ pub struct WindowRunner {
 }
 
 impl ApplicationHandler for WindowRunner {
+    #[cfg(target_os = "android")]
+    fn suspended(&mut self, _: &ActiveEventLoop) {
+        if let Some(session) = &mut self.session {
+            // winit requires all surfaces to be dropped before this returns.
+            session.surface = None;
+            session.pacer.park();
+        }
+    }
+
     fn resumed(&mut self, events: &ActiveEventLoop) {
+        #[cfg(target_os = "android")]
+        if let Some(session) = &mut self.session
+            && let Err(error) = session.resume_surface()
+        {
+            self.error = Some(error);
+            events.exit();
+            return;
+        }
         if let Some(init) = self.init.take() {
             match WindowSession::new(events, &self.config, init) {
                 Ok(session) => self.session = Some(session),
@@ -430,6 +512,7 @@ impl ApplicationHandler for WindowRunner {
     }
     fn window_event(&mut self, events: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         if let Some(session) = &mut self.session
+            && session.active_surface().is_some()
             && let Err(e) = session.on_window_event(events, event)
         {
             self.error = Some(e);
@@ -443,6 +526,7 @@ impl ApplicationHandler for WindowRunner {
     }
     fn about_to_wait(&mut self, events: &ActiveEventLoop) {
         if let Some(session) = &mut self.session
+            && session.active_surface().is_some()
             && session.pacer.about_to_wait_mut(events, session.vsync)
             && let Err(e) = session.draw(events)
         {
@@ -452,15 +536,29 @@ impl ApplicationHandler for WindowRunner {
     }
 }
 
+/// A shell executable can render offscreen on Android, but creating a winit
+/// event loop without an AndroidApp would panic before the first frame.
+pub fn native_event_loop() -> Result<EventLoop<()>> {
+    #[cfg(target_os = "android")]
+    bail!("use --headless from adb, or supply an AndroidApp event loop to run_window_on");
+    #[cfg(not(target_os = "android"))]
+    Ok(EventLoop::new()?)
+}
+
 /// Run a windowed GPU app with zero per-type monomorphization of winit/surface/pacer loops.
 pub fn run_window(config: WindowConfig, init: HostFactory) -> Result<()> {
+    run_window_on(native_event_loop()?, config, init)
+}
+
+/// Use an event loop configured by the host, e.g. with `with_android_app`.
+pub fn run_window_on(events: EventLoop<()>, config: WindowConfig, init: HostFactory) -> Result<()> {
     let mut runner = WindowRunner {
         config,
         init: Some(init),
         session: None,
         error: None,
     };
-    EventLoop::new()?.run_app(&mut runner)?;
+    events.run_app(&mut runner)?;
     runner.error.map_or(Ok(()), Err)
 }
 

@@ -24,6 +24,7 @@ pub struct LitGroup0Flags {
     pub clustered_lights: bool,
     pub height_fog: bool,
     pub volumetric_fog: bool,
+    pub external_froxels: bool,
 }
 
 impl LitGroup0Flags {
@@ -50,11 +51,17 @@ impl LitGroup0Flags {
             clustered_lights: cfg!(feature = "clustered-lights"),
             height_fog: cfg!(feature = "height-fog"),
             volumetric_fog: cfg!(feature = "volumetric-fog"),
+            external_froxels: cfg!(feature = "external-froxels"),
         }
     }
 
+    /// External volumes carry a camera-relative reprojection matrix in `FogUniform`.
+    pub const fn fog_uniform_size(self) -> u64 {
+        256 + 64 * self.external_froxels as u64
+    }
+
     /// Preprocessor define pairs suitable for `PreprocessedGlsl::define_enabled`.
-    pub const fn defines(self) -> [(bool, &'static str); 20] {
+    pub const fn defines(self) -> [(bool, &'static str); 21] {
         [
             (self.ssr, "VELA_SSR"),
             (self.aerial_perspective, "VELA_AERIAL"),
@@ -77,6 +84,7 @@ impl LitGroup0Flags {
             (self.clustered_lights, "VELA_CLUSTERED_LIGHTS"),
             (self.height_fog, "VELA_FOG"),
             (self.volumetric_fog, "VELA_VOLUMES"),
+            (self.external_froxels, "VELA_EXTERNAL_FROXELS"),
         ]
     }
 }

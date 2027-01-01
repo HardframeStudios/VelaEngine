@@ -1,5 +1,6 @@
 //! Serialize read/modify/write across runs. JSON is authoritative; its page is derived.
 
+use super::{RunMeta, SaveRequest, feature_mismatch, probe_meta, render_markdown};
 use anyhow::{Context, Result, ensure};
 use std::{
     fs::{self, File, OpenOptions},
@@ -232,4 +233,57 @@ pub fn publish(
         .map(|(target, text)| Staged::write(target, &text, Some(&record)))
         .transpose()?;
     commit_pair(json, md)
+}
+
+/// Puts one section into the record at `path`, and the page next to it when `page` is named.
+pub fn save_merged(
+    path: &str,
+    page: Option<&str>,
+    meta: &RunMeta,
+    key: &str,
+    payload: &Value,
+) -> Result<()> {
+    publish(path, page, |record| {
+        let mut root = read_record(record)?;
+        let has_measurements = root
+            .as_object()
+            .is_some_and(|sections| sections.keys().any(|key| key != "metadata"));
+        if has_measurements && let Err(reason) = feature_mismatch(&root, &meta.features) {
+            anyhow::bail!(
+                "refuse to merge '{}' into {}: {reason}",
+                key,
+                record.display()
+            );
+        }
+        root["metadata"] = meta.to_json();
+        root[key] = payload.clone();
+        let text = serde_json::to_string_pretty(&root)? + "\n";
+        Ok((text, page.map(|_| render_markdown(&root))))
+    })
+}
+
+pub fn save_section(req: SaveRequest<'_>) -> Result<()> {
+    let meta = probe_meta(req.info, req.resolution);
+    if req.save_auto {
+        let stem = meta.default_stem();
+        let (json_path, md_path) = (format!("{stem}.json"), format!("{stem}.md"));
+        save_merged(&json_path, Some(&md_path), &meta, req.key, &req.payload)?;
+        println!("\nSaved {} results to {json_path} and {md_path}", req.key);
+    }
+    match req.explicit_path {
+        Some("-") => {
+            let root = json!({"metadata": meta.to_json(), req.key: req.payload});
+            println!("{}", serde_json::to_string_pretty(&root)?);
+        }
+        Some(path) => {
+            let page = path
+                .strip_suffix(".json")
+                .filter(|_| Path::new(path).starts_with("benchmarks"))
+                .map(|stem| format!("{stem}.md"));
+            save_merged(path, page.as_deref(), &meta, req.key, &req.payload)?;
+            println!("\nSaved {} JSON to {path}", req.key);
+        }
+        None => {}
+    }
+    Ok(())
 }

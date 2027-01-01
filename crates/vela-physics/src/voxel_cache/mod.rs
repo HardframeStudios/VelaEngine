@@ -99,6 +99,8 @@ impl PlanePatchCache {
             || self.filter_layers != filter.layers
             || self.filter_ignore != filter.ignore
         {
+            // A different query can both remove and admit colliders. Only capacity
+            // eviction, below, can retain the packets for the current batch.
             self.clear();
             self.world_epoch = world.epoch;
             self.filter_layers = filter.layers;

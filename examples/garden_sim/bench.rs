@@ -5,10 +5,10 @@ use crate::{
     GardenDemo, HEIGHT, WIDTH, report, shader_bench,
     world::{build_world_with, step_world},
 };
-use anyhow::{Context, Result};
-use std::{fs, hint::black_box, time::Instant};
+use anyhow::Result;
+use std::{hint::black_box, time::Instant};
 use vela::{
-    devtools::{Value, json, serde_json},
+    devtools::{Value, json},
     gpu::wgpu as w,
     lighting::{
         OcclusionStats, PassTimings, STAGE_ALL, STAGE_BENT_NORMAL, STAGE_CONTACT_SHADOWS,
@@ -22,6 +22,9 @@ use vela::{
 pub mod instances;
 #[path = "bench_lights.rs"]
 pub mod light_bench;
+#[path = "bench_record.rs"]
+pub mod record;
+pub use record::*;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Stats {
@@ -93,7 +96,10 @@ pub struct RowResult {
     pub receiver_culling: bool,
     pub camera_move: bool,
     pub frozen: bool,
+    pub shadow_trace: Vec<ShadowFrame>,
     pub static_rebuilds: [u32; 4],
+    pub transient_static_draws: [u32; 4],
+    pub shadow_fill_budget: u8,
     pub movable_updates: [u32; 4],
     pub shadow_stats: Option<Stats>,
     pub geometry_stats: Option<Stats>,
@@ -106,6 +112,7 @@ pub struct RowResult {
     pub movable_shadow_instances: u32,
     pub updated_shadow_layers: u32,
     pub lod_fade: f32,
+    pub lod_pixels: f32,
     pub total_meshes: usize,
     pub triangles: u64,
     pub uploaded_bytes: u64,
@@ -201,7 +208,7 @@ pub fn apply_mesh_edits(scene: &mut Scene, targets: &[Object], tick: u32) {
 
 pub fn reset_pose(demo: &mut GardenDemo) {
     demo.time.frame = 0;
-    demo.cam_pos = super::world::START + Vec3::Y * demo.altitude;
+    demo.cam_pos = demo.opts.start + Vec3::Y * demo.altitude;
     demo.yaw = 0.;
     demo.pitch = super::world::flight_pitch(demo.altitude);
     demo.world.time = 0.0;
@@ -244,8 +251,14 @@ pub fn measure_row(
     warmup: u32,
     frames: u32,
 ) -> Result<RowResult> {
+    let weather = demo.weather.is_some();
     let want_cluster = spec.clustered.then_some(demo.opts.cluster_triangles);
-    demo.world = build_world_with(demo.opts.scale, demo.opts.lights, want_cluster)?;
+    demo.world = build_world_with(
+        demo.opts.scale,
+        demo.opts.lights,
+        want_cluster,
+        demo.opts.lod_pixels,
+    )?;
     demo.settings.stages = spec.stages;
     demo.settings.clustered_shadows = spec.clustered_shadows;
     demo.set_retained_table(spec.retained_table);
@@ -280,7 +293,11 @@ pub fn measure_row(
     let mut early_samples = Vec::with_capacity(cap);
     let mut late_samples = Vec::with_capacity(cap);
     let mut skip_samples = Vec::with_capacity(cap);
+    let trace = demo.opts.shadow_trace;
+    let mut shadow_trace = Vec::with_capacity(if trace { cap } else { 0 });
+    let mut last_sample = demo.pipeline.renderer.poll_timings().sample_seq;
     let mut static_rebuilds = [0; 4];
+    let mut transient_static_draws = [0; 4];
     let mut movable_updates = [0; 4];
     let mut geometry = Vec::with_capacity(cap);
     let mut streamed_bytes = 0;
@@ -302,7 +319,17 @@ pub fn measure_row(
         cpu_samples.push(cpu_ms);
         frame_samples.push(frame_ms);
 
-        let tm: PassTimings = demo.pipeline.renderer.poll_timings();
+        // The blocking poll above drains one complete submission. Never pair
+        // a previous sample with this frame's masks on a failed readback.
+        let mut tm = demo.pipeline.renderer.poll_timings();
+        if tm.sample_seq == last_sample {
+            tm = PassTimings::default();
+        } else {
+            last_sample = tm.sample_seq;
+        }
+        if let (Some(effect), Some(ms)) = (&mut demo.exposure, tm.post_ms) {
+            effect.samples.push(ms);
+        }
         // Include culling, compaction, both visibility passes and Hi-Z. A
         // cheaper prepass alone can just mean more work moved to compute.
         if let Some(ms) = geometry_ms(&tm) {
@@ -319,15 +346,33 @@ pub fn measure_row(
         for i in 0..demo.extractor.telemetry.active_cascades as usize {
             static_rebuilds[i] +=
                 u32::from(plan.caching_active && plan.rebuild_static_mask & (1 << i) != 0);
+            transient_static_draws[i] += u32::from(plan.transient_static_mask & (1 << i) != 0);
             movable_updates[i] += u32::from(demo.pipeline.movable_update_mask & (1 << i) != 0);
         }
         // A fully cached frame has no shadow timestamp, not a missing sample.
         let idle = plan.caching_active
-            && plan.rebuild_static_mask == 0
+            && plan.raster_static_mask() == 0
             && demo.pipeline.movable_update_mask == 0;
+        let shadow_ms = tm
+            .shadows_ms
+            .or_else(|| (idle && tm.total_ms().is_some()).then_some(0.));
+        if trace {
+            shadow_trace.push(ShadowFrame {
+                frame,
+                static_mask: if plan.caching_active {
+                    plan.rebuild_static_mask
+                } else {
+                    0
+                },
+                transient_mask: plan.transient_static_mask,
+                movable_mask: demo.pipeline.movable_update_mask,
+                shadow_ms,
+                gpu_ms: tm.total_ms(),
+                frame_ms,
+            });
+        }
         let vals = [
-            tm.shadows_ms
-                .or_else(|| (idle && tm.total_ms().is_some()).then_some(0.)),
+            shadow_ms,
             tm.occlusion_early_ms,
             tm.prepass_ms,
             tm.pyramid_ms,
@@ -353,6 +398,10 @@ pub fn measure_row(
         skip_samples.push(occ.skipped);
     }
     let wall_secs = wall_start.elapsed().as_secs_f64().max(1e-9);
+    anyhow::ensure!(
+        weather == demo.weather.is_some(),
+        "weather failed during benchmark; discarding mixed measurements"
+    );
     let st = demo.view.stats();
     let cpu = Stats::compute(&mut cpu_samples);
     let frame = Stats::compute(&mut frame_samples);
@@ -390,6 +439,9 @@ pub fn measure_row(
         camera_move: demo.opts.camera_move,
         frozen: demo.opts.frozen,
         static_rebuilds,
+        transient_static_draws,
+        shadow_fill_budget: demo.settings.cache.static_fill_budget,
+        shadow_trace,
         movable_updates,
         shadow_stats,
         geometry_stats: (!geometry.is_empty()).then(|| Stats::compute(&mut geometry)),
@@ -406,6 +458,7 @@ pub fn measure_row(
         movable_shadow_instances: demo.extractor.telemetry.movable_shadow_instances,
         updated_shadow_layers: demo.pipeline.movable_update_mask.count_ones(),
         lod_fade: demo.view.fade_width(),
+        lod_pixels: demo.opts.lod_pixels,
         total_meshes: st.considered,
         triangles: st.triangles,
         uploaded_bytes: demo.pipeline.uploaded_bytes,
@@ -427,7 +480,7 @@ pub fn measure_row(
 }
 
 pub fn run_micro(scale: usize, lights: usize) -> Result<MicroResults> {
-    let mut world = build_world_with(scale, lights, None)?;
+    let mut world = build_world_with(scale, lights, None, Camera::default().lod_pixels)?;
     let mut view = RenderList::new();
     view.capture(&mut world.scene, world.camera, WIDTH, HEIGHT)?;
     let mesh_count = view.table.len();
@@ -671,160 +724,6 @@ pub fn print_micro(m: &MicroResults) {
         "  RenderList::extract:         {:>7.3} ms kinetic | {:>6.3} ms (+512 mesh edits)",
         m.extract_kinetic_ms, m.extract_edited_512_ms
     );
-}
-
-pub fn row_to_json(r: &RowResult) -> Value {
-    json!({
-        "label": r.label,
-        "stages_mask": r.stages_mask,
-        "features": {
-            "retained_table": r.retained_table,
-            "edge_aa": r.edge_aa,
-            "clusters": r.clustered,
-            "clustered_shadows": r.clustered_shadows,
-            "receiver_culling": r.receiver_culling,
-            "camera_move": r.camera_move,
-            "frozen": r.frozen,
-            "occlusion": r.occlusion,
-            "edit_meshes": r.edit_meshes,
-        },
-        "warmup": r.warmup,
-        "frames": r.frames,
-        "visible_meshes": r.visible_meshes,
-        "fading_meshes": r.fading_meshes,
-        "movable_shadow_instances": r.movable_shadow_instances,
-        "updated_movable_layers": r.updated_shadow_layers,
-        "static_rebuilds": r.static_rebuilds,
-        "movable_updates": r.movable_updates,
-        "geometry": {
-            "gpu_ms_p50": opt_round3(r.geometry_stats.map(|s| s.p50)),
-            "batch_build_us_p50": opt_round3(r.batch_build_us),
-            "gpu_ms_p95": opt_round3(r.geometry_stats.map(|s| s.p95)),
-            "stream_budget_kb": r.stream_budget_kb,
-            "stream_cap_mb": r.stream_cap_mb,
-            "streamed_bytes": r.streamed_bytes,
-            "evicted_groups": r.evicted_groups,
-            "peak_resident_bytes": r.peak_resident_bytes,
-        },
-        "shadow_ms_mean": opt_round3(r.shadow_stats.map(|s| s.mean)),
-        "shadow_ms_p95": opt_round3(r.shadow_stats.map(|s| s.p95)),
-        "lod_fade": r.lod_fade,
-        "total_meshes": r.total_meshes,
-        "triangles": r.triangles,
-        "uploaded_bytes": r.uploaded_bytes,
-        "clusters_visible": r.clusters_visible,
-        "clusters_total": r.clusters_total,
-        "cluster_ranges": r.cluster_ranges,
-        "occlusion_stats": {
-            "candidates": r.occlusion_stats.candidates,
-            "early_drawn": r.occlusion_stats.early_drawn,
-            "late_drawn": r.occlusion_stats.late_drawn,
-            "skipped": r.occlusion_stats.skipped,
-        },
-        "cpu_ms_p50": round3(r.cpu.p50),
-        "cpu_ms_p95": round3(r.cpu.p95),
-        "frame_ms_p50": round3(r.frame.p50),
-        "frame_ms_p95": round3(r.frame.p95),
-        "wall_fps": (r.wall_fps * 10.0).round() / 10.0,
-        "gpu_ms_p50": {
-            "shadows": opt_round3(r.gpu.shadows_ms),
-            "occlusion_early": opt_round3(r.gpu.occlusion_early_ms),
-            "prepass": opt_round3(r.gpu.prepass_ms),
-            "pyramid": opt_round3(r.gpu.pyramid_ms),
-            "occlusion_late": opt_round3(r.gpu.occlusion_late_ms),
-            "prepass_late": opt_round3(r.gpu.prepass_late_ms),
-            "light_grid": opt_round3(r.gpu.light_grid_ms),
-            "gtao": opt_round3(r.gpu.gtao_ms),
-            "contact": opt_round3(r.gpu.contact_ms),
-            "god_rays": opt_round3(r.gpu.god_rays_ms),
-            "lighting": opt_round3(r.gpu.lighting_ms),
-            "tonemap": opt_round3(r.gpu.tonemap_ms),
-            "total": opt_round3(r.gpu.total_ms),
-        }
-    })
-}
-
-pub fn garden_payload(
-    stages: &[RowResult],
-    ab: &[RowResult],
-    micro: Option<&MicroResults>,
-    shaders: Option<&shader_bench::ShaderBenchResults>,
-) -> Value {
-    let stage_vals: Vec<Value> = stages.iter().map(row_to_json).collect();
-    let ab_vals: Vec<Value> = ab.iter().map(row_to_json).collect();
-    let micro_val = micro.map_or(Value::Null, |m| {
-        json!({
-            "simd_level": m.simd_level,
-            "mesh_count": m.mesh_count,
-            "scene_get_mut_ns": (m.scene_get_mut_ns * 100.0).round() / 100.0,
-            "table_rebuild_ms": round3(m.table_rebuild_ms),
-            "table_sync_kinetic_ms": round3(m.table_sync_kinetic_ms),
-            "instanced_rebuild_ms": round3(m.instanced_rebuild_ms),
-            "uv_pack_scalar_ms": round3(m.uv.scalar_ms),
-            "uv_pack_active_ms": round3(m.uv.active_ms),
-            "uv_pack_speedup": (m.uv.speedup * 100.).round() / 100.,
-            "local_light_extraction": m.light_timings.iter().map(light_bench::LightTiming::json).collect::<Vec<_>>(),
-            "simd_cull_boxes_scalar_ms": round3(m.simd_cull_boxes_scalar_ms),
-            "simd_cull_boxes_active_ms": round3(m.simd_cull_boxes_active_ms),
-            "simd_cull_boxes_speedup": (m.simd_cull_boxes_speedup * 100.0).round() / 100.0,
-            "simd_cull_slabs_scalar_ms": round3(m.simd_cull_slabs_scalar_ms),
-            "simd_cull_slabs_active_ms": round3(m.simd_cull_slabs_active_ms),
-            "simd_cull_slabs_speedup": (m.simd_cull_slabs_speedup * 100.0).round() / 100.0,
-            "extract_kinetic_ms": round3(m.extract_kinetic_ms),
-            "extract_edited_512_ms": round3(m.extract_edited_512_ms),
-        })
-    });
-    let shaders_val = shaders.map_or(Value::Null, shader_bench::shader_bench_json);
-    json!({
-        "stages": stage_vals,
-        "ab_features": ab_vals,
-        "micro": micro_val,
-        "shaders": shaders_val,
-    })
-}
-
-pub fn print_compare(path: &str, section: &str, rows: &[RowResult]) -> Result<()> {
-    let resolved = report::resolve_compare_path(path)?;
-    let text =
-        fs::read_to_string(&resolved).with_context(|| format!("read baseline {resolved}"))?;
-    let root: Value = serde_json::from_str(&text).with_context(|| format!("parse {resolved}"))?;
-    let Some(base_rows) = root
-        .get("garden")
-        .and_then(|g| g.get(section))
-        .and_then(Value::as_array)
-    else {
-        return Ok(());
-    };
-    println!("\nBefore/After Delta vs {resolved} (garden.{section})");
-    println!(
-        "{:<28} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
-        "Config", "Base CPU", "Now CPU", "dCPU %", "Base Frm", "Now Frm", "dFrm %"
-    );
-    for r in rows {
-        let Some(b) = base_rows
-            .iter()
-            .find(|v| v.get("label").and_then(Value::as_str) == Some(r.label.as_str()))
-        else {
-            continue;
-        };
-        let b_cpu = b.get("cpu_ms_p50").and_then(Value::as_f64).unwrap_or(0.0);
-        let b_frm = b.get("frame_ms_p50").and_then(Value::as_f64).unwrap_or(0.0);
-        let d_cpu = if b_cpu > 1e-6 {
-            (r.cpu.p50 - b_cpu) / b_cpu * 100.0
-        } else {
-            0.0
-        };
-        let d_frm = if b_frm > 1e-6 {
-            (r.frame.p50 - b_frm) / b_frm * 100.0
-        } else {
-            0.0
-        };
-        println!(
-            "{:<28} {:>9.3} {:>9.3} {:>+8.1}% {:>9.3} {:>9.3} {:>+8.1}%",
-            r.label, b_cpu, r.cpu.p50, d_cpu, b_frm, r.frame.p50, d_frm
-        );
-    }
-    Ok(())
 }
 
 pub fn run(demo: &mut GardenDemo, info: &w::AdapterInfo, view: &w::TextureView) -> Result<()> {

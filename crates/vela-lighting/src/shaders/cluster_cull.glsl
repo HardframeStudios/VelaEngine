@@ -55,7 +55,6 @@ layout(std430, set = 0, binding = 3) readonly buffer JobsBuf {
     uvec4 jobs[];
 };
 // Visible clusters: (packed row, vertex offset, triangle offset | drops | cutout << 29, packed counts).
-// Bit 30 of a triangle offset tells that a DAG page has UVs.
 layout(std430, set = 0, binding = 4) buffer VisClustersBuf {
     uvec4 vis_clusters[];
 };
@@ -351,7 +350,9 @@ void main() {
         vis_clusters[vslot] = uvec4(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset | (job.y & 0x90000000u) | ((job.y & 0x40000000u) >> 1u),
+            cmeta.tri_offset
+                | (job.y & 0x90000000u)
+                | ((job.y & 0x40000000u) >> 1u),
             counts
         );
     }
@@ -390,7 +391,9 @@ void main() {
         vis_clusters[vslot] = uvec4(
             inst_row,
             cmeta.vert_offset,
-            cmeta.tri_offset | (job.y & 0x90000000u) | ((job.y & 0x40000000u) >> 1u),
+            cmeta.tri_offset
+                | (job.y & 0x90000000u)
+                | ((job.y & 0x40000000u) >> 1u),
             counts
         );
     }

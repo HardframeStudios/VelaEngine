@@ -66,6 +66,37 @@ pub const WRAP_PIPELINE_OPTIONS: w::PipelineCompilationOptions<'static> =
         zero_initialize_workgroup_memory: false,
     };
 
+/// [`FAST_PIPELINE_OPTIONS`] for shaders with `material_maps.glsl` whose table has a material
+/// using parallax occlusion mapping (`parallax_scale > 0`). Only pass to fragment shaders that
+/// invoke `parallax_uv`.
+pub const PARALLAX_PIPELINE_OPTIONS: w::PipelineCompilationOptions<'static> =
+    w::PipelineCompilationOptions {
+        constants: &[("103", 1.)],
+        zero_initialize_workgroup_memory: false,
+    };
+
+/// [`FAST_PIPELINE_OPTIONS`] for shaders with `material_maps.glsl` needing both non-repeating
+/// map wrap modes (`100`) and parallax occlusion mapping (`103`).
+pub const WRAP_PARALLAX_PIPELINE_OPTIONS: w::PipelineCompilationOptions<'static> =
+    w::PipelineCompilationOptions {
+        constants: &[("100", 1.), ("103", 1.)],
+        zero_initialize_workgroup_memory: false,
+    };
+
+/// Select pipeline compilation options for fragment shaders that invoke `parallax_uv`.
+#[inline]
+pub const fn map_surface_options(
+    wraps: bool,
+    parallax: bool,
+) -> w::PipelineCompilationOptions<'static> {
+    match (wraps, parallax) {
+        (false, false) => FAST_PIPELINE_OPTIONS,
+        (true, false) => WRAP_PIPELINE_OPTIONS,
+        (false, true) => PARALLAX_PIPELINE_OPTIONS,
+        (true, true) => WRAP_PARALLAX_PIPELINE_OPTIONS,
+    }
+}
+
 /// Convert [`StageMask`] to `wgpu::ShaderStages`.
 #[inline]
 pub const fn wgpu_stages(mask: StageMask) -> w::ShaderStages {
@@ -102,6 +133,7 @@ pub const fn wgpu_storage_format(fmt: StorageFormat) -> w::TextureFormat {
         StorageFormat::R32Float => w::TextureFormat::R32Float,
         StorageFormat::R32Uint => w::TextureFormat::R32Uint,
         StorageFormat::Rg32Uint => w::TextureFormat::Rg32Uint,
+        StorageFormat::Rgba32Uint => w::TextureFormat::Rgba32Uint,
         StorageFormat::Rgba8Unorm => w::TextureFormat::Rgba8Unorm,
         StorageFormat::Rgba16Float => w::TextureFormat::Rgba16Float,
         StorageFormat::Rgba32Float => w::TextureFormat::Rgba32Float,

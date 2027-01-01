@@ -1,7 +1,7 @@
 //! KTX2 textures and light maps in the formats of each profile.
 //!
-//! `fixtures/make_textures.py` makes the files with the tools of Basis Universal and
-//! Khronos from the formulas below. The hashes are those of the C++ transcoder.
+//! The checked-in Basis Universal and Khronos fixtures use the formulas below.
+//! The hashes are those of the C++ transcoder.
 use anyhow::{Context, Result, ensure};
 use basisu::TargetFormat;
 use texture_compressor::{Format, decode_bc6h};

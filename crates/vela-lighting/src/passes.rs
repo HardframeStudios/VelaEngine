@@ -91,8 +91,21 @@ pub fn all_pass_contracts() -> Vec<ShaderContract> {
                 #[cfg(feature = "hdr-transparency")]
                 crate::baked_contracts::blend_baked_contract(),
             ]),
+            #[cfg(feature = "render-forward-plus")]
+            "z_prepass" => {}
+            #[cfg(feature = "render-hybrid")]
+            "vis_classify" | "vis_compute_shade" => {}
             _ => passes.push(contract),
         }
+    }
+    let extra: &[fn() -> Vec<ShaderContract>] = &[
+        #[cfg(feature = "render-forward-plus")]
+        crate::forward_plus_contracts::all_contracts,
+        #[cfg(feature = "render-hybrid")]
+        crate::vis_compute_contracts::all_contracts,
+    ];
+    for f in extra {
+        passes.extend(f());
     }
     passes
 }

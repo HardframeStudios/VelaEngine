@@ -65,6 +65,24 @@ pub use gpu_liquid::{HdrLiquidConfig, HdrLiquidInputs, HdrLiquidResolve};
 pub use gpu_water::{HdrWaterConfig, HdrWaterPass, HdrWaterWave};
 #[cfg(feature = "mip-blur")]
 pub use split::{HdrBlurMips, MipBlur};
+#[cfg(all(
+    any(feature = "contracts", feature = "gpu"),
+    feature = "render-forward-plus"
+))]
+pub mod forward_plus_contracts;
+#[cfg(feature = "render-forward-plus")]
+pub mod gpu_forward_plus;
+#[cfg(feature = "render-hybrid")]
+pub mod gpu_hybrid;
+#[cfg(feature = "render-hybrid")]
+pub mod gpu_vis_compute;
+pub mod render_method;
+#[cfg(all(any(feature = "contracts", feature = "gpu"), feature = "render-hybrid"))]
+pub mod vis_compute_contracts;
+pub use render_method::{
+    ForwardPlusConfig, HybridConfig, HybridResolve, HybridTuning, RenderMethod, RenderMethodConfig,
+    RenderMethodStats,
+};
 pub mod volumetric;
 #[cfg(feature = "sunset-clouds")]
 pub use volumetric::SunsetClouds;
@@ -109,6 +127,10 @@ pub mod gpu_passes;
 #[cfg(feature = "gpu")]
 pub mod gpu_occlusion;
 
+#[cfg(all(feature = "gpu", feature = "clustered-lights"))]
+pub mod gpu_grid_demand;
+#[cfg(feature = "gpu")]
+pub mod gpu_method_prewarm;
 #[cfg(feature = "gpu")]
 pub mod gpu_prewarm;
 
@@ -515,6 +537,10 @@ pub struct LightingSettings {
     /// Strength of fine object-space mottling on rough surfaces (0..1).
     pub surface_grain: f32,
     pub stages: u32,
+    /// Active opaque rendering architecture (switchable at runtime or gated via `render-*` features).
+    pub render_method: RenderMethod,
+    /// Typed parameters for pluggable rendering methods.
+    pub render_config: RenderMethodConfig,
     pub debug_view: DebugView,
     pub exposure: f32,
     /// Toggle for per-cascade cluster culling in shadow caster passes (used by Stage 2).
@@ -555,6 +581,8 @@ impl Default for LightingSettings {
             fog_density: 0.0,
             surface_grain: 0.,
             stages: Self::compiled_stage_mask() & STAGE_ALL,
+            render_method: RenderMethod::default(),
+            render_config: RenderMethodConfig::default(),
             debug_view: DebugView::Lit,
             exposure: 1.0,
             clustered_shadows: true,
@@ -654,7 +682,7 @@ pub fn shader_include_dir() -> &'static std::path::Path {
 }
 
 /// Preprocessor defines matching the enabled `vela-lighting` Cargo features for Group 0 GLSL shaders.
-pub const fn lit_group0_defines() -> [(bool, &'static str); 20] {
+pub const fn lit_group0_defines() -> [(bool, &'static str); 21] {
     LitGroup0Flags::compiled().defines()
 }
 

@@ -13,7 +13,7 @@ use crate::{
     winit::{
         application::ApplicationHandler,
         event::WindowEvent,
-        event_loop::{ActiveEventLoop, EventLoop},
+        event_loop::ActiveEventLoop,
         window::{Window, WindowAttributes, WindowId},
     },
 };
@@ -26,7 +26,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Options {
     pub frames: Option<u32>,
     pub vsync: bool,
@@ -36,6 +36,21 @@ pub struct Options {
     pub output: Option<String>,
     pub hide: bool,
 }
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            frames: None,
+            vsync: crate::gpu::DEFAULT_VSYNC,
+            headless: false,
+            benchmark: false,
+            save: false,
+            output: None,
+            hide: false,
+        }
+    }
+}
+
 impl Options {
     pub fn parse(
         mut args: impl Iterator<Item = String>,
@@ -47,6 +62,7 @@ impl Options {
                 "--frames" => opts.frames = Some(value(&mut args, &arg)?.parse()?),
                 "--no-hud" => opts.hide = true,
                 "--vsync" => opts.vsync = true,
+                "--no-vsync" => opts.vsync = false,
                 "--headless" => opts.headless = true,
                 "--benchmark" => opts.benchmark = true,
                 "--save" => opts.save = true,
@@ -151,7 +167,7 @@ pub fn run<P: Preview>(
         session: None,
         error: None,
     };
-    EventLoop::new()?.run_app(&mut host)?;
+    native_event_loop()?.run_app(&mut host)?;
     if let Some(error) = host.error {
         return Err(error);
     }

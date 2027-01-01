@@ -7,7 +7,7 @@ use super::{
 use crate::{
     shader::{
         FAST_PIPELINE_OPTIONS, WRAP_PIPELINE_OPTIONS, bind_group_layout_from_contract,
-        create_checked_shader_module, scene_pbr_contract,
+        create_checked_shader_module, map_surface_options, scene_pbr_contract,
     },
     texture::{MaterialTable, PbrMaterial, Texture, TextureError},
     view::{InstanceTable, RenderList},
@@ -32,6 +32,20 @@ pub const GLASS_WRAP_OPTIONS: w::PipelineCompilationOptions<'static> =
         zero_initialize_workgroup_memory: false,
     };
 
+#[cfg(all(feature = "pbr-glass", feature = "pbr-parallax"))]
+pub const GLASS_PARALLAX_OPTIONS: w::PipelineCompilationOptions<'static> =
+    w::PipelineCompilationOptions {
+        constants: &[("102", 1.0), ("103", 1.0)],
+        zero_initialize_workgroup_memory: false,
+    };
+
+#[cfg(all(feature = "pbr-glass", feature = "pbr-parallax"))]
+pub const GLASS_WRAP_PARALLAX_OPTIONS: w::PipelineCompilationOptions<'static> =
+    w::PipelineCompilationOptions {
+        constants: &[("100", 1.0), ("102", 1.0), ("103", 1.0)],
+        zero_initialize_workgroup_memory: false,
+    };
+
 #[cfg(feature = "instance-uv-phase")]
 pub const UV_PHASE_VERTEX_OPTIONS: w::PipelineCompilationOptions<'static> =
     w::PipelineCompilationOptions {
@@ -50,6 +64,10 @@ pub struct PbrBindings {
     pub blend_count: usize,
     /// Whether the pipelines can mirror maps and hold their edge: see [`Self::set_material`].
     pub wraps: bool,
+    /// Whether the active surface pipelines compile the parallax occlusion mapping loop.
+    pub parallax: bool,
+    /// Desired `parallax` state updated by [`Self::set_material`] and synced before draws.
+    pub wants_parallax: bool,
     pub blend_pipeline: Option<w::RenderPipeline>,
     pub shader: w::ShaderModule,
     pub layout: w::PipelineLayout,
@@ -183,12 +201,25 @@ impl Renderer {
             .retain(|b| b.group == 0 && matches!(b.binding, 0 | 3));
         let depth_layout = make_layout(&contract);
         let wraps = table.wraps();
-        let opaque = |format, layout| {
-            let options = PbrBindings::map_options(wraps);
-            scene_pipeline(device, &shader, format, true, Some(layout), false, options)
-        };
-        let main = opaque(Some(format), &layout);
-        let shadow = opaque(None, &depth_layout);
+        let parallax = cfg!(feature = "pbr-parallax") && table.has_parallax();
+        let main = scene_pipeline(
+            device,
+            &shader,
+            Some(format),
+            true,
+            Some(&layout),
+            false,
+            PbrBindings::surface_options(wraps, parallax),
+        );
+        let shadow = scene_pipeline(
+            device,
+            &shader,
+            None,
+            true,
+            Some(&depth_layout),
+            false,
+            PbrBindings::map_options(wraps),
+        );
         let group = PbrBindings::bind(device, &main, &table, &materials, &ids);
         let blend_count = table.entries.iter().filter(|m| m.alpha.blends()).count();
         let mut renderer = Self::from_pipelines(device, format, shadow_size, main, shadow, scene);
@@ -200,6 +231,8 @@ impl Renderer {
             stamp: None,
             blend_count,
             wraps,
+            parallax,
+            wants_parallax: parallax,
             shader,
             layout,
             depth_layout,
@@ -258,7 +291,7 @@ impl Renderer {
 }
 
 impl PbrBindings {
-    /// For the fragment stage of the pipelines of a table, see [`MaterialTable::wraps`].
+    /// For non-parallax fragment stages (e.g. shadow `coverage`), see [`MaterialTable::wraps`].
     pub fn map_options(wraps: bool) -> w::PipelineCompilationOptions<'static> {
         if wraps {
             WRAP_PIPELINE_OPTIONS
@@ -267,8 +300,13 @@ impl PbrBindings {
         }
     }
 
+    /// For surface fragment stages that invoke `parallax_uv` (`fragment`).
+    pub fn surface_options(wraps: bool, parallax: bool) -> w::PipelineCompilationOptions<'static> {
+        map_surface_options(wraps, cfg!(feature = "pbr-parallax") && parallax)
+    }
+
     pub fn options(&self) -> w::PipelineCompilationOptions<'static> {
-        Self::map_options(self.wraps)
+        Self::surface_options(self.wraps, self.parallax)
     }
 
     pub fn blend_spec(
@@ -278,14 +316,20 @@ impl PbrBindings {
         let _ = format;
         #[cfg(feature = "pbr-glass")]
         {
-            (
-                w::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
-                if self.wraps {
-                    GLASS_WRAP_OPTIONS
-                } else {
-                    GLASS_FAST_OPTIONS
-                },
-            )
+            #[cfg(feature = "pbr-parallax")]
+            let opts = match (self.wraps, self.parallax) {
+                (false, false) => GLASS_FAST_OPTIONS,
+                (true, false) => GLASS_WRAP_OPTIONS,
+                (false, true) => GLASS_PARALLAX_OPTIONS,
+                (true, true) => GLASS_WRAP_PARALLAX_OPTIONS,
+            };
+            #[cfg(not(feature = "pbr-parallax"))]
+            let opts = if self.wraps {
+                GLASS_WRAP_OPTIONS
+            } else {
+                GLASS_FAST_OPTIONS
+            };
+            (w::BlendState::PREMULTIPLIED_ALPHA_BLENDING, opts)
         }
         #[cfg(not(feature = "pbr-glass"))]
         {
@@ -444,12 +488,43 @@ impl PbrBindings {
         self.blend_count -= usize::from(slot.alpha.blends());
         self.blend_count += usize::from(entry.alpha.blends());
         *slot = entry;
+        self.wants_parallax = cfg!(feature = "pbr-parallax") && self.table.has_parallax();
         queue.write_buffer(
             &self.materials,
             (u64::from(id) + 1) * 32,
             bytemuck::bytes_of(&self.table.pack(entry)),
         );
         true
+    }
+
+    /// Rebuild surface pipelines if [`Self::set_material`] toggled parallax usage.
+    pub fn sync_parallax(
+        &mut self,
+        device: &w::Device,
+        format: w::TextureFormat,
+    ) -> Option<w::RenderPipeline> {
+        if self.parallax == self.wants_parallax {
+            return None;
+        }
+        self.parallax = self.wants_parallax;
+        self.blend_pipeline = None;
+        #[cfg(feature = "instance-uv-phase")]
+        {
+            self.phase_main = None;
+            self.phase_blend = None;
+            if self.has_uv_phases {
+                self.stamp = None;
+            }
+        }
+        Some(scene_pipeline(
+            device,
+            &self.shader,
+            Some(format),
+            true,
+            Some(&self.layout),
+            false,
+            Self::surface_options(self.wraps, self.parallax),
+        ))
     }
 
     pub fn sync(
@@ -527,7 +602,7 @@ impl PbrBindings {
             if let Some(buf) = &self.uv_phases {
                 queue.write_buffer(buf, 0, bytemuck::cast_slice(&rows.uv_phases));
             }
-            let wraps = self.wraps;
+            let (wraps, parallax) = (self.wraps, self.parallax);
             self.phase_main.get_or_insert_with(|| {
                 scene_pipeline_with(
                     device,
@@ -538,7 +613,7 @@ impl PbrBindings {
                         layout: Some(&self.layout),
                         blend: None,
                         vertex_options: UV_PHASE_VERTEX_OPTIONS,
-                        fragment_options: Self::map_options(wraps),
+                        fragment_options: Self::surface_options(wraps, parallax),
                     },
                 )
             });

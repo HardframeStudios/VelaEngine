@@ -1,0 +1,16 @@
+[package]
+name = "vela-shader-build"
+version = "0.1.0"
+edition.workspace = true
+description = "Build-time GLSL to WGSL artifacts for Vela GPU pipelines"
+license-file.workspace = true
+repository.workspace = true
+
+[lib]
+test = false
+
+[dependencies]
+vela-shader = { path = "../vela-shader", version = "0.1.8", default-features = false, features = ["glsl"] }
+
+[lints]
+workspace = true

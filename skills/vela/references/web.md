@@ -6,7 +6,7 @@ Crate `vela-web` (`0.1.0`, workspace crate; empty outside `wasm32`) runs Vela on
 [lib]
 crate-type = ["cdylib"]
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-vela = { package = "vela-engine", version = "0.1.15", default-features = false, features = ["advanced-lighting", "lighting", "ibl", "input", "profile-bc", "profile-astc"] }
+vela = { package = "vela-engine", version = "0.1.16", default-features = false, features = ["advanced-lighting", "lighting", "ibl", "input", "profile-bc", "profile-astc"] }
 vela-web = { version = "0.1", default-features = false, features = ["asset"] } # default enables devtools + asset
 wasm-bindgen = "0.2"
 wasm-bindgen-futures = "0.4"
@@ -61,12 +61,15 @@ pub async fn open(canvas: HtmlCanvasElement) -> Result<Page, JsValue> {
 ```
 
 - **Startup order:** `check_webgpu` → adapter → device → `open` → `upload` → `frame_pipelines` + `WebApp::pipelines` compiled async → first frame → `start` resolves → remaining pipelines warm via `compile_each()`. `Stats::{device_ms, loaded_ms, compiled_ms, drawn_ms, stalls}` (`stalls > 0` = mid-frame compile wait).
-- **Color, size & camera:** canvas offers linear `Rgba8Unorm`/`Bgra8Unorm`; host renders through an sRGB view — build custom pipelines for **`cx.gpu.format`**, not `cx.gpu.config.format` (missing `view_formats` + sRGB view renders too dark). CSS controls size (capped at `Options::max_pixel_ratio = 2.`; zero size / `display: none` pauses frames). `cx.camera` is pre-created (`Options::camera = [60., 0.05, 1000.]`).
+- **Color, size & camera:** canvas offers linear `Rgba8Unorm`/`Bgra8Unorm`; host renders through an sRGB view — build custom pipelines for **`cx.gpu.format`**, not `cx.gpu.config.format` (missing `view_formats` + sRGB view renders too dark).
+  CSS controls size (capped at `Options::max_pixel_ratio = 2.`; zero size / `display: none` pauses frames). `cx.camera` is pre-created (`Options::camera = [60., 0.05, 1000.]`).
 - **No `texture-buckets*` in browsers:** WebGPU guarantees 16 sampled textures per stage and other features already bind 16 — bake without `texture-buckets*` so all maps of a slot stay in one array.
 - **Runtime multi-`.vela` material merging:** when instantiating a second `.vela` asset at runtime, shift the new meshes' `material_id` by the existing `table.entries.len()`, extend `table.entries`, and re-call `cx.lighting.set_materials(table)` — and repeat the merged upload inside `WebApp::upload` for lost-device recovery.
 - **Black frame without panic:** browser WGSL validation is stricter than Naga — `dFdx`, `dFdy`, `fwidth`, and `texture()` without explicit LOD must not run inside non-uniform branches. Listen via `device.on_uncaptured_error`.
-- **Files & profiles:** `fetch::{bytes, bytes_sized(url, length), asset, asset_with(url, cache: Rc<ResourceCache>)}` start immediately on call (create two before first `await` to parallelize). `Loading` polls via `take()`/`progress()` and cancels on drop. Compressed transfers omit `Content-Length` and wasm memory never shrinks — pass unpacked length via `bytes_sized`/`Loading::sized` for large files. Pick compressed assets via `cx.gpu.texture_profile() -> Option<vela::asset::Profile>` (`asset` feature; `None` → fall back to `profile-plain`).
-- **Errors & host control:** `WebError::code()` returns one of `no-webgpu` (`secure: false` when not https/localhost), `no-adapter`, `no-device`, `canvas`, `network`, `http`, `asset`, `gpu`, `lost`, `gone`, `render`, `js`, `app`, `busy` (as `JsValue`: `Error` with `.code`, `.url`, `.status`). `Err` from `update`/`draw` stops the loop after `WebApp::error`; GPU validation errors notify once per message. Call into the app from JS via `host.with(|app, cx| ..)` (`Busy` during a frame); `Host::stop`/drop releases GPU/memory.
+- **Files & profiles:** `fetch::{bytes, bytes_sized(url, length), asset, asset_with(url, cache: Rc<ResourceCache>)}` start immediately on call (create two before first `await` to parallelize). `Loading` polls via `take()`/`progress()` and cancels on drop.
+  Compressed transfers omit `Content-Length` and wasm memory never shrinks — pass unpacked length via `bytes_sized`/`Loading::sized` for large files. Pick compressed assets via `cx.gpu.texture_profile() -> Option<vela::asset::Profile>` (`asset` feature; `None` → fall back to `profile-plain`).
+- **Errors & host control:** `WebError::code()` returns one of `no-webgpu` (`secure: false` when not https/localhost), `no-adapter`, `no-device`, `canvas`, `network`, `http`, `asset`, `gpu`, `lost`, `gone`, `render`, `js`, `app`, `busy` (as `JsValue`: `Error` with `.code`, `.url`, `.status`).
+  `Err` from `update`/`draw` stops the loop after `WebApp::error`; GPU validation errors notify once per message. Call into the app from JS via `host.with(|app, cx| ..)` (`Busy` during a frame); `Host::stop`/drop releases GPU/memory.
 - **DevTools (`vela-web`'s `devtools` feature):** overlay panel (`Options::panel = true`), `host.tool("scene", "{}").await` runs MCP tools from the page console. When paused, `Frame::delta` is zero while `update` continues.
 - **Input (`WebApp::input`):** runs before `update`; call `event.feed(&mut actions)` and `actions.end_frame()` at end of `update`. Bind `vela_web::Key` (same names as `winit::KeyCode`, different numeric IDs), `Control::Mouse(0..=4)`, `Control::MotionX/Y`, and `input::{STICK_X, STICK_Y}`.
   - `Event::Motion` (CSS px, Y down) fires only while looking (locked mouse, held button, or look finger); hover emits `Event::Cursor` (picture px).

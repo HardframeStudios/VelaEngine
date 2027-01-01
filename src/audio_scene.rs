@@ -39,7 +39,9 @@ pub struct OcclusionCacheConfig {
     pub enabled: bool,
     /// Position movement tolerance in metres before invalidating a cached transmission value.
     pub position_epsilon: f32,
-    /// Maximum occlusion raycasts allowed per `sync_occluded` call (`usize::MAX` = unlimited).
+    /// Most occlusion raycasts of one `sync_occluded` call (`usize::MAX` = unlimited, 0 = none).
+    /// A source with a positive [`Occlusion::radius`] needs 5 rays. Where fewer are left, it
+    /// takes those and goes on in the next call (see [`OcclusionProbe`]).
     pub ray_budget: usize,
     /// Attenuation threshold below which distant sources skip occlusion rays (`0.0` disables culling).
     pub cull_gain_threshold: f32,
@@ -64,8 +66,41 @@ impl Default for OcclusionCacheConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OcclusionStats {
     pub cache_hits: usize,
+    /// At most `ray_budget`.
     pub rays_cast: usize,
+    /// Sources left for later calls, or checked with a part of their rays. New sources go first,
+    /// then the one that has waited since the last call: none waits forever unless new sources
+    /// take its rays on every call.
     pub deferred: usize,
+}
+
+/// The rays of a source whose check is spread over several [`AudioScene::sync_occluded`] calls.
+/// Each ray is cast from where the source is at the time, so a source that never rests still
+/// gets a result. It is filed under the pose and epoch of the first ray: if anything changed
+/// since, the next check starts at once.
+#[cfg(feature = "audio-occlusion")]
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OcclusionProbe {
+    pub origin: Vec3,
+    pub position: Vec3,
+    pub epoch: u64,
+    pub rays: u32,
+    pub hits: u32,
+}
+
+#[cfg(feature = "audio-occlusion")]
+impl OcclusionProbe {
+    /// Gain by the rays cast so far, `1.0` before the first.
+    pub fn gain(&self, transmission: f32) -> f32 {
+        let t = transmission.clamp(0., 1.);
+        if self.hits == 0 {
+            1.
+        } else if self.hits == self.rays {
+            t
+        } else {
+            (1. - (1. - t * t) * self.hits as f32 / self.rays as f32).sqrt()
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -78,6 +113,9 @@ pub struct Binding {
     pub smoothed_velocity: Vec3,
     #[cfg(feature = "audio-occlusion")]
     pub cached_occlusion: Option<(Vec3, Vec3, u64, f32)>,
+    /// A check that ran out of rays and goes on in the next call.
+    #[cfg(feature = "audio-occlusion")]
+    pub occlusion_probe: Option<OcclusionProbe>,
 }
 
 /// One binding per logical playback slot. The first listener in scene order
@@ -94,6 +132,16 @@ pub struct AudioScene {
     pub doppler_smoothing: f32,
     pub prev_listener_pos: Option<Vec3>,
     pub smoothed_listener_vel: Vec3,
+    /// Last synced [`Scene::origin_generation`] to suppress Doppler spikes on floating-origin rebase.
+    pub origin_generation: u64,
+    /// Last synced [`Scene::origin`] used to compute atomic origin-shift deltas.
+    pub origin: [f64; 3],
+    /// Whether `origin_generation` / `origin` have been initialized from a scene sync.
+    pub synced: bool,
+    /// Accumulated floating-origin delta waiting to cross the audio command queue atomically.
+    pub pending_origin_shift: Vec3,
+    /// Consecutive atomic deferrals under transient queue pressure (capped at 1 to prevent starvation).
+    pub defer_count: u8,
     #[cfg(feature = "audio-occlusion")]
     pub occlusion_cache: OcclusionCacheConfig,
     /// Caller-incremented epoch bumped whenever doors/moving colliders change.
@@ -119,6 +167,11 @@ impl AudioScene {
             doppler_smoothing: 0.25,
             prev_listener_pos: None,
             smoothed_listener_vel: Vec3::ZERO,
+            origin_generation: 0,
+            origin: [0.0; 3],
+            synced: false,
+            pending_origin_shift: Vec3::ZERO,
+            defer_count: 0,
             #[cfg(feature = "audio-occlusion")]
             occlusion_cache: OcclusionCacheConfig::default(),
             #[cfg(feature = "audio-occlusion")]
@@ -175,9 +228,11 @@ impl AudioScene {
         let mut stats = OcclusionStats::default();
         let mut first_waiting = None;
         let start = self.occlusion_cursor;
+        let obstructions = scene.components.get::<Occlusion>();
         let res = self.extract_ordered(scene, start, true, |binding, object, origin, emitter| {
             let position = emitter.position;
-            let Some(obstruction) = scene.get::<Occlusion>(object) else {
+            let probe = binding.occlusion_probe.take();
+            let Some(obstruction) = obstructions.and_then(|column| column.get(object)) else {
                 binding.cached_occlusion = None;
                 return 1.;
             };
@@ -201,53 +256,58 @@ impl AudioScene {
                 stats.cache_hits += 1;
                 return c_gain;
             }
-            let radius = obstruction.radius;
-            let need_rays = if radius.is_finite() && radius > 0. && delta.try_normalize().is_some()
-            {
-                5
-            } else {
-                1
-            };
-            if need_rays > cfg.ray_budget - stats.rays_cast {
+            let left = cfg.ray_budget.saturating_sub(stats.rays_cast);
+            if left == 0 {
                 stats.deferred += 1;
-                if need_rays <= cfg.ray_budget {
-                    first_waiting.get_or_insert(object);
-                }
-                return binding.cached_occlusion.map_or(1., |c| c.3);
+                binding.occlusion_probe = probe;
+                let Some(cached) = binding.cached_occlusion else {
+                    return probe.map_or(1., |probe| probe.gain(obstruction.transmission));
+                };
+                first_waiting.get_or_insert(object);
+                return cached.3;
             }
-            let blocked = |ray: Vec3| {
+            let radius = obstruction.radius;
+            let axis = (radius.is_finite() && radius > 0.)
+                .then(|| delta.try_normalize())
+                .flatten();
+            // The one ray to the centre must not meet a radius that is no number.
+            let (needed, radius) = if axis.is_some() { (5, radius) } else { (1, 0.) };
+            let mut probe = probe
+                .filter(|probe| probe.rays < needed)
+                .unwrap_or(OcclusionProbe {
+                    origin,
+                    position,
+                    epoch,
+                    rays: 0,
+                    hits: 0,
+                });
+            let rays = (needed - probe.rays).min(u32::try_from(left).unwrap_or(u32::MAX));
+            let (u, v) = axis.map_or_else(Default::default, |a| a.any_orthonormal_pair());
+            let offsets = [Vec3::ZERO, u, -u, v, -v];
+            for &offset in offsets.iter().skip(probe.rays as usize).take(rays as usize) {
+                let ray = delta + offset * radius;
                 let length = ray.length();
-                length > 0.
-                    && world.raycast_any(origin, ray, length.next_down(), obstruction.filter)
-            };
-            let mut hits = u32::from(blocked(delta));
-            let mut rays = 1;
-            if radius.is_finite()
-                && radius > 0.
-                && let Some(axis) = delta.try_normalize()
-            {
-                let (u, v) = axis.any_orthonormal_pair();
-                for offset in [u, -u, v, -v] {
-                    hits += u32::from(blocked(delta + offset * radius));
-                }
-                rays = 5;
+                let blocked = length > 0.
+                    && world.raycast_any(origin, ray, length.next_down(), obstruction.filter);
+                probe.hits += u32::from(blocked);
             }
+            probe.rays += rays;
             stats.rays_cast += rays as usize;
-            let gain = if hits == 0 {
-                1.
-            } else {
-                let t = obstruction.transmission.clamp(0., 1.);
-                if hits == rays {
-                    t
-                } else {
-                    (1. - (1. - t * t) * hits as f32 / rays as f32).sqrt()
-                }
-            };
-            binding.cached_occlusion = Some((origin, position, epoch, gain));
+            let gain = probe.gain(obstruction.transmission);
+            if probe.rays < needed {
+                stats.deferred += 1;
+                binding.occlusion_probe = Some(probe);
+                return binding.cached_occlusion.map_or(gain, |c| {
+                    first_waiting.get_or_insert(object);
+                    c.3
+                });
+            }
+            binding.cached_occlusion = Some((probe.origin, probe.position, probe.epoch, gain));
             gain
         });
-        // Rays have already been spent when a command is refused. A cheap source later
-        // in the list must not take the turn of the first source that did not fit.
+        // Resume at the first source that waited. Stepping by the number checked would jump over
+        // a wide source that cheaper ones behind it overtook. `QueueFull` comes after the checks,
+        // so it must not hold the turn either.
         if let Some(object) = first_waiting
             && let Some(sources) = scene.components.get::<AudioSource>()
             && let Some(row) = sources.index(object)
@@ -301,6 +361,33 @@ impl AudioScene {
     ) -> Result<(), AudioError> {
         self.control.collect();
         let mut listener = Self::listener_pose(scene);
+        if !self.synced {
+            self.origin_generation = scene.origin_generation;
+            self.origin = scene.origin;
+            self.synced = true;
+        } else if scene.origin_generation != self.origin_generation {
+            let shift = Vec3::new(
+                (self.origin[0] - scene.origin[0]) as f32,
+                (self.origin[1] - scene.origin[1]) as f32,
+                (self.origin[2] - scene.origin[2]) as f32,
+            );
+            if shift.is_finite() {
+                self.pending_origin_shift += shift;
+            }
+            self.origin_generation = scene.origin_generation;
+            self.origin = scene.origin;
+            self.prev_listener_pos = None;
+            self.smoothed_listener_vel = Vec3::ZERO;
+            for binding in &mut self.bindings {
+                binding.prev_position = None;
+                binding.smoothed_velocity = Vec3::ZERO;
+                #[cfg(feature = "audio-occlusion")]
+                {
+                    binding.cached_occlusion = None;
+                    binding.occlusion_probe = None;
+                }
+            }
+        }
         let derive_vel = self.doppler_dt > 0.0 && self.doppler_dt.is_finite();
         let alpha = if self.doppler_smoothing.is_finite() {
             self.doppler_smoothing.clamp(0.01, 1.0)
@@ -407,6 +494,62 @@ impl AudioScene {
             }
         }
 
+        if !self.pending_origin_shift.is_finite() {
+            self.pending_origin_shift = Vec3::ZERO;
+        }
+        let shift = self.pending_origin_shift;
+        let has_shift = shift != Vec3::ZERO;
+        let mut dirty = usize::from(has_shift);
+        let mut shifted_listener = self.listener;
+        if has_shift {
+            shifted_listener.position += shift;
+        }
+        if listener != shifted_listener {
+            dirty += 1;
+        }
+        for binding in &mut self.bindings {
+            if let Some(h) = binding.handle {
+                if !self.control.contains(h) {
+                    *binding = Binding::default();
+                } else if let Some(desired) = binding.desired {
+                    let mut sent = binding.sent;
+                    if has_shift && let Some((emitter, _)) = &mut sent {
+                        emitter.position += shift;
+                    }
+                    if sent != Some(desired) {
+                        dirty += 1;
+                    }
+                } else {
+                    dirty += 1;
+                }
+            }
+        }
+        if dirty == 0 {
+            self.defer_count = 0;
+            return Ok(());
+        }
+        if self.control.commands.is_abandoned() {
+            return Err(AudioError::Disconnected);
+        }
+        let free_slots = self.control.commands.slots();
+        let queue_cap = self.control.commands.buffer().capacity();
+        // Avoid splitting listener and spatial voices across epochs on transient queue pressure:
+        // defer one frame when the full batch fits the empty queue, falling back next tick if still busy.
+        if dirty > free_slots && dirty <= queue_cap && self.defer_count == 0 {
+            self.defer_count = 1;
+            return Err(AudioError::QueueFull);
+        }
+        if has_shift {
+            self.control.send(AudioCommand::ShiftOrigin(shift))?;
+            self.listener.position += shift;
+            for binding in &mut self.bindings {
+                if let Some((emitter, _)) = &mut binding.sent {
+                    emitter.position += shift;
+                }
+            }
+            self.pending_origin_shift = Vec3::ZERO;
+        }
+
         let count = self.bindings.len() + 1;
         for _ in 0..count {
             if self.next == 0 {
@@ -432,6 +575,7 @@ impl AudioScene {
             }
             self.next = (self.next + 1) % count;
         }
+        self.defer_count = 0;
         Ok(())
     }
 }

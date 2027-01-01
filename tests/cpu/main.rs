@@ -22,9 +22,14 @@ pub mod lighting;
 pub mod lighting_brdf;
 #[cfg(all(feature = "pbr", feature = "texture-encode-bc"))]
 pub mod loader_mips;
+#[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+pub mod neural_lighting;
+#[cfg(all(feature = "onnx", not(target_arch = "wasm32")))]
+pub mod onnx;
 #[cfg(feature = "packed-vertices")]
 pub mod packed_vertices;
 pub mod regressions;
+pub mod render_method;
 #[cfg(all(feature = "devtools", any(unix, windows)))]
 #[path = "../../examples/garden_sim/report.rs"]
 pub mod report;
@@ -40,6 +45,7 @@ pub mod simulation;
 pub mod software_fog_transport;
 pub mod swarm;
 pub mod threejs;
+pub mod weather;
 #[cfg(all(
     feature = "crawler-view",
     not(any(target_arch = "wasm32", target_os = "android", target_os = "ios"))
@@ -53,11 +59,11 @@ pub mod planet;
 #[path = "../../examples/atom_sim/pool.rs"]
 pub mod pool;
 
-#[cfg(feature = "example-sound")]
+#[cfg(all(feature = "audio-voices", feature = "audio-output"))]
 #[path = "../../examples/shared/feedback.rs"]
 pub mod feedback;
 
-#[cfg(feature = "example-sound")]
+#[cfg(all(feature = "audio-voices", feature = "audio-output"))]
 #[test]
 fn example_feedback_plays_then_recycles_without_a_device() -> anyhow::Result<()> {
     for rate in [44100, 48000] {

@@ -6,8 +6,10 @@
 //! environment collision.
 pub mod solver;
 pub mod spatial;
+pub mod trail;
 
 pub use solver::*;
+pub use trail::*;
 
 use crate::{Aabb, OrientedBox, OrientedCapsule, Shape, Sphere};
 use glam::{Mat3, Mat3A, Quat, Vec3, Vec3A};
@@ -263,7 +265,10 @@ pub struct ArticulatedContact {
     pub normal_impulse: f32,
     pub tangent_impulse: [f32; 2],
     pub push_impulse: f32,
+    /// Speed at which the contact has to part after a bounce.
     pub restitution_bias: f32,
+    /// Speed at which the rest of the overlap is pushed out.
+    pub push_bias: f32,
     pub inv_mass_n: f32,
     pub inv_mass_t1: f32,
     pub inv_mass_t2: f32,
@@ -286,6 +291,23 @@ pub struct ArticulatedBody {
     /// Reusable preallocated scratch buffers (zero steady-state allocations).
     pub aabb_scratch: Vec<Aabb>,
     pub shape_scratch: Vec<Option<Shape>>,
+    /// Shape and bounds of each link a tick ago, which tell the side of a triangle to push it to.
+    /// For a link that is past a triangle they stay where it was before that, and go along with
+    /// the triangle.
+    pub from_shapes: Vec<Option<Shape>>,
+    pub from_bounds: Vec<Aabb>,
+    /// Bounds of the way of each link in this tick.
+    pub sweep_scratch: Vec<Aabb>,
+    /// Links that are past a triangle, with where they came from.
+    pub crossed: Vec<(usize, Shape)>,
+    /// Triangles the links touched in this tick and the last one, by [`crate::Collider::id`]: a
+    /// floor that moves takes the way along.
+    pub floors: Vec<(u32, [Vec3; 3])>,
+    pub last_floors: Vec<(u32, [Vec3; 3])>,
+    /// [`crate::SpatialWorld::epoch`] of the last step.
+    pub last_epoch: u64,
+    /// Where the last step left the root.
+    pub last_root: Option<(Vec3, Quat)>,
     pub contacts: Vec<ArticulatedContact>,
     pub chain_scratch: Vec<usize>,
     pub delta_pa_scratch: Vec<SpatialVec>,
@@ -340,6 +362,14 @@ impl ArticulatedBody {
                 n
             ],
             shape_scratch: vec![None; n],
+            from_shapes: vec![None; n],
+            from_bounds: Vec::with_capacity(n),
+            sweep_scratch: Vec::with_capacity(n),
+            crossed: Vec::with_capacity(n),
+            floors: Vec::with_capacity(n * 4),
+            last_floors: Vec::with_capacity(n * 4),
+            last_epoch: 0,
+            last_root: None,
             contacts: Vec::with_capacity(n * 4),
             chain_scratch: Vec::with_capacity(n),
             delta_pa_scratch: vec![SpatialVec::ZERO; n],
@@ -573,8 +603,16 @@ impl ArticulatedBody {
             return;
         }
         let grav = Vec3A::from(Vec3::from_array(self.config.gravity));
-        let lin_damp = self.config.linear_damping.max(0.0);
-        let ang_damp = self.config.angular_damping.max(0.0);
+        let damp_rate = |d: f32| {
+            let d = d.max(0.0);
+            if dt > 0.0 && d > 0.0 {
+                -(-d * dt).exp_m1() / dt
+            } else {
+                d
+            }
+        };
+        let lin_damp = damp_rate(self.config.linear_damping);
+        let ang_damp = damp_rate(self.config.angular_damping);
 
         // Pass 1: initialize rigid-body inertias and bias forces (including gravity & damping)
         for l in &mut self.links {
@@ -585,9 +623,11 @@ impl ArticulatedBody {
             // Gravity force in link local frame
             let g_local = Mat3A::from_quat(l.world_rot.conjugate()) * grav;
             let f_g = g_local * l.inertia.mass;
+            let v_com = v.lin + v.ang.cross(l.inertia.com);
+            let f_lin = f_g - v_com * (lin_damp * l.inertia.mass);
             let f_ext = SpatialVec::new(
-                l.inertia.com.cross(f_g) - v.ang * (ang_damp * l.inertia.mass),
-                f_g - v.lin * (lin_damp * l.inertia.mass),
+                l.inertia.com.cross(f_lin) - (l.inertia.inertia * v.ang) * ang_damp,
+                f_lin,
             );
             pa = pa.minus(f_ext);
             l.ia = im;
@@ -618,7 +658,7 @@ impl ArticulatedBody {
                 JointKind::Revolute { axis } => {
                     let s = SpatialVec::new(Vec3A::from(axis.normalize_or(Vec3::X)), Vec3A::ZERO);
                     let u = l.ia.mul_vec(s);
-                    let d = (s.dot(u) + kd_dt).max(1e-6);
+                    let d = (s.dot(u).max(l.ia.least_turn()) + kd_dt).max(f32::MIN_POSITIVE);
                     let d_inv = d.recip();
                     let u_tau = tau.x - s.dot(l.pa);
                     l.u1 = u;
@@ -643,10 +683,12 @@ impl ArticulatedBody {
                     l.u3_ang = u_ang;
                     l.u3_lin = u_lin;
                     l.d_inv_3 = d_inv;
-                    let ia_c = l.ia.sub_outer_3(u_ang, u_lin, d_inv);
+                    let ia_c = l.ia.past_ball(d_inv, kd_dt);
                     let du = d_inv * u_tau;
-                    let u_du = SpatialVec::new(u_ang * du, u_lin * du);
-                    let pa_c = l.pa.plus(ia_c.mul_vec(l.c_local)).plus(u_du);
+                    // `pa.ang + I_A.a * du` without the difference of large torques.
+                    let pa_c =
+                        SpatialVec::new(Vec3A::from(tau) - du * kd_dt, l.pa.lin + u_lin * du)
+                            .plus(ia_c.mul_vec(l.c_local));
                     (ia_c, pa_c)
                 }
             };

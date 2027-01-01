@@ -1,6 +1,6 @@
 [package]
 name = "vela-shader"
-version = "0.1.7"
+version = "0.1.8"
 edition.workspace = true
 description = "Vela GLSL and TSL shader compiler, common binding/layout contract, and WGSL emitter"
 license-file.workspace = true

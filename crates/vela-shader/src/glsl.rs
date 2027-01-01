@@ -13,7 +13,7 @@ use crate::{
 };
 use std::{
     borrow::Cow,
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     path::{Path, PathBuf},
 };
 
@@ -82,22 +82,33 @@ pub struct PreprocessedGlsl {
 impl PreprocessedGlsl {
     /// Insert `#define <symbol> 1` immediately after the `#version` directive.
     pub fn define(&mut self, symbol: &str) {
+        self.define_enabled(&[(true, symbol)]);
+    }
+
+    /// Insert the flags as repeated `define` calls would, moving the expanded source only once.
+    pub fn define_enabled(&mut self, defines: &[(bool, &str)]) {
+        let bytes: usize = defines
+            .iter()
+            .filter(|(on, _)| *on)
+            .map(|(_, symbol)| "\n#define  1".len() + symbol.len())
+            .sum();
+        if bytes == 0 {
+            return;
+        }
+        let mut flags = String::with_capacity(bytes);
+        for &(on, symbol) in defines.iter().rev() {
+            if on {
+                flags.push_str("\n#define ");
+                flags.push_str(symbol);
+                flags.push_str(" 1");
+            }
+        }
         let pos = self
             .source
             .find("#version")
             .and_then(|start| self.source[start..].find('\n').map(|n| start + n))
             .unwrap_or(0);
-        self.source
-            .insert_str(pos, &format!("\n#define {symbol} 1"));
-    }
-
-    /// Insert `#define <symbol> 1` for every enabled flag in `defines`.
-    pub fn define_enabled(&mut self, defines: &[(bool, &str)]) {
-        for &(enabled, symbol) in defines {
-            if enabled {
-                self.define(symbol);
-            }
-        }
+        self.source.insert_str(pos, &flags);
     }
 }
 
@@ -542,14 +553,11 @@ pub fn compile_preprocessed(
     let mut parsed = Vec::with_capacity(contract.entry_points.len());
 
     for ep_spec in &contract.entry_points {
-        let mut defines: HashMap<String, String> = HashMap::with_capacity(4);
-        defines.insert(format!("ENTRY_{}", ep_spec.name), "1".to_string());
-        defines.insert(ep_spec.stage.macro_name().to_string(), "1".to_string());
-
         let mut opts = naga::front::glsl::Options::from(naga_stage(ep_spec.stage));
-        for (k, v) in defines {
-            opts.defines.insert(k, v);
-        }
+        opts.defines
+            .insert(format!("ENTRY_{}", ep_spec.name), "1".into());
+        opts.defines
+            .insert(ep_spec.stage.macro_name().into(), "1".into());
 
         let refused = |errors| {
             let message = glsl_diagnostics(errors, &source, &pp.source);
@@ -587,6 +595,8 @@ pub fn compile_preprocessed(
             }
         }
 
+        crate::ir_arrays::reject_turned_arrays(&module, &source, &opts.defines).map_err(refused)?;
+        crate::ir_calls::reject_glsl_semantics(&module, &source, &opts.defines).map_err(refused)?;
         crate::ir_shadow::reject_shadow_levels(&module, &source, &opts.defines)?;
         lower_glsl_atomic_stubs(&mut module)?;
         upgrade_glsl_atomics(&mut module, &contract)?;

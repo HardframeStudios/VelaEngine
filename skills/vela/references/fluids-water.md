@@ -1,16 +1,10 @@
-# Fluids, 3D SPH `Liquid`, Spatial Hash & Water
+# Fluid simulation and water rendering
 
-Features: `fluid` (2D MAC `Fluid`), `liquid` (3D PBD/SPH `Liquid`), `gpu-liquid` (`LiquidPass`), `liquid-surface` (`LiquidSurface`), `water` (`Water`), `ripples` (`Ripples`), `droplet` (`Droplet`), `gpu-water` (`WaterPatch`), `hdr-water` (`HdrWaterPass`), `hdr-liquid` (`HdrLiquidResolve`). Bundle: `pelagia`.
+`fluid` provides a 2D MAC grid (`Fluid::new(nx, ny, dx) -> Option<Self>`). `liquid` provides 3D parcels. `water` provides a surface with up to eight Gerstner waves. `hdr-water` enables neither `ripples` nor `gpu-water`.
 
-## Formulas & Invariants
+## Tagged parcels (`liquid`)
 
-- **Kernel & hash geometry:** cell width & cutoff `h = 2 * spacing`; pairs are unordered (`a != b`, no `b < a` guarantee) with `|p_a - p_b|^2 < h^2`. CFL stability: `max_speed * dt < spacing`.
-- **No world bounds:** enforce domain/collider projection on `liquid.parcels` after each step.
-- **Pair buffer never auto-grows:** initial cap = `32 * capacity`; overflow increments `liquid.dropped_pairs`. Reserve `liquid.pairs.try_reserve(dropped)` and re-hash when exact pairs matter.
-- **`neighbors()` hashes `scratch[i].predicted`:** call `refresh_neighbors()` outside `step()` (copies `parcels[i].position -> scratch[i].predicted` first).
-- **`LiquidPass::upload_layers`** returns `false` on ortho views (`view.parallel.is_some()`), empty slices, or capacity overflow.
-
-## Structs & Tagged 3D Liquid
+`Liquid::new(capacity, spacing)` returns `Option<Liquid>`. `ball` returns the number inserted and rolls back the whole insertion if capacity runs out. Use `step_with_parcel` to distinguish coincident parcels by tag. Apply domain and collider projection yourself.
 
 ```rust
 // Parcel { position: Vec3, velocity: Vec3, tag: u64 }
@@ -29,33 +23,26 @@ for p in &mut liq.parcels {
 }
 ```
 
-## Standalone 3D Spatial Hash (Swarms / PBD Chains)
+- Keep `max_speed * dt < spacing`. The acceleration callback sees a half-step-ahead position. Resting water can show downward speed near `g * dt / 2`.
+- `refresh_neighbors()` after edits or compaction; `neighbors()` alone uses predicted positions. Unordered pairs have squared distance below `(2 * spacing)²`. The pair buffer starts at `32 * capacity`, does not auto-grow and reports `dropped_pairs`. Reserve missing capacity and refresh when exact pairs matter.
+- For standalone point swarms use `vela::physics::SpatialHash3D` (`spatial`, not enabled by `liquid`).
+- `liquid-surface`: publish `LiquidSurface::vertices` and `triangles` only if `surface.rebuild(&liq)` succeeds. Invalid inputs or exhausted budgets return false.
 
-For large or unbounded point swarms without SPH state, prefer `vela::physics::spatial_hash::SpatialHash3D` (zero steady-state allocs, unbounded coords). For bounded `Liquid`-backed hashing:
+## GPU liquid
+
+`gpu-liquid`: `vela::gpu::liquid::LiquidPass::new(&device, format, extent, capacity)` returns `Option`. `upload_layers` rejects orthographic views, no layers, invalid neighbor indices or capacity overflow. A nonempty slice of empty liquids succeeds with zero instances.
+
+`hdr-liquid`: create `HdrLiquidResolve::new(&device, &pipe.renderer.lit_bgl)`. Inside the HDR effects callback upload before drawing; `draw_liquid_hdr` does not upload parcels. For clear water override both crimson absorption `[0.35, 5.5, 6.5]` and red scatter `[0.28, 0.015, 0.015]`.
 
 ```rust
-let mut hash = Liquid::new(n, radius * 0.5).ok_or("hash")?; // h = 2 * spacing = radius
-hash.parcels.clear();
-for (i, &pos) in positions.iter().enumerate() {
-    hash.parcels.push(Parcel { position: pos, velocity: Vec3::ZERO, tag: i as u64 });
+if liquid_pass.upload(&queue, list, &liq) {
+    pipe.draw_liquid_hdr(&mut liquid_pass, &mut resolve, &queue, enc, list, config);
 }
-hash.refresh_neighbors();
-if hash.dropped_pairs > 0 { let _ = hash.pairs.try_reserve(hash.dropped_pairs); hash.refresh_neighbors(); }
-for pair in &hash.pairs { /* pair.a, pair.b within radius */ }
 ```
 
-## Surface Mesh, GPU Splat & Water
+## Ripples and surface passes
 
-- **`LiquidSurface` (`liquid-surface`):** `LiquidSurface::new(samples, cells, quads)` (`threshold: 0.55`, `dx = 0.78 * spacing`, `R = 2.4`), `rebuild(&liq) -> bool`, outputs `vertices`/`triangles`.
-- **`LiquidPass` (`gpu-liquid`, `vela::gpu::liquid::LiquidPass`):** `LiquidPass::new(&device, format, wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 }, cap) -> Option<Self>` (`absorption: (0.83, 0.29, 0.11)`, `ior: 1.333`, `shutter: 0.`), `resize`, `upload`/`upload_layers`, `accumulate(&mut enc, &depth)`, `draw(&mut pass)`.
-- **Indoor linear-HDR water (`hdr-water`, `vela::lighting::{HdrWaterPass, HdrWaterConfig, HdrWaterWave}`):**
-  - Construct via `HdrWaterPass::new(&device, &pipe.renderer.lit_bgl)` and invoke `pipe.draw_water_hdr(&mut pass, &queue, enc, list, HdrWaterConfig)` inside `effects`.
-  - Group 0 lighting + `STAGE_HEIGHT_FOG` + `HdrExtraSpot`, 4 Gerstner `HdrWaterWave`s combined additively with capillary micro-ripples (`wave_amp`/`wave_freq`) + TAA distance fade, sliding bilinear `Ripples` patch rect (`ripple_origin`, `ripple_spacing`, `ripple_edge_fade_cells`, `set_shared_ripples`), `ColorWrites::COLOR` (preserves HDR alpha), `roughness` floor `0.02`, shoreline fade/meniscus, configurable SSR knobs, upward-weighted `ceiling_bounce`, optional `cull_frustum` (skips full-res HDR copy when off-screen via `basin_bounds()`), and a 2-slot dual-camera cache.
-- **Indoor linear-HDR SPH liquid (`hdr-liquid`, `vela::lighting::{HdrLiquidResolve, HdrLiquidConfig}`):**
-  - Construct via `HdrLiquidResolve::new(&device, &pipe.renderer.lit_bgl)` and call `pipe.draw_liquid_hdr(&mut liquid_pass, &mut hdr_resolve, &queue, enc, list, HdrLiquidConfig)` inside `effects` (Group 0 lighting + `ColorWrites::COLOR`).
-  - **Default absorption trap:** `HdrLiquidConfig::default().absorption` is deep crimson `[0.35, 5.5, 6.5]` (not clear water like `LiquidPass`'s `[0.83, 0.29, 0.11]`). Override `absorption` for clear water or colored fluids.
-- **2D Shallow-Water `Ripples` (`ripples`):** `Ripples::new(width, height, spacing, depth) -> Option<Self>` uses a 1-cell halo (`stride = width + 2`, `rows()` yields `height` interior rows; `max_elevation()`).
-  - `splash(point: Vec2, radius, speed) -> bool` returns `false` on out-of-bounds or `radius <= 0` and skips solids; `step(dt) -> usize` substeps CFL-safely and returns `0` when required substeps exceed `256`.
-  - Sliding patches: `ripples.shift_cells(dx, dy)` shifts elevation, velocity, and solid masks in place (zero alloc) and recomputes 4-neighbor degrees.
-  - Obstacles & uploads: `set_solid_mask(&[u8])` (non-zero = solid, Neumann boundary; `clear_solid_mask()`, `is_solid(x, y)`), `pack_interior(&mut [f32])` (`R32Float`), and `write_water_cells(&mut [[f32; 4]])` (`WaterPatch::cells`).
-- **Outdoor LDR Water & 2D MAC:** `Water` (≤8 Gerstner waves) + `vela::gpu::effects::WaterPatch::new(&device, format, [w, h], spacing) -> Option<Self>` (`cells: Vec<[f32; 4]>` = `[y, vy, dye, foam]`, `sides: bool`), `upload(&queue, &list, &water, t, dynamic)`, `draw(&mut pass)`. `Fluid::new(nx, ny, dx) -> Option<Self>` = 2D MAC grid.
+- `ripples`: `Ripples::new(width, height, spacing, depth)` returns `Option`. A one-cell halo makes stride `width + 2`. `splash(point, radius, speed)` skips solids, rejects nonfinite values, nonpositive radii and footprints without fluid. Minimum effective radius is two cells. `step(dt)` returns 0 if it would need more than 256 substeps.
+- `shift_cells(dx, dy)` moves the origin and shifts the field. Refresh the obstacle mask with `set_solid_mask(&mask)` because newly exposed cells start as fluid. `write_water_cells` preserves dye and foam.
+- `gpu-water`: `vela::gpu::effects::WaterPatch::new(&device, format, [w, h], spacing)` returns `Option`. `cells` store `[y, vy, dye, foam]`. Use `upload(&queue, &list, &water, t, true)` for initial or changed cells; false skips their upload. Then `draw(&mut pass)`.
+- `hdr-water`: create `HdrWaterPass::new(&device, &pipe.renderer.lit_bgl)`. Use `ripples.pack_interior(&mut heights)` then `pass.upload_ripples(&device, &queue, width, height, &heights)` or `pass.set_shared_ripples(view, generation)`. Call `pipe.draw_water_hdr(&mut pass, &queue, enc, list, config)` inside HDR effects.

@@ -161,7 +161,23 @@ impl LitRenderer {
         #[cfg(not(feature = "csm"))]
         let _ = shadow_inputs;
 
-        let hdr_on = cfg!(feature = "hdr") && (self.active_stages & STAGE_HDR) != 0;
+        let hdr_on = cfg!(feature = "hdr")
+            && (self.active_stages & STAGE_HDR) != 0
+            && self.render_method.uses_hdr_pipeline();
+        self.render_stats = crate::RenderMethodStats {
+            method: self.render_method,
+            used_hdr_scratch: hdr_on && self.render_method.needs_hdr_scratch(),
+            used_tile_compute: false,
+            used_solid_hsr: hdr_on && self.split_cutouts_active,
+            msaa_samples: 1,
+            gbuffer_bytes_per_px: if !hdr_on {
+                8
+            } else if cfg!(feature = "materials") {
+                28
+            } else {
+                12
+            },
+        };
         let use_gpu_cull = self.supports_gpu_cull && main_stream.candidates.is_none();
         self.used_legacy_occlusion = !use_gpu_cull;
 
@@ -211,6 +227,11 @@ impl LitRenderer {
         hdr_on: bool,
     ) {
         // Legacy occlusion path for devices without INDIRECT_FIRST_INSTANCE or manual candidates.
+        #[cfg(feature = "render-forward-plus")]
+        if hdr_on && self.render_method == crate::RenderMethod::ForwardPlus {
+            self.encode_forward_plus_into(encoder, target, main_stream, clear);
+            return;
+        }
         let occlusion = self.occlusion.take();
         #[cfg(feature = "hdr")]
         let mut occlusion = occlusion;
@@ -295,7 +316,7 @@ impl LitRenderer {
 
         #[cfg(feature = "hdr")]
         if hdr_on {
-            self.encode_vis_resolve_into(encoder, target, main_stream, clear);
+            self.encode_hdr_resolve_dispatch(encoder, target, main_stream, clear);
         } else if let Some(target) = target {
             self.encode_forward_lit(
                 encoder,
@@ -662,6 +683,8 @@ impl LitRenderer {
         pass.dispatch_workgroups(1, 1, 1);
         pass.set_pipeline(&self.grid_inject_pipeline);
         pass.dispatch_workgroups(gx, gy, 1);
+        drop(pass);
+        self.grid_demand.sample(encoder, &self.grid_allocator);
     }
 
     #[cfg(feature = "gtao")]
@@ -710,6 +733,11 @@ impl LitRenderer {
         pass.set_pipeline(&self.contact_pipeline);
         pass.set_bind_group(0, &self.contact_bg, &[]);
         pass.dispatch_workgroups(wx, wy, 1);
+        #[cfg(feature = "contact-filter")]
+        if let Some(filter) = &mut self.contact_filter {
+            drop(pass);
+            filter(encoder, &self.screen);
+        }
     }
 
     pub fn encode_forward_lit(

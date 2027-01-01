@@ -16,7 +16,9 @@ use vela::{
 };
 
 /// Object, instance index, geometry and packed world matrix of one drawn caster.
-pub type Drawn = HashMap<(u32, u32, usize), (usize, [[u32; 4]; 3])>;
+pub type Caster = (u32, u32, usize);
+pub type Pose = (usize, [[u32; 4]; 3]);
+pub type Drawn = HashMap<Caster, Pose>;
 
 // Operations a run applies at random.
 pub const MOVE: u32 = 1;
@@ -53,26 +55,19 @@ impl Rng {
     }
 }
 
-pub fn drawn(scene: &Scene, table: &InstanceTable, rows: &[u32], out: &mut Drawn) {
-    let ids = scene
-        .components
-        .get::<Mesh>()
-        .map_or(&[][..], |c| &c.ids[..]);
-    for &r in rows {
-        let row = (r & ROW_MASK) as usize;
-        let (id, nth) = if row < table.base_mesh_rows {
-            (ids[row], usize::MAX)
-        } else {
-            (table.instanced_meta[row - table.base_mesh_rows].0, row)
-        };
-        out.insert(
-            (id.slot, id.generation, nth),
-            (
-                table.kind_of(row).key.geometry,
-                table.instances[row].rows.map(|v| v.map(f32::to_bits)),
-            ),
-        );
-    }
+pub fn caster(ids: &[Object], table: &InstanceTable, row: usize) -> (Caster, Pose) {
+    let (id, nth) = if row < table.base_mesh_rows {
+        (ids[row], usize::MAX)
+    } else {
+        (table.instanced_meta[row - table.base_mesh_rows].0, row)
+    };
+    (
+        (id.slot, id.generation, nth),
+        (
+            table.kind_of(row).key.geometry,
+            table.instances[row].rows.map(|v| v.map(f32::to_bits)),
+        ),
+    )
 }
 
 #[derive(Default, Debug, Clone, Copy)]
@@ -125,6 +120,8 @@ pub fn run(seed: u32, ops: u32, frames: u32) -> Result<Faults> {
     settings.csm.min_far_caster_texels = 0.;
     settings.local_shadows.budget = 1;
     let mut pages: [Drawn; 4] = Default::default();
+    let mut live = Drawn::with_capacity(casters.len());
+    let mut masks = Vec::with_capacity(casters.len());
     let mut local: [[Drawn; 2]; MAX_LOCAL_SHADOWS] = std::array::from_fn(|_| Default::default());
     let mut faults = Faults::default();
     let mut crowd = None;
@@ -230,11 +227,27 @@ pub fn run(seed: u32, ops: u32, frames: u32) -> Result<Faults> {
         } else {
             &ex.table
         };
+        let mask = ex.cache_plan.rebuild_static_mask;
+        if frame > 0 && ex.cascades.is_some() {
+            faults.rebuilds += mask.count_ones();
+        }
+        // A dropped submission changes neither the simulated maps nor the fault counts.
+        if ops & DROP != 0 && rng.one_in(6) {
+            continue;
+        }
+        let meshes = scene.components.get::<Mesh>();
+        let ids = meshes.map_or(&[][..], |c| &c.ids[..]);
+        let drawn = |rows: &[u32], out: &mut Drawn| {
+            out.extend(
+                rows.iter()
+                    .map(|r| caster(ids, table, (r & ROW_MASK) as usize)),
+            );
+        };
         let current = |(slot, generation, nth): (u32, u32, usize)| {
             if nth != usize::MAX {
                 return Some(nth);
             }
-            let column = scene.components.get::<Mesh>()?;
+            let column = meshes?;
             let row = *column.sparse.get(slot as usize)? as usize;
             column
                 .ids
@@ -255,85 +268,66 @@ pub fn run(seed: u32, ops: u32, frames: u32) -> Result<Faults> {
                 })
                 .count() as u32
         };
-        let encoded = !(ops & DROP != 0 && rng.one_in(6));
         if let Some(set) = ex.cascades {
-            let mask = ex.cache_plan.rebuild_static_mask;
-            if frame > 0 {
-                faults.rebuilds += mask.count_ones();
-            }
-            let mut fresh: [Drawn; 4] = Default::default();
-            for c in 0..set.count {
-                if mask & (1 << c) != 0 {
-                    drawn(&scene, table, &ex.static_lists[c].rows, &mut fresh[c]);
-                }
-                let shown = if mask & (1 << c) != 0 {
-                    &fresh[c]
+            // One reference cull returns the bits of every cascade.
+            masks.clear();
+            masks.extend((0..table.len()).map(|row| {
+                let b = table.bounds(row);
+                if b.center.is_finite() && table.kind_of(row).cast_shadows {
+                    set.simd.cull_aabb_mask(b.center, b.half_size)
                 } else {
-                    &pages[c]
-                };
-                if encoded && ghosts(shown) != 0 {
+                    0
+                }
+            }));
+            for (c, page) in pages[..set.count].iter_mut().enumerate() {
+                if mask & (1 << c) != 0 {
+                    page.clear();
+                    drawn(&ex.static_lists[c].rows, page);
+                }
+                if ghosts(page) != 0 {
                     faults.ghost += 1;
                 }
-                let mut live = shown.clone();
-                drawn(&scene, table, &ex.movable_lists[c].rows, &mut live);
-                let mut all = Drawn::new();
-                let rows: Vec<u32> = (0..table.len() as u32)
-                    .filter(|&r| {
-                        let b = table.bounds(r as usize);
-                        b.center.is_finite()
-                            && table.kind_of(r as usize).cast_shadows
-                            && set.simd.cull_aabb_mask(b.center, b.half_size) & (1 << c) != 0
-                    })
-                    .collect();
-                drawn(&scene, table, &rows, &mut all);
-                if encoded && all.iter().any(|(k, v)| live.get(k) != Some(v)) {
-                    faults.missing += 1;
-                }
-            }
-            if encoded {
-                for (c, page) in fresh.into_iter().enumerate() {
-                    if mask & (1 << c) != 0 {
-                        pages[c] = page;
+                live.clone_from(page);
+                drawn(&ex.movable_lists[c].rows, &mut live);
+                if masks.iter().enumerate().any(|(row, mask)| {
+                    if mask & (1 << c) == 0 {
+                        return false;
                     }
+                    let (key, pose) = caster(ids, table, row);
+                    live.get(&key) != Some(&pose)
+                }) {
+                    faults.missing += 1;
                 }
             }
         }
         let shadows = &ex.local_shadows;
-        if encoded {
-            for slot in 0..shadows.allocated_budget as usize {
-                let bit = 1u32 << slot;
-                if shadows.static_dirty_mask & bit != 0 {
-                    local[slot][0].clear();
-                    drawn(
-                        &scene,
-                        table,
-                        &shadows.static_lists[slot].rows,
-                        &mut local[slot][0],
-                    );
+        for (slot, layers) in local[..shadows.allocated_budget as usize]
+            .iter_mut()
+            .enumerate()
+        {
+            let bit = 1u32 << slot;
+            if shadows.static_dirty_mask & bit != 0 {
+                layers[0].clear();
+                drawn(&shadows.static_lists[slot].rows, &mut layers[0]);
+            }
+            if shadows.movable_dirty_mask & bit != 0 {
+                let [baked, moving] = layers;
+                if shadows.copy_static_mask & bit != 0 {
+                    moving.clone_from(baked);
+                } else {
+                    moving.clear();
                 }
-                if shadows.movable_dirty_mask & bit != 0 {
-                    local[slot][1] = if shadows.copy_static_mask & bit != 0 {
-                        local[slot][0].clone()
-                    } else {
-                        Drawn::new()
-                    };
-                    drawn(
-                        &scene,
-                        table,
-                        &shadows.movable_lists[slot].rows,
-                        &mut local[slot][1],
-                    );
-                }
-                if shadows.slot_cache[slot].is_some() {
-                    let layer = shadows.uniform.slots[slot].params[2] as usize;
-                    let shown = &local[slot][usize::from(layer != slot)];
-                    if ghosts(shown) != 0 || shown.is_empty() {
-                        faults.local += 1;
-                    }
+                drawn(&shadows.movable_lists[slot].rows, moving);
+            }
+            if shadows.slot_cache[slot].is_some() {
+                let layer = shadows.uniform.slots[slot].params[2] as usize;
+                let shown = &layers[usize::from(layer != slot)];
+                if ghosts(shown) != 0 || shown.is_empty() {
+                    faults.local += 1;
                 }
             }
-            ex.confirm_shadows_rendered(1);
         }
+        ex.confirm_shadows_rendered(1);
     }
     Ok(faults)
 }
@@ -350,32 +344,8 @@ pub fn sum(ops: u32) -> Result<Faults> {
     Ok(all)
 }
 
-#[test]
-fn a_refused_frame_leaves_no_stale_local_shadow() -> Result<()> {
-    for ops in [MOVE | DROP, MOVE | SUN | DROP] {
-        let faults = sum(ops)?;
-        assert_eq!(faults.local, 0, "operations {ops:#x}: {faults:?}");
-    }
-    Ok(())
-}
-
-#[test]
-fn no_page_shows_a_caster_where_it_no_longer_is() -> Result<()> {
-    let edits = EDIT | SPAWN | HIDE | PARENT | REBASE;
-    for ops in [
-        MOVE,
-        MOVE | SKIP,
-        MOVE | SKIP | CAMERA,
-        MOVE | INSTANCED,
-        MOVE | DROP,
-        MOVE | LISTS,
-        MOVE | FORCE,
-        MOVE | LATE,
-        MOVE | SUN | DROP,
-        MOVE | edits,
-        !FORCE,
-        u32::MAX,
-    ] {
+pub fn check_pages(cases: &[u32]) -> Result<()> {
+    for &ops in cases {
         let faults = sum(ops)?;
         assert_eq!(
             (faults.ghost, faults.missing, faults.local),
@@ -384,6 +354,27 @@ fn no_page_shows_a_caster_where_it_no_longer_is() -> Result<()> {
         );
     }
     Ok(())
+}
+
+#[test]
+fn no_page_shows_a_caster_where_it_no_longer_is() -> Result<()> {
+    check_pages(&[MOVE, MOVE | INSTANCED, MOVE | LISTS, MOVE | FORCE])
+}
+
+#[test]
+fn skipped_and_refused_frames_leave_no_stale_casters() -> Result<()> {
+    check_pages(&[
+        MOVE | SKIP,
+        MOVE | SKIP | CAMERA,
+        MOVE | DROP,
+        MOVE | SUN | DROP,
+    ])
+}
+
+#[test]
+fn changed_and_rebased_casters_leave_no_stale_pages() -> Result<()> {
+    let edits = EDIT | SPAWN | HIDE | PARENT | REBASE;
+    check_pages(&[MOVE | LATE, MOVE | edits, !FORCE, u32::MAX])
 }
 
 #[test]

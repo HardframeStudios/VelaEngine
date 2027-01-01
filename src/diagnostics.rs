@@ -1,5 +1,6 @@
-//! Bounded, host-clocked telemetry. Recording a sample never sorts or allocates.
+//! Bounded, host-clocked frame times and asynchronous hardware counters.
 use std::time::Duration;
+pub use vela_hardware::{GpuStats, HardwareMonitor, HardwareStats, ProcessStats};
 
 #[derive(Debug, Default, Copy, Clone)]
 pub struct Summary {
@@ -8,6 +9,68 @@ pub struct Summary {
     pub mean_ms: f64,
     pub p95_ms: f64,
     pub max_ms: f64,
+}
+
+/// Observed model runs on an NPU provider, not device utilization. A driver
+/// may also execute parts of a graph on the CPU.
+#[derive(Clone, Copy, Debug)]
+pub struct NpuStats {
+    pub last_inference_ms: f64,
+    pub updates: u64,
+}
+
+#[cfg(feature = "npu")]
+impl NpuStats {
+    pub fn from_lighting(pass: &crate::lighting::neural::Lighting) -> Option<Self> {
+        let crate::lighting::NeuralStatus::Ready(device) = &pass.status else {
+            return None;
+        };
+        (!pass.paused && pass.stats.using_onnx && device.kind == "NPU").then_some(Self {
+            last_inference_ms: pass.stats.last_inference.as_secs_f64() * 1000.,
+            updates: pass.stats.uploads,
+        })
+    }
+}
+
+/// Supply measurements from your renderer. CPU and GPU scopes can overlap;
+/// neither is a substitute for the actual wall delta between frames.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct FrameWork {
+    pub cpu_ms: Option<f64>,
+    pub gpu_ms: Option<f64>,
+    pub npu: Option<NpuStats>,
+    pub worker_pid: Option<u32>,
+}
+
+#[derive(Default)]
+pub struct Diagnostics {
+    pub frames: FrameTimes,
+    pub work: FrameWork,
+    pub hardware: HardwareMonitor,
+}
+
+pub struct Snapshot<'a> {
+    pub frames: Summary,
+    pub work: FrameWork,
+    pub hardware: Option<&'a HardwareStats>,
+}
+
+impl Diagnostics {
+    /// Call once per displayed frame, with unscaled wall time, not simulation dt.
+    pub fn record(&mut self, wall: Duration, work: FrameWork) {
+        self.frames.record(wall);
+        self.work = work;
+        self.hardware.poll(work.worker_pid);
+    }
+
+    /// Borrows the latest OS sample without copying device names or lists.
+    pub fn snapshot(&self) -> Snapshot<'_> {
+        Snapshot {
+            frames: self.frames.summary(),
+            work: self.work,
+            hardware: self.hardware.latest.as_ref(),
+        }
+    }
 }
 
 /// A ring of the last `N` samples. `N = 0` does not compile.

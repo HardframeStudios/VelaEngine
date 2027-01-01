@@ -963,13 +963,7 @@ fn oriented_box_matches_axis_aligned_and_triangle_door_across_rotations() {
 #[test]
 fn character_slides_along_angled_hinged_door_without_snagging() {
     use glam::Quat;
-    let floor = Collider::new(
-        0,
-        Shape::Box(Aabb {
-            center: Vec3::new(0., -0.5, 0.),
-            half: Vec3::new(20., 0.5, 20.),
-        }),
-    );
+    let floor = block(0, Vec3::new(0., -0.5, 0.), Vec3::new(20., 0.5, 20.));
     let mut world = SpatialWorld::new(vec![floor]);
     let door = OrientedBox::from_transform(
         Aabb {
@@ -1010,27 +1004,9 @@ fn character_slides_along_angled_hinged_door_without_snagging() {
 fn character_climbs_multi_id_stairs_diagonally_and_reports_rejections() {
     // Floor (id=1), riser step 1 (id=2), separate top landing collider (id=3)
     let world = SpatialWorld::new(vec![
-        Collider::new(
-            1,
-            Shape::Box(Aabb {
-                center: Vec3::new(0., -0.5, 0.),
-                half: Vec3::new(10., 0.5, 10.),
-            }),
-        ),
-        Collider::new(
-            2,
-            Shape::Box(Aabb {
-                center: Vec3::new(1.2, 0.1, 0.),
-                half: Vec3::new(0.2, 0.1, 2.0),
-            }),
-        ),
-        Collider::new(
-            3,
-            Shape::Box(Aabb {
-                center: Vec3::new(2.4, 0.2, 0.),
-                half: Vec3::new(1.0, 0.2, 2.0),
-            }),
-        ),
+        block(1, Vec3::new(0., -0.5, 0.), Vec3::new(10., 0.5, 10.)),
+        block(2, Vec3::new(1.2, 0.1, 0.), Vec3::new(0.2, 0.1, 2.0)),
+        block(3, Vec3::new(2.4, 0.2, 0.), Vec3::new(1.0, 0.2, 2.0)),
     ]);
     let mut ch = Character::new(Capsule {
         center: Vec3::new(0.5, 0.91, -0.5),
@@ -1063,20 +1039,8 @@ fn character_climbs_multi_id_stairs_diagonally_and_reports_rejections() {
 
     // Tall wall (0.6m > step_height 0.28m) records a rejection reason
     let wall_world = SpatialWorld::new(vec![
-        Collider::new(
-            1,
-            Shape::Box(Aabb {
-                center: Vec3::new(0., -0.5, 0.),
-                half: Vec3::new(10., 0.5, 10.),
-            }),
-        ),
-        Collider::new(
-            2,
-            Shape::Box(Aabb {
-                center: Vec3::new(1.0, 0.5, 0.),
-                half: Vec3::new(0.2, 0.5, 2.0),
-            }),
-        ),
+        block(1, Vec3::new(0., -0.5, 0.), Vec3::new(10., 0.5, 10.)),
+        block(2, Vec3::new(1.0, 0.5, 0.), Vec3::new(0.2, 0.5, 2.0)),
     ]);
     let mut blocked = Character::new(Capsule {
         center: Vec3::new(0.4, 0.91, 0.),
@@ -1103,12 +1067,10 @@ fn character_climbs_multi_id_stairs_diagonally_and_reports_rejections() {
 #[cfg(feature = "dynamics")]
 #[test]
 fn fast_unswept_dynamics_preserves_chain_length_and_blocks_floor() {
-    let world = SpatialWorld::new(vec![Collider::new(
+    let world = SpatialWorld::new(vec![block(
         1,
-        Shape::Box(Aabb {
-            center: Vec3::new(0., -0.5, 0.),
-            half: Vec3::new(10., 0.5, 10.),
-        }),
+        Vec3::new(0., -0.5, 0.),
+        Vec3::new(10., 0.5, 10.),
     )]);
     let mut sim = vela_physics::dynamics::Dynamics::default();
     sim.config.swept_constraints = false;
@@ -1164,7 +1126,6 @@ fn narrowphase_handles_degenerate_triangle_and_nan_aabb() {
 #[test]
 fn spatial_hash_3d_matches_brute_force_and_benchmarks_corridor42_coils() {
     use std::collections::HashSet;
-    use std::time::Instant;
     use vela_physics::SpatialHash3D;
 
     // 1. Exact parity test including negative coords, dense coils, and coincident nodes
@@ -1201,72 +1162,30 @@ fn spatial_hash_3d_matches_brute_force_and_benchmarks_corridor42_coils() {
     });
     assert_eq!(count, brute.len());
     assert_eq!(got, brute);
-
-    // 2. Benchmark Corridor 42 scale: 4,800 coiled chain nodes (120 chains x 40 nodes)
-    let mut coil = Vec::with_capacity(4800);
-    for c in 0..120 {
-        let ox = (c % 12) as f32 * 0.45 - 2.5;
-        let oz = (c / 12) as f32 * 0.45 - 2.0;
-        for k in 0..40 {
-            let a = k as f32 * 0.55;
-            coil.push(Vec3::new(
-                ox + a.cos() * 0.14,
-                0.05 + k as f32 * 0.035,
-                oz + a.sin() * 0.14,
-            ));
-        }
-    }
-    let mut h4800 = SpatialHash3D::with_capacity(coil.len());
-    let mut total_pairs = 0usize;
-    // Warmup
-    total_pairs += h4800.for_each_pair(&coil, 0.16, |_, _, _, _| {});
-    let iters = 30;
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        total_pairs += h4800.for_each_pair(&coil, 0.16, |i, j, _, d2| {
-            std::hint::black_box((i, j, d2));
-        });
-    }
-    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-    println!(
-        "POC SpatialHash3D (4,800 Corridor-42 chain nodes): {:.1} us/step ({} pairs/step)",
-        us,
-        total_pairs / (iters + 1)
-    );
 }
 
 #[cfg(feature = "character")]
 #[test]
 fn character_climbs_open_riser_narrow_treads_grazing_walls_and_conduits() {
     // 1. Open-riser 6.5 cm steel diamond-plate treads with 19 cm air gaps between steps.
-    let mut colliders = vec![Collider::new(
-        1,
-        Shape::Box(Aabb {
-            center: Vec3::new(0., -0.5, 0.),
-            half: Vec3::new(20., 0.5, 5.),
-        }),
-    )];
+    let mut colliders = vec![block(1, Vec3::new(0., -0.5, 0.), Vec3::new(20., 0.5, 5.))];
     let mut id = 10u32;
     for step in 0..4 {
         let x0 = 1.0 + step as f32 * 0.255;
         let y_top = (step + 1) as f32 * 0.17;
         // Thin 6.5 cm deep open-riser steel tread (no solid riser backing!)
-        colliders.push(Collider::new(
+        colliders.push(block(
             id,
-            Shape::Box(Aabb {
-                center: Vec3::new(x0 + 0.0325, y_top - 0.01, 0.),
-                half: Vec3::new(0.0325, 0.01, 1.0),
-            }),
+            Vec3::new(x0 + 0.0325, y_top - 0.01, 0.),
+            Vec3::new(0.0325, 0.01, 1.0),
         ));
         id += 1;
     }
     // Top landing after the 4 narrow open-riser treads
-    colliders.push(Collider::new(
+    colliders.push(block(
         id,
-        Shape::Box(Aabb {
-            center: Vec3::new(3.0, 0.68 - 0.05, 0.),
-            half: Vec3::new(1.0, 0.05, 1.0),
-        }),
+        Vec3::new(3.0, 0.68 - 0.05, 0.),
+        Vec3::new(1.0, 0.05, 1.0),
     ));
     let world = SpatialWorld::new(colliders);
     let mut c = Character::new(Capsule {
@@ -1288,27 +1207,9 @@ fn character_climbs_open_riser_narrow_treads_grazing_walls_and_conduits() {
 
     // 2 & 3. Grazing slightly tilted side wall (|normal.y| ~ 1e-4) + diagonal wall-brushing climb.
     let mut wall_colliders = vec![
-        Collider::new(
-            1,
-            Shape::Box(Aabb {
-                center: Vec3::new(0., -0.5, 0.),
-                half: Vec3::new(10., 0.5, 10.),
-            }),
-        ),
-        Collider::new(
-            2,
-            Shape::Box(Aabb {
-                center: Vec3::new(2.0, 0.09, 0.),
-                half: Vec3::new(1.0, 0.09, 2.0),
-            }),
-        ),
-        Collider::new(
-            3,
-            Shape::Box(Aabb {
-                center: Vec3::new(2.3, 0.18, 0.),
-                half: Vec3::new(0.7, 0.18, 2.0),
-            }),
-        ),
+        block(1, Vec3::new(0., -0.5, 0.), Vec3::new(10., 0.5, 10.)),
+        block(2, Vec3::new(2.0, 0.09, 0.), Vec3::new(1.0, 0.09, 2.0)),
+        block(3, Vec3::new(2.3, 0.18, 0.), Vec3::new(0.7, 0.18, 2.0)),
         // Slightly tilted grazing stairwell wall at z = 0.352 (normal.y ~ -2e-4 and +2e-4)
         Collider::new(
             4,
@@ -1377,28 +1278,10 @@ fn character_climbs_open_riser_narrow_treads_grazing_walls_and_conduits() {
 
     // Real low ceiling must still strictly reject with BlockedHeadroom!
     let ceil_world = SpatialWorld::new(vec![
-        Collider::new(
-            1,
-            Shape::Box(Aabb {
-                center: Vec3::new(0., -0.5, 0.),
-                half: Vec3::new(10., 0.5, 10.),
-            }),
-        ),
-        Collider::new(
-            2,
-            Shape::Box(Aabb {
-                center: Vec3::new(1.5, 0.1, 0.),
-                half: Vec3::new(0.5, 0.1, 2.0),
-            }),
-        ),
+        block(1, Vec3::new(0., -0.5, 0.), Vec3::new(10., 0.5, 10.)),
+        block(2, Vec3::new(1.5, 0.1, 0.), Vec3::new(0.5, 0.1, 2.0)),
         // Real horizontal ceiling directly above the capsule head (feet 0 -> head 1.80)
-        Collider::new(
-            3,
-            Shape::Box(Aabb {
-                center: Vec3::new(0.5, 1.8515, 0.),
-                half: Vec3::new(3.0, 0.05, 3.0),
-            }),
-        ),
+        block(3, Vec3::new(0.5, 1.8515, 0.), Vec3::new(3.0, 0.05, 3.0)),
     ]);
     let mut low_ceil = Character::new(Capsule {
         center: Vec3::new(0.64, 0.901, 0.),
@@ -1463,13 +1346,7 @@ fn sphere_triangle_fast_path_and_raycast_any_match_reference() {
     // SpatialWorld::raycast_any vs raycast().is_some() across static + dynamic
     let mut world = SpatialWorld::new(vec![
         Collider::new(1, Shape::Triangle(tri)),
-        Collider::new(
-            2,
-            Shape::Box(Aabb {
-                center: Vec3::new(4., 0.5, 0.),
-                half: Vec3::splat(0.5),
-            }),
-        ),
+        block(2, Vec3::new(4., 0.5, 0.), Vec3::splat(0.5)),
     ]);
     world.dynamic.push(Collider::new(
         99,
@@ -1586,7 +1463,6 @@ fn voxel_plane_patch_cache_merges_dense_tris_and_prevents_floor_tunneling() {
 #[test]
 fn voxel_cache_doorway_dynamic_support_and_simd_bench() {
     use glam::{Quat, Vec3A};
-    use std::time::Instant;
     use vela_physics::{
         Aabb, Capsule, Character, Collider, Filter, OrientedBox, PlanePatchCache, PlanePatchConfig,
         Shape, SpatialHash3D, SpatialWorld,
@@ -1792,12 +1668,10 @@ fn voxel_cache_doorway_dynamic_support_and_simd_bench() {
     );
 
     // 5. Character coyote jump + landing speed event.
-    let floor_world = SpatialWorld::new(vec![Collider::new(
+    let floor_world = SpatialWorld::new(vec![block(
         1,
-        Shape::Box(Aabb {
-            center: Vec3::new(0.0, -0.5, 0.0),
-            half: Vec3::new(10.0, 0.5, 10.0),
-        }),
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(10.0, 0.5, 10.0),
     )]);
     let mut ch = Character::new(Capsule {
         center: Vec3::new(0.0, 3.0, 0.0),
@@ -1837,27 +1711,6 @@ fn voxel_cache_doorway_dynamic_support_and_simd_bench() {
         let r_scal = resolve_blocks_scalar(blocks, old_p, cur_p, 0.05, -0.025, 0.25);
         assert_eq!(r_simd.hits, r_scal.hits);
         assert!((r_simd.position - r_scal.position).length() < 1e-5);
-
-        let iters = 50_000usize;
-        let t0 = Instant::now();
-        for _ in 0..iters {
-            std::hint::black_box(resolve_blocks_scalar(
-                blocks, old_p, cur_p, 0.05, -0.025, 0.25,
-            ));
-        }
-        let dt_scal = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        let t1 = Instant::now();
-        for _ in 0..iters {
-            std::hint::black_box(resolve_blocks_with_limit(
-                blocks, old_p, cur_p, 0.05, -0.025, 0.25,
-            ));
-        }
-        let dt_simd = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
-        println!(
-            "PlanePatchCache resolve_blocks ({} blocks): scalar={dt_scal:.4} us | SIMD={dt_simd:.4} us ({:.2}x)",
-            blocks.len(),
-            dt_scal / dt_simd.max(1e-9),
-        );
     }
 }
 
@@ -1988,21 +1841,9 @@ fn voxel_cache_dynamic_culling_bevel_reject_and_batch_parity() {
 
     // PlanePatchCache: SIMD dynamic culling parity, min_wall_rise bevel reject, scratch cap.
     let mut door_world = SpatialWorld::new(vec![
-        Collider::new(
-            1,
-            Shape::Box(Aabb {
-                center: Vec3::new(0.0, -0.1, 0.0),
-                half: Vec3::new(20.0, 0.1, 20.0),
-            }),
-        ),
+        block(1, Vec3::new(0.0, -0.1, 0.0), Vec3::new(20.0, 0.1, 20.0)),
         // Tiny 2cm bevel step on the floor (should be rejected when min_wall_rise = 0.08)
-        Collider::new(
-            2,
-            Shape::Box(Aabb {
-                center: Vec3::new(0.5, 0.01, 0.0),
-                half: Vec3::new(0.05, 0.01, 1.0),
-            }),
-        ),
+        block(2, Vec3::new(0.5, 0.01, 0.0), Vec3::new(0.05, 0.01, 1.0)),
     ]);
     for d in 0..30u32 {
         door_world.dynamic.push(Collider::new(
@@ -2279,12 +2120,10 @@ fn articulated_featherstone_aba_21_link_ragdoll_motors_and_contacts() {
         );
     }
 
-    let floor = SpatialWorld::new(vec![Collider::new(
+    let floor = SpatialWorld::new(vec![block(
         1,
-        Shape::Box(Aabb {
-            center: Vec3::new(0.0, -0.5, 0.0),
-            half: Vec3::new(20.0, 0.5, 20.0),
-        }),
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(20.0, 0.5, 20.0),
     )]);
 
     let mut ragdoll = ArticulatedBody::new(links, Vec3::new(0.0, 1.5, 0.0), Quat::IDENTITY);
@@ -2403,12 +2242,10 @@ fn articulated_spatial_dot_nan_padding_and_solver_invariants() {
         "impulse on left branch must propagate across root to right branch, got {v_right:?}"
     );
 
-    let floor = SpatialWorld::new(vec![Collider::new(
+    let floor = SpatialWorld::new(vec![block(
         1,
-        Shape::Box(Aabb {
-            center: Vec3::new(0.0, -0.5, 0.0),
-            half: Vec3::new(20.0, 0.5, 20.0),
-        }),
+        Vec3::new(0.0, -0.5, 0.0),
+        Vec3::new(20.0, 0.5, 20.0),
     )]);
 
     // 3. Restitution bounce survives multi-iteration PGS solver.
@@ -2640,3 +2477,6 @@ fn oriented_capsule_ray_narrowphase_sweep_long_and_soa_clamp() {
 #[cfg(feature = "voxel-cache")]
 #[path = "suite/voxel_filter.rs"]
 pub mod voxel_filter;
+
+#[path = "suite/audit_fixes.rs"]
+pub mod audit_fixes;

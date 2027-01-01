@@ -205,6 +205,9 @@ pub fn collect_stmt_roots(
         match stmt {
             Stmt::DeclVar {
                 var_id, name, init, ..
+            }
+            | Stmt::DeclLet {
+                var_id, name, init, ..
             } => {
                 var_names.insert(*var_id, format!("{name}_{var_id}"));
                 mark(*init);
@@ -239,7 +242,12 @@ pub fn collect_stmt_roots(
                 mark(*end);
                 collect_stmt_roots(body, mark, var_names);
             }
-            Stmt::While { cond, body } => {
+            Stmt::While {
+                cond_stmts,
+                cond,
+                body,
+            } => {
+                collect_stmt_roots(cond_stmts, mark, var_names);
                 mark(*cond);
                 collect_stmt_roots(body, mark, var_names);
             }
@@ -345,14 +353,21 @@ pub fn emit_stmts(
                 let _ = write!(out, "var {vname}: {} = ", ty.wgsl());
                 emit_expr(arena, analysis, *init, out);
                 out.push_str(";\n");
-                if let Some(bindings) = analysis.after_load.get(var_id) {
-                    for &id in bindings {
-                        push_indent(out, indent);
-                        let _ = write!(out, "let {} = ", analysis.hoisted_names[&id]);
-                        emit_expr_inline(arena, analysis, id, out);
-                        out.push_str(";\n");
-                    }
+                emit_after_load(arena, analysis, *var_id, indent, out);
+            }
+            Stmt::DeclLet {
+                var_id, ty, init, ..
+            } => {
+                let vname = analysis.var_names.get(var_id).map_or("_v", String::as_str);
+                if *ty == TslType::Void {
+                    emit_expr(arena, analysis, *init, out);
+                    out.push_str(";\n");
+                } else {
+                    let _ = write!(out, "let {vname}: {} = ", ty.wgsl());
+                    emit_expr(arena, analysis, *init, out);
+                    out.push_str(";\n");
                 }
+                emit_after_load(arena, analysis, *var_id, indent, out);
             }
             Stmt::AssignVar { var_id, value } => {
                 let vname = analysis.var_names.get(var_id).map_or("_v", String::as_str);
@@ -415,22 +430,47 @@ pub fn emit_stmts(
                     .get(iter_var)
                     .map_or("_i", String::as_str);
                 let step = if *ty == TslType::U32 { "1u" } else { "1" };
+                let _ = write!(out, "let _end_{iter_var}: {} = ", ty.wgsl());
+                emit_expr(arena, analysis, *end, out);
+                out.push_str(";\n");
+                push_indent(out, indent);
                 let _ = write!(out, "for (var {vname}: {} = ", ty.wgsl());
                 emit_expr(arena, analysis, *start, out);
-                let _ = write!(out, "; {vname} < ");
-                emit_expr(arena, analysis, *end, out);
-                let _ = writeln!(out, "; {vname} = {vname} + {step}) {{");
+                let _ = writeln!(
+                    out,
+                    "; {vname} < _end_{iter_var}; {vname} = {vname} + {step}) {{"
+                );
                 emit_stmts(arena, analysis, body, indent + 1, out);
                 push_indent(out, indent);
                 out.push_str("}\n");
             }
-            Stmt::While { cond, body } => {
-                out.push_str("while (");
-                emit_expr(arena, analysis, *cond, out);
-                out.push_str(") {\n");
-                emit_stmts(arena, analysis, body, indent + 1, out);
-                push_indent(out, indent);
-                out.push_str("}\n");
+            Stmt::While {
+                cond_stmts,
+                cond,
+                body,
+            } => {
+                if cond_stmts.is_empty() {
+                    out.push_str("while (");
+                    emit_expr(arena, analysis, *cond, out);
+                    out.push_str(") {\n");
+                    emit_stmts(arena, analysis, body, indent + 1, out);
+                    push_indent(out, indent);
+                    out.push_str("}\n");
+                } else {
+                    out.push_str("loop {\n");
+                    emit_stmts(arena, analysis, cond_stmts, indent + 1, out);
+                    push_indent(out, indent + 1);
+                    out.push_str("if (!(");
+                    emit_expr(arena, analysis, *cond, out);
+                    out.push_str(")) {\n");
+                    push_indent(out, indent + 2);
+                    out.push_str("break;\n");
+                    push_indent(out, indent + 1);
+                    out.push_str("}\n");
+                    emit_stmts(arena, analysis, body, indent + 1, out);
+                    push_indent(out, indent);
+                    out.push_str("}\n");
+                }
             }
             Stmt::Break => out.push_str("break;\n"),
             Stmt::Continue => out.push_str("continue;\n"),
@@ -441,6 +481,25 @@ pub fn emit_stmts(
             Stmt::Return(Some(v)) => {
                 out.push_str("return ");
                 emit_expr(arena, analysis, *v, out);
+                out.push_str(";\n");
+            }
+        }
+    }
+}
+
+pub fn emit_after_load(
+    arena: &TslArena,
+    analysis: &EntryAnalysis,
+    var_id: u32,
+    indent: usize,
+    out: &mut String,
+) {
+    if let Some(bindings) = analysis.after_load.get(&var_id) {
+        for &id in bindings {
+            if let Some(hname) = analysis.hoisted_names.get(&id) {
+                push_indent(out, indent);
+                let _ = write!(out, "let {hname} = ");
+                emit_expr_inline(arena, analysis, id, out);
                 out.push_str(";\n");
             }
         }

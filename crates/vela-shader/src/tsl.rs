@@ -239,6 +239,13 @@ pub enum Stmt {
         ty: TslType,
         init: NodeId,
     },
+    /// Declare an immutable value snapshot `let name_{id}: ty = init;`.
+    DeclLet {
+        var_id: u32,
+        name: Cow<'static, str>,
+        ty: TslType,
+        init: NodeId,
+    },
     /// Assign `v{var_id} = value;`.
     AssignVar {
         var_id: u32,
@@ -277,8 +284,9 @@ pub enum Stmt {
         end: NodeId,
         body: Vec<Stmt>,
     },
-    /// `while cond { body }`.
+    /// `while` loop whose `cond_stmts` and `cond` execute before every iteration.
     While {
+        cond_stmts: Vec<Stmt>,
         cond: NodeId,
         body: Vec<Stmt>,
     },

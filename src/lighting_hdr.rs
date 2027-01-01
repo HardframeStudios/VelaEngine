@@ -342,6 +342,9 @@ impl LightingPipeline {
                 settings.hdr.enabled = true;
                 settings.hdr.linear_output = true;
                 settings.stages |= STAGE_HDR;
+                if !settings.render_method.uses_hdr_pipeline() {
+                    settings.render_method = RenderMethod::Hybrid;
+                }
             }
             settings
         };
@@ -352,6 +355,7 @@ impl LightingPipeline {
                 && self.post.is_some()
                 && settings.hdr.enabled
                 && settings.stage_enabled(STAGE_HDR)
+                && settings.render_method.uses_hdr_pipeline()
                 && settings.debug_view == DebugView::Lit;
             settings.hdr.linear_output |= active;
             let id = active.then_some((scene.id.get(), camera, scene.origin_generation));

@@ -1,11 +1,11 @@
-//! Persistent virtual layers: page BC7 tiles into two single-slice atlases.
+//! Persistent virtual layers: page BC7 or ASTC 4×4 tiles into two single-slice atlases.
 //! The pack is immutable, so replacing a source tail never invalidates a tile
 //! copied from the same image and mip. No resident texture handles are pinned.
-use super::TEXTURES;
+use super::{TEXTURES, image_header};
 use anyhow::{Context, Result, ensure};
 use std::sync::Arc;
 use vela::{
-    asset::{BUCKET, cache::SharedImage, residency::ResidencyManager},
+    asset::{BUCKET, Profile, cache::SharedImage, residency::ResidencyManager},
     gpu::wgpu as w,
     lighting::LightingPipeline,
     texture::{AlphaMode, MaterialTable, PbrMaterial, Texture, TextureLayout, pbr::TILE_SHIFT},
@@ -24,14 +24,22 @@ pub struct DisplayArrays {
 }
 
 impl DisplayArrays {
-    pub fn new(manager: &mut ResidencyManager, pipe: &mut LightingPipeline) -> Result<Self> {
+    pub fn new(
+        manager: &mut ResidencyManager,
+        pipe: &mut LightingPipeline,
+        profile: Profile,
+    ) -> Result<Self> {
+        // Both compressed formats have the same 4x4, 16-byte block footprint.
+        let header = image_header(profile);
+        ensure!(header.block() == (4, 16), "invalid display block footprint");
+        let format = header.layout(0)?.format;
         let cap = manager.budget.texture_bytes.saturating_sub(16);
         manager.detail_side = Some(SIDE[1]);
         ensure!(
             cap >= 64,
-            "need 48 bytes for a BC7 tail, 16 for its display tile and 16 for staging"
+            "need 48 bytes for a compressed tail, 16 for its display tile and 16 for staging"
         );
-        // A 32px BC7 tail needs 1392 bytes including its smaller levels.
+        // A 32px compressed tail needs 1392 bytes including its smaller levels.
         // Reserve a 1024-byte tile for every such tail that could possibly
         // fit, then a 16-byte tile for every remaining 48-byte minimum tail.
         // Neither visibility order nor cold entries can starve a visible map.
@@ -53,7 +61,7 @@ impl DisplayArrays {
                     depth_or_array_layers: 1,
                 },
                 mip_count: 1,
-                format: w::TextureFormat::Bc7RgbaUnormSrgb,
+                format,
             };
             manager.display_bytes += layout.level(0)?.bytes as u64;
             Ok(Texture::allocate(&manager.device, layout)?)
@@ -74,7 +82,7 @@ impl DisplayArrays {
         pipe.set_materials(table)?;
         manager.display_bytes += 16;
         let scratch = manager.device.create_buffer(&w::BufferDescriptor {
-            label: Some("BC7 tile staging"),
+            label: Some("compressed tile staging"),
             size: 16,
             usage: w::BufferUsages::COPY_SRC | w::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -164,7 +172,7 @@ impl DisplayArrays {
                         depth_or_array_layers: 1,
                     };
                     if bucket == 0 {
-                        // On Metal a whole one-block BC7 texture blit can land
+                        // On Metal a whole one-block compressed texture blit can land
                         // at (0,0) regardless of the destination origin. Copy
                         // through one ordered GPU block; no CPU round trip.
                         let block = w::TexelCopyBufferInfo {

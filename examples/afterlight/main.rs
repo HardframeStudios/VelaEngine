@@ -138,7 +138,7 @@ impl Options {
             headless: false,
             frames: None,
             output: None,
-            vsync: false,
+            vsync: vela::gpu::DEFAULT_VSYNC,
         };
         let mut hud = None;
         let mut args = std::env::args().skip(1);
@@ -173,6 +173,7 @@ impl Options {
                 "--hud" => hud = Some(true),
                 "--headless" => opts.headless = true,
                 "--vsync" => opts.vsync = true,
+                "--no-vsync" => opts.vsync = false,
                 "--frames" => opts.frames = Some(value()?.parse()?),
                 "--output" => {
                     opts.output = Some(value()?);

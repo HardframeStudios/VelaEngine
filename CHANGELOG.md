@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### ONNX, diagnostics and mobile previews
+
+- `vela-onnx` provides portable inference workers. The optional `npu` feature adds
+  scene-driven volumetric lighting. Demo defaults live in `vela-examples`; the
+  engine does not pull in ONNX Runtime by default. `cargo npu` and `cargo river`
+  run the bundled outdoor models.
+- Interactive Garden and Terrain now apply weather presets only after a successful
+  first prediction. If a live worker fails, the scene continues with native
+  lighting. Paused cameras can refresh transport without animating the weather.
+- `--out` works on either side of the NPU subcommand. Discovery and model probes
+  now run in time-limited children (`--timeout SECONDS`); invalid CPU provider
+  options fail before setup. The three interactive examples accept vendor plugins.
+- Hardware monitoring joins the sampler before native GPU drivers unload. Turning
+  monitoring off during a frame only requests shutdown; it does not wait for it.
+- Benchmark JSON includes the compiled example and engine features. Comparison and
+  merging reject different or unknown feature sets. Garden adds `--lod-pixels`
+  and `--shadow-trace` for per-frame cascade masks, shadow and GPU timings.
+- Android headless examples enable `android-preview` without imposing a window
+  backend on other Android engine builds. Android previews prefer FIFO, and
+  Large World can stream ASTC 4×4 tiles on devices without BC7.
+- GLSL reports ambiguous multidimensional declarations instead of silently
+  swapping array extents. Reduced wasm builds avoid unused native SIMD inputs.
+- Engine packages no longer include integration tests tied to the example workspace.
+
 ### Rebake
 
 Bake assets again to get these changes, except to mips built while loading. Files
@@ -11,6 +35,11 @@ same bytes as before, except with `--profile astc`.
 
 ### Changed
 
+- `LightGridConfig::max_lights_per_cell` is 1024 instead of 128 and can go up to 4096. Dense
+  scenes keep lights they lost, and the grid no longer spends its time picking the brightest.
+- The light lists of the grid grow to what the frame asks for, up to
+  `LightGridConfig::max_grown_entries`. Cells without room evaluated every light of the scene.
+  1920x1080 on an RTX 4060 Ti: 16.0 to 6.1 ms with 1024 lights, 35.2 to 11.5 ms with 2048.
 - `cargo run -p vela-benchmark -- --save` runs all native examples and `vela-bake` in
   release with all features. Omit `--save` to run without recording. The supplemental
   report separates launch-to-exit times from frame timings. On Linux with one Radeon,
@@ -27,6 +56,9 @@ same bytes as before, except with `--profile astc`.
   Pipelines come in pairs: `prepass_pipeline.solid` and `.cutout`, `shadow_virtual` and
   `shadow_virtual_masked`.
 - `SurfaceDetail` has a variant with a field, so `as u8` is now `code()`.
+- A cluster hierarchy whose pages have no room for baked light no longer costs a frame, nor its
+  light for good. `LightingPipeline` draws what comes from pages with live light, says why in
+  `pipe.baked.pages_full`, and shows the baked light once there is room.
 - `asset::Surface::double_sided` is a `u16`: the upper half of its word is now `wrap`. Files
   baked before read as they did. An older engine refuses a file with a mirrored or clamped
   material. In `material_maps.glsl` the `*_sample` functions take the mode after the layer,
@@ -38,6 +70,16 @@ same bytes as before, except with `--profile astc`.
 - `scene_pipeline`, `create_prepass_pipeline`, `shadow_depth_pipeline` and the other functions
   that make a pipeline with `material_maps.glsl` take the options of its fragment stage. Pass
   `WRAP_PIPELINE_OPTIONS` if the table mirrors or clamps, else `FAST_PIPELINE_OPTIONS`.
+- `ArticulatedBody` without damping flies and bounces the same at any `dt`. At 30 Hz a throw at
+  6 m/s fell 10 cm short, a ball with restitution 1 came back 20 % too high, and a body that
+  spun gained speed in the air. A fall along a smooth wall was 16 cm too long after a second:
+  midpoint gravity integration now uses the share of gravity impulse not cancelled by external
+  non-bouncing contacts, so free fall, smooth walls and elastic bounces stay exact while smooth
+  slopes, floor edges and frictionless ditches do not lift zero-restitution links.
+  - A doll with loose joints can still gain energy when it lands, at 60 Hz and restitution 0.5
+    20 J/kg on average, 470 before.
+  - A doll at rest at 30 Hz lies up to 7 mm deeper in the floor.
+  - `ArticulatedContact` has a new field, `push_bias`; `ArticulatedBody::contact_speed` is new.
 - ASTC blocks without alpha have eight weight steps and full endpoint precision in place
   of four steps. Opaque textures of `--profile astc` come out closer to the source: 5.6 dB
   for colour and 6.8 dB for ORM over the 1024x1024 maps measured, at 6 times the encoding
@@ -48,6 +90,10 @@ same bytes as before, except with `--profile astc`.
   uncovers them. Before, the device skipped the pass that tests them again, and they were
   missing for that frame.
 - `LightingPipeline::prepare` returns `RenderError` instead of `BufferTooLarge`.
+- A header in `FogVolumeTileCuller::packed_tiles` is `(offset << 9) | count`, before
+  `(offset << 16) | count`: a shader of the application that reads the tiles has to follow.
+  Local fog of many large volumes no longer ends in a stair of squares above the lower part
+  of a large picture.
 - `gpu::device_descriptor` asks for every binding that the passes of the enabled Cargo
   features need (`gpu::required_resources`), even when the adapter offers fewer. The
   device request then fails and names the limit; before, a pipeline failed later. On a
@@ -82,6 +128,25 @@ same bytes as before, except with `--profile astc`.
   `LazyPipeline` handles that dereference to the `wgpu` pipeline, and
   `filtered_pipeline` is no `Option` any more. `VisResolveState::with_pipeline` is
   gone, and `draw_shadow_stream` takes the handles.
+- Links of an `ArticulatedBody` no longer fall through a floor of triangles. The side of a
+  triangle was taken from where the link stood, so one that ended a tick past it was pushed on
+  through, and a fast one jumped over it. A body now keeps where its links were a tick ago, and
+  they go back to the side they came from. Of dolls without motors dropped at 30 Hz, 62 % fell
+  through, now none.
+  - A floor of triangles that moves takes the way of the links along, from the first tick and in
+    `SpatialWorld::dynamic` too. The body finds where a triangle was by the id of its collider
+    and by its corners: one that moves farther than half its shortest edge in a tick counts as
+    standing still. On a floor that rises at 1.5 m/s at 60 Hz all dolls ended up under it, now
+    2 %; at 4 m/s they still do.
+  - A fast link may be past a triangle for a while before it is back: up to 0.4 s at 30 Hz and
+    0.23 s at 60 Hz in drops at 2 to 30 m/s.
+  - A link that a joint turned by hand moves through a triangle goes back to the side it came
+    from. If it is meant to be there, set `last_root = None` before the step: the way of all
+    links then starts anew. Setting `root_pos` or `root_rot` does that by itself.
+  - New fields, to be filled by who builds the body as a literal and not with `new`:
+    `from_shapes`, `from_bounds`, `sweep_scratch`, `crossed`, `floors`, `last_floors` (empty
+    vectors will do), `last_root` (`None`) and `last_epoch` (0). `new` makes 17 allocations for
+    a doll of 5 links, not 11; a step makes none, as before.
 - The same goes for the post chain, glass, water, liquid, decals, crawlers, clouds,
   particles, HUD, debug lines, skinning and sparse instance updates. In a browser their
   constructors build no pipeline; `LightingPipeline::frame_pipelines` includes the post
@@ -118,6 +183,9 @@ same bytes as before, except with `--profile astc`.
   `generate_mips_rgba8`) change without a rebake: normals stay unit length, so
   bumps no longer flatten with distance, and `generate_mips_rgba8(.., srgb: true)`
   weights colour by alpha.
+- GPU particles of `ParticleBlendMode::AlphaLit` fade out in place of turning black.
+- Dead GPU particles are not rasterized, and an emitter that is off costs no compute and no draw
+  while none of its particles lives (`Particles::all_dead`). `Particles` has a new field, `idle`.
 - Roughness takes over twice as much of the variance of the normals it averages.
   Bumpy surfaces look rougher in the distance, and their highlights are no longer
   about twice too bright. This is an approximation for small bumps, which leaves
@@ -126,6 +194,11 @@ same bytes as before, except with `--profile astc`.
 - glTF cameras without `zfar` see 2000 km, not 1000 times their near
   distance. Set `BakeOptions::open_far` to choose another one.
 
+- One mesh above the streaming budget no longer keeps others from loading:
+  `ResidencyManager::prepare_geometry`, `prepare_meshes` and `prepare_view` return
+  `BufferTooLarge` once everything else is resident, and evict no pages for a mesh that
+  cannot fit. `examples/baked.rs` and `examples/large_world.rs` report it once and go on
+  drawing.
 - `vela_devtools::Hub::send`, `Stream::next_frame` and `Hub::comic` of future frames
   answer with an error in a browser, which cannot wait for its host, instead of
   panicking. `Hub::await_fresh` and the HTTP server (`vela_devtools::web`) are not
@@ -141,10 +214,17 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- `PlanePatchCache` answers a query with its own filter also right after `sync_dynamic` with
+  another one.
 - A static caster that moves after another object was removed or added leaves no shadow behind
   in the cascades it stood in. They could keep it since 0.1.15, until something else redrew them.
 - Boxes of meshes, clusters, tiles and sphere clouds hold all of their content far from the
   origin too, where the centre is rounded. Build or bake hierarchies again to get such boxes.
+- `Liquid` drops follow their parabola at any `dt`; at 30 Hz a drop thrown at 4 m/s rose 0.75 m
+  in place of 0.82. `step` and `step_with_parcel` now ask for the acceleration half a step ahead:
+  `Parcel::position` in the callback is there, not where the last step left it. The velocity of
+  water that lies still reads about `g * dt / 2` downwards, though it does not move: raise a
+  threshold that tells still water by it. The picture of the `pelagia` example changes slightly.
 - Textures of a glTF with `MIRRORED_REPEAT` or `CLAMP_TO_EDGE` repeated without a word. The
   bake keeps the mode as `PbrMaterial::wrap`, one for all maps of a material, and warns of
   maps that ask for another one than the first. Bake such files again.
@@ -158,6 +238,13 @@ same bytes as before, except with `--profile astc`.
   - `gl_CullDistance`: move the vertices of the primitive out of view;
   - `early_fragment_tests`: leave it out if the shader has no side effects, or write WGSL with
     `@early_depth_test(force)` for a device with that feature.
+- Joints of light links swing at the right period: a spherical joint with a link of 20 g took
+  0.89 s in place of 0.35. `SpatialMat::point_inverse_mass_3x3` answers for light links too.
+- A light link between heavy ones keeps its own inertia on a spherical joint, where rounding of
+  the heavy ones used to drown it: of 40 000 chains with links of 1 to 100 g between links of 1
+  to 100 kg, 32 218 had a joint acceleration off by more than 10 %, now none. On `Revolute`
+  joints with parallel axes 5046 are left of 12 192: a link about a million times easier to turn
+  than its neighbours turns too slowly.
 - A browser draws again: extracting a view, `Clock`, system profiling and DevTools
   read the clock of `std`, which panics on `wasm32-unknown-unknown`.
 - A global name that one GLSL entry point declares twice is an error that names the line: inputs,
@@ -189,9 +276,19 @@ same bytes as before, except with `--profile astc`.
 - Node matrices with a zero axis are imported.
 - On Mesa's software Vulkan driver (llvmpipe) occlusion culling no longer drops objects that show
   through narrow gaps, and with `gpu-driven` clusters no longer go missing for a frame.
+- An `OcclusionCacheConfig::ray_budget` of 1 to 4 never checked a source with a radius, and
+  under any limited budget a source could wait forever when cheaper ones overtook it or the
+  command queue was full on every call. The next call now resumes at the first that waited.
+  A budget is never exceeded: a source that needs 5 rays takes what is left and goes on in the
+  next call (`Binding::occlusion_probe`).
 
 ### Added
 
+- Render methods that can be switched per frame, `LightingSettings::render_method`, behind the
+  `render-*` features. `examples/render_methods --benchmark` compares them.
+- `HybridConfig::tuning`: on a discrete GPU the hybrid keeps the split prepass and leaves out
+  software rasterization and compute resolve, which were slower there.
+- `LitRenderer::prepare_method` compiles the pipelines of a method before the switch to it.
 - `vela_bake::map_filter::resize_layer`: a map at any extent by the rules of its mips, for one
   that shares an array with maps of another shape. `cap_layer` keeps the aspect ratio.
 - `surface-shader`: a GLSL function of the application changes the colour, roughness, normal

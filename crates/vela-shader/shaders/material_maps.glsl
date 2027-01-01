@@ -310,9 +310,15 @@ vec3 normal_sample(uint layer, uint wrap, vec2 dx, vec2 dy) {
 }
 
 #ifdef VELA_PARALLAX
+// Set in the pipelines of a table with a material that uses parallax occlusion mapping.
+// The others are compiled without the parallax loop so tile/Apple GPUs keep full occupancy.
+// Constant IDs 100 (`MAPS_WRAP`), 101 (`INSTANCE_UV_PHASE`), and 102 (`FORWARD_GLASS`) are taken.
+layout(constant_id = 103) const bool MAPS_PARALLAX = false;
+
 // Offset-limited adaptive Parallax Occlusion Mapping sampling height from `orm.a`
 // with grazing/mip fade, zero-extra-fetch secant interpolation, and 1-tap refinement.
 vec2 parallax_uv(SurfaceMaps mat, vec2 uv, vec3 n, vec3 view_dir, vec3 px, vec3 py, vec2 dx, vec2 dy) {
+    if (!MAPS_PARALLAX) { return uv; }
     float pscale = mat_parallax(mat);
     uint orm_layer = mat_orm(mat);
     uint wrap = mat_wrap(mat);

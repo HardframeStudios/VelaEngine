@@ -160,6 +160,32 @@ pub fn asset_with(
     })
 }
 
+/// Parse a server-declared `Content-Length` when the response body is uncompressed
+/// (`Content-Encoding` absent or `identity`).
+pub fn expected_content_length(
+    content_length: Option<&str>,
+    content_encoding: Option<&str>,
+) -> Option<usize> {
+    let uncompressed =
+        content_encoding.is_none_or(|encoding| encoding.trim().eq_ignore_ascii_case("identity"));
+    uncompressed
+        .then(|| content_length.and_then(|value| value.trim().parse().ok()))
+        .flatten()
+}
+
+/// Reject truncated or mismatched uncompressed downloads when `Content-Length` was declared.
+pub fn validate_downloaded_len(url: &str, received: usize, expected: Option<usize>) -> Result<()> {
+    if let Some(expected) = expected
+        && received != expected
+    {
+        return Err(WebError::Network {
+            url: url.to_owned(),
+            message: format!("incomplete transfer: received {received} of {expected} bytes"),
+        });
+    }
+    Ok(())
+}
+
 /// Fetch `url` whole and count what arrives in `progress`. `length`: its bytes, for a transfer
 /// that does not name them.
 pub async fn download(
@@ -187,12 +213,14 @@ pub async fn download(
         });
     }
     let header = |name| response.headers().get(name).ok().flatten();
-    let total = header("content-length").and_then(|length| length.parse().ok());
-    let total = total
-        .filter(|_| header("content-encoding").is_none())
-        .or(length);
+    let expected_len = expected_content_length(
+        header("content-length").as_deref(),
+        header("content-encoding").as_deref(),
+    );
+    let total = expected_len.or(length);
     progress.set(Progress { received: 0, total });
     let Some(body) = response.body() else {
+        validate_downloaded_len(url, 0, expected_len)?;
         return Ok(Vec::new());
     };
     let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
@@ -208,6 +236,7 @@ pub async fn download(
         let read = JsFuture::from(reader.read()).await.map_err(network)?;
         let field = |name: &str| Reflect::get(&read, &name.into()).map_err(network);
         if field("done")?.is_truthy() {
+            validate_downloaded_len(url, bytes.len(), expected_len)?;
             // What asks how much of a file it uses goes by the capacity.
             bytes.shrink_to_fit();
             return Ok(bytes);

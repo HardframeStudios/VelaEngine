@@ -11,7 +11,7 @@ use std::{
     fs::File,
     io::{self, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
-    sync::{Arc, mpsc},
+    sync::{Arc, Weak, mpsc},
 };
 
 #[derive(Debug)]
@@ -252,6 +252,9 @@ pub struct PageCache {
     pub budget: usize,
     pub stats: CpuStats,
     pub pages: HashMap<Key, Page>,
+    /// Failed reads quarantined outside the byte budget and LRU so one broken
+    /// page never pins `stats.bytes`, evicts healthy pages, or retries forever.
+    pub failed: HashMap<Key, (Weak<Source>, io::ErrorKind)>,
     /// Newly completed reads are protected from competing cold misses until
     /// first use or the next poll. They still count against the byte cap.
     pub arrivals: Vec<Key>,
@@ -264,17 +267,40 @@ impl PageCache {
     /// Large contiguous mip ranges should not require one frame per 64 KiB.
     /// The final read is still bounded by the exact requested suffix.
     pub const WINDOW: usize = 4 << 20;
+    /// Bound quarantined failure records without charging the healthy byte cap.
+    pub const MAX_FAILED: usize = 1024;
     pub fn new(budget: usize) -> Self {
         let (tx, rx) = mpsc::channel();
         Self {
             budget,
             stats: CpuStats::default(),
             pages: HashMap::with_capacity(64),
+            failed: HashMap::with_capacity(16),
             arrivals: Vec::with_capacity(64),
             lru: BTreeSet::new(),
             tick: 0,
             tx,
             rx,
+        }
+    }
+    /// Record a read failure without pinning healthy cache bytes or `File` handles.
+    pub fn record_failure(&mut self, key: Key, source: &Arc<Source>, kind: io::ErrorKind) {
+        if self.failed.len() >= Self::MAX_FAILED {
+            self.failed.retain(|_, (owner, _)| owner.strong_count() > 0);
+            if self.failed.len() >= Self::MAX_FAILED {
+                self.failed.clear();
+            }
+        }
+        self.failed.insert(key, (Arc::downgrade(source), kind));
+    }
+    /// Look up a cached failure for a live `Source`, pruning stale entries from dropped sources.
+    pub fn failed_kind(&mut self, key: Key) -> Option<io::ErrorKind> {
+        let &(ref owner, kind) = self.failed.get(&key)?;
+        if owner.strong_count() > 0 {
+            Some(kind)
+        } else {
+            self.failed.remove(&key);
+            None
         }
     }
     /// In-flight pages stay charged even across budget cuts. Only completed pages are evictable.
@@ -297,17 +323,28 @@ impl PageCache {
                 self.lru.insert((page.stamp, key));
             }
         }
-        for (key, result) in self.rx.try_iter() {
-            if let Some(page) = self.pages.get_mut(&key) {
-                self.stats.pending -= 1;
-                self.stats.read += result.as_ref().map_or(0, |v| v.len() as u64);
-                page.data = Some(result);
-                self.tick += 1;
-                page.stamp = self.tick;
-                if self.stats.bytes > self.budget {
-                    self.lru.insert((self.tick, key));
-                } else {
-                    self.arrivals.push(key);
+        while let Ok((key, result)) = self.rx.try_recv() {
+            match result {
+                Ok(bytes) => {
+                    if let Some(page) = self.pages.get_mut(&key) {
+                        self.stats.pending -= 1;
+                        self.stats.read += bytes.len() as u64;
+                        page.data = Some(Ok(bytes));
+                        self.tick += 1;
+                        page.stamp = self.tick;
+                        if self.stats.bytes > self.budget {
+                            self.lru.insert((self.tick, key));
+                        } else {
+                            self.arrivals.push(key);
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(page) = self.pages.remove(&key) {
+                        self.stats.pending -= 1;
+                        self.stats.bytes = self.stats.bytes.saturating_sub(key.2);
+                        self.record_failure(key, &page.source, err.kind());
+                    }
                 }
             }
         }
@@ -342,6 +379,9 @@ impl PageCache {
         let Some(key @ (_, start, len)) = self.window_key(source, range.clone(), offset)? else {
             return Ok(None);
         };
+        if let Some(kind) = self.failed_kind(key) {
+            return Err(io::Error::from(kind));
+        }
         if !self.pages.contains_key(&key) {
             if self.stats.pending >= 64 || !self.trim(len) {
                 return Ok(None);
@@ -369,10 +409,20 @@ impl PageCache {
             );
             return Ok(None);
         }
-        let Some(page) = self.pages.get_mut(&key) else {
-            return Ok(None);
+        let err_kind = match self.pages.get(&key).and_then(|page| page.data.as_ref()) {
+            None => return Ok(None),
+            Some(Err(err)) => Some(err.kind()),
+            Some(Ok(_)) => None,
         };
-        let Some(result) = &page.data else {
+        if let Some(kind) = err_kind {
+            if let Some(removed) = self.pages.remove(&key) {
+                self.lru.remove(&(removed.stamp, key));
+                self.stats.bytes = self.stats.bytes.saturating_sub(key.2);
+                self.record_failure(key, &removed.source, kind);
+            }
+            return Err(io::Error::from(kind));
+        }
+        let Some(page) = self.pages.get_mut(&key) else {
             return Ok(None);
         };
         if page.stamp != self.tick {
@@ -382,7 +432,9 @@ impl PageCache {
         }
         self.lru.insert((page.stamp, key));
         self.stats.hits += 1;
-        let bytes = result.as_ref().map_err(|e| io::Error::from(e.kind()))?;
+        let Some(Ok(bytes)) = &page.data else {
+            return Ok(None);
+        };
         Ok(Some(&bytes[range.start + offset - start..]))
     }
 }

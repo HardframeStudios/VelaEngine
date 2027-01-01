@@ -511,6 +511,9 @@ impl Raycaster {
 
     /// Intersect against all geometries and sphere clouds in an extracted [`RenderList`], returning the closest hit.
     pub fn intersect_list(&self, list: &RenderList) -> Option<Hit> {
+        if self.layers == 0 {
+            return None;
+        }
         let dir = self.direction.try_normalize()?;
         let start = self.origin + dir * self.near.max(0.0);
         let max_dist = (self.far - self.near.max(0.0)).max(0.0);
@@ -522,6 +525,9 @@ impl Raycaster {
         for b in list.batches() {
             let geom = &b.geometry;
             for idx in b.instances.clone() {
+                if list.instance_layers_at(idx as usize) & self.layers == 0 {
+                    continue;
+                }
                 let Some(inst) = list.instance_at(idx as usize) else {
                     continue;
                 };
@@ -541,7 +547,11 @@ impl Raycaster {
         #[cfg(feature = "clouds")]
         for b in list.cloud_batches() {
             let data = &b.cloud.data;
+            let batch_layers = b.cloud.layers;
             for idx in b.instances.clone() {
+                if list.cloud_layers_at(idx as usize, batch_layers) & self.layers == 0 {
+                    continue;
+                }
                 let inst = list.cloud_instances()[idx as usize];
                 let obj = list.cloud_objects()[idx as usize];
                 raycast_cloud_inst(

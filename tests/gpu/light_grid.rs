@@ -228,3 +228,56 @@ fn rect_area_strip_produces_elongated_highlight_and_zero_backface() -> anyhow::R
     );
     Ok(())
 }
+
+/// Cells without room for their lights evaluate them all: the same picture, only slower. The
+/// list grows until none is left, or not at all if it may not.
+#[cfg(all(feature = "gpu", not(target_arch = "wasm32")))]
+#[test]
+fn light_list_grows_to_what_the_cells_ask_for() -> anyhow::Result<()> {
+    use vela::{
+        gpu::wgpu as w,
+        lighting::{LightingPipeline, STAGE_CLUSTERED_LIGHTS, STAGE_HDR},
+        prelude::*,
+    };
+    let Some(lease) = crate::support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8Unorm;
+    let target = crate::support::target(&device, format, [128, 128]);
+    let view = target.create_view(&Default::default());
+    let mut scene = Scene::new();
+    let camera = (scene.add("camera").at(0., 2., 6.))
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(50., 0.1, 50.))
+        .id();
+    let floor = Geometry::box_geometry(12., 0.1, 12.)?;
+    let grey = Material::metal(Vec3::splat(0.5), 0.8);
+    scene.add("floor").with(Mesh::new(floor, grey));
+    for i in 0..40u8 {
+        let (x, z) = (f32::from(i % 8) - 3.5, f32::from(i / 8) - 2.);
+        (scene.add("lamp").at(x, 1., z)).with(PointLight::new(Vec3::ONE, 0.3, 20.));
+    }
+    let mut run = |most| -> anyhow::Result<_> {
+        let mut pipe = LightingPipeline::new(&device, &queue, format, 128, 128, 64);
+        pipe.settings.stages = STAGE_HDR | STAGE_CLUSTERED_LIGHTS;
+        pipe.settings.light_grid.max_culled_entries = 1024;
+        pipe.settings.light_grid.max_grown_entries = most;
+        let mut pictures = Vec::with_capacity(4);
+        for _ in 0..4 {
+            pipe.render(&queue, &mut scene, camera, &view)?;
+            pictures.push(crate::support::read_pixels(&device, &queue, &target)?);
+        }
+        let demand = &pipe.renderer.grid_demand;
+        Ok((pictures, demand.full_cells, demand.entries))
+    };
+    let (fixed, full, asked) = run(0)?;
+    assert!(full > 0 && asked > 1024, "{full} cells, {asked}");
+    let (grown, full, asked) = run(1 << 20)?;
+    assert!(full == 0 && asked > 1024, "{full} cells, {asked}");
+    for picture in &grown {
+        let far = (picture.iter().zip(&fixed[0])).any(|(a, b)| a.abs_diff(*b) > 1);
+        assert!(!far, "the picture changes with the length of the list");
+    }
+    Ok(())
+}

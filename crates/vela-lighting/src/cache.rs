@@ -16,6 +16,10 @@ pub struct CascadeCacheConfig {
     pub enabled: bool,
     /// Radius margin multiplier so gentle camera motion stays inside cached static bounds.
     pub padding_scale: f32,
+    /// Maximum padded static pages to fill per frame (0 = unlimited). On
+    /// excess misses draw the live receiver footprint, never a stale page.
+    /// Trades extra draws on subsequent frames for smaller simultaneous fills.
+    pub static_fill_budget: u8,
     /// Snap static cache centers to coarse light-space pages (in shadow texels).
     pub page_snap_texels: u32,
     /// Maximum projected ground displacement in cached texels per layer.
@@ -43,6 +47,7 @@ impl Default for CascadeCacheConfig {
         Self {
             enabled: true,
             padding_scale: 1.18,
+            static_fill_budget: 0,
             page_snap_texels: 32,
             sun_error_texels: 0.5,
             sun_cos_epsilon: 0.999995,
@@ -94,12 +99,21 @@ pub struct ShadowCachePlan {
     pub caching_active: bool,
     /// Bit `i` is 1 when cascade `i` must re-render static casters into its cached layer.
     pub rebuild_static_mask: u8,
+    /// Static casters drawn just for the current view, not reusable pages.
+    pub transient_static_mask: u8,
     /// Bit `i` is 1 when cascade `i` was a cache hit this frame (for debug visualization & telemetry).
     pub hit_mask: u8,
     /// Bit `i` is 1 when the layer of cascade `i` drawn every frame matches its cached one cleanly.
     pub composite_clean_mask: u8,
     pub frame_hits: u32,
     pub frame_misses: u32,
+}
+
+impl ShadowCachePlan {
+    /// Layers whose static depth must be overwritten, including one-frame draws.
+    pub fn raster_static_mask(self) -> u8 {
+        self.rebuild_static_mask | self.transient_static_mask
+    }
 }
 
 /// Dual-state static/movable shadow cache across all cascades.
@@ -300,6 +314,19 @@ impl ShadowCache {
             }
         }
 
+        let budget = u32::from(cache_cfg.static_fill_budget);
+        if budget > 0 {
+            // Fill the largest pages first. On a burst of misses the cheaper
+            // near layers can use the tightly culled live cut until their turn.
+            // A transient layer must remain invalid even after GPU submission.
+            while plan.rebuild_static_mask.count_ones() > budget {
+                let i = plan.rebuild_static_mask.trailing_zeros() as usize;
+                plan.rebuild_static_mask &= !(1 << i);
+                plan.transient_static_mask |= 1 << i;
+                self.entries[i].pending_valid = false;
+                cascades.slices[i] = cascades.movable_slices[i];
+            }
+        }
         plan
     }
 

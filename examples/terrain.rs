@@ -5,21 +5,26 @@
 //! do, and `O` adds GPU occlusion culling: ranges of clusters hidden behind the
 //! mountains in front of them are not drawn either. `C` switches clusters off.
 
-//! Add `--features showcase` for baked skylight and mapped surfaces.
+//! Load a baked field with `--alpine FILE` (N toggles it); use
+//! `--replace-gtao` to trade screen-space AO for cached terrain visibility.
+//! Live NPU weather is automatic in the window. `--no-npu` keeps the stock scene.
+//! Add `--transport` to compute surface lighting and integrated valley mist.
+#[path = "terrain_sim/alpine.rs"]
+pub mod alpine_field;
 #[path = "terrain_sim/bench.rs"]
 pub mod bench;
 #[path = "shared/feedback.rs"]
 pub mod feedback;
 #[path = "terrain_sim/hud.rs"]
 pub mod hud;
-#[cfg(any(
-    feature = "ibl",
-    all(feature = "textured-geometry", feature = "texture-rgba8")
-))]
+#[path = "shared/outdoor_fields.rs"]
+pub mod outdoor_fields;
 #[path = "shared/outdoors.rs"]
 pub mod outdoors;
 #[path = "garden_sim/report.rs"]
 pub mod report;
+#[path = "shared/weather.rs"]
+pub mod weather;
 
 use anyhow::{Context, Result};
 use std::{
@@ -28,7 +33,7 @@ use std::{
 };
 use vela::{
     devtools::{LiveBridge, LiveTarget},
-    diagnostics::FrameTimes,
+    diagnostics::FrameWork,
     gpu::{self, wgpu as w},
     hud::Hud,
     lighting::{LightingPipeline, OcclusionStats, PassTimings, gpu::Occlusion, sun_from_light},
@@ -45,10 +50,13 @@ pub const HEIGHT: u32 = 720;
 /// Side of the square terrain in meters.
 pub const EXTENT: f32 = 1600.0;
 
-#[derive(Clone, Debug)]
 pub struct Options {
     /// Quads per side: `size * size * 2` triangles.
     pub size: u32,
+    pub weather: weather::Options,
+    pub alpine: Option<String>,
+    pub ambient: outdoor_fields::Ambient,
+    pub dump_heights: Option<String>,
     pub cluster_triangles: u32,
     /// Use Stage 2 flat clusters instead of Stage 3 watertight virtualized DAG.
     pub flat_clusters: bool,
@@ -76,11 +84,17 @@ pub struct Options {
     pub json: Option<String>,
     pub compare: Option<String>,
     pub port: Option<u16>,
+    pub render_method: vela::lighting::RenderMethod,
+    pub msaa_samples: u32,
 }
 impl Default for Options {
     fn default() -> Self {
         Self {
             size: 1500,
+            weather: weather::Options::default(),
+            alpine: None,
+            ambient: outdoor_fields::Ambient::Screen,
+            dump_heights: None,
             cluster_triangles: vela::clusters::CLUSTER_TRIANGLES,
             flat_clusters: false,
             stream_budget_kb: None,
@@ -94,7 +108,7 @@ impl Default for Options {
             single: false,
             micro: false,
             save: false,
-            vsync: false,
+            vsync: vela::gpu::DEFAULT_VSYNC,
             hud: true,
             headless: false,
             benchmark: false,
@@ -103,15 +117,26 @@ impl Default for Options {
             json: None,
             compare: None,
             port: None,
+            render_method: vela::lighting::RenderMethod::default(),
+            msaa_samples: 1,
         }
     }
 }
 pub fn parse_args() -> Result<Options> {
     let mut o = Options::default();
+    #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+    let mut auto_weather = true;
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
         let mut value = |name: &str| it.next().with_context(|| format!("{name} needs a value"));
         match arg.as_str() {
+            #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+            "--no-npu" => auto_weather = false,
+            "--alpine" => o.alpine = Some(value("--alpine")?),
+            "--weather" | "--weather-live" | "--weather-off" | "--weather-hz"
+            | "--weather-field-hz" | "--plugin" => o.weather.parse(&arg, value(&arg)?)?,
+            "--replace-gtao" | "--no-gtao" => o.ambient.select(&arg)?,
+            "--dump-heights" => o.dump_heights = Some(value("--dump-heights")?),
             "--size" => o.size = value("--size")?.parse::<u32>()?.clamp(16, 4000),
             "--cluster" => o.cluster_triangles = value("--cluster")?.parse::<u32>()?.max(1),
             "--flat-clusters" => o.flat_clusters = true,
@@ -128,6 +153,12 @@ pub fn parse_args() -> Result<Options> {
             "--json" => o.json = Some(value("--json")?),
             "--compare" => o.compare = Some(value("--compare")?),
             "--port" => o.port = Some(value("--port")?.parse()?),
+            "--method" => {
+                let raw = value("--method")?;
+                o.render_method = vela::lighting::RenderMethod::from_key(&raw)
+                    .ok_or_else(|| anyhow::anyhow!("unknown render method `{raw}`"))?;
+            }
+            "--msaa" => o.msaa_samples = value("--msaa")?.parse()?,
             "--whole" | "--no-clusters" => o.clustered = false,
             "--clusters" => o.clustered = true,
             "--clustered-shadows" => o.clustered_shadows = true,
@@ -144,9 +175,22 @@ pub fn parse_args() -> Result<Options> {
             "--headless" => o.headless = true,
             "--benchmark" => (o.benchmark, o.headless) = (true, true),
             "--vsync" => o.vsync = true,
+            "--no-vsync" => o.vsync = false,
             "--no-hud" => o.hud = false,
             other => anyhow::bail!("unknown option: {other}"),
         }
+    }
+    #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+    if auto_weather
+        && o.dump_heights.is_none()
+        && !o.headless
+        && o.alpine.is_none()
+        && o.ambient != outdoor_fields::Ambient::Replace
+        && o.weather
+            .auto(&mut o.render_method, weather::protocol::TERRAIN)
+        && !std::env::args_os().any(|arg| arg == "--size")
+    {
+        o.size = 1024;
     }
     Ok(o)
 }
@@ -158,7 +202,6 @@ pub fn ground(x: f32, z: f32) -> f32 {
         + 5.0 * (x * 0.09).cos() * (z * 0.11).sin()
         + 2.1 * (x * 0.17 + z * 0.13).sin().abs() * (z * 0.22 - x * 0.05).cos()
 }
-#[cfg(all(feature = "textured-geometry", feature = "texture-rgba8"))]
 pub fn alpine(u: f32, v: f32) -> outdoors::relief::Sample {
     use outdoors::relief::{Sample, noise};
     let x = (u - 0.5) * EXTENT;
@@ -272,6 +315,8 @@ pub struct TerrainDemo {
     pub device: w::Device,
     pub queue: w::Queue,
     pub pipeline: LightingPipeline,
+    pub alternative: Option<alpine_field::Alternative>,
+    pub weather: Option<weather::Weather>,
     pub hud: Hud,
     pub overlay: hud::Overlay,
     pub scene: Scene,
@@ -286,7 +331,6 @@ pub struct TerrainDemo {
     pub yaw: f32,
     pub pitch: f32,
     pub paused: bool,
-    pub frames: FrameTimes<120>,
     pub last: Option<Instant>,
     pub time: Time,
     pub status: String,
@@ -294,7 +338,7 @@ pub struct TerrainDemo {
 }
 impl TerrainDemo {
     pub fn new(
-        opts: Options,
+        mut opts: Options,
         adapter: &w::Adapter,
         format: w::TextureFormat,
         (width, height): (u32, u32),
@@ -333,6 +377,8 @@ impl TerrainDemo {
         let sun = Vec3::new(0.58, 0.76, 0.4);
         let sky = Vec3::new(0.35, 0.41, 0.57);
         let earth = Vec3::new(0.13, 0.095, 0.07);
+        pipeline.settings.render_method = opts.render_method;
+        pipeline.settings.render_config.forward_plus.msaa_samples = opts.msaa_samples;
         pipeline
             .settings
             .set_stage(vela::lighting::STAGE_HEIGHT_FOG, true);
@@ -347,12 +393,6 @@ impl TerrainDemo {
         };
         #[cfg(feature = "ibl")]
         outdoors::skylight(&mut pipeline, &queue, sun, sky, earth)?;
-        #[cfg(not(all(feature = "textured-geometry", feature = "texture-rgba8")))]
-        let mountain = {
-            pipeline.settings.surface_grain = 0.8;
-            Mesh::new(geometry.clone(), 0x847456).with_surface_detail(SurfaceDetail::WeatheredStone)
-        };
-        #[cfg(all(feature = "textured-geometry", feature = "texture-rgba8"))]
         let mountain = {
             outdoors::relief::install(&mut pipeline, &queue, 1024, alpine)?;
             Mesh::new(
@@ -388,7 +428,30 @@ impl TerrainDemo {
         pipeline.settings.clustered_shadows = opts.clustered_shadows;
         pipeline.list.table.force_rebuild = !opts.retained_table;
         pipeline.renderer.occlusion = opts.occlusion.then(|| Occlusion::new(&device));
+        let alternative = {
+            let saved = opts
+                .ambient
+                .configure(&mut pipeline.settings, opts.alpine.is_some())?;
+            opts.alpine
+                .as_deref()
+                .map(|path| alpine_field::Alternative::install(&mut pipeline, &queue, path, saved))
+                .transpose()?
+        };
+        let cam_pos = Vec3::new(76., ground(76., 0.) + 12., 0.);
+        let weather = {
+            scene.update_world();
+            let light = sun_from_light(Light::from_scene(&scene), pipeline.sun_radius);
+            opts.weather.install(
+                &mut pipeline,
+                &queue,
+                weather::protocol::TERRAIN,
+                cam_pos,
+                light,
+            )?
+        };
         Ok(Self {
+            weather,
+            alternative,
             clustered: opts.clustered,
             opts,
             device,
@@ -401,11 +464,10 @@ impl TerrainDemo {
             terrain,
             geometry,
             build_ms,
-            cam_pos: Vec3::new(76., ground(76., 0.) + 12., 0.),
+            cam_pos,
             yaw: 0.96,
             pitch: -0.22,
             paused: false,
-            frames: FrameTimes::default(),
             last: None,
             time: Time::default(),
             status: String::with_capacity(256),
@@ -443,7 +505,6 @@ impl TerrainDemo {
         let now = Instant::now();
         let wall = self.last.map_or(Duration::ZERO, |t| now.duration_since(t));
         self.last = Some(now);
-        self.frames.record(wall);
         self.time.frame += 1;
         self.time.delta = wall;
         self.time.elapsed += wall;
@@ -478,6 +539,21 @@ impl TerrainDemo {
         };
         view.capture(&mut self.scene, self.camera, width, height)?;
         let sun = sun_from_light(Light::from_scene(&self.scene), self.pipeline.sun_radius);
+        if let Some(weather) = &mut self.weather {
+            if self.opts.benchmark && self.time.frame == u64::from(self.opts.warmup) + 1 {
+                weather.stats = weather::Stats::default();
+            }
+            let dt = if self.paused { 0. } else { wall.as_secs_f64() };
+            if let Err(error) = weather.advance(&self.queue, self.cam_pos, sun, dt, wall) {
+                if self.opts.benchmark {
+                    return Err(error.context("weather worker failed during Terrain benchmark"));
+                }
+                eprintln!("Weather worker failed; using native GPU rendering: {error:#}");
+                self.pipeline.renderer.set_surface_shader(None);
+                self.weather = None;
+                self.opts.weather = weather::Options::default();
+            }
+        }
         let settings = self.pipeline.settings;
         self.pipeline.sync_shadow_cache(&mut extractor);
         extractor.extract(&self.scene, &view, sun, &settings, width, height);
@@ -502,8 +578,19 @@ impl TerrainDemo {
             .latest_stats
             .resident_groups;
         let view_stats = view.stats();
-        let sum = self.frames.summary();
         let timings = extractor.telemetry.timings;
+        let work = FrameWork {
+            cpu_ms: Some(cpu_ms),
+            gpu_ms: timings.total_ms(),
+            ..Default::default()
+        };
+        let work = self
+            .weather
+            .as_ref()
+            .map_or(work, |weather| weather.frame_work(work));
+        let diagnostics = &mut self.devtools.inspector.diagnostics;
+        diagnostics.record(wall, work);
+        let sum = diagnostics.frames.summary();
         let occlusion_stats = extractor.telemetry.occlusion;
         let triangles = self.geometry.indices().len() / 3;
         if self.opts.hud {
@@ -593,6 +680,10 @@ impl TerrainDemo {
             vela::simd::level().name(),
         );
         let _ = write!(self.status, "{line1} | {line2}");
+        if let Some(weather) = &self.weather {
+            self.status.push_str(" | ");
+            self.status.push_str(weather.readout());
+        }
         self.queue.submit([encoder.finish()]);
         publish_terrain_devtools(&mut self.devtools, &stats);
         (self.pipeline.list, self.pipeline.extractor) = (view, extractor);
@@ -613,7 +704,7 @@ pub fn run_headless(opts: Options) -> Result<()> {
         ),
     )?;
     let format = w::TextureFormat::Rgba8UnormSrgb;
-    let mut demo = TerrainDemo::new(opts.clone(), &adapter, format, (WIDTH, HEIGHT))?;
+    let mut demo = TerrainDemo::new(opts, &adapter, format, (WIDTH, HEIGHT))?;
     let texture = demo.device.create_texture(&w::TextureDescriptor {
         label: Some("vela terrain offscreen"),
         size: w::Extent3d {
@@ -629,8 +720,8 @@ pub fn run_headless(opts: Options) -> Result<()> {
         view_formats: &[],
     });
     let view = texture.create_view(&Default::default());
-    let frames = opts.frames.unwrap_or(120).max(20);
-    if opts.benchmark || opts.micro {
+    let frames = demo.opts.frames.unwrap_or(120).max(20);
+    if demo.opts.benchmark || demo.opts.micro {
         bench::run(&mut demo, &adapter.get_info(), &view)?;
     } else {
         for _ in 0..frames {
@@ -639,9 +730,9 @@ pub fn run_headless(opts: Options) -> Result<()> {
         }
         println!("{}", demo.status);
     }
-    if let Some(path) = &opts.output {
+    if let Some(path) = demo.opts.output.take() {
         demo.draw(&view, WIDTH, HEIGHT)?;
-        vela::devtools::readback::save_image(&demo.device, &demo.queue, &texture, path)?;
+        vela::devtools::readback::save_image(&demo.device, &demo.queue, &texture, &path)?;
     }
     Ok(())
 }
@@ -716,6 +807,16 @@ impl vela::preview::WindowHost for TerrainHost {
         } = event
             && event.state.is_pressed()
         {
+            if !event.repeat
+                && let Some(weather) = &mut self.demo.weather
+                && weather.key(
+                    event.physical_key,
+                    &mut self.demo.pipeline,
+                    &self.demo.queue,
+                )
+            {
+                return Ok(());
+            }
             let mut command = None;
             match event.logical_key {
                 Key::Named(NamedKey::Escape) => events.exit(),
@@ -737,7 +838,20 @@ impl vela::preview::WindowHost for TerrainHost {
                     "c" => command = Some(hud::Command::Clusters),
                     "o" => command = Some(hud::Command::Occlusion),
                     "v" => command = Some(hud::Command::Vsync),
+                    "n" => {
+                        if let Some(other) = &mut self.demo.alternative {
+                            other.swap(&mut self.demo.pipeline)?;
+                        }
+                    }
                     "h" => self.demo.opts.hud = !self.demo.opts.hud,
+                    "r" => {
+                        let all = vela::lighting::RenderMethod::all_available();
+                        let idx = all
+                            .iter()
+                            .position(|&m| m == self.demo.pipeline.settings.render_method)
+                            .unwrap_or(0);
+                        self.demo.pipeline.settings.render_method = all[(idx + 1) % all.len()];
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -751,12 +865,31 @@ impl vela::preview::WindowHost for TerrainHost {
 }
 
 fn main() -> Result<()> {
+    #[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+    if vela_npu::example_worker()? {
+        return Ok(());
+    }
     let opts = parse_args()?;
+    if let Some(path) = &opts.dump_heights {
+        return weather::dump_heights(path, alpine_field::SIDE, EXTENT, ground);
+    }
+    opts.weather
+        .validate(opts.render_method, opts.alpine.is_some())?;
+    anyhow::ensure!(
+        opts.weather.source.is_none() || !opts.benchmark || opts.single,
+        "weather benchmarks require --single"
+    );
     if opts.headless {
         return run_headless(opts);
     }
+    let title = "Vela · Terrain Clusters & GPU Hi-Z Occlusion | WASD/Arrows | C: clusters | O: occlusion | V: VSync | Space: pause";
+    let title = if opts.weather.source.is_some() {
+        weather::TERRAIN_TITLE
+    } else {
+        title
+    };
     let cfg = vela::preview::WindowConfig {
-        title: "Vela · Terrain Clusters & GPU Hi-Z Occlusion | WASD/Arrows | C: clusters | O: occlusion | V: VSync | Space: pause".into(),
+        title: title.into(),
         size: [WIDTH, HEIGHT],
         vsync: opts.vsync,
         frames: opts.frames,

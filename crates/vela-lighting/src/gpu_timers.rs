@@ -136,6 +136,11 @@ impl TimerSlot {
 
 pub struct StageTimers {
     pub defer_finish: bool,
+    /// True on Apple Metal, where resolving a final render pass's `endOfFragment` counter
+    /// in the same command buffer can read stale/zero ticks before fragment retirement.
+    pub is_metal: bool,
+    /// True if the most recently recorded span in the active frame was a render pass.
+    pub last_span_render: bool,
     /// One-shot interval through the last scene pass or, when present, display composite.
     #[cfg(feature = "frame-timing")]
     pub frame_ms: Option<f32>,
@@ -165,6 +170,8 @@ impl StageTimers {
         let ring = std::array::from_fn(|_| TimerSlot::new(device));
         Some(Self {
             defer_finish: false,
+            is_metal: device.adapter_info().backend == w::Backend::Metal,
+            last_span_render: false,
             #[cfg(feature = "frame-timing")]
             frame_ms: None,
             #[cfg(feature = "frame-timing")]
@@ -414,6 +421,7 @@ impl StageTimers {
         self.frame_mask = 0;
         self.span_count = 0;
         self.open_spans = [INVALID_SPAN; STAGE_SLOTS];
+        self.last_span_render = false;
         self.active_slot = None;
         let _ = self.ensure_active_slot();
         self.latest
@@ -423,6 +431,7 @@ impl StageTimers {
         let base = self.alloc_span(slot)?;
         let active = self.active_slot?;
         self.frame_mask |= 1u32 << slot;
+        self.last_span_render = true;
         Some(w::RenderPassTimestampWrites {
             query_set: &self.ring[active].queries,
             beginning_of_pass_write_index: Some(base),
@@ -434,6 +443,7 @@ impl StageTimers {
         let base = self.alloc_span(slot)?;
         let active = self.active_slot?;
         self.frame_mask |= 1u32 << slot;
+        self.last_span_render = false;
         Some(w::ComputePassTimestampWrites {
             query_set: &self.ring[active].queries,
             beginning_of_pass_write_index: Some(base),
@@ -465,6 +475,7 @@ impl StageTimers {
         }
         self.open_spans[slot] = INVALID_SPAN;
         self.frame_mask |= 1u32 << slot;
+        self.last_span_render = true;
         let base = u32::from(span) * 2;
         Some(w::RenderPassTimestampWrites {
             query_set: &self.ring[active].queries,
@@ -497,6 +508,7 @@ impl StageTimers {
         }
         self.open_spans[slot] = INVALID_SPAN;
         self.frame_mask |= 1u32 << slot;
+        self.last_span_render = false;
         let base = u32::from(span) * 2;
         Some(w::ComputePassTimestampWrites {
             query_set: &self.ring[active].queries,
@@ -550,6 +562,8 @@ impl StageTimers {
         self.frame_mask = 0;
         self.span_count = 0;
         self.open_spans = [INVALID_SPAN; STAGE_SLOTS];
+        let last_render = self.last_span_render;
+        self.last_span_render = false;
         let composite_bit = {
             #[cfg(feature = "frame-timing")]
             {
@@ -560,7 +574,8 @@ impl StageTimers {
                 1u32 << SLOT_POST
             }
         };
-        if slot.inflight_mask & composite_bit != 0 {
+        let tail_render = self.is_metal && last_render;
+        if (slot.inflight_mask & composite_bit) != 0 || tail_render {
             // The final fragment timestamp may still be stale when Metal
             // resolves counters in the same submission. Keep this ring slot
             // reserved and copy it in the next submission while another ring

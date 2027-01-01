@@ -125,7 +125,10 @@ impl LightingPipeline {
     pub fn settle_split(&mut self, settings: &mut super::LightingSettings) {
         #[cfg(feature = "hdr")]
         {
-            settings.split_cutouts = settings.split_cutouts && self.renderer.solid_ready();
+            settings.split_cutouts = (settings.split_cutouts
+                || (settings.render_method == super::RenderMethod::Hybrid
+                    && settings.render_config.hybrid.enable_solid_hsr))
+                && self.renderer.solid_ready();
         }
         #[cfg(feature = "csm")]
         {
@@ -154,7 +157,9 @@ impl LightingPipeline {
         lod_fade: f32,
     ) -> Coverage {
         #[cfg(feature = "hdr")]
-        let prepass = settings.hdr.enabled && settings.stage_enabled(super::STAGE_HDR);
+        let prepass = settings.hdr.enabled
+            && settings.stage_enabled(super::STAGE_HDR)
+            && settings.render_method.uses_hdr_pipeline();
         #[cfg(not(feature = "hdr"))]
         let prepass = false;
         let mut stream = std::mem::take(&mut self.color);

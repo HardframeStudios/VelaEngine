@@ -285,6 +285,9 @@ impl Default for LocalShadowConfig {
     }
 }
 
+/// Most lights that [`LightGridConfig::max_lights_per_cell`] can ask for.
+pub const MAX_LIGHTS_PER_CELL: u32 = 4096;
+
 /// Configuration for the 3D logarithmic froxel light culling grid.
 #[derive(Clone, Copy, Debug)]
 pub struct LightGridConfig {
@@ -295,8 +298,15 @@ pub struct LightGridConfig {
     /// Logarithmic Z-slice distribution scale (`4.0` = depth doubles every 4 slices).
     pub log_z_scale: f32,
     pub max_distance: f32,
+    /// A cell in reach of more lights keeps the brightest, up to [`MAX_LIGHTS_PER_CELL`]. To pick
+    /// them costs more than to evaluate them: a small number loses light and may be slower.
     pub max_lights_per_cell: u32,
+    /// Entries of the light lists of all cells together, four bytes each. The list starts with
+    /// this many and grows when a frame needs more, see [`Self::max_grown_entries`].
     pub max_culled_entries: u32,
+    /// How far the list may grow. A cell that finds no room evaluates every light of the scene,
+    /// which looks the same and costs several times the frame. `0` keeps the list as it is.
+    pub max_grown_entries: u32,
 }
 
 impl Default for LightGridConfig {
@@ -307,8 +317,9 @@ impl Default for LightGridConfig {
             z_slices: 32,
             log_z_scale: 4.0,
             max_distance: 800.0,
-            max_lights_per_cell: 128,
+            max_lights_per_cell: 1024,
             max_culled_entries: 1_048_576,
+            max_grown_entries: 1 << 25,
         }
     }
 }

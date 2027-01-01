@@ -1,6 +1,75 @@
 use super::*;
 
+impl VolumetricGpuState {
+    pub fn froxel_lut_view(&self) -> &w::TextureView {
+        #[cfg(feature = "external-froxels")]
+        if let Some(view) = &self.external_froxels {
+            return view;
+        }
+        self.integrated_view.as_ref().unwrap_or(&self.dummy_3d_view)
+    }
+
+    pub fn god_rays_view(&self) -> &w::TextureView {
+        self.god_rays_view.as_ref().unwrap_or(&self.dummy_2d_view)
+    }
+
+    pub fn half_depth_view(&self) -> &w::TextureView {
+        self.vol_pyramid
+            .levels
+            .first()
+            .unwrap_or(&self.dummy_r32_view)
+    }
+}
+
 impl LitRenderer {
+    /// Supply a complete RGBA16F 3D volume (premultiplied scatter RGB, transmission A)
+    /// at the far edges of `settings.froxel_fog` slices. Set before `upload_frame`.
+    /// Keep the composite and far handoff, but skip GPU scatter and integration.
+    #[cfg(feature = "external-froxels")]
+    pub fn set_external_froxels(&mut self, view: Option<w::TextureView>) {
+        self.volumetric.external_camera = None;
+        if self.volumetric.external_froxels != view {
+            self.volumetric.external_froxels = view;
+            self.volumetric.external_dirty = true;
+            self.volumetric.history_valid = false;
+        }
+    }
+
+    /// Sample a volume produced asynchronously from `camera`. Updating only
+    /// the pose does not rebuild bind groups or allocate another texture.
+    #[cfg(feature = "external-froxels")]
+    pub fn set_external_froxels_from(
+        &mut self,
+        view: w::TextureView,
+        camera: crate::CameraSliceInput,
+    ) {
+        self.set_external_froxels(Some(view));
+        self.volumetric.external_camera = Some(camera);
+    }
+
+    pub fn volume_compute_mask(&self, stages: u32) -> u32 {
+        #[cfg(feature = "external-froxels")]
+        if self.volumetric.external_froxels.is_some() {
+            return stages & !crate::STAGE_FROXEL_FOG;
+        }
+        stages
+    }
+
+    pub fn froxel_dimensions(&self, inputs: &FrameInputs<'_>) -> [u32; 4] {
+        let grid = inputs.settings.froxel_fog;
+        #[cfg(feature = "external-froxels")]
+        if let Some(view) = &self.volumetric.external_froxels {
+            let size = view.texture().size();
+            return [
+                size.width,
+                size.height,
+                size.depth_or_array_layers,
+                grid.tile_pixel_shift,
+            ];
+        }
+        grid.grid_dims(inputs.width, inputs.height)
+    }
+
     /// Bind a custom 2D texture array of spotlight cookie/gobo projection maps
     /// (indexed by 0-based `SpotLight::cookie_map`). Pass `None` to restore the white fallback.
     #[cfg(feature = "spot-cookies")]
@@ -121,6 +190,12 @@ impl LitRenderer {
         }
 
         self.lit_bg = build_lit_bg(self.lit_bind_inputs());
+        #[cfg(feature = "render-hybrid")]
+        {
+            let mut inputs = self.lit_bind_inputs();
+            inputs.layout = &self.lit_compute_bgl;
+            self.lit_compute_bg = build_lit_bg(inputs);
+        }
         #[cfg(feature = "hdr-transparency")]
         {
             self.blend_lit_bg = None;
@@ -288,9 +363,20 @@ impl LitRenderer {
         #[cfg(feature = "hdr")]
         {
             let settings = &inputs.settings;
-            let hdr_on = settings.hdr.enabled && settings.stage_enabled(crate::STAGE_HDR);
+            let hdr_on = settings.hdr.enabled
+                && settings.stage_enabled(crate::STAGE_HDR)
+                && settings.render_method.uses_hdr_pipeline();
+            #[cfg(feature = "render-hybrid")]
+            let method_hdr = if settings.render_method == crate::RenderMethod::Hybrid {
+                crate::gpu_hybrid::hybrid_uses_compute_resolve(settings, w, h, self.discrete_gpu)
+            } else {
+                settings.render_method.needs_hdr_scratch()
+            };
+            #[cfg(not(feature = "render-hybrid"))]
+            let method_hdr = settings.render_method.needs_hdr_scratch();
             let hdr_scratch = hdr_on
                 && (settings.hdr.linear_output
+                    || method_hdr
                     || (settings.hdr.edge_aa && settings.debug_view == crate::DebugView::Lit));
             #[cfg(feature = "mip-blur")]
             let mip_levels = crate::gpu_mip_blur::required_mip_levels(hdr_on, settings, w, h);
@@ -372,10 +458,11 @@ impl LitRenderer {
                 dirty = true;
             }
             let max_entries = ((storage_limit / 4) as u32).max(1);
-            let need_entries = inputs
-                .settings
-                .light_grid
-                .max_culled_entries
+            self.grid_demand.poll();
+            let grid = &inputs.settings.light_grid;
+            let need_entries = self
+                .grid_demand
+                .wanted(grid.max_culled_entries, grid.max_grown_entries)
                 .clamp(1024.min(max_entries), max_entries);
             if need_entries > self.indices_capacity {
                 self.indices_capacity = need_entries
@@ -391,7 +478,12 @@ impl LitRenderer {
             }
         }
 
-        let vol_mask = inputs.settings.stages & LightingSettings::compiled_stage_mask();
+        #[cfg(feature = "external-froxels")]
+        {
+            dirty |= std::mem::take(&mut self.volumetric.external_dirty);
+        }
+        let vol_mask = self
+            .volume_compute_mask(inputs.settings.stages & LightingSettings::compiled_stage_mask());
         let shared_pyr = self.occlusion.is_some();
         if let Some(occ) = &mut self.occlusion {
             let ext = [w, h];

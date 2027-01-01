@@ -25,6 +25,8 @@ pub mod light_grid;
 pub mod limits;
 #[cfg(all(feature = "gpu-liquid", not(target_arch = "wasm32")))]
 pub mod liquid;
+#[cfg(all(feature = "npu", not(target_arch = "wasm32")))]
+pub mod neural_lighting;
 pub mod optics;
 #[cfg(all(
     feature = "packed-vertices",
@@ -36,6 +38,7 @@ pub mod particles;
 pub mod post;
 pub mod prewarm;
 pub mod prewarm_scene;
+pub mod render_methods;
 pub mod renderer;
 #[cfg(all(feature = "gpu-sand", not(target_arch = "wasm32")))]
 pub mod sand;

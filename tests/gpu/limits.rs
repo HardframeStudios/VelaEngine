@@ -3,10 +3,9 @@
 #![cfg(all(feature = "gpu", feature = "lighting", not(target_arch = "wasm32")))]
 use crate::support;
 use anyhow::{Result, ensure};
-use std::sync::{Arc, Mutex, PoisonError};
 use vela::{
     gpu::{self, wgpu as w},
-    lighting::{LightingPipeline, passes::all_pass_contracts},
+    lighting::{LightingPipeline, RenderMethod, passes::all_pass_contracts},
     shader::{ShaderContract, StageResources},
 };
 
@@ -22,22 +21,18 @@ fn errors(lease: &support::Lease, need: StageResources) -> Result<Vec<String>> {
     limits.max_storage_textures_per_shader_stage = need.storage_textures;
     limits.max_uniform_buffers_per_shader_stage = need.uniform_buffers;
     let (device, queue, _pipelines) = lease.open_with(&descriptor)?;
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let sink = seen.clone();
-    device.on_uncaptured_error(Arc::new(move |error| {
-        sink.lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(error.to_string());
-    }));
-    let pipe = LightingPipeline::new(&device, &queue, FORMAT, 64, 64, 64);
+    let seen = support::record_uncaptured_errors(&device);
+    let mut pipe = LightingPipeline::new(&device, &queue, FORMAT, 64, 64, 64);
+    for &method in RenderMethod::all_available() {
+        pipe.renderer.prepare_method(method);
+    }
     // Made with the first lit surface. From then on it is one of `pipelines`.
     #[cfg(feature = "baked-light")]
     pipe.renderer.baked_light();
     pipe.pipelines().build();
     #[cfg(all(feature = "surface-shader", feature = "glsl"))]
     resolve_with_an_application(pipe, (&device, &queue))?;
-    let seen = seen.lock().unwrap_or_else(PoisonError::into_inner);
-    Ok(seen.clone())
+    Ok(support::lock(&seen).clone())
 }
 
 /// Its pipelines join `pipelines` once there is a shader.

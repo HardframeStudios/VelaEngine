@@ -95,7 +95,7 @@ impl LightingPipeline {
         #[cfg(feature = "shadow-cache")]
         let (caching, rebuild_mask, cadence, start_c) = (
             extracted.cache_plan.caching_active,
-            extracted.cache_plan.rebuild_static_mask,
+            extracted.cache_plan.raster_static_mask(),
             settings.cache.far_movable_cadence,
             settings.cache.far_movable_start_cascade as usize,
         );
@@ -563,7 +563,7 @@ impl LightingPipeline {
         #[cfg(feature = "shadow-cache")]
         let (caching, rebuild) = (
             extracted.cache_plan.caching_active,
-            extracted.cache_plan.rebuild_static_mask,
+            extracted.cache_plan.raster_static_mask(),
         );
         #[cfg(not(feature = "shadow-cache"))]
         let (caching, rebuild) = (false, 0x0Fu8);

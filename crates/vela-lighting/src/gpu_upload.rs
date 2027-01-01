@@ -106,7 +106,13 @@ impl LitRenderer {
         let hdr_cfg_on = s.hdr.enabled;
         #[cfg(not(feature = "hdr"))]
         let hdr_cfg_on = false;
-        let hdr_on = cfg!(feature = "hdr") && hdr_cfg_on && s.stage_enabled(STAGE_HDR);
+        self.render_method = s.render_method;
+        self.render_config = s.render_config;
+        self.split_cutouts_active = s.split_cutouts;
+        let hdr_on = cfg!(feature = "hdr")
+            && hdr_cfg_on
+            && s.stage_enabled(STAGE_HDR)
+            && s.render_method.uses_hdr_pipeline();
         let mut mask = s.stages & LightingSettings::compiled_stage_mask();
         if !hdr_on {
             // The forward fallback doesn't encode depth-based volume passes
@@ -116,6 +122,21 @@ impl LitRenderer {
                 | STAGE_BENT_NORMAL
                 | STAGE_CONTACT_SHADOWS
                 | crate::STAGE_VOLUMETRICS);
+        }
+        #[cfg(feature = "render-forward-plus")]
+        if s.render_method == crate::RenderMethod::ForwardPlus {
+            // Depth-only Z-prepass writes no visibility/normal G-buffer for screen-space
+            // GTAO or contact shadows. Clear their stage bits so `forward_lit.glsl` skips
+            // sampling them (avoiding stale buffers and out-of-bounds `texelFetch` on 1x1
+            // fallback views). Also invalidate any prior Hi-Z pyramid when two-phase late
+            // culling cannot run (4x MSAA or disabled depth prepass).
+            mask &= !(STAGE_GTAO | STAGE_BENT_NORMAL | STAGE_CONTACT_SHADOWS);
+            let fp = s.render_config.forward_plus;
+            if (fp.msaa_samples >= 4 || !fp.z_prepass)
+                && let Some(occ) = &mut self.occlusion
+            {
+                occ.pyramid.valid = false;
+            }
         }
         #[cfg(any(feature = "csm", feature = "contact-shadows"))]
         let sun_active = inputs.sun.radiance.max_element() > 1e-6;
@@ -254,8 +275,32 @@ impl LitRenderer {
         let mut lit = lit;
         // Upper flags.w bits are resolve options, not part of the stage mask.
         #[cfg(feature = "hdr")]
-        if self.vis_resolve.linear_output {
-            lit.flags[3] |= 1 << 16;
+        {
+            #[cfg(feature = "mip-blur")]
+            let distance_blur = self.vis_resolve.mips.is_some() && !self.vis_resolve.linear_output;
+            #[cfg(not(feature = "mip-blur"))]
+            let distance_blur = false;
+            #[cfg(feature = "render-hybrid")]
+            let method_hdr = if s.render_method == crate::RenderMethod::Hybrid {
+                let uses = crate::gpu_hybrid::hybrid_uses_compute_resolve(
+                    s,
+                    inputs.width,
+                    inputs.height,
+                    self.discrete_gpu,
+                );
+                self.hybrid_compute_resolve = uses;
+                uses
+            } else {
+                self.hybrid_compute_resolve = false;
+                s.render_method.needs_hdr_scratch()
+            };
+            #[cfg(not(feature = "render-hybrid"))]
+            let method_hdr = s.render_method.needs_hdr_scratch();
+            let raw_hdr_output = self.vis_resolve.linear_output
+                || (hdr_on && method_hdr && !self.vis_resolve.edge_aa && !distance_blur);
+            if raw_hdr_output {
+                lit.flags[3] |= 1 << 16;
+            }
         }
 
         #[cfg(feature = "csm")]
@@ -358,8 +403,12 @@ impl LitRenderer {
                 grid_dims: lit.grid_dims,
                 counts: [
                     self.active_local_lights,
-                    s.light_grid.max_lights_per_cell.clamp(1, 256),
-                    self.indices_capacity.min(s.light_grid.max_culled_entries),
+                    (s.light_grid.max_lights_per_cell)
+                        .clamp(1, crate::cluster::MAX_LIGHTS_PER_CELL),
+                    self.indices_capacity.min(self.grid_demand.wanted(
+                        s.light_grid.max_culled_entries,
+                        s.light_grid.max_grown_entries,
+                    )),
                     0,
                 ],
             };

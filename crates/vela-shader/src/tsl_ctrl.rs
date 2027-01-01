@@ -78,13 +78,21 @@ pub fn loop_range(start: Uint, end: Uint, body_fn: impl FnOnce(Uint)) {
     });
 }
 
-/// GPU `while cond { ... }` loop.
-pub fn while_(cond: Bool, body_fn: impl FnOnce()) {
+/// GPU `while` loop whose condition closure is re-evaluated before every iteration
+/// (including `Var::get`, storage loads, atomics, and `wgsl_call` helpers).
+pub fn while_(cond_fn: impl FnOnce() -> Bool, body_fn: impl FnOnce()) {
+    with_arena(|a| a.stmt_stack.push(Vec::with_capacity(8)));
+    let cond = cond_fn();
+    let cond_stmts = with_arena(|a| a.stmt_stack.pop().unwrap_or_default());
     with_arena(|a| a.stmt_stack.push(Vec::with_capacity(8)));
     body_fn();
     let body = with_arena(|a| a.stmt_stack.pop().unwrap_or_default());
     with_arena(|a| {
-        a.push_stmt(Stmt::While { cond: cond.0, body });
+        a.push_stmt(Stmt::While {
+            cond_stmts,
+            cond: cond.0,
+            body,
+        });
     });
 }
 
@@ -137,20 +145,26 @@ impl UniformRef {
     }
 }
 
-/// Bind a mutable resource read at the builder's current program point.
-/// No `Var` is exposed for this binding, so dependent expressions can share it.
-pub fn snapshot<T: TslValue>(init: NodeId) -> T {
+/// Bind an expression into an immutable `let` snapshot at the builder's current program point.
+/// No `Var` is exposed for this binding, so dependent pure expressions can share it.
+pub fn snapshot_named<T: TslValue>(name: &'static str, init: NodeId) -> T {
     let id = with_arena(|a| {
         let var_id = a.alloc_var_id();
-        a.push_stmt(Stmt::DeclVar {
+        a.push_stmt(Stmt::DeclLet {
             var_id,
-            name: Cow::Borrowed("load"),
+            name: Cow::Borrowed(name),
             ty: T::TY,
             init,
         });
         a.intern(T::TY, NodeOp::ReadVar(var_id), true)
     });
     T::from_id(id)
+}
+
+/// Bind a mutable resource read at the builder's current program point.
+/// No `Var` is exposed for this binding, so dependent expressions can share it.
+pub fn snapshot<T: TslValue>(init: NodeId) -> T {
+    snapshot_named("load", init)
 }
 
 impl StorageRef {

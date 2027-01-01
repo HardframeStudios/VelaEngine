@@ -1,6 +1,3 @@
-#ifdef VELA_APP_SURFACE
-VELA_APP_SURFACE_SOURCE
-#endif
 // `pixel` is the centre of `px`. The raster position passed as is keeps the
 // compiler from converting it to integers and back.
 Surface visible_surface(ivec2 px, vec2 pixel, uvec4 vis) {
@@ -51,6 +48,9 @@ Surface visible_surface(ivec2 px, vec2 pixel, uvec4 vis) {
     );
 #ifdef VELA_APP_SURFACE
     if (app >= 0.0) { s = app_surface(s, uint(app)); }
+#ifdef VELA_APP_MATERIAL
+    s = app_material(s);
+#endif
     return s;
 #endif
 }

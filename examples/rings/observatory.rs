@@ -152,7 +152,7 @@ impl Observatory {
             depth_stencil: None,
             multisample: Default::default(),
             multiview_mask: None,
-            cache: vela_shader::pipeline_cache!(device),
+            cache: vela::vela_shader::pipeline_cache!(device),
         });
         let uniform = device.create_buffer(&w::BufferDescriptor {
             label: Some("survey camera"),

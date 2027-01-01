@@ -374,7 +374,6 @@ fn ripples_simd_obstacle_mask_flat_pack_and_bounds() {
 #[cfg(all(feature = "aetherloom", feature = "particles"))]
 #[test]
 fn pool_burst_ring_cone_spread_aetherloom_3d_sweep_and_simd_bench() {
-    use std::time::Instant;
     use vela::particles::{
         Pool, Source,
         aetherloom::{Aetherloom, Collision, Emitter, Fields, SweepContact, Trigger},
@@ -490,23 +489,6 @@ fn pool_burst_ring_cone_spread_aetherloom_3d_sweep_and_simd_bench() {
         assert!((a.age - b.age).abs() < 1e-6);
         assert_eq!(a.lifetime, b.lifetime);
     }
-    let iters = 500usize;
-    let t0 = Instant::now();
-    for _ in 0..iters {
-        p_scal.integrate_scalar(1.0 / 60.0, Vec3::new(0., -9.81, 0.), 0.35);
-        std::hint::black_box(&p_scal.live);
-    }
-    let dt_scal = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
-    let t1 = Instant::now();
-    for _ in 0..iters {
-        p_simd.integrate(1.0 / 60.0, Vec3::new(0., -9.81, 0.), 0.35);
-        std::hint::black_box(&p_simd.live);
-    }
-    let dt_simd = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
-    println!(
-        "Pool::integrate (4096 particles): scalar={dt_scal:.2} us | SIMD={dt_simd:.2} us ({:.2}x)",
-        dt_scal / dt_simd.max(1e-9),
-    );
 }
 
 #[cfg(feature = "ripples")]

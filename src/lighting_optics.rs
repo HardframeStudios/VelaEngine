@@ -89,6 +89,7 @@ impl LightingPipeline {
         }
         let lit = settings.hdr.enabled
             && settings.stage_enabled(STAGE_HDR)
+            && settings.render_method.uses_hdr_pipeline()
             && settings.debug_view == DebugView::Lit;
         if lit && state.enabled {
             let nodes = scene.iter::<Dielectric>();

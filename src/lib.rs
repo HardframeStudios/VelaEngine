@@ -2,6 +2,9 @@
 //! Coordinates are right handed, Y up. Cameras look along local -Z.
 #![cfg_attr(feature = "software", doc = include_str!("../README.md"))]
 
+/// Sorted, comma-separated Cargo features of this engine build.
+pub const ENABLED_FEATURES: &str = env!("VELA_ENGINE_FEATURES");
+
 #[cfg(any(feature = "asset", feature = "gpu"))]
 pub use bytemuck;
 #[cfg(feature = "hud")]
@@ -26,6 +29,8 @@ pub use vela_animation as animation;
 pub use vela_fluid as fluid;
 #[cfg(feature = "navigation")]
 pub use vela_navigation as navigation;
+#[cfg(feature = "onnx")]
+pub use vela_onnx as onnx;
 #[cfg(feature = "transmission")]
 pub use vela_optics as optics;
 #[cfg(any(feature = "particles", feature = "gpu-particles"))]
@@ -40,6 +45,8 @@ pub use vela_ui as ui;
 pub use vela_water as water;
 #[cfg(feature = "collision")]
 pub mod collision;
+#[cfg(all(target_os = "android", feature = "android-preview"))]
+pub use vela_devtools::android_winit as winit;
 #[cfg(feature = "collision")]
 pub use vela_physics as physics;
 #[cfg(feature = "shader")]
@@ -80,19 +87,22 @@ pub mod lights;
 pub use vela_post as post;
 #[cfg(all(
     feature = "crawler-view",
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    not(any(target_arch = "wasm32", target_os = "ios")),
+    any(not(target_os = "android"), feature = "android-preview")
 ))]
 pub mod crawlers;
 #[cfg(feature = "obj")]
 pub mod obj;
 #[cfg(all(
     feature = "desktop",
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    not(any(target_arch = "wasm32", target_os = "ios")),
+    any(not(target_os = "android"), feature = "android-preview")
 ))]
 pub mod pacing;
 #[cfg(all(
     feature = "preview",
-    not(any(target_arch = "wasm32", target_os = "ios", target_os = "android"))
+    not(any(target_arch = "wasm32", target_os = "ios")),
+    any(not(target_os = "android"), feature = "android-preview")
 ))]
 pub mod preview;
 pub mod runtime;

@@ -214,6 +214,8 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- Liquid beside the camera costs next to nothing. Kernels next to the eye plane covered the screen:
+  8000 parcels out of view took 32 ms at 1920x1080 on an RTX 4060 Ti. The picture is the same.
 - `Scene::rebase_origin` turned a directional light without `WorldPos`, which stays where it is:
   a sun at (30, 50, 20) by 31 degrees for a shift of 64 m. Its target now shifts only if the light
   does. `Scene::is_anchored` tells that of an object.

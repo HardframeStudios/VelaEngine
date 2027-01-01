@@ -1,6 +1,6 @@
 //! Bounded resident playback. Prepare the clip bank and both SPSC queues on
 //! the game thread. Only small value commands cross the callback boundary.
-use crate::{Bus, Clip, Frame, MixParams, Mixer, SendGain, Voice};
+use crate::{Bus, Clip, Frame, MixParams, Mixer, Ramps, SendGain, Voice};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     cmp::Reverse,
@@ -20,6 +20,7 @@ pub enum AudioBus {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VoiceStats {
     pub audible: usize,
+    /// Voices without a place in the budget, with those that lost it just now and ramp down.
     pub virtualized: usize,
 }
 
@@ -60,7 +61,13 @@ impl VoiceBudget {
         }
     }
 
-    pub fn prune(&mut self, voices: &mut [Voice], frames: usize, rate: u32, limit: usize) {
+    /// Keep the best `limit` candidates and hand the others to `lose`.
+    pub fn prune(
+        &mut self,
+        voices: &mut [Voice],
+        limit: usize,
+        mut lose: impl FnMut(&mut Voice, MixParams),
+    ) {
         if self.candidates.len() <= limit {
             return;
         }
@@ -68,7 +75,7 @@ impl VoiceBudget {
             .select_nth_unstable_by_key(limit, |c| Reverse(c.rank));
         self.stats.virtualized += self.candidates.len() - limit;
         for c in self.candidates.drain(limit..) {
-            voices[c.slot].advance_virtual(frames, rate, c.params);
+            lose(&mut voices[c.slot], c.params);
         }
     }
 
@@ -82,9 +89,15 @@ impl VoiceBudget {
         // VoiceBudget on the control thread, never a reserve in the callback.
         let limit = self.limit.min(self.candidates.capacity() / 2);
         let frames = output.len();
+        let mut lose = |voice: &mut Voice, params| {
+            voice.lose_place(frames, bus.rate, params, |voice, frames, params| {
+                voice.mix_prepared(&mut output[..frames], bus, params);
+            });
+        };
         for slot in 0..voices.len() {
             let voice = &mut voices[slot];
             let Some(params) = voice.prepare(bus) else {
+                voice.release_left = 0;
                 continue;
             };
             let [l, r] = params.target;
@@ -95,8 +108,12 @@ impl VoiceBudget {
                 let [a, b] = voice.ramps.gain(params.target);
                 peak = peak.max(a.abs()).max(b.abs());
             }
-            if limit == 0 || peak <= self.threshold.max(0.) {
-                voice.advance_virtual(frames, bus.rate, params);
+            let quiet = peak <= self.threshold.max(0.);
+            if limit == 0 || quiet {
+                if quiet {
+                    voice.release_left = 0;
+                }
+                lose(voice, params);
                 self.stats.virtualized += 1;
             } else {
                 let tie = match self.tie_breaker {
@@ -111,14 +128,16 @@ impl VoiceBudget {
                     params,
                 });
                 if self.candidates.len() == self.candidates.capacity() {
-                    self.prune(voices, frames, bus.rate, limit);
+                    self.prune(voices, limit, &mut lose);
                 }
             }
         }
-        self.prune(voices, frames, bus.rate, limit);
+        self.prune(voices, limit, &mut lose);
         self.stats.audible = self.candidates.len();
         for c in &self.candidates {
-            voices[c.slot].mix_prepared(output, bus, c.params);
+            let voice = &mut voices[c.slot];
+            voice.take_place(bus.rate);
+            voice.mix_prepared(output, bus, c.params);
         }
     }
 
@@ -138,9 +157,17 @@ impl VoiceBudget {
             return;
         }
         let limit = self.limit.min(self.candidates.capacity() / 2);
+        let mut lose = |voice: &mut Voice, params| {
+            voice.lose_place(len, bus.rate, params, |voice, frames, params| {
+                let send = voice.sanitized_send();
+                let (dry, rev) = (&mut dry[..frames], &mut reverb_send[..frames]);
+                voice.mix_sends_prepared(dry, rev, bus, params, send);
+            });
+        };
         for slot in 0..voices.len() {
             let voice = &mut voices[slot];
             let Some(params) = voice.prepare(bus) else {
+                voice.release_left = 0;
                 continue;
             };
             let send_target = voice.retarget_send();
@@ -155,8 +182,12 @@ impl VoiceBudget {
                 let [a, b] = voice.ramps.gain(params.target);
                 peak = peak.max(a.abs().max(b.abs()) * send_scale);
             }
-            if limit == 0 || peak <= self.threshold.max(0.) {
-                voice.advance_virtual(len, bus.rate, params);
+            let quiet = peak <= self.threshold.max(0.);
+            if limit == 0 || quiet {
+                if quiet {
+                    voice.release_left = 0;
+                }
+                lose(voice, params);
                 self.stats.virtualized += 1;
             } else {
                 let tie = match self.tie_breaker {
@@ -169,15 +200,16 @@ impl VoiceBudget {
                     params,
                 });
                 if self.candidates.len() == self.candidates.capacity() {
-                    self.prune(voices, len, bus.rate, limit);
+                    self.prune(voices, limit, &mut lose);
                 }
             }
         }
-        self.prune(voices, len, bus.rate, limit);
+        self.prune(voices, limit, &mut lose);
         self.stats.audible = self.candidates.len();
         for c in &self.candidates {
             let voice = &mut voices[c.slot];
             let target = voice.sanitized_send();
+            voice.take_place(bus.rate);
             voice.mix_sends_prepared(
                 &mut dry[..len],
                 &mut reverb_send[..len],
@@ -190,6 +222,54 @@ impl VoiceBudget {
 }
 
 impl Voice {
+    /// Go on without sound. A voice that sounded in the last block first ramps down through
+    /// `render`, which gets the frames and the controls of the ramp.
+    #[inline]
+    pub fn lose_place(
+        &mut self,
+        frames: usize,
+        rate: u32,
+        params: MixParams,
+        render: impl FnOnce(&mut Self, usize, MixParams),
+    ) {
+        let ramp = frames.min(usize::from(self.release_left));
+        if ramp > 0 {
+            let released = self.release(params);
+            render(self, ramp, released);
+            self.release_left -= ramp as u8;
+        }
+        self.virtualized = self.release_left == 0;
+        if self.playing {
+            self.advance_virtual(frames - ramp, rate, params);
+        }
+    }
+
+    /// Ramp down from the gain of the next frame to silence in the [`Voice::release_left`] frames.
+    /// A voice that gets its place back before the end ramps up from the gain reached by then.
+    #[cold]
+    pub fn release(&mut self, params: MixParams) -> MixParams {
+        let target = [0.; 2];
+        // The ramp may have begun in the last block: keep its slope instead of starting over.
+        let scale = Ramps::FRAMES as f32 / f32::from(self.release_left);
+        let gain = self.ramps.gain(params.target);
+        self.ramps.gain_from = gain.map(|gain| (gain * scale).clamp(f32::MIN, f32::MAX));
+        self.ramps.gain_left = u32::from(self.release_left);
+        self.previous = Some((target, params.ticks));
+        MixParams { target, ..params }
+    }
+
+    /// Sound in this block. A voice that went on without a place ramps up from silence.
+    /// Below 8 kHz, the rate of no device, voices change places at once: the ramp would be heard.
+    #[inline]
+    pub fn take_place(&mut self, rate: u32) {
+        let ramp = if rate < 8_000 { 0 } else { Ramps::FRAMES };
+        self.release_left = ramp as u8;
+        if std::mem::take(&mut self.virtualized) && ramp > 0 {
+            self.ramps.gain_from = [0.; 2];
+            self.ramps.gain_left = ramp;
+        }
+    }
+
     /// No sample reads, convolution or resampling. Only the short pitch ramp
     /// needs individual increments; the steady span is one phase advance.
     pub fn advance_virtual(&mut self, frames: usize, rate: u32, params: MixParams) {

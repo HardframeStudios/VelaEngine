@@ -235,6 +235,13 @@ pub struct Voice {
     pub fade_out_start: f32,
     pub looping: bool,
     pub playing: bool,
+    /// Frames left to fall silent if the voice loses its place in the budget, `0` once it is
+    /// silent. A byte lies beside `playing`, so silent slots cost one cache line.
+    #[cfg(feature = "voices")]
+    pub release_left: u8,
+    /// Goes on without sound for want of a place in the budget.
+    #[cfg(feature = "voices")]
+    pub virtualized: bool,
     /// Last target gain and source frames per second (pitch and Doppler).
     pub previous: Option<(Frame, f64)>,
     pub ramps: Ramps,
@@ -270,6 +277,10 @@ impl Voice {
             fade_out_start: 1.,
             looping: false,
             playing: true,
+            #[cfg(feature = "voices")]
+            release_left: 0,
+            #[cfg(feature = "voices")]
+            virtualized: false,
             previous: None,
             ramps: Ramps::default(),
             #[cfg(feature = "spatial")]
@@ -309,6 +320,11 @@ impl Voice {
         };
         self.rendered_cursor = self.cursor;
         self.phase_ticks = 0.;
+        #[cfg(feature = "voices")]
+        {
+            self.release_left = 0;
+            self.virtualized = false;
+        }
         self.previous = None;
         self.ramps = Ramps::default();
         self.send_previous = None;

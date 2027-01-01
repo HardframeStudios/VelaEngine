@@ -214,6 +214,9 @@ same bytes as before, except with `--profile astc`.
 
 ### Fixed
 
+- A sound clicked when it lost its place in the voice budget or got it back. It now ramps over 128
+  frames. Sounds that keep their place play the same samples. `VoiceBudget::prune` takes what to do
+  with the losers.
 - Liquid beside the camera costs next to nothing. Kernels next to the eye plane covered the screen:
   8000 parcels out of view took 32 ms at 1920x1080 on an RTX 4060 Ti. The picture is the same.
 - `Scene::rebase_origin` turned a directional light without `WorldPos`, which stays where it is:

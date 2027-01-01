@@ -113,6 +113,10 @@ impl LightingPipeline {
         encoder: &mut w::CommandEncoder,
         decal_count: u32,
     ) {
+        #[cfg(feature = "render-forward-plus")]
+        if decal_count > 0 {
+            self.encode_missing_surface_ids(encoder);
+        }
         pass.encode(
             &self.renderer.device,
             encoder,
@@ -120,6 +124,31 @@ impl LightingPipeline {
             &self.renderer.screen,
             decal_count,
         );
+    }
+
+    /// Forward+ leaves no surface ids behind unless it knows of a reader before the frame.
+    #[cfg(all(feature = "decals", feature = "render-forward-plus"))]
+    pub fn encode_missing_surface_ids(&self, encoder: &mut w::CommandEncoder) {
+        if !self.renderer.lacks_surface_ids() {
+            return;
+        }
+        #[cfg(feature = "advanced-lighting")]
+        let Some(instances) = &self.materials.group else {
+            return;
+        };
+        #[cfg(not(feature = "advanced-lighting"))]
+        let instances = &self.instances_group;
+        let gpu = lock_scene(&self.scene_gpu);
+        let buffers = Some(gpu::MeshBuffers {
+            vertices: &gpu.pool.vertices,
+            indices: &gpu.pool.indices,
+            #[cfg(feature = "advanced-lighting")]
+            resolve_instances: &self.instances_group,
+            instances,
+        });
+        let solid = self.whole_batches.all_solid;
+        let stream = stream_ref(buffers, &self.color, &self.draws[0], solid);
+        self.renderer.encode_surface_ids(encoder, &stream);
     }
 
     /// Accumulate a [`crate::gpu::liquid::LiquidPass`] against the reverse-Z scene depth buffer

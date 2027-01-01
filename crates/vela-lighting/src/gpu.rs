@@ -212,6 +212,8 @@ pub struct LitRenderer {
     /// Something reads `screen.vis_view` of this frame: temporal filter, motion blur, motion export.
     #[cfg(feature = "render-forward-plus")]
     pub reads_surface_ids: bool,
+    #[cfg(feature = "render-forward-plus")]
+    pub surface_ids: crate::gpu_surface_ids::SurfaceIds,
     #[cfg(feature = "render-hybrid")]
     pub vis_compute_pipelines: std::sync::OnceLock<crate::gpu_vis_compute::VisComputePipelines>,
     #[cfg(feature = "render-hybrid")]
@@ -916,6 +918,8 @@ impl LitRenderer {
             clouds_read_depth: false,
             #[cfg(feature = "render-forward-plus")]
             reads_surface_ids: false,
+            #[cfg(feature = "render-forward-plus")]
+            surface_ids: Default::default(),
             #[cfg(feature = "render-hybrid")]
             vis_compute_pipelines: std::sync::OnceLock::new(),
             #[cfg(feature = "render-hybrid")]

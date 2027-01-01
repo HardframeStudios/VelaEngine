@@ -8,7 +8,7 @@
 //! `screen.depth_view` from a 1x prepass of its own, only in frames that have it. God rays alone
 //! take one of the four samples: see [`crate::gpu_msaa_depth`].
 //! Frames whose motion is tracked draw the prepass of the visibility buffer instead of the
-//! depth-only one.
+//! depth-only one: see [`crate::gpu_surface_ids`].
 
 use crate::{
     gpu::{LitRenderer, MeshStreamRef},
@@ -649,6 +649,7 @@ impl LitRenderer {
             };
             self.encode_fp_z_prepass(fp, encoder, main_stream, single, false);
         }
+        self.surface_ids.written.set(plan.surface_ids);
         if plan.z_prepass {
             self.encode_fp_z_prepass(fp, encoder, main_stream, plan, false);
             if plan.use_two_phase {

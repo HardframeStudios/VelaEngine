@@ -70,6 +70,10 @@ impl LitRenderer {
                 .add(&state.tonemap_raw)
                 .add(&state.msaa_composite)
                 .add(&state.depth_resolve.pipeline);
+            #[cfg(feature = "decals")]
+            for pair in self.surface_id_pipelines() {
+                pair.add_to(set);
+            }
         }
         #[cfg(feature = "render-hybrid")]
         self.vis_compute_pipelines().add_to(set);

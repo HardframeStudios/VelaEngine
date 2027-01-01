@@ -238,6 +238,8 @@ same bytes as before, except with `--profile astc`.
 - Forward+ tells temporal antialiasing, motion blur and the export of motion which surface each
   pixel shows. Moving objects no longer smear, nor take the motion of a frame drawn by Hybrid
   before the switch. Frames that do not track motion keep the cheap depth prepass.
+- Forward+ draws projected decals. They were missing, or landed by the normals of an older
+  frame after a switch from Hybrid. The first decal pass of a frame draws the normals it needs.
 - `PlanePatchCache` answers a query with its own filter also right after `sync_dynamic` with
   another one.
 - A static caster that moves after another object was removed or added leaves no shadow behind

@@ -230,6 +230,8 @@ same bytes as before, except with `--profile astc`.
 - A browser loads compressed files from another origin. Since 0.1.16 each of them failed with
   `incomplete transfer`, for the browser shows the length of the packed file there but not that
   it is packed. `Progress::total` is missing once more bytes have arrived than that length.
+- Transparent materials show what is behind them in Forward+. It drew them in the opaque pass too,
+  so glass looked solid.
 - Forward+ with four samples keeps the depth of the scene for what is drawn after it. Glass,
   water, decals and sphere clouds no longer show through walls, god rays end at them, and post
   effects see where surfaces are. Frames that go through post, or draw sphere clouds, draw the

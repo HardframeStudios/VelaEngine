@@ -35,7 +35,12 @@ void main() {
 #ifndef VELA_BLEND
     if (m.blend) { discard; }
 #else
+#ifdef ENTRY_fragment
+    // With the HDR stage it comes later, in the transparent pass.
+    if (m.blend && ((frame.flags.x & STAGE_HDR) != 0u || m.color.a < 0.5)) { discard; }
+#else
     if (m.blend && (frame.flags.x & STAGE_HDR) == 0u && m.color.a < 0.5) { discard; }
+#endif
 #endif
     surface.base.rgb *= m.color.rgb;
     if (surface.base.w >= 0.0) { surface.base.w *= m.orm.b; }

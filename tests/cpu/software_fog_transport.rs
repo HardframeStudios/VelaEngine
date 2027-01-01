@@ -147,6 +147,48 @@ fn ellipsoid_optical_depth_is_additive_and_clipped_per_lane() {
 }
 
 #[test]
+pub fn altitude_survives_rebases_and_the_sky_ray_stays_finite() -> Result<()> {
+    use vela::lighting::VolumetricExtractState;
+
+    let mut scene = Scene::new();
+    let mut settings = LightingSettings {
+        stages: STAGE_HEIGHT_FOG,
+        ..Default::default()
+    };
+    settings.fog.layers[0].height = 16.;
+    settings.fog.layers[1].height = -1.;
+    let projection = Camera::perspective(55., 0.1, 100.).projection_matrix(1.)?;
+    let mut state = VolumetricExtractState::new();
+    for y in [0., 16., -16., 0.] {
+        scene.rebase_origin([0., y, 0.], 1.);
+        let eye = Vec3::Y * (16. - y as f32);
+        let camera = CameraSliceInput::from_matrices(
+            Affine3A::from_translation(-eye),
+            projection,
+            eye,
+            0.1,
+            100.,
+            false,
+        );
+        state.extract(&scene, &camera, &settings, 16, 16);
+        let layers = state.effective_fog.layers;
+        assert_eq!(eye.y - layers[0].height, 0.);
+        assert_eq!(eye.y - layers[1].height, 17.);
+    }
+    for (distance, expected) in [
+        (f32::NAN, 1.),
+        (f32::NEG_INFINITY, 1.),
+        (600., 600.),
+        (f32::MAX, 1e9),
+        (f32::INFINITY, 1e9),
+    ] {
+        settings.fog.sky_max_distance = distance;
+        assert_eq!(settings.fog.sky_distance(), expected);
+    }
+    Ok(())
+}
+
+#[test]
 fn integrated_edges_and_shadowed_octaves_survive_resize() -> Result<()> {
     let proj = Camera::perspective(55.0, 0.1, 100.0).projection_matrix(1.0)?;
     let cam =

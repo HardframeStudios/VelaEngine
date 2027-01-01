@@ -388,26 +388,35 @@ impl super::LightingPipeline {
 
     #[cfg(feature = "temporal-upscaling")]
     pub fn scene_extent(&mut self, display: [u32; 2], active: bool) -> [u32; 2] {
-        let Some(post) = self.post.as_mut().filter(|_| active) else {
+        let Some(post) = self.post.as_mut() else {
             return display;
         };
         #[cfg(feature = "dynamic-resolution")]
         if let Some(config) = post
             .settings
             .dynamic_resolution
-            .filter(|_| post.settings.temporal.taa_enabled())
+            .filter(|_| active && post.settings.temporal.taa_enabled())
         {
             // CPU stalls, frame caps and vsync are not GPU pressure. Without
             // timestamp queries hold the last scale (initially the upper bound).
-            let sample = self.renderer.timers.as_mut().and_then(|timers| {
+            if let Some(timers) = &mut self.renderer.timers {
                 timers.poll();
-                timers.frame_ms.take()
-            });
-            post.resolution.update(display, config, sample);
+                if !post.resolution.is_view(display, config) {
+                    timers.reset_view();
+                }
+                post.resolution
+                    .update_samples(display, config, timers.take_frame_times());
+            } else {
+                post.resolution.update(display, config, None);
+            }
         } else if post.resolution.view.is_some() {
             post.resolution.reset();
         }
-        post.render_extent(display)
+        if active {
+            post.render_extent(display)
+        } else {
+            display
+        }
     }
 
     pub fn encode_post(

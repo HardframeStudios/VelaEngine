@@ -459,7 +459,14 @@ impl PlanePatchCache {
         p: Vec3,
         radius: f32,
     ) -> PatchResolve {
-        self.resolve_sphere_core(world, filter, [old_p, p], radius, true)
+        self.sync_world(world, filter);
+        self.resolve_sphere_core(
+            world,
+            filter,
+            [old_p, p],
+            radius,
+            !self.dynamic_blocks.is_empty(),
+        )
     }
 
     #[inline]
@@ -686,6 +693,7 @@ impl PlanePatchCache {
         skin: f32,
         wall_normal_y: f32,
     ) -> Option<(Vec3A, f32)> {
+        self.sync_world(world, filter);
         self.support_for_probe(
             world,
             filter,
@@ -695,7 +703,7 @@ impl PlanePatchCache {
                 wall_normal_y,
                 min_wall_rise: self.config.min_wall_rise,
             },
-            true,
+            !self.dynamic_blocks.is_empty(),
         )
     }
 

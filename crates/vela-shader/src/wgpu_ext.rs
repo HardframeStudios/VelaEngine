@@ -7,7 +7,47 @@ use crate::contract::{
     AttrFormat, BindingKind, BindingSpec, CompiledShader, SampleKind, SamplerKind, ShaderContract,
     StageMask, StorageFormat, StorageTextureAccess, TextureDim, VertexStep,
 };
+use std::sync::mpsc::SyncSender;
 use wgpu as w;
+
+/// Complete a pending operation exactly once. Dropping an unsubmitted encoder or
+/// command buffer destroys its callback without invoking it; report that as failure.
+pub struct Completion {
+    pub tx: SyncSender<bool>,
+    pub success: bool,
+}
+
+impl Completion {
+    pub fn new(tx: &SyncSender<bool>) -> Self {
+        Self {
+            tx: tx.clone(),
+            success: false,
+        }
+    }
+
+    pub fn finish(mut self, success: bool) {
+        self.success = success;
+    }
+}
+
+impl Drop for Completion {
+    fn drop(&mut self) {
+        let _ = self.tx.try_send(self.success);
+    }
+}
+
+/// Schedule a read without leaving the receiver pending if the frame is abandoned.
+pub fn map_readback(
+    encoder: &w::CommandEncoder,
+    buffer: &w::Buffer,
+    bounds: impl std::ops::RangeBounds<w::BufferAddress>,
+    tx: &SyncSender<bool>,
+) {
+    let completion = Completion::new(tx);
+    encoder.map_buffer_on_submit(buffer, w::MapMode::Read, bounds, move |result| {
+        completion.finish(result.is_ok());
+    });
+}
 
 /// High-performance pipeline compilation options for verified shaders that explicitly initialize
 /// any `var<workgroup>` elements before reading them, eliminating Naga's injected workgroup

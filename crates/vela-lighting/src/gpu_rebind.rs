@@ -128,6 +128,21 @@ impl LitRenderer {
 
         #[cfg(feature = "hdr")]
         {
+            #[cfg(feature = "mip-blur")]
+            if self.bound_hdr_generation != self.screen.hdr_generation {
+                if self.screen.hdr_blur_view.is_none() {
+                    self.vis_resolve.mips = None;
+                } else if let Some(mips) = &mut self.vis_resolve.mips {
+                    mips.rebind(&self.device, &self.screen);
+                } else {
+                    self.vis_resolve.mips = Some(crate::gpu_mip_blur::MipPass::new(
+                        &self.device,
+                        &self.screen,
+                        self.vis_resolve.mip_pipelines.clone(),
+                    ));
+                }
+            }
+            self.bound_hdr_generation = self.screen.hdr_generation;
             let [gtao_v, contact_v] = self.screen_occlusion_views();
             #[cfg(feature = "mip-blur")]
             let view = if self.vis_resolve.mips.is_some() {
@@ -226,6 +241,24 @@ impl LitRenderer {
 }
 
 impl LitRenderer {
+    /// Ensure a full-size, single-level HDR target and return its generation.
+    #[cfg(feature = "hdr")]
+    pub fn prepare_hdr(&mut self, width: u32, height: u32) -> u64 {
+        let (w, h) = (width.max(1), height.max(1));
+        if self.screen.width != w || self.screen.height != h {
+            #[cfg(feature = "gtao")]
+            let ds = self.gtao_downsample;
+            #[cfg(not(feature = "gtao"))]
+            let ds = 2u32;
+            self.screen = ScreenTargets::new(&self.device, w, h, ds);
+        }
+        self.screen.set_hdr_scratch(&self.device, true);
+        if self.bound_hdr_generation != self.screen.hdr_generation {
+            self.rebuild_bind_groups();
+        }
+        self.screen.hdr_generation
+    }
+
     pub fn ensure_targets(&mut self, inputs: &FrameInputs<'_>) {
         let mut dirty = false;
         let w = inputs.width.max(1);
@@ -242,7 +275,6 @@ impl LitRenderer {
         #[cfg(not(feature = "gtao"))]
         let ds_changed = false;
 
-        let mut screen_reallocated = false;
         if self.screen.width != w || self.screen.height != h || ds_changed {
             self.screen = ScreenTargets::new(&self.device, w, h, ds);
             #[cfg(feature = "gtao")]
@@ -251,7 +283,6 @@ impl LitRenderer {
                 self.gtao_spatial_filter = inputs.settings.gtao.spatial_filter;
             }
             dirty = true;
-            screen_reallocated = true;
         }
 
         #[cfg(feature = "hdr")]
@@ -267,10 +298,6 @@ impl LitRenderer {
             let mip_levels = 0u32;
             if mip_levels == 0 {
                 dirty |= self.screen.set_hdr_scratch(&self.device, hdr_scratch);
-                #[cfg(feature = "mip-blur")]
-                {
-                    self.vis_resolve.mips = None;
-                }
             }
             #[cfg(feature = "mip-blur")]
             {
@@ -286,21 +313,8 @@ impl LitRenderer {
                         Some(_) => false,
                         None => settings.hdr.hdr_blur_mips_after_effects,
                     };
-                if mip_levels > 0
-                    && (self.screen.set_mip_scratch_levels(&self.device, mip_levels)
-                        || self.vis_resolve.mips.is_none())
-                {
-                    use crate::gpu_mip_blur::MipPass;
-                    if let Some(mips) = &mut self.vis_resolve.mips {
-                        mips.rebind(&self.device, &self.screen);
-                    } else {
-                        self.vis_resolve.mips = Some(MipPass::new(
-                            &self.device,
-                            &self.screen,
-                            self.vis_resolve.mip_pipelines.clone(),
-                        ));
-                    }
-                    dirty = true;
+                if mip_levels > 0 {
+                    dirty |= self.screen.set_mip_scratch_levels(&self.device, mip_levels);
                 }
             }
         }
@@ -396,11 +410,15 @@ impl LitRenderer {
             dirty = true;
         }
 
+        // Swapping in an already sized screen changes bindings, not allocation telemetry.
+        let reallocated = dirty;
+        #[cfg(feature = "hdr")]
+        let dirty = dirty || self.bound_hdr_generation != self.screen.hdr_generation;
         if dirty {
             self.rebuild_bind_groups();
         }
         if let Some(timers) = &mut self.timers {
-            timers.set_frame_meta([w, h], screen_reallocated || dirty);
+            timers.set_frame_meta([w, h], reallocated);
         }
     }
 }

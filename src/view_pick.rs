@@ -48,18 +48,19 @@ pub fn intersects(p: Vec3, d: Vec3, h: Vec3, mut far: f32) -> bool {
     true
 }
 
-/// Slab test using a hoisted reciprocal direction `inv_d` (caller guarantees non-zero `d`).
+/// Slab test using a hoisted reciprocal direction, including ±infinity for parallel axes.
 #[inline]
-pub fn intersects_inv(p: Vec3, inv_d: [f32; 3], h: Vec3, far: f32) -> bool {
-    let ax = (-h.x - p.x) * inv_d[0];
-    let bx = (h.x - p.x) * inv_d[0];
-    let ay = (-h.y - p.y) * inv_d[1];
-    let by = (h.y - p.y) * inv_d[1];
-    let az = (-h.z - p.z) * inv_d[2];
-    let bz = (h.z - p.z) * inv_d[2];
-    let near = 0.0_f32.max(ax.min(bx)).max(ay.min(by)).max(az.min(bz));
-    let tmax = far.min(ax.max(bx)).min(ay.max(by)).min(az.max(bz));
-    near <= tmax * (1. + 8. * f32::EPSILON)
+pub fn intersects_inv(p: Vec3, inv_d: [f32; 3], h: Vec3, mut far: f32) -> bool {
+    let mut near = 0.0_f32;
+    for axis in 0..3 {
+        // Order the planes first. On a parallel face, min/max with the running
+        // bound ignores the one unordered product (0 * infinity).
+        let inv = inv_d[axis];
+        let half = h[axis].copysign(inv);
+        near = near.max((-half - p[axis]) * inv);
+        far = far.min((half - p[axis]) * inv);
+    }
+    near <= far * (1. + 8. * f32::EPSILON)
 }
 
 /// 4-wide SIMD slab test of one ray `(origin, inv_d, [0, far])` against four cluster AABBs
@@ -83,7 +84,7 @@ pub fn ray_boxes_x4(
         unsafe {
             use core::arch::aarch64::{
                 vaddq_f32, vaddvq_u32, vandq_u32, vcleq_f32, vdupq_n_f32, vld1q_f32, vld1q_u32,
-                vmaxq_f32, vminq_f32, vmulq_f32, vsubq_f32,
+                vmaxnmq_f32, vmaxq_f32, vminnmq_f32, vminq_f32, vmulq_f32, vsubq_f32,
             };
             const BITS: [u32; 4] = [1, 2, 4, 8];
             let cx = vld1q_f32(boxes.cx.as_ptr().add(offset));
@@ -107,13 +108,14 @@ pub fn ray_boxes_x4(
             let z0 = vmulq_f32(vsubq_f32(vsubq_f32(cz, hz), oz), iz);
             let z1 = vmulq_f32(vsubq_f32(vaddq_f32(cz, hz), oz), iz);
 
-            let near = vmaxq_f32(
-                vmaxq_f32(vdupq_n_f32(0.0), vminq_f32(x0, x1)),
-                vmaxq_f32(vminq_f32(y0, y1), vminq_f32(z0, z1)),
+            // Propagate NaN within a parallel slab, then prefer the other bound.
+            let near = vmaxnmq_f32(
+                vmaxnmq_f32(vdupq_n_f32(0.0), vminq_f32(x0, x1)),
+                vmaxnmq_f32(vminq_f32(y0, y1), vminq_f32(z0, z1)),
             );
-            let tmax = vminq_f32(
-                vminq_f32(vdupq_n_f32(far), vmaxq_f32(x0, x1)),
-                vminq_f32(vmaxq_f32(y0, y1), vmaxq_f32(z0, z1)),
+            let tmax = vminnmq_f32(
+                vminnmq_f32(vdupq_n_f32(far), vmaxq_f32(x0, x1)),
+                vminnmq_f32(vmaxq_f32(y0, y1), vmaxq_f32(z0, z1)),
             );
             let ok = vcleq_f32(near, vmulq_f32(tmax, vdupq_n_f32(1.0 + 8.0 * f32::EPSILON)));
             vaddvq_u32(vandq_u32(ok, vld1q_u32(BITS.as_ptr()))) as u8
@@ -124,8 +126,8 @@ pub fn ray_boxes_x4(
         // SAFETY: SSE2 is mandatory on x86_64; checked above: `offset + 4 <= boxes.len()`.
         unsafe {
             use core::arch::x86_64::{
-                _mm_add_ps, _mm_cmple_ps, _mm_loadu_ps, _mm_max_ps, _mm_min_ps, _mm_movemask_ps,
-                _mm_mul_ps, _mm_set1_ps, _mm_sub_ps,
+                _mm_add_ps, _mm_and_ps, _mm_cmple_ps, _mm_loadu_ps, _mm_max_ps, _mm_min_ps,
+                _mm_movemask_ps, _mm_mul_ps, _mm_set1_ps, _mm_sub_ps, _mm_xor_ps,
             };
             let cx = _mm_loadu_ps(boxes.cx.as_ptr().add(offset));
             let cy = _mm_loadu_ps(boxes.cy.as_ptr().add(offset));
@@ -141,6 +143,12 @@ pub fn ray_boxes_x4(
             let iy = _mm_set1_ps(inv_d[1]);
             let iz = _mm_set1_ps(inv_d[2]);
 
+            // Order the faces by direction. SSE min/max keep the second operand
+            // on NaN, so a parallel face leaves the running interval unchanged.
+            let sign = _mm_set1_ps(-0.0);
+            let hx = _mm_xor_ps(hx, _mm_and_ps(ix, sign));
+            let hy = _mm_xor_ps(hy, _mm_and_ps(iy, sign));
+            let hz = _mm_xor_ps(hz, _mm_and_ps(iz, sign));
             let x0 = _mm_mul_ps(_mm_sub_ps(_mm_sub_ps(cx, hx), ox), ix);
             let x1 = _mm_mul_ps(_mm_sub_ps(_mm_add_ps(cx, hx), ox), ix);
             let y0 = _mm_mul_ps(_mm_sub_ps(_mm_sub_ps(cy, hy), oy), iy);
@@ -148,14 +156,8 @@ pub fn ray_boxes_x4(
             let z0 = _mm_mul_ps(_mm_sub_ps(_mm_sub_ps(cz, hz), oz), iz);
             let z1 = _mm_mul_ps(_mm_sub_ps(_mm_add_ps(cz, hz), oz), iz);
 
-            let near = _mm_max_ps(
-                _mm_max_ps(_mm_set1_ps(0.0), _mm_min_ps(x0, x1)),
-                _mm_max_ps(_mm_min_ps(y0, y1), _mm_min_ps(z0, z1)),
-            );
-            let tmax = _mm_min_ps(
-                _mm_min_ps(_mm_set1_ps(far), _mm_max_ps(x0, x1)),
-                _mm_min_ps(_mm_max_ps(y0, y1), _mm_max_ps(z0, z1)),
-            );
+            let near = _mm_max_ps(z0, _mm_max_ps(y0, _mm_max_ps(x0, _mm_set1_ps(0.0))));
+            let tmax = _mm_min_ps(z1, _mm_min_ps(y1, _mm_min_ps(x1, _mm_set1_ps(far))));
             _mm_movemask_ps(_mm_cmple_ps(
                 near,
                 _mm_mul_ps(tmax, _mm_set1_ps(1.0 + 8.0 * f32::EPSILON)),
@@ -167,8 +169,8 @@ pub fn ray_boxes_x4(
         // SAFETY: compiled with wasm32 `simd128`; checked above: `offset + 4 <= boxes.len()`.
         unsafe {
             use core::arch::wasm32::{
-                f32x4_add, f32x4_le, f32x4_max, f32x4_min, f32x4_mul, f32x4_splat, f32x4_sub,
-                i32x4_bitmask, v128_load,
+                f32x4_add, f32x4_le, f32x4_max, f32x4_min, f32x4_mul, f32x4_pmax, f32x4_pmin,
+                f32x4_splat, f32x4_sub, i32x4_bitmask, v128_load,
             };
             let cx = v128_load(boxes.cx.as_ptr().add(offset).cast());
             let cy = v128_load(boxes.cy.as_ptr().add(offset).cast());
@@ -191,14 +193,13 @@ pub fn ray_boxes_x4(
             let z0 = f32x4_mul(f32x4_sub(f32x4_sub(cz, hz), oz), iz);
             let z1 = f32x4_mul(f32x4_sub(f32x4_add(cz, hz), oz), iz);
 
-            let near = f32x4_max(
-                f32x4_max(f32x4_splat(0.0), f32x4_min(x0, x1)),
-                f32x4_max(f32x4_min(y0, y1), f32x4_min(z0, z1)),
-            );
-            let tmax = f32x4_min(
-                f32x4_min(f32x4_splat(far), f32x4_max(x0, x1)),
-                f32x4_min(f32x4_max(y0, y1), f32x4_max(z0, z1)),
-            );
+            // Wasm pmin/pmax keep the first operand on unordered comparisons.
+            let near = f32x4_pmax(f32x4_splat(0.0), f32x4_min(x0, x1));
+            let near = f32x4_pmax(near, f32x4_min(y0, y1));
+            let near = f32x4_pmax(near, f32x4_min(z0, z1));
+            let tmax = f32x4_pmin(f32x4_splat(far), f32x4_max(x0, x1));
+            let tmax = f32x4_pmin(tmax, f32x4_max(y0, y1));
+            let tmax = f32x4_pmin(tmax, f32x4_max(z0, z1));
             i32x4_bitmask(f32x4_le(
                 near,
                 f32x4_mul(tmax, f32x4_splat(1.0 + 8.0 * f32::EPSILON)),

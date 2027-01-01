@@ -381,6 +381,34 @@ f 4/4/2 5/5/2 6/6/2
 }
 
 #[test]
+fn parallel_ray_keeps_both_faces_but_not_outside_or_distant_boxes() {
+    use vela::view::pick::{intersects_inv, ray_boxes_x4};
+
+    let boxes = vela::simd::Boxes {
+        cx: &[0., -2., -3., 0.],
+        cy: &[0., 0., 0., 5.],
+        cz: &[0.; 4],
+        hx: &[1.; 4],
+        hy: &[1.; 4],
+        hz: &[1.; 4],
+    };
+    let p = Vec3::new(-1., -3., 1.);
+    for zero in [0., -0.] {
+        let inv = Vec3::new(zero, 1., -zero).recip().to_array();
+        for (far, expected) in [(1., 0), (4., 0b0011), (f32::INFINITY, 0b1011)] {
+            assert_eq!(ray_boxes_x4(p, inv, far, boxes, 0), expected);
+            for lane in 0..4 {
+                let local = p - Vec3::from(boxes.center(lane));
+                assert_eq!(
+                    intersects_inv(local, inv, Vec3::ONE, far),
+                    expected & (1 << lane) != 0
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn empty_workers_and_incomplete_ray_packets() {
     vela::workers::parallel_workers(0, |_| panic!("no jobs requested"));
     let lanes = [1.; 4];

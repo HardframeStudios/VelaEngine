@@ -500,6 +500,28 @@ pub fn glsl_tokens<'a>(
     tokens.map_while(Result::ok)
 }
 
+/// Report byte spans in the preprocessed user source, without synthetic atomic overloads.
+#[cold]
+pub fn glsl_diagnostics(
+    mut errors: naga::front::glsl::ParseErrors,
+    parsed: &str,
+    original: &str,
+) -> String {
+    if parsed.len() > original.len()
+        && let Some(at) = parsed.find(GLSL_ATOMIC_STUBS)
+    {
+        let inserted = parsed.len() - original.len();
+        let start = at + GLSL_ATOMIC_STUBS.len() - inserted;
+        let offset = |pos: usize| (pos - pos.saturating_sub(start).min(inserted)) as u32;
+        for error in &mut errors.errors {
+            if let Some(span) = error.meta.to_range() {
+                error.meta = naga::Span::new(offset(span.start), offset(span.end));
+            }
+        }
+    }
+    errors.emit_to_string(original)
+}
+
 /// Compile an already-preprocessed GLSL source for every entry point declared in `contract`,
 /// upgrade GLSL atomics, copy partial `inout` arguments through temporaries, normalize depth
 /// comparison & invariant position, link into one
@@ -529,17 +551,16 @@ pub fn compile_preprocessed(
             opts.defines.insert(k, v);
         }
 
-        let refused = |errors: naga::front::glsl::ParseErrors| ShaderError::GlslParse {
-            entry: ep_spec.name.to_string(),
-            errors: if pp.included_files.is_empty() {
-                errors.emit_to_string(&source)
-            } else {
-                format!(
-                    "expanded from {:?}:\n{}",
-                    pp.included_files,
-                    errors.emit_to_string(&source)
-                )
-            },
+        let refused = |errors| {
+            let message = glsl_diagnostics(errors, &source, &pp.source);
+            ShaderError::GlslParse {
+                entry: ep_spec.name.to_string(),
+                errors: if pp.included_files.is_empty() {
+                    message
+                } else {
+                    format!("expanded from {:?}:\n{message}", pp.included_files)
+                },
+            }
         };
         let mut module = frontend.parse(&opts, &source).map_err(refused)?;
 

@@ -544,11 +544,12 @@ impl LightingPipeline {
                 }
             }
         }
-        let eff_settings = extracted.volumetrics.effective_settings(settings);
+        let fog = &mut self.renderer.volumetric;
+        fog.set_origin(extracted.last_scene_id, extracted.last_origin_generation);
         let inputs = gpu::FrameInputs {
             camera: camera_slice_from_view(view),
             sun,
-            settings: eff_settings,
+            settings: extracted.volumetrics.effective_settings(settings),
             #[cfg(feature = "temporal-upscaling")]
             texture_gradient_scale: self.texture_gradient_scale,
             #[cfg(not(feature = "temporal-upscaling"))]

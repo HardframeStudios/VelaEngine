@@ -104,6 +104,13 @@ impl VolumetricExtractState {
             self.effective_god_ray_intensity = god;
         }
 
+        // Blend authored altitudes first. Cameras and volume transforms are origin-relative.
+        if scene.origin[1] != 0.0 {
+            for layer in &mut self.effective_fog.layers {
+                layer.height = (f64::from(layer.height) - scene.origin[1]) as f32;
+            }
+        }
+
         // 2. Extract LocalFogVolumes, sort back-to-front via 64-bit key, and run SIMD tile culler.
         if (active_vol & STAGE_LOCAL_FOG) != 0
             && let Some(vols) = scene.components.get::<LocalFogVolume>()

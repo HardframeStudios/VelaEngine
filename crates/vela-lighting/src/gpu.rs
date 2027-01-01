@@ -48,6 +48,9 @@ pub struct LitRenderer {
     pub surface_format: w::TextureFormat,
     pub shadow_targets: ShadowTargets,
     pub screen: ScreenTargets,
+    /// Changes on both a screen swap and a replacement of just its HDR texture.
+    #[cfg(feature = "hdr")]
+    pub bound_hdr_generation: u64,
     pub fallback: FallbackResources,
     pub shadow_sampler: w::Sampler,
     #[cfg(feature = "ibl")]
@@ -714,6 +717,8 @@ impl LitRenderer {
             device: device.clone(),
             surface_format,
             shadow_targets,
+            #[cfg(feature = "hdr")]
+            bound_hdr_generation: screen.hdr_generation,
             screen,
             fallback,
             shadow_sampler,
@@ -877,33 +882,6 @@ impl LitRenderer {
         } else {
             OcclusionStats::default()
         }
-    }
-
-    /// Resize screen targets, shadow arrays, or light-grid buffers lazily as needed.
-    /// Ensure the offscreen linear HDR target is allocated at `(width, height)`
-    /// right away (never a 1x1 placeholder) and return its `hdr_generation`.
-    #[cfg(feature = "hdr")]
-    pub fn prepare_hdr(&mut self, width: u32, height: u32) -> u64 {
-        let w = width.max(1);
-        let h = height.max(1);
-        let mut dirty = false;
-        if self.screen.width != w || self.screen.height != h {
-            #[cfg(feature = "gtao")]
-            let ds = self.gtao_downsample;
-            #[cfg(not(feature = "gtao"))]
-            let ds = 2u32;
-            self.screen = ScreenTargets::new(&self.device, w, h, ds);
-            dirty = true;
-        }
-        #[cfg(feature = "mip-blur")]
-        {
-            self.vis_resolve.mips = None;
-        }
-        dirty |= self.screen.set_hdr_scratch(&self.device, true);
-        if dirty {
-            self.rebuild_bind_groups();
-        }
-        self.screen.hdr_generation
     }
 }
 

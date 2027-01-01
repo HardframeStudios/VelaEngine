@@ -69,6 +69,46 @@ fn sunset_direction_and_wind_match_software() -> Result<()> {
 
 #[cfg(feature = "mip-blur")]
 #[test]
+pub fn swapping_screens_updates_both_hdr_mip_passes() -> Result<()> {
+    use vela::lighting::gpu_targets::ScreenTargets;
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 32, 16, 64);
+    pipe.settings.stages = STAGE_HDR;
+    pipe.settings.hdr.linear_output = true;
+    pipe.settings.hdr.hdr_blur_mips = true;
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("eye")
+        .with(Camera::perspective(60., 0.1, 100.))
+        .id();
+    let target = support::target(&device, format, [32, 16]);
+    let view = target.create_view(&Default::default());
+    let mut other = ScreenTargets::new(&device, 32, 16, pipe.renderer.gtao_downsample);
+    for color in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::ONE] {
+        std::mem::swap(&mut pipe.renderer.screen, &mut other);
+        scene.background = color;
+        pipe.render(&queue, &mut scene, cam, &view)?;
+        let mut source = pipe.renderer.screen.hdr_texture.as_image_copy();
+        for level in [0, 2, 4] {
+            source.mip_level = level;
+            let bytes = support::read_rect(&device, &queue, source, [1, 1])?;
+            for (lane, value) in bytes.as_chunks::<2>().0.iter().zip(color.to_array()) {
+                // The only expected binary16 values are zero and one.
+                let expected = if value == 0. { 0 } else { 0x3c00 };
+                assert_eq!(u16::from_le_bytes(*lane), expected, "{color:?} mip {level}");
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(feature = "mip-blur")]
+#[test]
 fn far_mips_soften_emissive_edges_without_near_color_leaks() -> Result<()> {
     let Some(lease) = support::lease() else {
         return Ok(());

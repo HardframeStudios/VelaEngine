@@ -770,10 +770,7 @@ impl CloudRenderer {
             return;
         }
         encoder.copy_buffer_to_buffer(&self.state, 0, &self.stat_staging, 0, STATE_BYTES);
-        let tx = self.stat_tx.clone();
-        encoder.map_buffer_on_submit(&self.stat_staging, w::MapMode::Read, .., move |r| {
-            let _ = tx.try_send(r.is_ok());
-        });
+        vela_shader::wgpu_ext::map_readback(encoder, &self.stat_staging, .., &self.stat_tx);
         self.stat_pending = true;
     }
 

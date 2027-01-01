@@ -2,6 +2,26 @@
 
 #[cfg(feature = "glsl")]
 #[test]
+pub fn atomics_keep_user_diagnostic_locations() -> anyhow::Result<()> {
+    use vela::shader::{ShaderContract, compile_glsl_str};
+    for call in ["", "atomicAdd(d[0], x);"] {
+        let source = format!(
+            "#version 450\nlayout(local_size_x=1) in;\n\
+             layout(set=0,binding=0,std430) buffer D {{ uint d[]; }};\n\
+             void main() {{\n  uint x = undefined_symbol;\n  {call}\n}}"
+        );
+        let contract = ShaderContract::new("line").compute_entry("main", [1, 1, 1]);
+        let Err(error) = compile_glsl_str(&source, &[], contract) else {
+            anyhow::bail!("accepted an undeclared identifier")
+        };
+        let message = error.to_string();
+        assert!(message.contains("glsl:5:12"), "{message}");
+    }
+    Ok(())
+}
+
+#[cfg(feature = "glsl")]
+#[test]
 pub fn glsl_layout_words_and_folded_shadow_levels() -> anyhow::Result<()> {
     use vela::shader::{ShaderContract, StageMask, compile_glsl_str};
     let fragment = ShaderContract::new("layout_names").fragment_entry("main");

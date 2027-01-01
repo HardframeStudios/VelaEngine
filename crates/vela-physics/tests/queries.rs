@@ -2164,6 +2164,20 @@ fn chain_speed_scale_and_severed_chunk_contacts() {
 
 #[cfg(feature = "articulated")]
 #[test]
+pub fn tiny_capsules_retain_their_mass() {
+    use vela_physics::articulated::SpatialInertia;
+
+    for radius in [0., 0.0001, 0.0003, 0.001, 0.5] {
+        let sphere = SpatialInertia::sphere(3., radius);
+        let capsule = SpatialInertia::capsule_y(3., 0., radius);
+        let inertia = sphere.inertia.x_axis.x;
+        assert!((capsule.inertia.y_axis.y / inertia - 1.).abs() < 1e-6);
+        assert!((capsule.inertia.x_axis.x / inertia - 1.).abs() < 1e-6);
+    }
+}
+
+#[cfg(feature = "articulated")]
+#[test]
 fn articulated_featherstone_aba_21_link_ragdoll_motors_and_contacts() {
     use glam::Quat;
     use vela_physics::articulated::{
@@ -2622,3 +2636,7 @@ fn oriented_capsule_ray_narrowphase_sweep_long_and_soa_clamp() {
     let mask = test_soa_queries_64([9998.0, -2.0, -2.0], [10002.0, 2.0, 2.0], 0b11, 999, &q);
     assert_eq!(mask, 0b01);
 }
+
+#[cfg(feature = "voxel-cache")]
+#[path = "suite/voxel_filter.rs"]
+pub mod voxel_filter;

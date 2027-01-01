@@ -68,7 +68,8 @@ impl LitRenderer {
             }
             set.add(&state.sky_surface_1x)
                 .add(&state.tonemap_raw)
-                .add(&state.msaa_composite);
+                .add(&state.msaa_composite)
+                .add(&state.depth_resolve.pipeline);
         }
         #[cfg(feature = "render-hybrid")]
         self.vis_compute_pipelines().add_to(set);

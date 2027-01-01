@@ -226,6 +226,14 @@ void main() {
 }
 #endif
 
+#ifdef ENTRY_fp_msaa_depth_fs
+layout(set = 0, binding = 3) uniform texture2DMS fp_msaa_depth;
+
+void main() {
+    gl_FragDepth = texelFetch(fp_msaa_depth, ivec2(gl_FragCoord.xy), 0).r;
+}
+#endif
+
 #ifdef ENTRY_fp_msaa_composite_fs
 void main() {
     vec4 s = texelFetch(fp_hdr_tex, ivec2(gl_FragCoord.xy), 0);

@@ -4,6 +4,9 @@
 //! (zero visibility/surface G-buffer writes, double-speed hardware Z-only rasterization).
 //! Under 4x MSAA, multisampled depth and HDR targets use `StoreOp::Discard` on the color pass
 //! with direct hardware resolve into `screen.hdr_view` to stay in Apple Silicon TBDR SRAM.
+//! What is drawn later at one sample (transparency, clouds, effects, post) then gets
+//! `screen.depth_view` from a 1x prepass of its own, only in frames that have it. God rays alone
+//! take one of the four samples: see [`crate::gpu_msaa_depth`].
 
 use crate::{
     gpu::{LitRenderer, MeshStreamRef},
@@ -81,19 +84,30 @@ pub fn depth_att<'a>(
 pub struct MsaaTargets {
     pub width: u32,
     pub height: u32,
+    pub read_depth: bool,
     pub depth_view: w::TextureView,
     pub hdr_view: w::TextureView,
+    pub depth_group: std::sync::OnceLock<w::BindGroup>,
 }
 
 impl MsaaTargets {
-    pub fn new(device: &w::Device, width: u32, height: u32) -> Self {
+    /// `read_depth` lets a shader read the depth. Tiled GPUs may keep such a texture in a slower
+    /// form, so only frames that read it ask for it.
+    pub fn new(device: &w::Device, width: u32, height: u32, read_depth: bool) -> Self {
         let size = [width.max(1), height.max(1)];
         let usage = w::TextureUsages::RENDER_ATTACHMENT;
+        let depth_usage = if read_depth {
+            usage | w::TextureUsages::TEXTURE_BINDING
+        } else {
+            usage
+        };
         Self {
             width: size[0],
             height: size[1],
-            depth_view: create_2d_view(device, "fp msaa depth", size, 4, DEPTH_FORMAT, usage),
+            read_depth,
+            depth_view: create_2d_view(device, "fp msaa depth", size, 4, DEPTH_FORMAT, depth_usage),
             hdr_view: create_2d_view(device, "fp msaa hdr", size, 4, HDR_FORMAT, usage),
+            depth_group: Default::default(),
         }
     }
 }
@@ -172,6 +186,10 @@ pub struct ForwardColorPair {
 pub struct ForwardPlusPlan {
     pub msaa_samples: u32,
     pub z_prepass: bool,
+    /// Under MSAA: fill the 1x `screen.depth_view` too, something reads it.
+    pub scene_depth: bool,
+    /// Under MSAA: god rays are its only reader, one of the samples will do.
+    pub resolve_depth: bool,
     pub has_gpu_clusters: bool,
     pub has_whole_occ: bool,
     pub has_flat_occ: bool,
@@ -197,6 +215,7 @@ pub struct ForwardPlusState {
     pub tonemap_hdr_gen: u64,
     pub tonemap_raw: LazyRender,
     pub msaa_composite: LazyRender,
+    pub depth_resolve: crate::gpu_msaa_depth::DepthResolve,
     pub dummy_vis_bg: w::BindGroup,
     pub cached_wraps: bool,
     pub cached_parallax: bool,
@@ -358,7 +377,7 @@ impl ForwardPlusState {
             .pass(
                 "fp_tonemap",
                 |e| e.starts_with("fp_"),
-                |b| b.group == 0 && b.binding != 0,
+                |b| b.group == 0 && matches!(b.binding, 1 | 2),
             )
             .create_bind_group_layout(device, 0, Some("vela-lighting fp tonemap bgl"));
         let tonemap_pl = make_pl("fp tonemap pl", &[Some(&tonemap_bgl)]);
@@ -432,6 +451,7 @@ impl ForwardPlusState {
             tonemap_hdr_gen: 0,
             tonemap_raw,
             msaa_composite,
+            depth_resolve: crate::gpu_msaa_depth::DepthResolve::new(device, &z_mod),
             dummy_vis_bg,
             cached_wraps: r.map_wraps.get(),
             cached_parallax: r.map_wraps.parallax(),
@@ -516,9 +536,16 @@ impl LitRenderer {
         let raw_hdr_output =
             self.vis_resolve.linear_output || (!self.vis_resolve.edge_aa && !distance_blur);
         let vol_sky = (self.active_stages & crate::STAGE_VOLUMETRICS) != 0;
+        let god_rays = (self.active_stages & crate::STAGE_GOD_RAYS) != 0;
+        let scene_depth = msaa_samples == 4
+            && (self.vis_resolve.linear_output
+                || self.clouds_read_depth
+                || (god_rays && !z_prepass));
         ForwardPlusPlan {
             msaa_samples,
             z_prepass,
+            scene_depth,
+            resolve_depth: msaa_samples == 4 && god_rays && !scene_depth,
             has_gpu_clusters: has_flat || has_dag,
             has_whole_occ,
             has_flat_occ,
@@ -583,18 +610,28 @@ impl LitRenderer {
             if fp
                 .msaa
                 .as_ref()
-                .is_none_or(|m| m.width != w || m.height != h)
+                .is_none_or(|m| [m.width, m.height] != [w, h] || m.read_depth != plan.resolve_depth)
             {
-                fp.msaa = Some(MsaaTargets::new(&self.device, w, h));
+                fp.msaa = Some(MsaaTargets::new(&self.device, w, h, plan.resolve_depth));
             }
         } else {
             fp.msaa = None;
+        }
+        if plan.scene_depth {
+            let single = ForwardPlusPlan {
+                msaa_samples: 1,
+                ..plan
+            };
+            self.encode_fp_z_prepass(fp, encoder, main_stream, single, false);
         }
         if plan.z_prepass {
             self.encode_fp_z_prepass(fp, encoder, main_stream, plan, false);
             if plan.use_two_phase {
                 self.encode_fp_two_phase_late_cull(encoder, plan);
                 self.encode_fp_z_prepass(fp, encoder, main_stream, plan, true);
+            }
+            if plan.resolve_depth {
+                self.encode_msaa_depth_resolve(fp, encoder);
             }
         }
         if !plan.use_two_phase
@@ -757,7 +794,7 @@ impl LitRenderer {
         encoder: &mut w::CommandEncoder,
         plan: ForwardPlusPlan,
     ) {
-        if plan.msaa_samples == 1 && plan.z_prepass {
+        if plan.scene_depth || plan.resolve_depth || (plan.msaa_samples == 1 && plan.z_prepass) {
             self.encode_volume_depth(encoder, plan.use_two_phase);
             return;
         }

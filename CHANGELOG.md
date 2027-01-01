@@ -230,6 +230,11 @@ same bytes as before, except with `--profile astc`.
 - A browser loads compressed files from another origin. Since 0.1.16 each of them failed with
   `incomplete transfer`, for the browser shows the length of the packed file there but not that
   it is packed. `Progress::total` is missing once more bytes have arrived than that length.
+- Forward+ with four samples keeps the depth of the scene for what is drawn after it. Glass,
+  water, decals and sphere clouds no longer show through walls, god rays end at them, and post
+  effects see where surfaces are. Frames that go through post, or draw sphere clouds, draw the
+  depth once more for that: 0.22 ms for 2000 spheres at 1920x1080 on an RTX 4060 Ti. Others cost
+  the same as before.
 - `PlanePatchCache` answers a query with its own filter also right after `sync_dynamic` with
   another one.
 - A static caster that moves after another object was removed or added leaves no shadow behind

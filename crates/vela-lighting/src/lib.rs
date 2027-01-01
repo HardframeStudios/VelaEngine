@@ -131,6 +131,8 @@ pub mod gpu_occlusion;
 pub mod gpu_grid_demand;
 #[cfg(feature = "gpu")]
 pub mod gpu_method_prewarm;
+#[cfg(feature = "render-forward-plus")]
+pub mod gpu_msaa_depth;
 #[cfg(feature = "gpu")]
 pub mod gpu_prewarm;
 

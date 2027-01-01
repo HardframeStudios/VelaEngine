@@ -11,6 +11,10 @@ impl LightingPipeline {
         light: Light,
         extent: [u32; 2],
     ) -> Result<(), BufferTooLarge> {
+        #[cfg(feature = "render-forward-plus")]
+        {
+            self.renderer.clouds_read_depth = view.has_clouds();
+        }
         if !view.has_clouds() {
             self.cloud_active = false;
             return Ok(());

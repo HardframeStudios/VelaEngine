@@ -7,6 +7,7 @@ use crate::{
     },
     error::ShaderError,
     ir_remap::merge_module_declarations,
+    tsl_wgsl::F32_MAX,
 };
 use naga::{
     AddressSpace, Barrier, Binding, Block, BuiltIn, Expression, Function, GlobalVariable, Handle,
@@ -465,6 +466,7 @@ pub fn link_entry_modules_with_source(
     let wgsl =
         naga::back::wgsl::write_string(&merged, &info, naga::back::wgsl::WriterFlags::empty())
             .map_err(|err| ShaderError::WgslWrite(format!("{}: {err}", diag_ctx())))?;
+    let wgsl = lower_f32_max(wgsl);
     verify_written_wgsl(&merged, &wgsl)?;
     let layouts = crate::reflect::reflect_module_blocks(&merged);
 
@@ -474,6 +476,26 @@ pub fn link_entry_modules_with_source(
         included_files: Vec::new(),
         layouts,
     })
+}
+
+/// The WGSL writer prints `f32::MAX` with all its digits, but rounded up. See [`F32_MAX`].
+pub fn lower_f32_max(wgsl: String) -> String {
+    let printed = format!("{}f", f32::MAX);
+    if !wgsl.contains(&printed) {
+        return wgsl;
+    }
+    let in_word = |c: char| c.is_alphanumeric() || matches!(c, '_' | '.');
+    let mut out = String::with_capacity(wgsl.len());
+    for word in wgsl.split_inclusive(|c| !in_word(c)) {
+        match word.strip_prefix(&printed) {
+            Some(rest) if !rest.starts_with(in_word) => {
+                out.push_str(F32_MAX);
+                out.push_str(rest);
+            }
+            _ => out.push_str(word),
+        }
+    }
+    out
 }
 
 /// The WGSL writer drops struct offsets and array strides, and can print

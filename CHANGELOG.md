@@ -313,7 +313,8 @@ same bytes as before, except with `--profile astc`.
   next call (`Binding::occlusion_probe`).
 - A surface function reads `vis_tex` and `vis_depth_tex` again. They were declared below it in
   0.1.16, and a function that used them did not compile.
-- A TSL literal of NaN or infinity compiles in browsers. Chrome refused the constant.
+- A TSL literal of NaN or infinity compiles in browsers, and so does `f32::MAX` in TSL and GLSL,
+  with either sign. Chrome refused these constants.
 - DevTools picks what the camera shows after its layers, or those of a sphere cloud, change. It
   kept picking from the frame before when the number of objects stayed the same.
 

@@ -7,6 +7,10 @@ use crate::{
 };
 use std::{collections::HashMap, fmt::Write};
 
+/// `f32::MAX` in WGSL, exactly. Rust prints it as `3.4028235e38`, which is above it, and browsers
+/// may round that up to infinity and reject the shader.
+pub const F32_MAX: &str = "0x1.fffffep+127f";
+
 /// Emit a complete, tree-shaken, CSE-hoisted WGSL module from `arena` for `contract`.
 pub fn emit_program_wgsl(
     arena: &TslArena,
@@ -555,6 +559,10 @@ pub fn emit_expr_inline(arena: &TslArena, analysis: &EntryAnalysis, id: NodeId, 
             let v = f32::from_bits(*bits);
             if !v.is_finite() {
                 let _ = write!(out, "bitcast<f32>(f32_bits_{bits})");
+            } else if v == f32::MAX {
+                out.push_str(F32_MAX);
+            } else if v == f32::MIN {
+                let _ = write!(out, "(-{F32_MAX})");
             } else if v.is_sign_negative() {
                 let _ = write!(out, "({v:?}f)");
             } else {

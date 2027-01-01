@@ -13,6 +13,18 @@ pub type DrawRecord = (u32, usize, usize, usize);
 /// Cache key identifying an unchanged pickable snapshot of a [`RenderList`].
 pub type PickKey = (u32, u64, u64, u64, usize, usize, [u32; 16]);
 
+/// Whether both lists show the same sphere clouds.
+#[cfg(feature = "clouds")]
+pub fn same_clouds(a: &RenderList, b: &RenderList) -> bool {
+    a.cloud_objects() == b.cloud_objects()
+}
+
+/// Whether both lists show the same sphere clouds.
+#[cfg(not(feature = "clouds"))]
+pub fn same_clouds(_: &RenderList, _: &RenderList) -> bool {
+    true
+}
+
 /// Pool of recycled [`RenderList`] buffers reused across DevTools captures to avoid per-frame allocations.
 #[derive(Default)]
 pub struct PickPool(pub Mutex<Vec<RenderList>>);
@@ -294,6 +306,9 @@ impl Probe {
             // Equal aspect ratios can still produce different LOD cuts after
             // resizing. Compare retained handles, not a lossy projection hash.
             && let Some(last) = &existing.list
+            // The layers of the camera or of a cloud choose other objects in the same epochs.
+            && last.objects() == view.objects()
+            && same_clouds(last, view)
             && last.batches().len() == view.batches().len()
             && last.batches().iter().zip(view.batches()).all(|(a,b)|
                 a.geometry.key() == b.geometry.key() && a.instances == b.instances)

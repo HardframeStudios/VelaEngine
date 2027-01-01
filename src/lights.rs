@@ -71,6 +71,19 @@ impl HemisphereLight {
     }
 }
 
+/// Range at the grid's 0.01 irradiance cutoff, clamped to 1–500 metres.
+#[inline]
+pub fn light_range(color: Vec3, intensity: f32, decay: f32) -> f32 {
+    let energy = (intensity.max(0.0) * color.max_element().max(0.0)).max(0.01) * 100.0;
+    if decay == 2.0 {
+        energy.sqrt().clamp(1.0, 500.0)
+    } else if decay > 0.0 {
+        energy.powf(decay.recip()).clamp(1.0, 500.0)
+    } else {
+        500.0
+    }
+}
+
 /// Omnidirectional local light matching three.js `PointLight(color, intensity, distance, decay)`.
 ///
 /// Extracted by `LightingPipeline`'s Forward+ froxel grid alongside `LocalLight`.
@@ -114,14 +127,7 @@ impl PointLight {
         if self.distance > 0.0 {
             self.distance.max(0.05)
         } else {
-            let energy = (self.intensity.max(0.0) * self.color.max_element().max(0.0)).max(0.01);
-            if self.decay == 2.0 {
-                (energy * 100.0).sqrt().clamp(1.0, 500.0)
-            } else if self.decay > 0.0 {
-                (energy * 100.0).powf(self.decay.recip()).clamp(1.0, 500.0)
-            } else {
-                500.0
-            }
+            light_range(self.color, self.intensity, self.decay)
         }
     }
 }
@@ -189,14 +195,7 @@ impl SpotLight {
         if self.distance > 0.0 {
             self.distance.max(0.05)
         } else {
-            let energy = (self.intensity.max(0.0) * self.color.max_element().max(0.0)).max(0.01);
-            if self.decay == 2.0 {
-                (energy * 100.0).sqrt().clamp(1.0, 500.0)
-            } else if self.decay > 0.0 {
-                (energy * 100.0).powf(self.decay.recip()).clamp(1.0, 500.0)
-            } else {
-                500.0
-            }
+            light_range(self.color, self.intensity, self.decay)
         }
     }
 }
@@ -273,17 +272,11 @@ impl RectAreaLight {
         if self.distance > 0.0 {
             (self.distance + half_diag).max(half_diag + 0.05)
         } else {
-            let axial = (self.intensity.max(0.0) / std::f32::consts::PI
-                * self.color.max_element().max(0.0))
-            .max(0.01);
-            let range = if self.decay == 2.0 {
-                (axial * 100.0).sqrt().clamp(1.0, 500.0)
-            } else if self.decay > 0.0 {
-                (axial * 100.0).powf(self.decay.recip()).clamp(1.0, 500.0)
-            } else {
-                500.0
-            };
-            (range + half_diag).min(500.0 + half_diag)
+            light_range(
+                self.color,
+                self.intensity / std::f32::consts::PI,
+                self.decay,
+            ) + half_diag
         }
     }
 }

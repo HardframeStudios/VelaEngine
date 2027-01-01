@@ -29,7 +29,6 @@ pub fn image_file(slot: u32, value: u8) -> Vec<u8> {
 
 #[test]
 fn exact_sharing_across_files_and_formats() -> anyhow::Result<()> {
-    let _pool = crate::exclusive_pool();
     let cache = ResourceCache::default();
     let mut padded = image_file(0, 5);
     padded.reserve_exact(16384);
@@ -58,7 +57,6 @@ fn exact_sharing_across_files_and_formats() -> anyhow::Result<()> {
 
 #[test]
 fn simd_works_on_unaligned_blocks_and_all_tails() {
-    let _pool = crate::exclusive_pool();
     let bytes: Vec<u8> = (0..200).collect();
     for n in 0..196 {
         let slice = &bytes[3..3 + n];
@@ -639,7 +637,6 @@ fn indexed_tail_and_bounded_pages() -> anyhow::Result<()> {
 #[cfg(feature = "visibility-streaming")]
 #[test]
 fn projected_lod_and_mip_hysteresis() -> anyhow::Result<()> {
-    let _pool = crate::exclusive_pool();
     use vela::prelude::*;
     let asset = ResourceCache::default().decode(image_file(0, 5))?;
     let image = asset.images[0].as_ref().ok_or(AssetError::Texture)?;
@@ -758,5 +755,162 @@ fn instance_pages_are_atomic_and_reuse_slots() -> anyhow::Result<()> {
     assert_eq!(stream.evictions, 1);
     assert_eq!(manager.pages.stats.read, 64);
     fs::remove_file(path)?;
+    Ok(())
+}
+
+#[cfg(all(feature = "range-streaming", not(target_arch = "wasm32")))]
+#[test]
+fn page_cache_failed_page_releases_budget_and_never_starves_healthy_pages() -> anyhow::Result<()> {
+    use std::{fs, io, time::Duration};
+    use vela::asset::ranges::{PageCache, Source};
+
+    let _pool = crate::exclusive_pool();
+    if vela::workers::global_pool().helper_count == 0 {
+        return Ok(());
+    }
+    let path = std::env::temp_dir().join(format!("vela-c150-pagecache-{}.bin", std::process::id()));
+    let mut file_bytes = vec![0x11u8; 64];
+    file_bytes.extend_from_slice(&[0x22u8; 64]);
+    fs::write(&path, &file_bytes)?;
+    // Claim 192 B (3 x 64 B pages) on a 128 B file so page 2 fails with UnexpectedEof.
+    let source = Arc::new(Source {
+        file: fs::File::open(&path)?,
+        path: path.clone(),
+        len: 192,
+    });
+
+    let mut pages = PageCache::new(64);
+    assert!(pages.window(&source, 128..192, 0)?.is_none());
+    assert_eq!(pages.stats.pending, 1);
+    assert_eq!(pages.stats.bytes, 64);
+
+    let done = pages.rx.recv_timeout(Duration::from_secs(5))?;
+    pages.tx.send(done)?;
+    pages.poll();
+
+    assert_eq!(pages.stats.pending, 0);
+    assert_eq!(
+        pages.stats.bytes, 0,
+        "failed page must release its byte charge immediately"
+    );
+    assert!(pages.pages.is_empty());
+    assert!(pages.lru.is_empty());
+
+    // Repeated hits on the failed page must neither charge bytes nor re-enqueue I/O.
+    for _ in 0..11 {
+        let err = pages.window(&source, 128..192, 0);
+        assert!(matches!(err, Err(e) if e.kind() == io::ErrorKind::UnexpectedEof));
+        assert_eq!(pages.stats.bytes, 0);
+        assert_eq!(pages.stats.hits, 0);
+        assert_eq!(pages.stats.pending, 0);
+    }
+
+    // Both healthy 64 B pages must load cleanly inside the 64 B budget.
+    for (range, byte) in [(0..64, 0x11u8), (64..128, 0x22u8)] {
+        assert!(pages.window(&source, range.clone(), 0)?.is_none());
+        let done = pages.rx.recv_timeout(Duration::from_secs(5))?;
+        pages.tx.send(done)?;
+        pages.poll();
+        let expected = [byte; 64];
+        assert_eq!(pages.window(&source, range, 0)?, Some(expected.as_slice()));
+        assert_eq!(pages.stats.bytes, 64);
+    }
+
+    let _ = fs::remove_file(&path);
+    Ok(())
+}
+
+#[cfg(all(feature = "range-streaming", not(target_arch = "wasm32")))]
+#[test]
+fn instance_stream_isolates_corrupt_page_and_retains_healthy_slots_over_eleven_ticks()
+-> anyhow::Result<()> {
+    use std::{fs, io, time::Duration};
+    use vela::{
+        asset::{
+            instances::InstanceStream,
+            ranges::Source,
+            residency::{ResidencyManager, ResourceBudget},
+        },
+        gpu,
+    };
+
+    let _pool = crate::exclusive_pool();
+    if vela::workers::global_pool().helper_count == 0 {
+        return Ok(());
+    }
+    let Some(lease) = crate::support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+
+    let path = std::env::temp_dir().join(format!("vela-c150-instances-{}.bin", std::process::id()));
+    let mut payload = vec![0xAAu8; 64];
+    payload.extend_from_slice(&[0xBBu8; 64]);
+    fs::write(&path, &payload)?;
+    let source = Arc::new(Source {
+        file: fs::File::open(&path)?,
+        path: path.clone(),
+        len: 192,
+    });
+
+    let mut stream = InstanceStream::new(&device, source, 64, 3)?;
+    let mut manager = ResidencyManager::new(
+        &device,
+        &queue,
+        ResourceBudget {
+            upload_bytes_per_frame: 256,
+            ..Default::default()
+        },
+    );
+    // Exact 1-page CPU budget: any pinned failed page would starve both healthy pages.
+    manager.pages.budget = 64;
+    let mut pool = gpu::GeometryPool::new(&device);
+
+    for tick in 0..11 {
+        manager.begin_frame(&mut pool);
+        // Corrupt page 128 has the highest priority to ensure it is visited first.
+        stream.request(128, 100)?;
+        stream.request(0, 50)?;
+        stream.request(64, 10)?;
+        manager.stream_instances(&mut stream, 256)?;
+        let _ = manager.update(&mut pool)?;
+
+        let pending = manager.pages.stats.pending;
+        for _ in 0..pending {
+            let done = manager.pages.rx.recv_timeout(Duration::from_secs(5))?;
+            manager.pages.tx.send(done)?;
+        }
+        queue.submit([]);
+
+        assert!(
+            manager.pages.stats.bytes <= 64,
+            "tick {tick}: cache exceeded budget ({})",
+            manager.pages.stats.bytes
+        );
+        if tick >= 3 {
+            assert_eq!(
+                stream.active.len(),
+                2,
+                "tick {tick}: both healthy slots must remain active alongside corrupt page"
+            );
+            assert_eq!(stream.failed.get(&128), Some(&io::ErrorKind::UnexpectedEof));
+            assert_eq!(manager.stats.failed, 1);
+        }
+    }
+
+    // Zeroing the CPU page budget must drain stats.bytes to 0 (nothing pinned by failed page),
+    // while both GPU-resident healthy slots remain active.
+    manager.pages.budget = 0;
+    manager.begin_frame(&mut pool);
+    assert_eq!(manager.pages.stats.bytes, 0);
+    stream.request(128, 100)?;
+    stream.request(0, 50)?;
+    stream.request(64, 10)?;
+    manager.stream_instances(&mut stream, 256)?;
+    assert_eq!(stream.active.len(), 2);
+    assert_eq!(manager.pages.stats.bytes, 0);
+    queue.submit([]);
+
+    let _ = fs::remove_file(&path);
     Ok(())
 }

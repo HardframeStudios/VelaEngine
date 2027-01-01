@@ -38,11 +38,13 @@ impl WindowHost for Host {
   - `preview::headless_adapter(w::PowerPreference::HighPerformance) -> Result<w::Adapter>`
   - `preview::create_headless_target(&device, [w, h], format, "label") -> (w::Texture, w::TextureView)` (and `create_headless_target_with_usage(&device, [w, h], format, usage, "label") -> (w::Texture, w::TextureView)`)
   - `preview::offscreen_with_usage(&device, [w, h], format, usage, "label") -> w::TextureView` (view only)
-- **CLI `Preview` runner (`preview`+`devtools`):** `preview::run::<T>(title, size, setup, opts)` parses `--frames`, `--vsync`, `--headless`, `--benchmark`, `--output`, `--no-hud` (plus custom flags via `Options::parse`), supports `Preview::window_attributes(_setup: &Self::Setup, attrs) -> WindowAttributes`, falls back to an offscreen target for windowed `--frames N` when occluded, and sleeps while covered unless DevTools requests capture. Headless `--benchmark` JSON reports cold frame-0 `first_draw_ms` alongside warm steady-state `wall_ms` / `wall_p95_ms` with zero extra draws or readbacks.
+- **CLI `Preview` runner (`preview`+`devtools`):** `preview::run::<T>(title, size, setup, opts)` parses `--frames`, `--vsync`, `--headless`, `--benchmark`, `--output`, `--no-hud` (plus custom flags via `Options::parse`), supports `Preview::window_attributes(_setup: &Self::Setup, attrs) -> WindowAttributes`,
+  falls back to an offscreen target for windowed `--frames N` when occluded, and sleeps while covered unless DevTools requests capture. Headless `--benchmark` JSON reports cold frame-0 `first_draw_ms` alongside warm steady-state `wall_ms` / `wall_p95_ms` with zero extra draws or readbacks.
 
 ## Raw `winit` + `Surface` + `FramePacer` Invariants
 
-- **macOS occlusion spin & MCP deadlock:** when occluded, `get_current_texture()` returns `Occluded`/`Timeout`; looping `pacer.starved(&window)` (`request_redraw()`) can pin 100% CPU and starve audio. `inspector.occluded_target()` returns `Some` while `hub.media.active || hub.watch.watched()` (60 Hz cap), plus a one-shot frame-0 seed (`sequence == 0`); set `ControlFlow::WaitUntil(now + 16ms)` when `pacer.hidden` and pump `inspector` on `StartCause::ResumeTimeReached`.
+- **macOS occlusion spin & MCP deadlock:** when occluded, `get_current_texture()` returns `Occluded`/`Timeout`; looping `pacer.starved(&window)` (`request_redraw()`) can pin 100% CPU and starve audio.
+  `inspector.occluded_target()` returns `Some` while `hub.media.active || hub.watch.watched()` (60 Hz cap), plus a one-shot frame-0 seed (`sequence == 0`); set `ControlFlow::WaitUntil(now + 16ms)` when `pacer.hidden` and pump `inspector` on `StartCause::ResumeTimeReached`.
 - **Surface order:** create `Surface` **before** `request_adapter`, pass `config.format` (may be BGRA8 sRGB) to all output pipelines, OR `COPY_SRC` into `config.usage` for DevTools capture, skip acquire at `0×0`, and never `configure` while holding a live surface frame.
 - **No double-counted mouse look:** while grabbed and feeding `DeviceEvent::MouseMotion`, skip forwarding `WindowEvent::CursorMoved` to `actions.window_event`.
 

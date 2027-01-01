@@ -221,15 +221,27 @@ fn a_colour_out_of_place_is_an_error() -> Result<()> {
 }
 
 #[test]
-fn a_broken_stream_is_an_error() -> Result<()> {
+fn a_broken_vertex_stream_is_an_error() -> Result<()> {
+    broken_streams(true)
+}
+
+#[test]
+fn a_broken_index_stream_is_an_error() -> Result<()> {
+    broken_streams(false)
+}
+
+pub fn broken_streams(attributes: bool) -> Result<()> {
     let newer = streams_of(KHR, KHR_NAME)?.into_iter();
     // Every byte is broken in turn, so only the short ones.
     let newer = newer.filter(|(_, source, _)| source.len() < 256);
     let streams = streams()?.into_iter().chain(newer);
-    for (layout, source, expected) in &streams.collect::<Vec<_>>() {
+    for (layout, mut source, expected) in streams {
+        if matches!(layout.mode, Mode::Attributes) != attributes {
+            continue;
+        }
         let mut bytes = vec![0; expected.len()];
         for end in 0..source.len() {
-            let cut = meshopt::decode(*layout, &source[..end], &mut bytes);
+            let cut = meshopt::decode(layout, &source[..end], &mut bytes);
             ensure!(cut.is_err(), "{layout:?}: cut at {end}");
         }
         // One byte between the data and the tail belongs to neither.
@@ -241,21 +253,22 @@ fn a_broken_stream_is_an_error() -> Result<()> {
             Mode::Triangles => meshopt::TRIANGLE_TAIL,
             Mode::Indices => meshopt::SEQUENCE_TAIL,
         };
-        let mut long = source.clone();
-        long.insert(source.len() - tail, 0);
-        let result = meshopt::decode(*layout, &long, &mut bytes);
+        let extra = source.len() - tail;
+        source.insert(extra, 0);
+        let result = meshopt::decode(layout, &source, &mut bytes);
         ensure!(result.is_err(), "{layout:?}: one byte too many");
+        source.remove(extra);
         // Wrong bytes may still be a stream. They must not panic or read elsewhere.
-        let mut wrong = source.clone();
         for at in 0..source.len() {
+            let original = source[at];
             for flip in [1, 0x0f, 0x80, 0xff] {
-                wrong[at] ^= flip;
-                let result = meshopt::decode(*layout, &wrong, &mut bytes);
+                source[at] = original ^ flip;
+                let result = meshopt::decode(layout, &source, &mut bytes);
                 // The lowest bit of the header makes it another version.
                 let header = at == 0 && flip != 1;
                 ensure!(!header || result.is_err(), "{layout:?}: header");
-                wrong[at] = source[at];
             }
+            source[at] = original;
         }
     }
     Ok(())

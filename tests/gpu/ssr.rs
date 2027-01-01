@@ -8,6 +8,27 @@ use vela::{
     prelude::*,
 };
 
+pub fn mirror_scene(roughness: f32) -> Result<(Scene, Object, Object)> {
+    let mut scene = Scene::new();
+    let camera = scene
+        .add("camera")
+        .with(Camera::perspective(60., 0.1, 100.))
+        .id();
+    scene.add("mirror").at(0., -1.1, -5.).with(Mesh::new(
+        Geometry::box_geometry(12., 0.2, 12.)?,
+        Material::metal(Vec3::ONE, roughness),
+    ));
+    let emitter = scene
+        .add("red")
+        .at(0., 0.5, -8.)
+        .with(Mesh::new(
+            Geometry::box_geometry(4., 3., 0.2)?,
+            Material::glow(Vec3::X * 5.),
+        ))
+        .id();
+    Ok((scene, camera, emitter))
+}
+
 #[test]
 fn glossy_floor_reflects_emitter_but_not_sky_or_rough_surfaces() -> Result<()> {
     let Some(lease) = support::lease() else {
@@ -19,23 +40,7 @@ fn glossy_floor_reflects_emitter_but_not_sky_or_rough_surfaces() -> Result<()> {
     let view = target.create_view(&Default::default());
     let mut pipe = LightingPipeline::new(&device, &queue, format, 96, 96, 64);
     pipe.settings.stages = STAGE_HDR;
-    let mut scene = Scene::new();
-    let camera = scene
-        .add("camera")
-        .with(Camera::perspective(60., 0.1, 100.))
-        .id();
-    scene.add("mirror").at(0., -1.1, -5.).with(Mesh::new(
-        Geometry::box_geometry(12., 0.2, 12.)?,
-        Material::metal(Vec3::ONE, 0.1),
-    ));
-    let emitter = scene
-        .add("red")
-        .at(0., 0.5, -8.)
-        .with(Mesh::new(
-            Geometry::box_geometry(4., 3., 0.2)?,
-            Material::glow(Vec3::X * 5.),
-        ))
-        .id();
+    let (mut scene, camera, emitter) = mirror_scene(0.1)?;
     let sample = |pipe: &mut LightingPipeline, scene: &mut Scene, camera| -> Result<[u8; 4]> {
         pipe.render(&queue, scene, camera, &view)?;
         support::read_texel(&device, &queue, &target, [48, 72])
@@ -294,48 +299,8 @@ fn low_roughness_ssr_hdr_water_crawlers_and_post_effects_mips() -> Result<()> {
         ),
         |_| {},
     )?;
-    // Read center texel from dark HDR target -> must be ~0 (no hardcoded blue sky / cyan rim glow!)
-    let mut enc = device.create_command_encoder(&Default::default());
-    let buf = device.create_buffer(&w::BufferDescriptor {
-        label: Some("dark water probe"),
-        size: 256,
-        usage: w::BufferUsages::COPY_DST | w::BufferUsages::MAP_READ,
-        mapped_at_creation: false,
-    });
-    enc.copy_texture_to_buffer(
-        w::TexelCopyTextureInfo {
-            texture: &pipe.renderer.screen.hdr_texture,
-            mip_level: 0,
-            origin: w::Origin3d { x: 32, y: 32, z: 0 },
-            aspect: w::TextureAspect::All,
-        },
-        w::TexelCopyBufferInfo {
-            buffer: &buf,
-            layout: w::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(256),
-                rows_per_image: Some(1),
-            },
-        },
-        w::Extent3d {
-            width: 1,
-            height: 1,
-            depth_or_array_layers: 1,
-        },
-    );
-    queue.submit([enc.finish()]);
-    let (tx, rx) = std::sync::mpsc::channel();
-    buf.slice(..).map_async(w::MapMode::Read, move |r| {
-        let _ = tx.send(r);
-    });
-    device.poll(w::PollType::wait_indefinitely())?;
-    rx.recv()??;
-    let raw = buf.slice(..8).get_mapped_range()?;
-    let r = u16::from_le_bytes([raw[0], raw[1]]);
-    let g = u16::from_le_bytes([raw[2], raw[3]]);
-    let b = u16::from_le_bytes([raw[4], raw[5]]);
-    drop(raw);
-    buf.unmap();
+    let [r, g, b] =
+        support::read_f16_rgb(&device, &queue, &pipe.renderer.screen.hdr_texture, [32, 32])?;
     // FP16 0x0000 is exact 0.0 (allowing tiny < 0.001 = 0x1400)
     assert!(
         r < 0x1400 && g < 0x1400 && b < 0x1400,
@@ -360,19 +325,7 @@ fn low_roughness_mirror_and_blend_puddle_reflect_emissive_via_ssr() -> Result<()
     pipe.settings.stages = STAGE_HDR;
 
     // 1. Opaque mirror with roughness = 0.02 (< old hardcoded 0.08 clamp) and max_roughness = 0.05!
-    let mut scene = Scene::new();
-    let camera = scene
-        .add("camera")
-        .with(Camera::perspective(60., 0.1, 100.))
-        .id();
-    scene.add("mirror").at(0., -1.1, -5.).with(Mesh::new(
-        Geometry::box_geometry(12., 0.2, 12.)?,
-        Material::metal(Vec3::ONE, 0.02),
-    ));
-    scene.add("red").at(0., 0.5, -8.).with(Mesh::new(
-        Geometry::box_geometry(4., 3., 0.2)?,
-        Material::glow(Vec3::X * 5.),
-    ));
+    let (mut scene, camera, _) = mirror_scene(0.02)?;
     pipe.settings.ssr.max_roughness = 0.05;
     pipe.render(&queue, &mut scene, camera, &view)?;
     let env: [u8; 4] = support::read_texel(&device, &queue, &target, [48, 72])?;

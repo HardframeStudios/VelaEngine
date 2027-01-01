@@ -1,6 +1,9 @@
-#![cfg(feature = "pbr")]
-use vela_texture::{TextureError, pack_orm};
+#[cfg(any(feature = "pbr", feature = "encode-bc"))]
+use vela_texture::TextureError;
+#[cfg(feature = "pbr")]
+use vela_texture::pack_orm;
 
+#[cfg(feature = "pbr")]
 #[test]
 fn unaligned_planes_and_all_tail_lengths() -> Result<(), TextureError> {
     let input = std::array::from_fn::<_, 400, _>(|i| i as u8);
@@ -20,6 +23,7 @@ fn unaligned_planes_and_all_tail_lengths() -> Result<(), TextureError> {
     Ok(())
 }
 
+#[cfg(feature = "pbr")]
 #[test]
 fn pack_ormh_packs_height_channel() -> Result<(), TextureError> {
     let n = 67usize;

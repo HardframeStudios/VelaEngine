@@ -126,10 +126,8 @@ impl Bench {
 
     pub fn at(&self, pixel: [u32; 2]) -> Result<Vec3> {
         let texture = &self.pipe.renderer.screen.hdr_texture;
-        let texel: [u8; 8] = support::read_texel(&self.device, &self.queue, texture, pixel)?;
-        Ok(Vec3::from_array(std::array::from_fn(|i| {
-            f16_to_f32(u16::from_le_bytes([texel[2 * i], texel[2 * i + 1]]))
-        })))
+        let rgb = support::read_f16_rgb(&self.device, &self.queue, texture, pixel)?;
+        Ok(Vec3::from_array(rgb.map(f16_to_f32)))
     }
 
     pub fn shot(&mut self) -> Result<[Vec3; 2]> {

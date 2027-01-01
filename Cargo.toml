@@ -1,6 +1,6 @@
 [workspace]
 # The runtime's clock and scheduler live in the dependency-free time core.
-members = ["crates/vela-time", "crates/vela-hardware", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-onnx", "crates/vela-ui", "crates/vela-fluid", "crates/vela-sand", "crates/vela-water", "crates/vela-web", "examples", "examples/web", "tests/benchmark", "tests/compare", "tests/lint", "tests/npu", "tests/web"]
+members = ["crates/vela-time", "crates/vela-hardware", "crates/vela-audio", "crates/vela-particles", "crates/vela-physics", "crates/vela-post", "crates/vela-devtools", "crates/vela-lighting", "crates/vela-shader", "crates/vela-shader-build", "crates/vela-texture", "crates/vela-ibl", "crates/vela-bake", "crates/vela-animation", "crates/vela-optics", "crates/vela-navigation", "crates/vela-onnx", "crates/vela-ui", "crates/vela-fluid", "crates/vela-sand", "crates/vela-water", "crates/vela-web", "examples", "examples/web", "tests/benchmark", "tests/compare", "tests/lint", "tests/npu", "tests/web"]
 default-members = [".", "examples"]
 resolver = "3"
 
@@ -144,7 +144,7 @@ devtools = ["dep:vela-devtools", "diagnostics", "desktop", "hud", "debug-draw"]
 glsl = ["shader", "vela-shader/glsl", "vela-post?/glsl", "vela-lighting?/glsl"]
 packed-vertices = ["shader", "vela-shader/packed-vertices"]
 clouds = []
-gpu = ["shader", "dep:wgpu", "dep:bytemuck", "vela-shader/wgpu", "vela-lighting?/gpu"]
+gpu = ["dep:vela-shader-build", "shader", "dep:wgpu", "dep:bytemuck", "vela-shader/wgpu", "vela-lighting?/gpu"]
 # Renderer only; choose the on-device format(s) independently of the container.
 textures = ["gpu", "dep:vela-texture", "vela-texture/gpu"]
 texture-render-target = ["textures", "vela-texture/render-target"]
@@ -223,7 +223,7 @@ render-forward-plus = ["gpu", "hdr", "vela-lighting/render-forward-plus"]
 render-hybrid = ["gpu", "hdr", "vela-lighting/render-hybrid"]
 
 [build-dependencies]
-vela-shader = { path = "crates/vela-shader", version = "0.1.8", optional = true, features = ["glsl"] }
+vela-shader-build = { path = "crates/vela-shader-build", version = "0.1.0", optional = true }
 
 [dependencies]
 vela-time = { path = "crates/vela-time", version = "0.1.2", default-features = false }
@@ -266,7 +266,7 @@ tobj = { version = "4.0.5", optional = true, default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 pollster = "0.4"
-# tests/shader_backends.rs runs the writers of every platform on this one.
+# tests/gpu/shader_backends.rs runs the writers of every platform on this one.
 naga = { version = "30.0.2", default-features = false, features = ["wgsl-in", "wgsl-out", "spv-out", "msl-out", "hlsl-out", "glsl-out"] }
 
 [target.'cfg(not(any(target_arch = "wasm32", target_os = "android", target_os = "ios")))'.dependencies]
@@ -300,10 +300,16 @@ overflow-checks = false
 [profile.test]
 debug = 0
 
-# The GPU suite compiles thousands of shader variants. Optimize only the
-# compiler and its preprocessor, not the engine under test.
-[profile.test.package.naga]
-opt-level = 1
-
-[profile.test.package.pp-rs]
-opt-level = 1
+# The backend suite compiles thousands of shaders. Optimizing Naga alone
+# leaves its lexer, bit sets and hashing in debug code. Keep debug assertions.
+[profile.test.package]
+naga = { opt-level = 1 }
+pp-rs = { opt-level = 1 }
+unicode-ident = { opt-level = 1 }
+bit-vec = { opt-level = 1 }
+bit-set = { opt-level = 1 }
+bitflags = { opt-level = 1 }
+rustc-hash = { opt-level = 1 }
+log = { opt-level = 1 }
+spirv = { opt-level = 1 }
+vela-physics = { opt-level = 1 }

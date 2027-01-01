@@ -10,10 +10,11 @@
     not(target_arch = "wasm32")
 ))]
 use crate::{
-    prewarm::{FORMAT, SIZE, bake},
+    prewarm::{FORMAT, SIZE, bake, hills},
     support,
 };
 use anyhow::{Result, ensure};
+use std::sync::LazyLock;
 use vela::{
     gpu::{self, wgpu as w},
     lighting::{LightingPipeline, gpu::LitRenderer},
@@ -95,22 +96,22 @@ impl Shot {
         if has.baked {
             bake(&mut scene)?;
         }
-        let hills = Geometry::surface(24, 24, |u, v| {
-            let (x, z) = ((u - 0.5) * 20., (v - 0.5) * 20.);
-            Vertex::new(Vec3::new(x, x.sin() * 0.3, z), Vec3::Y)
-        })?;
-        if has.clusters {
-            let hills = Mesh::new(hills.clone(), Vec3::ONE).with_clusters(32)?;
-            scene.add("clusters").at(0., 1.5, -4.).with(hills);
-        }
-        if has.trees {
-            let hills = Mesh::new(hills.virtualized(64)?, Vec3::ONE);
-            scene.add("tree").at(0., -1.5, 0.).with(hills);
-        }
-        if has.level {
-            let ball = Mesh::new(Geometry::box_geometry(1., 1., 1.)?, Vec3::ONE);
-            let ball = ball.with_lod(hills.clustered(32)?, 1e-4)?;
-            scene.add("level").at(0., 1.5, -4.).with(ball);
+        if has.clusters || has.trees || has.level {
+            static HILLS: LazyLock<Result<(Geometry, Geometry)>> = LazyLock::new(|| hills(24, 20.));
+            let (tree, flat) = HILLS.as_ref().map_err(|error| anyhow::anyhow!("{error}"))?;
+            if has.clusters {
+                let mesh = Mesh::new(flat.clone(), Vec3::ONE);
+                scene.add("clusters").at(0., 1.5, -4.).with(mesh);
+            }
+            if has.trees {
+                let mesh = Mesh::new(tree.clone(), Vec3::ONE);
+                scene.add("tree").at(0., -1.5, 0.).with(mesh);
+            }
+            if has.level {
+                let ball = Mesh::new(Geometry::box_geometry(1., 1., 1.)?, Vec3::ONE);
+                let ball = ball.with_lod(flat.clone(), 1e-4)?;
+                scene.add("level").at(0., 1.5, -4.).with(ball);
+            }
         }
         if has.sun {
             let sun = DirectionalLight::new(Vec3::ONE, 3.);

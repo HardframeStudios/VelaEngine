@@ -3098,6 +3098,10 @@ fn preview_headless_benchmark_retains_cold_first_draw_ms_with_same_draw_count() 
         }
     }
 
+    // `headless` owns its device but still needs a slot in the adapter budget.
+    let Some(_lease) = support::lease() else {
+        return Ok(());
+    };
     let draws = Arc::new(AtomicU32::new(0));
     let opts = Options {
         frames: Some(4),
@@ -3121,4 +3125,254 @@ fn preview_headless_benchmark_retains_cold_first_draw_ms_with_same_draw_count() 
         "first_draw_ms ({first:.2} ms) should capture frame-0 cold work separately from warm wall_ms ({warm:.2} ms)"
     );
     Ok(())
+}
+
+/// `build_auto_shadow_view` must ignore non-shadow-casting meshes so huge skyboxes or
+/// unshadowed backdrops do not blow up the directional shadow frustum.
+#[test]
+pub fn auto_shadow_bounds_ignore_non_casters() -> Result<()> {
+    let mut scene = Scene::new();
+    scene
+        .add("caster")
+        .at(0., 1., 0.)
+        .with(Mesh::new(Geometry::box_geometry(1., 1., 1.)?, 0xffffff));
+    scene
+        .add("backdrop")
+        .at(0., 0., -200.)
+        .with(Mesh::new(Geometry::box_geometry(400., 400., 400.)?, 0x202020).with_shadows(false));
+    let cam = scene
+        .add("cam")
+        .at(0., 2., 6.)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(50., 0.1, 1000.))
+        .id();
+    let mut main_list = vela::view::RenderList::new();
+    main_list.capture(&mut scene, cam, 64, 64)?;
+    let mut shadow_list = vela::view::RenderList::new();
+    let ok = gpu::build_auto_shadow_view(
+        &mut shadow_list,
+        &scene,
+        &main_list,
+        Vec3::new(0.4, 1.0, 0.3).normalize(),
+        0.0,
+        256,
+    );
+    anyhow::ensure!(ok, "shadow view should be built for active caster");
+    // Orthographic projection stores `1 / half_width` in `x_axis.x`. A tight caster fit has
+    // radius ~0.91 (`x_axis.x > 0.5`), whereas including the 400m backdrop would shrink it < 0.01.
+    let inv_half_w = shadow_list.projection_matrix().x_axis.x.abs();
+    anyhow::ensure!(
+        inv_half_w > 0.5,
+        "shadow frustum was inflated by non-caster (inv_half_w = {inv_half_w:.4})"
+    );
+    Ok(())
+}
+
+/// custom GLSL shaders omitting shadow map & shadow sampler bindings must work with
+/// `Renderer::with_glsl` without a bind-group layout mismatch validation error.
+#[cfg(feature = "glsl")]
+#[test]
+pub fn custom_glsl_omitting_shadows_renders_without_validation_error() -> Result<()> {
+    const NO_SHADOW_GLSL: &str = r#"#version 450
+layout(std140, set = 0, binding = 0) uniform Frame {
+    mat4 clip; mat4 shadow; vec4 eye; vec4 parallel;
+    vec4 sun; vec4 radiance; vec4 sky; vec4 ground;
+} frame;
+struct Instance { vec4 a; vec4 b; vec4 c; vec4 base; vec4 glow; };
+layout(std430, set = 0, binding = 3) readonly buffer InstancesBuf { Instance instances[]; };
+vec3 xform(vec3 p, Instance inst) {
+    vec4 p4 = vec4(p, 1.0);
+    return vec3(dot(inst.a, p4), dot(inst.b, p4), dot(inst.c, p4));
+}
+#ifdef ENTRY_depth
+layout(location = 0) in vec3 i_p;
+layout(location = 2) in uint i_row;
+void main() {
+    Instance inst = instances[i_row & 0x03ffffffu];
+    gl_Position = frame.shadow * vec4(xform(i_p, inst), 1.0);
+}
+#endif
+#ifdef ENTRY_vertex
+layout(location = 0) in vec3 i_p;
+layout(location = 1) in vec3 i_n;
+layout(location = 2) in uint i_row;
+layout(location = 0) flat out vec3 v_color;
+void main() {
+    Instance inst = instances[i_row & 0x03ffffffu];
+    gl_Position = frame.clip * vec4(xform(i_p, inst), 1.0);
+    v_color = inst.base.rgb;
+}
+#endif
+#ifdef ENTRY_fragment
+layout(location = 0) flat in vec3 v_color;
+layout(location = 0) out vec4 o_color;
+void main() {
+    o_color = vec4(v_color, 1.0);
+}
+#endif
+"#;
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let errors = support::record_uncaptured_errors(&device);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let mut renderer = gpu::Renderer::with_glsl(&device, format, 64, NO_SHADOW_GLSL, &[])?;
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    scene
+        .add("quad")
+        .with(Mesh::new(Geometry::plane_geometry(3., 3.)?, 0xe05020));
+    let cam = scene
+        .add("cam")
+        .at(0., 0., 4.)
+        .with(Camera::perspective(45., 0.1, 20.))
+        .id();
+    let target = support::target(&device, format, [32, 32]);
+    let view = target.create_view(&Default::default());
+    renderer.render(&queue, &mut scene, cam, &view)?;
+    let px = read_pixels(&device, &queue, &target)?;
+    let center = (16 * 32 + 16) * 4;
+    anyhow::ensure!(
+        px[center] > 150 && px[center + 2] < 100,
+        "unexpected center color {:?}",
+        &px[center..center + 4]
+    );
+    support::check_errors(&errors)
+}
+
+/// MAPS_PARALLAX override constant stays false when no material uses parallax, flips true when a
+/// material sets `parallax_scale > 0`, and produces measurable parallax UV relief.
+#[cfg(all(feature = "parallax", feature = "texture-rgba8"))]
+#[test]
+pub fn maps_parallax_toggles_flag_and_renders_relief() -> Result<()> {
+    use vela::{
+        lighting::{LightingPipeline, STAGE_HDR},
+        texture::{MaterialTable, PbrMaterial, Texture, TextureLayout, pack_ormh},
+    };
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let errors = support::record_uncaptured_errors(&device);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let side = 16usize;
+    let mut base = Vec::with_capacity(side * side * 4);
+    let mut ao = Vec::with_capacity(side * side);
+    let mut rough = Vec::with_capacity(side * side);
+    let mut metal = Vec::with_capacity(side * side);
+    let mut height = Vec::with_capacity(side * side);
+    for y in 0..side {
+        for x in 0..side {
+            let stripe = ((x / 2 + y / 2) & 1) == 0;
+            base.extend_from_slice(if stripe {
+                &[240, 40, 40, 255]
+            } else {
+                &[30, 80, 240, 255]
+            });
+            ao.push(255);
+            rough.push(180);
+            metal.push(0);
+            height.push(if x < side / 2 { 16 } else { 245 });
+        }
+    }
+    let mut ormh = vec![[0u8; 4]; side * side];
+    pack_ormh(&mut ormh, &ao, &rough, &metal, &height)?;
+    let base_tex = Texture::upload(
+        &device,
+        &queue,
+        TextureLayout {
+            size: w::Extent3d {
+                width: side as u32,
+                height: side as u32,
+                depth_or_array_layers: 1,
+            },
+            format: w::TextureFormat::Rgba8UnormSrgb,
+            mip_count: 1,
+        },
+        &[&base],
+    )?;
+    let orm_tex = Texture::upload(
+        &device,
+        &queue,
+        TextureLayout {
+            size: w::Extent3d {
+                width: side as u32,
+                height: side as u32,
+                depth_or_array_layers: 1,
+            },
+            format: w::TextureFormat::Rgba8Unorm,
+            mip_count: 1,
+        },
+        &[ormh.as_flattened()],
+    )?;
+
+    let mut flat_table = MaterialTable::new(
+        base_tex.clone(),
+        [PbrMaterial {
+            base_map: Some(0),
+            orm_map: Some(0),
+            ..Default::default()
+        }],
+    );
+    flat_table.orm = Some(orm_tex.clone());
+    anyhow::ensure!(!flat_table.has_parallax());
+
+    let mut relief_table = MaterialTable::new(
+        base_tex,
+        [PbrMaterial {
+            base_map: Some(0),
+            orm_map: Some(0),
+            ..Default::default()
+        }
+        .with_parallax_scale(0.12)],
+    );
+    relief_table.orm = Some(orm_tex);
+    anyhow::ensure!(relief_table.has_parallax());
+
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 64);
+    pipe.settings.stages = STAGE_HDR;
+    pipe.set_materials(flat_table)?;
+    anyhow::ensure!(!pipe.renderer.map_wraps.parallax());
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    scene
+        .add("quad")
+        .with(Mesh::new(Geometry::plane_geometry(2.5, 2.5)?, 0xffffff).with_material_id(0));
+    scene
+        .add("sun")
+        .at(2., 2., 4.)
+        .with(DirectionalLight::new(Vec3::ONE, 2.5));
+    let cam = scene
+        .add("cam")
+        .at(1.8, 0.2, 1.4)
+        .look_at(Vec3::ZERO)
+        .with(Camera::perspective(45., 0.1, 20.))
+        .id();
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    let flat_px = read_pixels(&device, &queue, &target)?;
+
+    pipe.set_materials(relief_table)?;
+    anyhow::ensure!(pipe.renderer.map_wraps.parallax());
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    let relief_px = read_pixels(&device, &queue, &target)?;
+
+    let changed = flat_px
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(relief_px.as_chunks::<4>().0)
+        .filter(|(a, b)| a[0].abs_diff(b[0]) > 10 || a[2].abs_diff(b[2]) > 10)
+        .count();
+    anyhow::ensure!(
+        changed > 40,
+        "LightingPipeline parallax should shift pixels vs scale 0.0 (only {changed} differed)"
+    );
+    support::check_errors(&errors)
 }

@@ -1,36 +1,24 @@
-# App, Schedule & `vela-bake` Install
-
-`use vela::prelude::*;` · Base: `App, World, Schedule, Stage, Time`; optional `time` (`TimeScale`), `replay` (`Replay`).
-`App` owns **no** window/GPU/surface; `App::step` updates state and transforms only (never renders). Systems return `()` (store errors in a `Resource`). Call **either** `app.step(dt)` **or** `inspector.update(&mut app, dt, ...)` per frame.
-
-```sh
-cargo add vela-engine
-# vela-bake default includes: devtools,obj,gltf,meshopt,hdr,png,profile-bc,ktx2
-# audio = WAV/QOA only; add vorbis,opus,flac for extra codecs; baked-light for V6 lightmaps
-cargo install vela-bake --features scene,animation,audio # +vorbis,opus,flac,baked-light,profile-astc|etc2 (omit texture-buckets for WebGPU 16-tex target)
-```
+# App and frame order
 
 ```rust
 use std::time::Duration;
 use vela::prelude::*;
 
 #[derive(Default)]
-struct Game { speed: f32 }
-impl Game {
-    fn tick(w: &mut World) {
-        let dt = w.time.delta_seconds(); // fixed Δt in FixedUpdate, accepted frame Δt elsewhere
-        if let Some(g) = w.resources.get_mut::<Self>() { let _ = (dt, g.speed); }
-    }
-}
-let mut app = App::new().with_schedule(Schedule::default());
-app.world.resources.insert(Game::default()); // get/get_mut/take/init::<T>()
-app.add_system(Stage::FixedUpdate, Game::tick);
-let id = app.add_system_at(Stage::Update, -10, |_w| {}); // lower priority runs first; returns HandlerId
-app.remove_system(id);
-let stats = app.step(Duration::from_secs_f32(1. / 60.));
+struct Distance(f32);
+
+let mut app = App::with_schedule(Schedule::new(
+    Duration::from_secs_f64(1. / 60.), Duration::from_millis(250), 8,
+)); // same schedule as App::new()
+app.add_system(Stage::FixedUpdate, |world| {
+    world.resources.init::<Distance>().0 += 3.0 * world.time.delta_seconds();
+});
+let stats = app.step(Duration::from_millis(20));
 ```
 
-- **Step order:** `Startup` (once, cleared) → `PreUpdate` → `FixedUpdate × stats.fixed_steps` → `Update` → `PostUpdate` → `scene.update_world()` → `Extract`. Returns `FrameStats { fixed_steps, clamped, skipped_ticks, transforms }`. `app.run(stage)` runs one stage only (no clock/sync).
-- **Schedule:** `Schedule::new(fixed, max_delta, max_steps)` (default `1/60s, 250ms, 8`; `0` disables fixed ticks; remainder in `app.remainder`).
-- **Clock:** `world.time.{delta, delta_seconds, elapsed, frame, tick, alpha, simulation_tick}()`. With `time` feature, scale wall Δt via `app.time_scale` (`TimeScale` in `core.md`).
-- **Hooks & plugins:** `impl Hook { type Data<'a> = ... }` → `app.on::<H>(prio, |w, d| ...)` / `emit` / `off`; `app.add_plugin(p)` runs once per concrete type (closures implement `Plugin`).
+`step(dt)` → `Startup` → `PreUpdate` → `FixedUpdate` × `stats.fixed_steps` → `Update` → `PostUpdate` → `scene.update_world()` → `Extract`. It does not render. `app.run(stage)` runs just that stage without advancing time or synchronizing transforms.
+
+- `Startup` handlers run once, including newly registered ones at the next step. Systems are `FnMut(&mut World) + Send + 'static`. `add_system_at(stage, priority, f)` runs lower `i32` first, ties in registration order; default priority `0`. Keep the returned ID for `remove_system(id)`.
+- `world.time.delta()` is the fixed interval in `FixedUpdate`, accepted frame duration elsewhere. Use `tick()` for executed ticks, `frame()` for steps and `alpha()` in `Update` for interpolation. Zero fixed interval or `max_steps = 0` disables fixed updates. `FrameStats` reports `fixed_steps`, `skipped_ticks`, `clamped` duration and `transforms`.
+- `Resources` stores one `Send + 'static` value per type. `insert(value)` replaces it; `get`, `get_mut` and `take` return `Option`; `init::<T>()` inserts `T::default()` if absent.
+- `app.add_plugin(plugin)` calls `Plugin::build` once per concrete type. For borrowed host data define `Hook::Data<'a>`, register `app.on::<H>(priority, |world, data| …)`, then `app.emit::<H>(&mut data)` and `app.off::<H>(id)`.

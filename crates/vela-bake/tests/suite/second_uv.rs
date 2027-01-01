@@ -50,7 +50,8 @@ fn pixels(image: usize) -> Vec<u8> {
     out
 }
 
-fn file(look: &Look) -> Result<Vec<u8>> {
+/// All 1,024 configurations use the same geometry and five encoded images.
+fn fixture() -> Result<impl Fn(&Look) -> Result<Vec<u8>>> {
     let mut d = Doc::default();
     let p = d.floats(&TRIANGLE);
     let [uv0, uv1] = UVS.map(|uv| d.floats(&uv));
@@ -66,56 +67,60 @@ fn file(look: &Look) -> Result<Vec<u8>> {
         let view = d.view(&png, "");
         images.push(format!(r#"{{"bufferView":{view},"mimeType":"image/png"}}"#));
     }
-    let info = |map: usize, name: &str, more: &str| {
-        look.maps[map].map(|mapping| {
-            let (set, scale) = MAPPINGS[mapping];
-            format!(r#""{name}":{{"index":{map},"texCoord":{set}{more},"extensions":{{"KHR_texture_transform":{{"scale":{scale:?}}}}}}}"#)
-        })
-    };
-    let pbr: Vec<_> = [
-        Some(format!(
-            r#""roughnessFactor":{:?},"metallicFactor":{:?}"#,
-            look.roughness, look.metallic
-        )),
-        info(0, "baseColorTexture", ""),
-        info(2, "metallicRoughnessTexture", ""),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    let material: Vec<_> = [
-        Some(format!(
-            r#""name":"Bark","emissiveFactor":{:?},"pbrMetallicRoughness":{{{}}}"#,
-            look.emissive,
-            pbr.join(",")
-        )),
-        info(1, "emissiveTexture", ""),
-        info(
-            3,
-            "normalTexture",
-            &format!(r#","scale":{:?}"#, look.normal_scale),
-        ),
-        info(
-            4,
-            "occlusionTexture",
-            &format!(r#","strength":{:?}"#, look.strength),
-        ),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    d.glb(&format!(
+    let images = images.join(",");
+    Ok(move |look: &Look| {
+        let info = |map: usize, name: &str, more: &str| {
+            look.maps[map].map(|mapping| {
+                let (set, scale) = MAPPINGS[mapping];
+                format!(r#""{name}":{{"index":{map},"texCoord":{set}{more},"extensions":{{"KHR_texture_transform":{{"scale":{scale:?}}}}}}}"#)
+            })
+        };
+        let pbr: Vec<_> = [
+            Some(format!(
+                r#""roughnessFactor":{:?},"metallicFactor":{:?}"#,
+                look.roughness, look.metallic
+            )),
+            info(0, "baseColorTexture", ""),
+            info(2, "metallicRoughnessTexture", ""),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let material: Vec<_> = [
+            Some(format!(
+                r#""name":"Bark","emissiveFactor":{:?},"pbrMetallicRoughness":{{{}}}"#,
+                look.emissive,
+                pbr.join(",")
+            )),
+            info(1, "emissiveTexture", ""),
+            info(
+                3,
+                "normalTexture",
+                &format!(r#","scale":{:?}"#, look.normal_scale),
+            ),
+            info(
+                4,
+                "occlusionTexture",
+                &format!(r#","strength":{:?}"#, look.strength),
+            ),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        d.glb(&format!(
         r#""extensionsUsed":["KHR_texture_transform"],"images":[{}],"textures":[{{"source":0}},{{"source":1}},{{"source":2}},{{"source":3}},{{"source":4}}],
         "materials":[{{{}}}],"meshes":[{{"primitives":[{{"attributes":{{"POSITION":{p},"TEXCOORD_0":{uv0},"TEXCOORD_1":{uv1}}},"material":0}}]}}],
         "nodes":[{{"mesh":0}}],"scenes":[{{"nodes":[0]}}]"#,
-        images.join(","),
+        images,
         material.join(",")
     ))
+    })
 }
 
 /// The bake equals that of a file that never had the dropped maps, down to the byte.
 #[test]
 fn a_bake_without_the_odd_maps_is_that_of_a_file_without_them() -> Result<()> {
+    let file = fixture()?;
     let mut random = Random(9);
     let mut factor = |low: f32| low + random.below(1000) as f32 / 1000. * (1. - low);
     let mut dropped_maps = 0;
@@ -200,6 +205,7 @@ fn a_bake_without_the_odd_maps_is_that_of_a_file_without_them() -> Result<()> {
 
 #[test]
 fn a_strict_bake_refuses_to_leave_a_map_out() -> Result<()> {
+    let file = fixture()?;
     let strict = BakeOptions {
         strict: true,
         ..BakeOptions::default()

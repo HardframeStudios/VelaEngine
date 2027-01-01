@@ -10,7 +10,7 @@
 ))]
 use crate::{baked_light::*, support};
 use anyhow::{Context, Result, ensure};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use vela::{
     asset::light::{
         AssetLight, BakedSurface, LightContent, LightEncoding, LightStream, pack_rgb9e5,
@@ -90,6 +90,7 @@ fn sheet() -> Result<(Geometry, Vec<Vec<u32>>)> {
     Ok((sheet, planes))
 }
 
+#[derive(Clone)]
 struct Sheets {
     whole: Geometry,
     paged: Geometry,
@@ -99,6 +100,17 @@ struct Sheets {
 }
 
 fn sheets(quantize_vertices: bool) -> Result<Sheets> {
+    static QUANTIZED: LazyLock<Result<Sheets>> = LazyLock::new(|| build_sheets(true));
+    if !quantize_vertices {
+        return build_sheets(false);
+    }
+    QUANTIZED
+        .as_ref()
+        .cloned()
+        .map_err(|error| anyhow::anyhow!("{error}"))
+}
+
+fn build_sheets(quantize_vertices: bool) -> Result<Sheets> {
     let (whole, planes) = sheet()?;
     let cfg = DagBuildConfig {
         max_triangles: 32,
@@ -567,7 +579,8 @@ fn light_comes_and_goes_with_its_pages() -> Result<()> {
     if !b.pipe.supports_gpu_cull() {
         return Ok(());
     }
-    let (first, second) = (sheets(true)?, sheets(true)?);
+    // The streamer must see two distinct geometry keys, not two handles to one sheet.
+    let (first, second) = (sheets(true)?, build_sheets(true)?);
     // What one sheet shows here with its two planes fits beside the roots of the other, but
     // not what both show.
     let dag = first.paged.dag().context("hierarchy")?;

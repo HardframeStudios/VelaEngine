@@ -1,24 +1,16 @@
-# Custom Geometry, Texture Coordinates & Visual Comparisons
+# Coordinates
 
-Capture a reference frame before tuning. Record the camera transform, vertical FOV, aspect, near/far, time/seed, resolution, and exposure. Include an asymmetric texture, shadow edge, dark interior, and bright exterior. For animation, compare the same sequence of simulation ticks.
+## Camera and depth
 
-## Choose a Data Path
+Right-handed, +Y up, camera forward local −Z. Vectors are columns; `world = parent * local`, `clip = projection * inverse(camera_world) * position`. For visibility test `−w ≤ x,y ≤ w` and `0 ≤ z ≤ w` before dividing by positive `w`.
 
-- Use `Scene` for hierarchies and cameras, `Geometry` for vertex streams, and `LightingPipeline` + `MaterialTable` for built-in shading.
-- For custom vertex layouts, probe volumes, or shader-specific atlases, compile custom GLSL with `ShaderContract` and run standalone passes inside `render_captured_with_effects`. Post, HUD, scheduling, and inspection work independently.
-- When writing custom binary loaders, verify header, version, decompression bounds, endianness, stream offsets, and **per-stream** count, component width, normalization, delta bases, interleaving, and index range. A constant attribute, scalar, and per-vertex vector are distinct cases. Compare a decoded triangle, UV, and bounds to the source before mass upload; do not clamp invalid indices or duplicate lanes unless the format defines that rule.
+`Camera::perspective(vertical_fov_degrees, n, f)` takes `0 < fov < 180`, `0 < n < f`. Orthographic cameras allow `n = 0`; `orthographic(height, n, f)` uses world units. Use finite planes and positive finite width/height ratio.
 
-## Isolate Orientation Before Lighting
+- Main depth is finite reverse-Z: near `1`, far `0`. For `d = −view.z`, perspective depth `n * (f/d − 1) / (f − n)`; orthographic `(f − d) / (f − n)`. Clear to `0`, compare `Greater` or `GreaterEqual`. Do not reuse the camera projection for shadow maps.
+- `let vp = list.view_projection();` then `vp.project_point3(world)` → NDC and `vp.inverse().project_point3(ndc)` → world. Screen pixels start top-left. At integer pixel `(x,y)`, `u=(x+0.5)/width`, `v=(y+0.5)/height`. Picking uses Y-up NDC `(2u−1, 1−2v)` and spans near to far, not eye to far.
 
-Decoded image rows, UV/atlas transforms, and render-target coordinates are independent — avoid applying a global V flip.
+## UVs and normals
 
-1. `vela::texture::Texture::upload` preserves row order; normalized `v` near `0` addresses the first row. Check for flips during decoding or UV generation, tracing each loader separately (especially 2D images vs 3D volumes).
-2. Replace lighting with unlit albedo and sample a labeled 2×2 test image plus a non-repeating poster. If the source flipped rows and decoded buffers match, reverse rows at upload **or** sample `vec2(uv.x, 1.0 - uv.y)` — not both. Confirm sampler wrap/clamp and mip level (tiling concrete hides mirrors).
-3. For a full flipped atlas, compute `atlas_uv = tile_origin + local_uv * tile_size` **before** flipping `atlas_uv.y`. Flipping local Y mirrors only within one tile. Check both tile identity and orientation, including lightmaps and angular tables (a wrong tile can make a ceiling look like a missing light).
-4. Check volume axis order, slice stride, and world→volume transform independently: sample known XYZ corners, then visualize one slice (do not apply a 2D image fix to 3D probe data). Decode sRGB color once; keep normals, roughness, masks, and numerical lighting data linear.
-
-## Compare One Change at a Time
-
-- Lock pose and time. Verify in order: flat material IDs/silhouettes → UV grid and texture IDs → normals/tangent handedness → direct only → indirect/probes only → shadows → water/transparent layers → post → HUD. Use `DebugView` in `LightingPipeline`, or output individual terms in custom GLSL. Confirm a diagnostic flag actually reaches the shader (e.g. force magenta) before interpreting an unchanged image.
-- Check reverse-Z and culling independently of UVs. Test shadows from a separate pass; hiding a mesh or sky must not drop a required bind group. Fix scene radiance and color transfer before enabling auto exposure; reset temporal history on cuts and warm both captures equally. Compare aligned patches, not only whole-frame means.
-- Inspect **drawn** transition start, midpoint, end, and wrap-around (polling `is_playing()` without drawing tests state, not pixels). Verify window resize/presentation and input/control events separately.
+- `Geometry::with_uvs` expects one finite `[u,v]` per vertex. Neither it nor texture upload flips rows. The +Z plane has `(0,0)` at bottom left. For top-first images on that plane flip V once, not globally: baked glTF uses V down. HUD `uv` is `[u0,v0,du,dv]`, not two corners.
+- Normal maps are linear tangent space. The lit path derives tangents from world/UV gradients, signs the bitangent against `dP/dv` and skips degenerate UVs. `normal_scale` multiplies both XY components; it is not a green-channel switch. Two-channel maps reconstruct positive Z.
+- Panoramas use `u=atan2(x,−z)/(2π)+0.5`, `v=acos(y)/π` for a unit direction, U wrapping, V clamped. Probe faces per mip: `+X,−X,+Y,−Y,+Z,−Z`. For face coordinates `(a,b)` in `[−1,1]` increasing right/down, normalize `(1,−b,−a)`, `(−1,−b,a)`, `(a,1,b)`, `(a,−1,−b)`, `(a,−b,1)`, `(−a,−b,−1)` respectively.

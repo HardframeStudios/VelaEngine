@@ -1,38 +1,26 @@
-# Atmosphere: Fog, Froxels, God Rays, GTAO, SSR, Sunset Clouds & Mip Blur
+# Fog, screen-space effects and HDR blur
 
-Features (`hdr` required except `mesh-fade`): `height-fog`, `volumetric-fog`, `aerial-perspective`, `mip-blur`, `sunset-clouds`, `gtao`, `contact-shadows`, `ssr`, `mesh-fade` (no `hdr` needed).
+Enable the Cargo feature **and** `pipe.settings.set_stage(bit, true)`. The setter masks uncompiled stages. GPU rendering needs `gpu`. `STAGE_ALL` omits volumetrics and SSR; `STAGE_ALL_WITH_VOLUMETRICS` still omits SSR.
 
-## Invariants
+## Fog and clouds
 
-- `STAGE_ALL` excludes fog & SSR (`settings.set_stage(bit, true)` + nonzero density required). `STAGE_HEIGHT_FOG` alone does not scatter local lights (enable `STAGE_FROXEL_FOG` and/or `STAGE_GOD_RAYS`).
-- Froxel HG `g` clamps `[-0.85, 0.85]` — high `+g` suppresses backscatter on camera-aligned flashlights; shrink `froxel_fog.max_distance` indoors and lower `history_weight` to cut trails. `gtao.max_screen_fraction` is a **viewport-width fraction**, not meters.
-- With `local-shadows`, native GPU froxels and god rays sample `local_shadow_array` for local spot/point shadow shafts (no per-light volumetric gain knob). Optional [ONNX volumetrics](lighting.md#volumetric-onnx) replace froxel scatter and integration only, without reading back shadow maps.
+- `height-fog` adds `STAGE_HEIGHT_FOG`: both height layers start at zero density. Set a layer density for global haze. Height fog alone does not scatter local lights. `aerial-perspective` adds `FogFalloffCurve::Aerial` (luma × T, chroma × T²).
+- `volumetric-fog` also adds `STAGE_LOCAL_FOG`, `STAGE_GOD_RAYS`, `STAGE_FROXEL_FOG`. `LocalFogVolume` needs the local bit and has independent density. Node scale sets radius or half-extents. Froxel injection also needs `voxelize_into_froxels` and the froxel bit.
+- `WeatherZone` blends camera-proximity overrides with any active volumetric stage. God rays have separate extinction (default 0.012). `local-shadows` lets GPU god rays and froxels sample spot and point shadows.
+- `FroxelFogConfig`: `tile_pixel_shift` 3–5 (default 4), `z_slices` 16–128 (64), `max_distance` 160, `history_weight` 0–0.96 (0.90). Reduce distance indoors and history weight for trails. Phase anisotropy clamps to ±0.85; high positive values suppress flashlight backscatter.
+- `sunset-clouds`: set `fog.sunset = Some(vela::lighting::SunsetClouds { offset: Vec2::ZERO, coverage: 0.5 })`, positive `sun_angular_radius` and a volumetric stage. Offset is in cloud cells (absolute components ≤65536). Both fields must be finite. Zero coverage retains sunset glow.
 
-## Config Structs & Defaults (`pipe.settings.*`)
+## Screen-space stages
 
-```rust
-// Stage bits: STAGE_{HEIGHT_FOG, LOCAL_FOG, GOD_RAYS, FROXEL_FOG, GTAO, BENT_NORMAL, CONTACT_SHADOWS, SSR}
-FogSettings         { curve: Exponential /* | Gaussian | Linear | Aerial */,
-                      layers: [HeightFogLayer { density: 0., height: 0., falloff: 0.08, albedo: ONE }; 2],
-                      inscatter_color: (0.42, 0.54, 0.72), start_distance: 0., cutoff_distance: 0., max_opacity: 1.,
-                      sky_dissolve: 0., sky_max_distance: 600., sky_fade_start: 0., sun_angular_radius: 0.,
-                      sun_inscatter_intensity: 0.85, sun_inscatter_start: 4., phase: JendersieDeonMie { droplet_diameter_um: 12. },
-                      #[cfg(feature="sunset-clouds")] sunset: Option<SunsetClouds> }
-FroxelFogConfig     { tile_pixel_shift: 4 /*3..=5*/, z_slices: 64 /*16..=128*/, log_z_scale: 16., max_distance: 160.,
-                      history_weight: 0.90 /*0..0.96*/, multi_scatter_octaves: 2, multi_scatter_attenuation: 0.5,
-                      multi_scatter_contribution: 0.5, multi_scatter_eccentricity: 0.65, tricubic_upsample: false }
-GodRayConfig        { intensity: 0.85, max_distance: 150., steps: 24, extinction: 0.012, local_light_steps: 8 /*0..=16*/, depth_sigma: 0.025 }
-GtaoConfig          { enabled: true, bent_normals: true, downsample_factor: 2, slice_count: 3, steps_per_slice: 4,
-                      max_screen_fraction: 0.085, thickness_fraction: 0.25, reject_power: 2., spatial_filter: true }
-ContactShadowConfig { enabled: true, ray_length: 0.075, world_space_length: false, num_steps: 8,
-                      compare_tolerance_scale: 2.0, casting_intensity: 1.0, non_casting_intensity: 0.3 }
-SsrConfig           { distance: 32., thickness: 0.25, max_roughness: 0.5, strength: 1., steps: 24 }
-```
+- Forward+ disables GTAO, bent normals and contact shadows. The HDR-disabled fallback masks these and all volumetric stages. Inspect `DebugView::{Gtao, BentNormals, ContactShadows}`.
+- `gtao`: `STAGE_GTAO` and `STAGE_BENT_NORMAL`. `max_screen_fraction` is a viewport-width fraction (default 0.085), not metres. Default downsample factor 2, 3 slices, 4 steps per slice.
+- `contact-shadows`: `STAGE_CONTACT_SHADOWS` normally needs sun radiance above 1e-6. Default length 0.075, screen space, 8 steps.
+- `ssr`: `STAGE_SSR` is independent of fog density. Default distance 32, thickness 0.25, max roughness 0.5, 24 steps.
 
-## Analytic Haze, Clouds, Mip Blur & Local Volumes
+## Mip blur and mesh fade
 
-- **Aerial perspective (`aerial-perspective`):** `STAGE_HEIGHT_FOG` + `fog.curve = FogFalloffCurve::Aerial`, `T = 1 - max_opacity * (1 - exp(-τ))`, luma × `T`, chroma × `T²`.
-- **Sunset clouds (`sunset-clouds`):** `fog.sunset = Some(SunsetClouds::default())`; advance `offset` in cells/sec (distant sky deck, `coverage = 0` keeps sunset glow).
-- **Mip blur & HDR blur mips (`mip-blur`):** `settings.hdr.mip_blur = Some(vela::lighting::MipBlur { start: 32., end: 285., max_lod: 1.7 })`. Distance-fog resolve blur is bypassed on debug views, `linear_output`, or dim `< 4`, **but** setting `mip_blur = Some(...)` in `linear_output` mode still allocates the 5-level HDR pyramid. Control HDR blur mip timing via `settings.hdr.blur_mips = Some(HdrBlurMips::{Off, AfterOpaque, AfterEffects, Manual})`.
-- **Mesh fade (`mesh-fade`):** `RenderList::mesh_fade = Some(vela::view::lod::MeshFade { near_layers, far_layers, start, end, overlap })` (disjoint layer masks).
-- **Local volumes:** attach `LocalFogVolume` / `WeatherZone` nodes + enable `STAGE_LOCAL_FOG`. Isolate AO/contact via `DebugView::{Gtao, BentNormals, ContactShadows}`.
+`mip-blur`: `settings.hdr.mip_blur = Some(vela::lighting::MipBlur { start: 32., end: 285., max_lod: 1.7 })`. Distance blur uses three levels and clamps `max_lod` to `[0,2]`. Debug views and linear output bypass the distance resolve.
+
+With active HDR and lit linear output, blur allocates no pyramid below 4 pixels on the shorter axis, three levels at 4–15 and five at 16+. Clear `mip_blur` to let `HdrBlurMips::{Off, Manual, AfterEffects}` control scheduling independently.
+
+`mesh-fade` needs no HDR. Set `list.mesh_fade = Some(vela::view::lod::MeshFade { near_layers, far_layers, start, end, overlap })` with disjoint layer masks.

@@ -2855,6 +2855,7 @@ dependencies = [
  "vela-post",
  "vela-sand",
  "vela-shader",
+ "vela-shader-build",
  "vela-texture",
  "vela-time",
  "vela-ui",
@@ -2908,6 +2909,7 @@ dependencies = [
  "glam",
  "vela-ibl",
  "vela-shader",
+ "vela-shader-build",
  "wgpu",
 ]
 
@@ -2959,6 +2961,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "vela-shader",
+ "vela-shader-build",
  "wgpu",
 ]
 
@@ -2969,6 +2972,7 @@ dependencies = [
  "bytemuck",
  "glam",
  "vela-shader",
+ "vela-shader-build",
  "wgpu",
 ]
 
@@ -2988,6 +2992,7 @@ dependencies = [
  "glam",
  "serde",
  "vela-shader",
+ "vela-shader-build",
  "wgpu",
 ]
 
@@ -3008,6 +3013,13 @@ dependencies = [
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "wgpu",
+]
+
+[[package]]
+name = "vela-shader-build"
+version = "0.1.0"
+dependencies = [
+ "vela-shader",
 ]
 
 [[package]]

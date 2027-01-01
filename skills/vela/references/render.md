@@ -1,22 +1,22 @@
-# Renderers, Offscreen Frames & Hooks
+# Render a view
 
-Features: `software` (`Canvas`), `gpu` (`gpu::Renderer`), `gpu`+(`csm|hdr`) (`lighting::LightingPipeline`), `pipeline-cache` (`gpu::PipelineLibrary`).
-`RenderError`: `View(ViewError) | Buffer(BufferTooLarge) | #[cfg(feature="gpu-skinning")] Animation(AnimationError) | #[cfg(feature="baked-light")] BakedLight(BakedLightError)`.
+`App::step` never draws. A headless host can render to a GPU texture or use the CPU.
 
-**Invariants:** Headless ≠ software (`App::step` never renders). Retain one renderer per view; share geometry with `let s = gpu::GpuScene::shared(&device); pipe.share_gpu_scene(s);` (keep `gpu::lock_scene` short). `LightingPipeline::set_materials` is **per-pipeline**. Do not mutate transforms between `capture_view` and `render_captured`. `gpu::GpuRef<T>` aliases `Arc<T>` on native and `Rc<T>` on wasm32.
-
-| Need | Backend | Notes |
+| Backend | Features | What it draws |
 | --- | --- | --- |
-| CPU reference | `software::Canvas` | Sun + hemisphere; `render_list`/`render_lit`/`render_volumetric`, `write_ppm` |
-| Forward GPU / custom scene shader | `gpu::Renderer` | Sun + hemisphere, 1 shadow map, clouds, `with_materials`/`with_glsl` |
-| Full lit + lamps + post | `lighting::LightingPipeline` | CSM, area lights, local shadows, AO, fog, glass, TAA (`devtools,lighting,taa`) |
-| Custom passes / standalone `wgpu` | `render_captured_with_effects` | `ScreenTargets`, vis-buffer GLSL, standalone helpers (`embedding.md`) |
+| `software::Canvas` | `software` | `render_list` for sun and hemisphere lighting, `render_lit` for an optional shadow map. `write_ppm` saves the image. |
+| `gpu::Renderer` | `gpu` | Forward shading, one directional shadow map. Add `clouds`, `pbr` for `with_materials`, `glsl` for `with_glsl`. |
+| `lighting::LightingPipeline` | `gpu` plus `csm` or `hdr` | Configurable stages. Use `gpu,lighting` for cascades, clustered lights, AO and fog. Add `advanced-lighting` for `set_materials`, `post` for `enable_post`. |
 
-## Offscreen GPU Frame (Native)
+Keep one renderer per view. Share GPU geometry via `let s = gpu::GpuScene::shared(&device); pipe.share_gpu_scene(s.clone());`. Keep `gpu::lock_scene` short. Material tables belong to each pipeline. `gpu::GpuRef<T>` is `Arc<T>` on native, `Rc<T>` on wasm32.
+
+## Offscreen frame (native, `gpu`)
+
+With `mut scene: Scene` and `cam: Object` carrying a camera:
 
 ```rust
 use vela::gpu::{self, wgpu as w};
-// `gpu::block_on` is #[cfg(not(target_arch = "wasm32"))].
+
 let instance = w::Instance::new(gpu::instance_descriptor());
 let adapter = gpu::block_on(instance.request_adapter(&Default::default()))?;
 let (device, queue) = gpu::block_on(gpu::request_device(&adapter))?;
@@ -27,37 +27,33 @@ let output = device.create_texture(&w::TextureDescriptor {
     usage: w::TextureUsages::RENDER_ATTACHMENT | w::TextureUsages::COPY_SRC, view_formats: &[],
 });
 let target = output.create_view(&Default::default());
-// Forward: let mut r = gpu::Renderer::new(&device, format, 1024); r.render(&queue, &mut scene, cam, &target)?;
-// Full lit: let mut p = LightingPipeline::new(&device, &queue, format, 640, 360, 1024); p.render(&queue, &mut scene, cam, &target)?;
-// With `pipeline-cache`: gpu::PipelineLibrary::new(&device).scope(|| { /* create pipelines */ });
+let mut renderer = gpu::Renderer::new(&device, format, 1024);
+renderer.render(&queue, &mut scene, cam, &target)?;
 ```
 
-## First Frame in a Browser (Deferred Pipeline Compilation)
+Reuse the device, renderer and target. `render` updates transforms, extracts the camera view and submits. The primary directional light needs `cast_shadow` and a shadow size above 1 for forward shadows. For manual passes, `prepare(&queue, &list, light, shadow)?` precedes `draw_shadows(&mut encoder)` and `draw(&mut pass)`.
 
-A browser compiles pipelines on the draw thread. On wasm32, `LightingPipeline::new` builds none upfront; each compiles on first use (stalling the frame) unless precompiled:
+## Avoid first-use stalls
+
+Native `LightingPipeline::new` builds the initial set in parallel; use `LightingPipeline::with_renderer` with `LitRenderer::deferred` to defer it. On wasm32 it already defers compilation. In an async browser function (`gpu,lighting` and `wasm-bindgen-futures`):
 
 ```rust
+use vela::lighting::LightingPipeline;
+
 let mut pipe = LightingPipeline::new(&device, &queue, format, w, h, 1024);
-// Apply settings, `set_materials`, and `enable_post` first — they decide what the frame needs.
-pipe.frame_pipelines(&scene).compile().await; // compile required set while assets load
+// Install scene contents, materials and settings before choosing the set.
+pipe.frame_pipelines(&scene).compile().await;
 pipe.render(&queue, &mut scene, cam, &target)?;
-wasm_bindgen_futures::spawn_local(pipe.pipelines().compile_each()); // warm the rest one per tick
+wasm_bindgen_futures::spawn_local(pipe.pipelines().compile_each());
 ```
 
-- `PipelineSet`: `compile()` builds all at once (shortest total time), `compile_each()` builds one at a time (keeps frame pacing), `build()` waits synchronously, `pending()` counts remaining pipelines. `vela::shader::gpu_bridge::stalls()` counts mid-frame stalls. Skipping `pipelines()` causes a hitch on the first switch of HDR, AA, or blending.
-- `frame_pipelines(&scene)` covers lighting, post, glass (`Dielectric`, panorama, caustics), and clouds (`SphereCloud`) present in **that** scene + settings: call it again before adding the first lens, cloud, light, cluster mesh, DAG, or `BakedLight`, or enabling post.
-- **Compile cost follows Cargo features, not runtime settings:** `csm`, `clustered-lights`, `height-fog`, and `volumetric-fog` compile into lit shaders even with their stages disabled. A scene using only baked light builds faster without them.
-- Append app-owned pipelines before compiling: `let mut set = pipe.frame_pipelines(&scene); set.append(hud.pipelines()); set.append(particle_pipeline.pipelines()); set.add(&water.pipeline); set.compile().await;`. Register HUD images before `hud.pipelines()`.
-- `gpu::Renderer` (forward) always compiles eagerly at construction.
-- On native, `LightingPipeline::new` compiles in parallel on worker threads; opt out with `LightingPipeline::with_renderer(vela::lighting::gpu::LitRenderer::deferred(&device, &queue, format, w, h, shadow_size), scene_gpu)`.
-- Custom pipelines (`vela::shader::gpu_bridge`, requires `gpu`): `LazyPipeline::new(&device, move |device| device.create_render_pipeline(..))` (`slow` runs on a dedicated thread) derefs to the pipeline. The closure must create **one** identical pipeline on every call (browsers run it twice); `.ahead()` builds immediately except in browsers. Take bind group layouts from `ShaderContract`, not `get_bind_group_layout` (which forces eager compilation).
+- `frame_pipelines` looks at the **current** scene and settings. Repeat after adding a new kind of geometry, light, glass or cloud, or enabling post, before rendering the changed frame. `pipelines()` is the wider set. Disabling a stage does not remove its Cargo feature from compiled shaders.
+- Include app-owned passes: `let mut set = pipe.frame_pipelines(&scene); set.append(hud.pipelines()); set.add(&water.pipeline); set.compile().await;`. Register HUD images first. `compile_each()` requests one at a time, `build()` waits synchronously, `pending()` counts missing pipelines.
+- `vela::shader::gpu_bridge::LazyPipeline::new(&device, move |device| ...)` must create one equivalent pipeline on each invocation. Get bind group layouts from `ShaderContract`; dereferencing an unbuilt pipeline forces a build. `gpu_bridge::stalls()` counts such builds on this thread. `pipeline-cache` adds `gpu::PipelineLibrary`.
 
-## Hooks & Telemetry
+## Frame hooks and timings
 
-- **Post-tonemap overlay (HUD):** `pipe.render_with(&queue, &mut scene, cam, &target, |enc: &mut w::CommandEncoder| { /* Load target */ })?;`
-- **Compute + HDR effects:** `pipe.capture_view(&mut scene, cam, &target)?;` then `pipe.render_captured_with(&queue, &mut scene, cam, &target, compute, overlay)?` or `render_captured_with_effects(..., (compute, effects), overlay)?` (`compute: |pipe, enc| -> Result<(), RenderError>` before geometry; `effects: |pipe, list, enc|` after transparents, before post).
-- **Low-level forward:** `renderer.prepare(&queue, &list, light, shadow)?` → `draw_shadows(&mut enc)` → `draw(&mut pass)` or `draw_opaque` + `draw_blended` (`draw_blended` requires `pbr`).
-- **Frustum helper:** `vela::view::frustum_planes(clip)` (also in `prelude`), `normalized_frustum_planes(clip)`, or `list.frustum_planes()` extract 6 reverse-Z Gribb-Hartmann inward-facing planes in order **`[left, right, bottom, top, far, near]`** (`z >= 0` is far, `w - z >= 0` is near). Use `list.extract_at(&scene, cam, world_affine, w, h)` / `pipe.capture_extent_at(&scene, cam, world_mat4, [w, h])` for secondary/PiP viewpoints without bumping `scene.graph.epoch`.
-- **Cutouts (`AlphaMode::Mask`)** prevent tile GPUs from skipping hidden pixels: prefer geometry where holes are few and large.
-- **`settings.split_cutouts` (default `false`):** splits solid and cutout prepasses (faster on tile GPUs with heavy overdraw, but edge pixels may flicker — keep off for pixel-exact comparisons on Metal). `split_shadow_cutouts` (default `true`) splits shadow passes without that flicker.
-- **Measure:** `list.stats()`, `pipe.uploaded_bytes`, `pipe.extractor.telemetry`, `renderer.buffer_stats()`, `pipe.extractor.telemetry.timings` (`PassTimings`, 4-slot non-blocking ring with TBDR overlap clamping on `post_ms`/`composite_ms`: `total_ms()`, `active_ms`, `elapsed_ms`, `frame_ms`, `local_shadows_ms`, `mip_blur_ms`, `optics_ms`, `post_ms`, `extent`, `reallocated`).
+- Use `pipe.render_with(&queue, &mut scene, cam, &target, |enc| { /* load target, draw HUD */ })?` to add a final pass to the same submission.
+- For compute or HDR effects, `pipe.capture_view(&mut scene, cam, &target)?` then `pipe.render_captured_with_effects(&queue, &mut scene, cam, &target, (compute, effects), overlay)?`. Keep transforms unchanged between them. `compute(pipe, enc)` returns `Result<(), RenderError>` before geometry; `effects(pipe, list, enc)` draws into HDR. `render_captured_with` omits `effects`.
+- For a secondary view, call `scene.update_world()` then `pipe.capture_extent_at(&scene, cam, world_mat4, [w, h])?` without moving the camera. `list.frustum_planes()` returns inward planes in left, right, bottom, top, far, near order.
+- Measure `list.stats()`, `pipe.uploaded_bytes`, `renderer.buffer_stats()` and `pipe.extractor.telemetry.timings`. GPU timestamps may be unavailable or delayed. `total_ms()` prefers active scene time and falls back to the pass sum. `elapsed_ms` includes gaps, `frame_ms` extends through post, `post_ms` measures the post pass.

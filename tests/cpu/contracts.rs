@@ -1039,3 +1039,188 @@ fn glsl_compiles_to_the_same_wgsl_every_time() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[cfg(feature = "shader")]
+#[test]
+pub fn tsl_var_get_wgsl_call_loop_range_and_while_semantics() -> anyhow::Result<()> {
+    use vela::shader::{
+        ShaderContract, StageMask, tsl,
+        tsl_ops::{
+            Uint, bool_, if_, loop_range, return_void, uint, wgsl_call, wgsl_call_pure, while_,
+        },
+    };
+
+    // C289: `Var::get` must emit an immutable snapshot BEFORE a subsequent `assign`.
+    let c289_contract = ShaderContract::new("tsl_c289")
+        .storage_rw(0, 0, "out_buf", StageMask::COMPUTE, Some(4))
+        .compute_entry("main", [1, 1, 1]);
+    let c289 = tsl::compile(c289_contract, |p| {
+        let out = p.storage_rw(0, 0, "out_buf", "u32");
+        p.compute("main", [1, 1, 1], |_| {
+            let v = uint(5).to_var_named("v");
+            let s = v.get();
+            v.assign(uint(9));
+            out.store(uint(0), s);
+        });
+    })?;
+    let snap_pos = c289
+        .wgsl
+        .find("let snap_")
+        .ok_or_else(|| anyhow::anyhow!("missing `Var::get` snapshot:\n{}", c289.wgsl))?;
+    let assign_pos = c289
+        .wgsl
+        .find("v_0 = 9u;")
+        .ok_or_else(|| anyhow::anyhow!("missing assignment:\n{}", c289.wgsl))?;
+    let store_pos = c289
+        .wgsl
+        .find("out_buf[0u] = snap_")
+        .ok_or_else(|| anyhow::anyhow!("store did not use snapshot:\n{}", c289.wgsl))?;
+    assert!(
+        snap_pos < assign_pos && assign_pos < store_pos,
+        "snapshot must precede assign and feed store:\n{}",
+        c289.wgsl
+    );
+
+    // C290: `wgsl_call` is never CSE'd, dropped by DCE, or hoisted above `if_`/`return_void`,
+    // while `wgsl_call_pure` still participates in CSE.
+    let c290_contract = ShaderContract::new("tsl_c290")
+        .storage_rw(0, 0, "out_buf", StageMask::COMPUTE, Some(4))
+        .compute_entry("main", [1, 1, 1]);
+    let c290 = tsl::compile(c290_contract, |p| {
+        p.wgsl_decl(
+            "fn bump() -> u32 { out_buf[3u] = out_buf[3u] + 1u; return out_buf[3u]; }\n\
+             fn pure_double(x: u32) -> u32 { return x + x; }",
+        );
+        let out = p.storage_rw(0, 0, "out_buf", "u32");
+        p.compute("main", [1, 1, 1], |b| {
+            let gid = b.global_invocation_id().x();
+            if_(gid.gt(uint(10)), || {
+                return_void();
+            });
+            // Two identical impure calls + one unused call must all remain.
+            let a: Uint = wgsl_call("bump", &[]);
+            let b_val: Uint = wgsl_call("bump", &[]);
+            let _: Uint = wgsl_call("bump", &[]);
+            // Multi-use inside `if_` must run once inside the `if`, never hoisted above it.
+            if_(gid.eq(uint(0)), || {
+                let c: Uint = wgsl_call("bump", &[]);
+                out.store(uint(0), a + b_val + c + c);
+            });
+            // Pure helper must still CSE into one call.
+            let p1: Uint = wgsl_call_pure("pure_double", &[gid.0]);
+            let p2: Uint = wgsl_call_pure("pure_double", &[gid.0]);
+            out.store(uint(1), p1 + p2);
+        });
+    })?;
+    let fn_body = c290
+        .wgsl
+        .split("fn main(")
+        .nth(1)
+        .ok_or_else(|| anyhow::anyhow!("missing `fn main`:\n{}", c290.wgsl))?;
+    assert_eq!(
+        fn_body.matches("bump()").count(),
+        4,
+        "all 4 impure `wgsl_call` invocations must run exactly once (no CSE/DCE/dup):\n{fn_body}"
+    );
+    let ret_pos = fn_body
+        .find("return;")
+        .ok_or_else(|| anyhow::anyhow!("missing early return:\n{fn_body}"))?;
+    let first_bump = fn_body
+        .find("bump()")
+        .ok_or_else(|| anyhow::anyhow!("missing bump():\n{fn_body}"))?;
+    assert!(
+        ret_pos < first_bump,
+        "`wgsl_call` must not hoist above `return_void`:\n{fn_body}"
+    );
+    let last_if = fn_body
+        .rfind("if (")
+        .ok_or_else(|| anyhow::anyhow!("missing inner `if`:\n{fn_body}"))?;
+    let last_bump = fn_body
+        .rfind("bump()")
+        .ok_or_else(|| anyhow::anyhow!("missing inner bump():\n{fn_body}"))?;
+    assert!(
+        last_if < last_bump,
+        "multi-use `wgsl_call` must stay inside its `if_` block:\n{fn_body}"
+    );
+    assert_eq!(
+        fn_body.matches("pure_double(").count(),
+        1,
+        "`wgsl_call_pure` should still deduplicate via CSE:\n{fn_body}"
+    );
+
+    // C291: `loop_range` snapshots `end` into an immutable `let _end_N` before `for`.
+    let c291_contract = ShaderContract::new("tsl_c291")
+        .storage_rw(0, 0, "out_buf", StageMask::COMPUTE, Some(4))
+        .compute_entry("main", [1, 1, 1]);
+    let c291 = tsl::compile(c291_contract, |p| {
+        let out = p.storage_rw(0, 0, "out_buf", "u32");
+        p.compute("main", [1, 1, 1], |_| {
+            let n = uint(4).to_var_named("n");
+            loop_range(uint(0), n.get(), |i| {
+                n.assign(uint(100));
+                out.store(i, i);
+            });
+        });
+    })?;
+    let end_let = c291.wgsl.find("let _end_").ok_or_else(|| {
+        anyhow::anyhow!("missing immutable loop bound `let _end_`:\n{}", c291.wgsl)
+    })?;
+    let for_pos = c291
+        .wgsl
+        .find("for (var ")
+        .ok_or_else(|| anyhow::anyhow!("missing `for` loop:\n{}", c291.wgsl))?;
+    assert!(
+        end_let < for_pos && c291.wgsl.contains("< _end_"),
+        "`loop_range` must snapshot `end` before `for`:\n{}",
+        c291.wgsl
+    );
+
+    // C292: `while_` takes a condition closure and evaluates `Var::get`/`StorageRef::load` inside
+    // the loop body on every iteration (never hoisted before the loop).
+    let c292_contract = ShaderContract::new("tsl_c292")
+        .storage_rw(0, 0, "out_buf", StageMask::COMPUTE, Some(4))
+        .compute_entry("main", [1, 1, 1]);
+    let c292 = tsl::compile(c292_contract, |p| {
+        let out = p.storage_rw(0, 0, "out_buf", "u32");
+        p.compute("main", [1, 1, 1], |_| {
+            let v = uint(0).to_var_named("v");
+            while_(
+                || v.get().lt(out.load(uint(0))),
+                || {
+                    v.add_assign(uint(1));
+                },
+            );
+            while_(
+                || bool_(false),
+                || {
+                    v.add_assign(uint(1));
+                },
+            );
+            out.store(uint(1), v.get());
+        });
+    })?;
+    let loop_pos = c292.wgsl.find("loop {").ok_or_else(|| {
+        anyhow::anyhow!("stateful `while_` must lower to `loop {{`:\n{}", c292.wgsl)
+    })?;
+    let snap_in_loop = c292.wgsl.find("let snap_").ok_or_else(|| {
+        anyhow::anyhow!("missing `Var::get` snapshot in `while_`:\n{}", c292.wgsl)
+    })?;
+    let load_in_loop = c292
+        .wgsl
+        .find("let load_")
+        .ok_or_else(|| anyhow::anyhow!("missing `StorageRef::load` in `while_`:\n{}", c292.wgsl))?;
+    let break_pos = c292.wgsl.find("break;").ok_or_else(|| {
+        anyhow::anyhow!("missing `break;` exit check in `while_`:\n{}", c292.wgsl)
+    })?;
+    assert!(
+        loop_pos < snap_in_loop && loop_pos < load_in_loop && load_in_loop < break_pos,
+        "`while_` condition loads/snapshots must stay inside `loop {{` before `break;`:\n{}",
+        c292.wgsl
+    );
+    assert!(
+        c292.wgsl.contains("while (false) {"),
+        "pure `while_` condition should still emit concise `while (...)`:\n{}",
+        c292.wgsl
+    );
+    Ok(())
+}

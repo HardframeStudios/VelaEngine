@@ -11,7 +11,12 @@ use naga::{
     proc::{BoundsCheckPolicies, BoundsCheckPolicy},
     valid::{Capabilities, ModuleInfo, ValidationFlags, Validator},
 };
-use std::{collections::HashSet, panic::AssertUnwindSafe, path::Path};
+use std::{
+    collections::{HashMap, HashSet, hash_map::Entry},
+    panic::AssertUnwindSafe,
+    path::Path,
+    sync::Arc,
+};
 use vela::{
     gpu::wgpu as w,
     prelude::*,
@@ -26,7 +31,7 @@ use vela::{
 #[path = "../../examples/optics/sky_shader.rs"]
 pub mod sky_shader;
 
-pub type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
+pub type TestResult<T = (), E = Box<dyn std::error::Error>> = Result<T, E>;
 
 /// A preprocessor symbol, whether the build script sets it now, and the symbol it depends on.
 pub type Switch = (&'static str, bool, Option<&'static str>);
@@ -620,8 +625,80 @@ pub const EXHAUSTIVE: usize = 512;
 /// Chrome takes as long for twenty shaders as naga for hundreds.
 pub const IN_CHROME: usize = 16;
 
-/// A shader with its switches set, before it is compiled.
-pub type Variant = (String, PreprocessedGlsl, ShaderContract);
+/// Expand includes and choose switch combinations once per file, not once per contract.
+pub fn shader_source(
+    path: &Path,
+    switches: &[Switch],
+    exhaustive: usize,
+) -> TestResult<(Arc<PreprocessedGlsl>, Vec<String>)> {
+    let source = shader::preprocess_file(path)?;
+    let tested = switches_in(&source.source);
+    for symbol in &tested {
+        if !switches.iter().any(|(known, ..)| known == symbol) {
+            return Err(format!("{}: no switch table has {symbol}", path.display()).into());
+        }
+    }
+    let enabled: Vec<_> = switches
+        .iter()
+        .filter(|(symbol, on, _)| *on && tested.contains(symbol))
+        .collect();
+    // A dependency only counts if the file tests it. A visible but disabled
+    // prerequisite leaves its dependent switch off in every legal mask.
+    let needs: Vec<_> = enabled
+        .iter()
+        .enumerate()
+        .filter_map(|(bit, (.., required))| {
+            let name = required.filter(|name| tested.contains(name))?;
+            let dependency = enabled.iter().position(|(s, ..)| *s == name);
+            Some((1_u32 << bit, dependency.map_or(0, |i| 1_u32 << i)))
+        })
+        .collect();
+    let valid: Vec<_> = (0..1_u32 << enabled.len())
+        .filter(|mask| {
+            needs
+                .iter()
+                .all(|(bit, dep)| mask & bit == 0 || mask & dep != 0)
+        })
+        .collect();
+    let selected = select_covering_masks(&valid, enabled.len(), exhaustive);
+    let covered = selected.iter().fold(0, |bits, mask| bits | mask);
+    for (i, (name, ..)) in enabled.iter().enumerate() {
+        if covered & (1 << i) == 0 {
+            return Err(format!("{}: no variant sets {name}", path.display()).into());
+        }
+    }
+    let defines = selected
+        .into_iter()
+        .map(|mask| {
+            enabled
+                .iter()
+                .enumerate()
+                .filter(|(bit, _)| mask >> bit & 1 == 1)
+                .map(|(_, (symbol, ..))| format!("\n#define {symbol} 1"))
+                .collect()
+        })
+        .collect();
+    Ok((Arc::new(source), defines))
+}
+
+/// Only the active workers need private copies of the expanded shader.
+pub struct Variant {
+    pub name: String,
+    pub source: Arc<PreprocessedGlsl>,
+    pub defines: String,
+    pub contract: Arc<ShaderContract>,
+}
+
+impl Variant {
+    pub fn compile(&self) -> Result<CompiledShader, String> {
+        let mut source = (*self.source).clone();
+        source
+            .source
+            .insert_str("#version 450".len(), &self.defines);
+        shader::glsl::compile_preprocessed(source, (*self.contract).clone())
+            .map_err(|error| format!("{}: {error}", self.name))
+    }
+}
 
 /// Every contract with the switches of the enabled features on and off: all combinations
 /// where there are at most `exhaustive`, else every pair of switches.
@@ -631,10 +708,16 @@ pub fn variants(exhaustive: usize) -> TestResult<Vec<Variant>> {
     for (directory, contracts, switches) in shader_sets() {
         let directory = root.join(directory);
         require_contracts(&directory, &contracts)?;
+        let mut files = HashMap::with_capacity(contracts.len());
         for mut contract in contracts {
             let (file, always) = variant(&contract.name);
-            let path = directory.join(format!("{file}.glsl"));
-            let source = shader::preprocess_file(&path)?;
+            let (source, defines) = match files.entry(file.to_owned()) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let path = directory.join(format!("{file}.glsl"));
+                    entry.insert(shader_source(&path, switches, exhaustive)?)
+                }
+            };
             // Block sizes belong to the shipped variant, which the build script checks.
             for binding in &mut contract.bindings {
                 match &mut binding.kind {
@@ -643,55 +726,13 @@ pub fn variants(exhaustive: usize) -> TestResult<Vec<Variant>> {
                     _ => {}
                 }
             }
-            let tested = switches_in(&source.source);
-            if let Some(unknown) = tested
-                .iter()
-                .find(|symbol| !switches.iter().any(|(known, ..)| known == *symbol))
-            {
-                return Err(format!("{}: no switch table has {unknown}", path.display()).into());
-            }
-            let enabled: Vec<_> = switches
-                .iter()
-                .filter(|(symbol, on, _)| *on && tested.contains(symbol))
-                .collect();
-            let mut valid_masks = Vec::new();
-            for mask in 0..1_u32 << enabled.len() {
-                let chosen: Vec<_> = enabled
-                    .iter()
-                    .enumerate()
-                    .filter(|(bit, _)| mask >> bit & 1 == 1)
-                    .map(|(_, switch)| **switch)
-                    .collect();
-                let has = |needed: &str| chosen.iter().any(|(symbol, ..)| *symbol == needed);
-                // A dependency counts only where the shader can see it.
-                let met = |needed: &str| !tested.contains(needed) || has(needed);
-                if chosen.iter().all(|(.., needs)| needs.is_none_or(met)) {
-                    valid_masks.push(mask);
-                }
-            }
-            let selected = select_covering_masks(&valid_masks, enabled.len(), exhaustive);
-            let mut covered = HashSet::with_capacity(enabled.len());
-            for mask in selected {
-                let chosen: Vec<_> = enabled
-                    .iter()
-                    .enumerate()
-                    .filter(|(bit, _)| mask >> bit & 1 == 1)
-                    .map(|(_, switch)| **switch)
-                    .collect();
-                let defines: String = chosen
-                    .iter()
-                    .map(|(symbol, ..)| format!("\n#define {symbol} 1"))
-                    .collect();
-                covered.extend(chosen.iter().map(|(symbol, ..)| *symbol));
-                let mut variant = source.clone();
-                let at = "#version 450".len();
-                variant.source.insert_str(at, &format!("{always}{defines}"));
-                let name = format!("{}{}", contract.name, defines.replace("\n#define", ""));
-                jobs.push((name, variant, contract.clone()));
-            }
-            if let Some((lost, ..)) = enabled.iter().find(|(s, ..)| !covered.contains(s)) {
-                return Err(format!("{}: no variant sets {lost}", path.display()).into());
-            }
+            let contract = Arc::new(contract);
+            jobs.extend(defines.iter().map(|flags| Variant {
+                name: format!("{}{}", contract.name, flags.replace("\n#define", "")),
+                source: Arc::clone(source),
+                defines: format!("{always}{flags}"),
+                contract: Arc::clone(&contract),
+            }));
         }
     }
     Ok(jobs)
@@ -730,10 +771,9 @@ fn write_every_shader() -> TestResult {
     let directory = Path::new(&directory);
     let jobs = variants(IN_CHROME)?;
     let compiled = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
-        let (name, source, contract) = &jobs[index];
-        shader::glsl::compile_preprocessed(source.clone(), contract.clone())
-            .map(|compiled| (name.as_str(), compiled.wgsl))
-            .map_err(|error| format!("{name}: {error}"))
+        let job = &jobs[index];
+        job.compile()
+            .map(|compiled| (job.name.as_str(), compiled.wgsl))
     });
     let compiled = compiled.into_iter().collect::<Result<Vec<_>, _>>()?;
     let runtime = built_at_runtime()?;
@@ -753,10 +793,10 @@ fn write_every_shader() -> TestResult {
 fn every_entry_point_translates_to_every_backend() -> TestResult {
     let jobs = variants(EXHAUSTIVE)?;
     let mut results = workers::parallel_map(jobs.len(), workers::cpu_count(), |index| {
-        let (name, source, contract) = &jobs[index];
-        match shader::glsl::compile_preprocessed(source.clone(), contract.clone()) {
-            Ok(compiled) => translate(name, &compiled.wgsl),
-            Err(error) => (0, vec![format!("{name}: {error}")]),
+        let job = &jobs[index];
+        match job.compile() {
+            Ok(compiled) => translate(&job.name, &compiled.wgsl),
+            Err(error) => (0, vec![error]),
         }
     });
     let extra = built_at_runtime()?;

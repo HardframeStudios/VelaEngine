@@ -1,16 +1,14 @@
-# Optics: Analytic `Dielectric` Lenses, Transmission & Caustics
+# Analytic glass (`transmission`)
 
-Features: `transmission` (`gpu,hdr`, `Dielectric`); add `rough-transmission`, `dispersion`, `iridescence`, `volume-scattering`, `transmission-shadows`, `caustics`, or umbrella `optics`.
+`Dielectric` transforms a unit sphere by the full node transform, including nonuniform scale. No mesh is required. Singular or nonfinite transforms are skipped. The pass runs after opaque geometry and before transparency and post. It samples one HDR snapshot, not recursive lens-on-lens refraction.
 
-## Math & Invariants
+- Enable HDR, `STAGE_HDR` and `DebugView::Lit`. A lens, panorama or sky activates the pass. `pipe.optics.enabled = false` disables lens extraction only; clear `panorama` and `sky` to stop the entire pass.
+- `probe_distance` is nonnegative. Offscreen rays use the panorama or hemisphere, not the IBL probe. Panorama `gain <= 0` selects hemisphere fill, not black.
+- `attenuate(color, d)` sets absorption to `-ln(clamp(color, 1e-6, 1)) / max(d, 1e-6)`. `extinction()` adds nonnegative absorption and scattering. `direct()` uses `transmission * (1 - R)^2` with `R = ((ior-1)/(ior+1))²`, IOR clamped to `[1,4]`, transmission to `[0,1]`.
 
-- **`Dielectric` is an analytic unit sphere** deformed by the node's full world transform (including nonuniform scale; no mesh/tessellation). Non-finite or singular transforms are skipped.
-- **No recursive lens-on-lens refraction:** samples 1 pre-lens HDR snapshot at `probe_distance >= 0`; max 4 internal boundary exit tests; single-scatter only. Drawn after opaque, before transparents/post.
-- **Beer–Lambert & Fresnel:** `attenuate(color, d)` sets `absorption = -ln(clamp(color, 1e-6..1)) / max(d, 1e-6)` (inverse world units, not tint); `extinction() = absorption + scattering`; `R = ((ior - 1) / (ior + 1))^2`; `direct() = transmission * (1 - R)^2`.
-- **Activation:** requires `hdr.enabled && stage_enabled(STAGE_HDR) && debug_view == Lit` AND ≥1 lens, `panorama`, or `sky`. `pipe.optics.enabled = false` stops lens extraction only (clear `panorama`/`sky` to disable the pass). With `rough-transmission` + `mip-blur`, any lens with `roughness > 0.0` automatically enables `settings.hdr.hdr_blur_mips = true` (allocating the HDR mip pyramid).
-- **Limits:** `transmission-shadows` supports directional sun only, first **16** visible casters (`casts_shadow == true`); `caustics` requires directional sun (`dir.y > 0`, `radiance.max_element() > 0.`) and `lens.material.focus > 0.` onto 1 horizontal plane `Receiver { y, resolution /* 4..256, mult of 4, def 64 */, albedo /* def 0.5 */ }`, `O(res^2)` photons/lens.
+## Full example (`optics`)
 
-## Defaults, Clamps & Scene Setup
+`dispersion` adds dispersion, `iridescence` film IOR and thickness, `volume-scattering` scattering and anisotropy, `caustics` focus and receiver. `optics` includes these, not `mip-blur`.
 
 ```rust
 // Dielectric defaults (clamps): ior=1.5 (1..4), transmission=1 (0..1), roughness=0 (0..1),
@@ -30,4 +28,6 @@ pipe.optics.receiver = Some(Receiver { y: 0., resolution: 96, albedo: 0.24 }); /
 // Diagnostics: pipe.optics.{lenses, visible, photons, focusing, active}
 ```
 
-- **Low-level (`vela::optics::{Lens, GpuLens, gpu}`):** `Lens::new(world, mat)` → `lens.shadow(sun, redirect)` / `lens.gpu(clip)` → `gpu::Renderer::new(&dev, size).encode_targets(...)`.
+- `rough-transmission` + `mip-blur`: positive lens roughness requests HDR blur mips for that frame only. Explicit scheduling may override allocation.
+- `transmission-shadows` uses directional sunlight. The first 16 eligible shadow casters in component order consume the budget **before** the positive-focus test. Caustics require `casts_shadow`, positive focus, sun direction Y > 0 and positive radiance. One horizontal receiver; resolution rounds up to a multiple of 4 within 4–256. Cost scales with resolution squared.
+- `vela::optics::Lens::new(world, material)` and `lens.gpu(clip)` return `Option`; the second can reject offscreen lenses.

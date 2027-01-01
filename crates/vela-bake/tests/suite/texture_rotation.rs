@@ -17,8 +17,7 @@ fn reference(uv: [f32; 2], offset: [f32; 2], rotation: f32, scale: [f32; 2]) -> 
     ]
 }
 
-/// UVs of a triangle whose only map has this transform.
-fn baked(uvs: &[[f32; 2]; 3], map: &str, transform: &str) -> Result<Vec<[f32; 2]>> {
+fn texture() -> Result<Vec<u8>> {
     let mut png = Vec::with_capacity(128);
     image::codecs::png::PngEncoder::new(&mut png).write_image(
         &[90; 64],
@@ -26,11 +25,16 @@ fn baked(uvs: &[[f32; 2]; 3], map: &str, transform: &str) -> Result<Vec<[f32; 2]
         4,
         image::ExtendedColorType::Rgba8,
     )?;
+    Ok(png)
+}
+
+/// UVs of a triangle whose only map has this transform.
+fn baked(uvs: &[[f32; 2]; 3], map: &str, transform: &str, png: &[u8]) -> Result<Vec<[f32; 2]>> {
     let mut d = Doc::default();
     // The positions carry the source UVs, in case vertices change places.
     let p = d.floats(&uvs.map(|[u, v]| [u, v, 0.]));
     let uv = d.floats(uvs);
-    let view = d.view(&png, "");
+    let view = d.view(png, "");
     let info = format!(r#"{{"index":0,"extensions":{{"KHR_texture_transform":{{{transform}}}}}}}"#);
     let material = map.replace('@', &info);
     let bake = import(
@@ -50,6 +54,7 @@ fn baked(uvs: &[[f32; 2]; 3], map: &str, transform: &str) -> Result<Vec<[f32; 2]
 #[test]
 fn textures_turn_like_in_the_reference_viewers() -> Result<()> {
     let mut random = Random(23);
+    let png = texture()?;
     // The gltf crate reads the extension of the first two, Vela that of the others.
     let maps = [
         r#""pbrMetallicRoughness":{"baseColorTexture":@}"#,
@@ -63,7 +68,7 @@ fn textures_turn_like_in_the_reference_viewers() -> Result<()> {
         let (offset, scale) = (pair(2.), pair(5.));
         let rotation = pair(7.)[0];
         let transform = format!(r#""offset":{offset:?},"rotation":{rotation:?},"scale":{scale:?}"#);
-        let actual = baked(&uvs, maps[case % 4], &transform)?;
+        let actual = baked(&uvs, maps[case % 4], &transform, &png)?;
         for (uv, actual) in uvs.iter().zip(actual) {
             let expected = reference(*uv, offset, rotation, scale);
             ensure!(
@@ -83,7 +88,7 @@ fn the_example_of_the_specification_shows_its_quadrant() -> Result<()> {
     // Corners of the surface and the texels they show; V points down.
     let corners = [[0., 0.], [1., 0.], [0., 1.]];
     let texels = [[0., 1.], [0., 0.5], [0.5, 1.]];
-    let actual = baked(&corners, r#""normalTexture":@"#, transform)?;
+    let actual = baked(&corners, r#""normalTexture":@"#, transform, &texture()?)?;
     for (actual, expected) in actual.iter().zip(texels) {
         ensure!(
             (0..2).all(|i| (actual[i] - expected[i]).abs() < 1e-6),
@@ -97,7 +102,7 @@ fn the_example_of_the_specification_shows_its_quadrant() -> Result<()> {
 #[test]
 fn no_rotation_changes_nothing() -> Result<()> {
     let uvs = [[0., 0.3], [0.7, 0.], [0.2, 0.9]];
-    for uv in baked(&uvs, r#""normalTexture":@"#, "")? {
+    for uv in baked(&uvs, r#""normalTexture":@"#, "", &texture()?)? {
         ensure!(uv.iter().all(|x| x.is_sign_positive()), "{uv:?}");
     }
     Ok(())

@@ -23,6 +23,52 @@ use vela::{
 };
 
 #[test]
+fn light_rows_follow_visibility_across_shrink_and_regrowth() -> Result<()> {
+    let mut scene = Scene::new();
+    let cam = scene
+        .add("eye")
+        .with(Camera::perspective(60., 0.05, 300.))
+        .id();
+    let lamps = [-1., 0., 1.].map(|x| {
+        scene
+            .add("lamp")
+            .at(x, 0., -5.)
+            .with(PointLight::new(Vec3::ONE, 1., 2.).with_shadows(true))
+            .id()
+    });
+    scene
+        .add("off")
+        .at(0., 0., -5.)
+        .with(PointLight::new(Vec3::ONE, 0., 2.));
+    let mut view = RenderList::new();
+    let mut extractor = SceneLightingExtractor::new();
+    let settings = LightingSettings {
+        stages: vela::lighting::STAGE_CLUSTERED_LIGHTS,
+        ..Default::default()
+    };
+    for (mask, expected) in [
+        (7, &[-1., 0., 1.][..]),
+        (4, &[1.]),
+        (0, &[]),
+        (3, &[-1., 0.]),
+    ] {
+        for (i, id) in lamps.into_iter().enumerate() {
+            scene.set_visible(id, mask & (1 << i) != 0)?;
+        }
+        view.capture(&mut scene, cam, 640, 360)?;
+        extractor.extract_local_lights(&scene, &view, &settings, 640, 360);
+        assert_eq!(extractor.light_cx, expected);
+        assert_eq!(extractor.local_lights.len(), expected.len());
+        for (light, &x) in extractor.local_lights.iter().zip(expected) {
+            assert_eq!(light.world_pos_radius, [x, 0., -5., 2.]);
+        }
+        #[cfg(feature = "local-shadows")]
+        assert_eq!(extractor.local_shadow_candidates.len(), expected.len());
+    }
+    Ok(())
+}
+
+#[test]
 fn csm_closed_form_splits_circumsphere_and_texel_snapping() -> Result<()> {
     // Linear ratio = 1.0 gives exact uniform fractions.
     for i in 0..=4 {

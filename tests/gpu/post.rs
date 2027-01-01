@@ -1694,3 +1694,82 @@ vec3 display_transform(vec3 color, vec2 uv) { return ufx.tint.rgb; }
     }
     Ok(())
 }
+
+/// Disabling HDR (`hdr.enabled = false`) with an active `PostProcessor` and `AlphaMode::Blend`
+/// material must not attach a 1x1 `hdr_view` to a full-size `depth_view` or overwrite output with
+/// black.
+#[cfg(all(feature = "hdr-transparency", feature = "texture-rgba8"))]
+#[test]
+pub fn ldr_disabled_hdr_with_post_and_blend_renders_without_crash_or_black() -> Result<()> {
+    use vela::texture::{AlphaMode, MaterialTable, PbrMaterial, Texture, TextureLayout};
+
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let errors = support::record_uncaptured_errors(&device);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let tex = Texture::upload(
+        &device,
+        &queue,
+        TextureLayout {
+            size: w::Extent3d {
+                width: 2,
+                height: 2,
+                depth_or_array_layers: 1,
+            },
+            format: w::TextureFormat::Rgba8UnormSrgb,
+            mip_count: 1,
+        },
+        &[&[220u8, 120, 60, 220].repeat(4)],
+    )?;
+    let table = MaterialTable::new(
+        tex,
+        [PbrMaterial {
+            base_map: Some(0),
+            alpha: AlphaMode::Blend,
+            opacity: 0.85,
+            ..Default::default()
+        }],
+    );
+
+    let mut pipe = LightingPipeline::new(&device, &queue, format, 64, 64, 64);
+    pipe.settings.stages = STAGE_HDR;
+    pipe.settings.hdr.enabled = false;
+    pipe.enable_post(PostSettings::linear());
+    pipe.set_materials(table)?;
+
+    let mut scene = Scene::new();
+    scene.background = Vec3::ZERO;
+    scene
+        .add("opaque")
+        .at(0., 0., -0.5)
+        .with(Mesh::new(Geometry::plane_geometry(5., 5.)?, 0xd07030));
+    scene
+        .add("plane")
+        .with(Mesh::new(Geometry::plane_geometry(2.5, 2.5)?, 0xffffff).with_material_id(0));
+    scene
+        .add("sun")
+        .at(0., 1., 4.)
+        .with(DirectionalLight::new(Vec3::ONE, 2.5));
+    scene
+        .add("sky")
+        .with(HemisphereLight::new(Vec3::ONE, Vec3::splat(0.4), 1.0));
+    let cam = scene
+        .add("cam")
+        .at(0., 0., 4.)
+        .with(Camera::perspective(45., 0.1, 20.))
+        .id();
+
+    let target = support::target(&device, format, [64, 64]);
+    let view = target.create_view(&Default::default());
+    pipe.render(&queue, &mut scene, cam, &view)?;
+    let px = support::read_pixels(&device, &queue, &target)?;
+    let center = (32 * 64 + 32) * 4;
+    anyhow::ensure!(
+        px[center] > 40,
+        "LDR (hdr.enabled=false) + Post + Blend rendered black/wrong at center: {:?}",
+        &px[center..center + 4]
+    );
+    support::check_errors(&errors)
+}

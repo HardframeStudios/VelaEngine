@@ -49,6 +49,7 @@ fn chart_uv(chart: usize, p: Vec2) -> Vec2 {
 struct Sheet {
     geometry: Geometry,
     planes: Vec<Vec<u32>>,
+    source: Vec<Values>,
 }
 
 /// A wavy sheet of two charts whose seam has the same positions and normals twice.
@@ -95,6 +96,10 @@ fn sheet(light_uvs: bool) -> Result<Sheet> {
     };
     Ok(Sheet {
         geometry: Geometry::new_with_attributes(vertices, indices, attributes)?,
+        // Decode each source vertex once, not at every sample of every cut.
+        source: (0..count)
+            .map(|i| std::array::from_fn(|p| unpack_rgb9e5(planes[p][i]).into()))
+            .collect(),
         planes,
     })
 }
@@ -115,12 +120,9 @@ impl Sheet {
         } else {
             ([a + 1, b, b + 1], [1. - y, 1. - x, x + y - 1.])
         };
-        let mut shown = Values::default();
-        for (value, plane) in shown.iter_mut().zip(&self.planes) {
-            for (corner, w) in corners.into_iter().zip(weights) {
-                *value += Vec3::from(unpack_rgb9e5(plane[corner])) * w;
-            }
-        }
+        let [a, b, c] = corners.map(|i| &self.source[i]);
+        let shown =
+            std::array::from_fn(|l| a[l] * weights[0] + b[l] * weights[1] + c[l] * weights[2]);
         let uv = self.geometry.light_uvs().map(|uvs| {
             let corners = corners.map(|c| Vec2::from(uvs[c].map(f32::from)) / 65535.);
             corners[0] * weights[0] + corners[1] * weights[1] + corners[2] * weights[2]
@@ -192,28 +194,26 @@ struct Off {
 fn compare(sheet: &Sheet, triangles: &[[Corner; 3]]) -> Off {
     let mut off = Off::default();
     for tri in triangles {
-        let middle = (tri[0].place.x + tri[1].place.x + tri[2].place.x) / 3.;
+        let [a, b, c] = tri;
+        let middle = (a.place.x + b.place.x + c.place.x) / 3.;
         let chart = usize::from(middle > METRES * 0.5);
-        let longest = tri[0]
-            .place
-            .distance(tri[1].place)
-            .max(tri[0].place.distance(tri[2].place));
+        let longest = a.place.distance(b.place).max(a.place.distance(c.place));
         let steps = (longest / (METRES / SIDE as f32) * 2.).ceil().max(1.) as usize;
         for i in 0..=steps {
             for j in 0..=steps - i {
                 let k = steps - i - j;
                 let w = [i, j, k].map(|x| x as f32 / steps as f32);
-                let sum = |of: &dyn Fn(&Corner) -> Vec3| {
-                    of(&tri[0]) * w[0] + of(&tri[1]) * w[1] + of(&tri[2]) * w[2]
-                };
-                let at = sum(&|c| c.place);
+                let sum = |u: Vec3, v: Vec3, t: Vec3| u * w[0] + v * w[1] + t * w[2];
+                let at = sum(a.place, b.place, c.place);
                 let p = vec2(at.x, at.z);
                 let (source_uv, source_light) = sheet.at(chart, p);
                 for (l, wanted) in source_light.into_iter().enumerate() {
-                    let error = (sum(&|c| c.light[l]) - wanted).abs().max_element();
+                    let error = (sum(a.light[l], b.light[l], c.light[l]) - wanted)
+                        .abs()
+                        .max_element();
                     off.light = off.light.max(error);
                 }
-                if let ([Some(a), Some(b), Some(c)], Some(wanted)) = (tri.map(|c| c.uv), source_uv)
+                if let ([Some(a), Some(b), Some(c)], Some(wanted)) = ([a.uv, b.uv, c.uv], source_uv)
                 {
                     let uv = a * w[0] + b * w[1] + c * w[2];
                     let texels = uv.distance(wanted) * TEXELS;
@@ -246,40 +246,55 @@ fn assert_closed(triangles: &[[Corner; 3]]) {
     }
 }
 
+pub fn check_cuts(quantize_vertices: bool, light_uvs: bool) -> Result<()> {
+    let sheet = sheet(light_uvs)?;
+    let cfg = DagBuildConfig {
+        quantize_vertices,
+        ..DagBuildConfig::fast(128)
+    };
+    assert_eq!(cfg.light_metres_per_unit, 0.5);
+    let (geometry, planes) = sheet.build(cfg)?;
+    let dag = geometry.dag().context("hierarchy")?;
+    if light_uvs {
+        check_finest(&sheet, &geometry, dag, &planes)?;
+    }
+    assert!(
+        dag.clusters
+            .iter()
+            .all(|c| c.light_uvs == light_uvs && !c.has_uvs())
+    );
+    let mut last = usize::MAX;
+    for error in CUTS {
+        let triangles = cut(dag, &planes, error)?;
+        let off = compare(&sheet, &triangles);
+        assert_closed(&triangles);
+        let bound = error / cfg.light_metres_per_unit * SLACK + ROUNDING;
+        assert!(off.light <= bound, "{off:?} at {error}");
+        let bound = error * TEXELS_PER_METRE * SLACK + TEXELS / 65535.;
+        assert!(off.texels <= bound, "{off:?} at {error}");
+        assert!(triangles.len() <= last);
+        last = triangles.len();
+    }
+    assert!(
+        last < SIDE * SIDE / 4,
+        "{last} triangles at the coarsest cut"
+    );
+    Ok(())
+}
+
 #[test]
 fn light_stays_within_the_error_of_a_cut() -> Result<()> {
-    for (quantize_vertices, light_uvs) in [(true, true), (false, true), (true, false)] {
-        let sheet = sheet(light_uvs)?;
-        let cfg = DagBuildConfig {
-            quantize_vertices,
-            light_metres_per_unit: 0.5,
-            ..DagBuildConfig::fast(128)
-        };
-        let (geometry, planes) = sheet.build(cfg)?;
-        let dag = geometry.dag().context("hierarchy")?;
-        assert!(
-            dag.clusters
-                .iter()
-                .all(|c| c.light_uvs == light_uvs && !c.has_uvs())
-        );
-        let mut last = usize::MAX;
-        for error in CUTS {
-            let triangles = cut(dag, &planes, error)?;
-            let off = compare(&sheet, &triangles);
-            assert_closed(&triangles);
-            let bound = error / cfg.light_metres_per_unit * SLACK + ROUNDING;
-            assert!(off.light <= bound, "{off:?} at {error}");
-            let bound = error * TEXELS_PER_METRE * SLACK + TEXELS / 65535.;
-            assert!(off.texels <= bound, "{off:?} at {error}");
-            assert!(triangles.len() <= last);
-            last = triangles.len();
-        }
-        assert!(
-            last < SIDE * SIDE / 4,
-            "{last} triangles at the coarsest cut"
-        );
-    }
-    Ok(())
+    check_cuts(true, true)
+}
+
+#[test]
+fn light_at_unquantized_vertices() -> Result<()> {
+    check_cuts(false, true)
+}
+
+#[test]
+fn light_without_uvs() -> Result<()> {
+    check_cuts(true, false)
 }
 
 #[test]
@@ -298,11 +313,13 @@ fn the_shape_alone_would_lose_the_light() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn the_finest_clusters_show_the_source_exactly() -> Result<()> {
-    let sheet = sheet(true)?;
-    let (geometry, planes) = sheet.build(DagBuildConfig::fast(128))?;
-    let dag = geometry.dag().context("hierarchy")?;
+/// Verify the finest clusters on the same hierarchy as the coarser cuts.
+fn check_finest(
+    sheet: &Sheet,
+    geometry: &Geometry,
+    dag: &ClusterDag,
+    planes: &[Vec<u32>],
+) -> Result<()> {
     let source = geometry.light_uvs().context("light UV")?;
     // The place on the map tells the source vertex.
     let by_uv: HashMap<u32, usize> = (source.iter().enumerate())

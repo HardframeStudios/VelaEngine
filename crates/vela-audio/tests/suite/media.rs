@@ -396,7 +396,6 @@ fn chained_opus_resets_codec_and_pre_skip_for_each_link() -> std::io::Result<()>
 #[cfg(all(feature = "archive", feature = "archive-qoa"))]
 #[test]
 fn vaud_v2_i16_qoa_roundtrip_simd_parity_and_bench() -> std::io::Result<()> {
-    use std::time::Instant;
     use vela_audio::{
         Clip,
         archive::{
@@ -522,54 +521,6 @@ fn vaud_v2_i16_qoa_roundtrip_simd_parity_and_bench() -> std::io::Result<()> {
     assert!(Clip::from_archive(&v2_i16[..v2_i16.len() - 1]).is_err());
     assert!(Clip::from_archive(&v2_qoa[..v2_qoa.len() - 1]).is_err());
 
-    let bench_iters = 100usize;
-    let mut out = vec![[0.; 2]; n];
-    let i16_slice: Vec<i16> = (0..n).map(|i| (i * 193) as i16).collect();
-
-    let t0 = Instant::now();
-    for _ in 0..bench_iters {
-        decode_i16_to_frames_scalar(&i16_slice, 1, &mut out);
-        std::hint::black_box(&out);
-    }
-    let dt_i16_scalar = t0.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
-
-    let t1 = Instant::now();
-    for _ in 0..bench_iters {
-        decode_i16_le_bytes_to_frames(&v2_i16[16..], 1, &mut out);
-        std::hint::black_box(&out);
-    }
-    let dt_i16_simd = t1.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
-
-    let t2 = Instant::now();
-    for _ in 0..bench_iters {
-        decode_qoa_payload_scalar(&v2_qoa[16..], n, 1, &mut out)?;
-        std::hint::black_box(&out);
-    }
-    let dt_qoa_scalar = t2.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
-
-    let t3 = Instant::now();
-    for _ in 0..bench_iters {
-        decode_qoa_payload(&v2_qoa[16..], n, 1, &mut out)?;
-        std::hint::black_box(&out);
-    }
-    let dt_qoa_simd = t3.elapsed().as_secs_f64() * 1000.0 / bench_iters as f64;
-
-    println!(
-        "VAUD v2 POC (48k mono frames = 2.0s @ 24kHz):\n         - Size: v1_f32={} B | v2_i16={} B ({:.2}x smaller) | v2_qoa={} B ({:.2}x smaller vs v1, {:.2}x vs i16, SNR={:.1} dB)\n         - i16->f32 decode: scalar={:.4} ms | SIMD={:.4} ms ({:.2}x speedup)\n         - QOA decode     : scalar={:.4} ms | SIMD={:.4} ms ({:.2}x speedup)",
-        v1.len(),
-        v2_i16.len(),
-        v1.len() as f64 / v2_i16.len() as f64,
-        v2_qoa.len(),
-        v1.len() as f64 / v2_qoa.len() as f64,
-        v2_i16.len() as f64 / v2_qoa.len() as f64,
-        snr_db,
-        dt_i16_scalar,
-        dt_i16_simd,
-        dt_i16_scalar / dt_i16_simd.max(1e-9),
-        dt_qoa_scalar,
-        dt_qoa_simd,
-        dt_qoa_scalar / dt_qoa_simd.max(1e-9),
-    );
     Ok(())
 }
 

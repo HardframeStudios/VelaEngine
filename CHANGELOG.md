@@ -226,6 +226,9 @@ same bytes as before, except with `--profile astc`.
 - `Scene::rebase_origin` turned a directional light without `WorldPos`, which stays where it is:
   a sun at (30, 50, 20) by 31 degrees for a shift of 64 m. Its target now shifts only if the light
   does. `Scene::is_anchored` tells that of an object.
+- A browser loads compressed files from another origin. Since 0.1.16 each of them failed with
+  `incomplete transfer`, for the browser shows the length of the packed file there but not that
+  it is packed. `Progress::total` is missing once more bytes have arrived than that length.
 - `PlanePatchCache` answers a query with its own filter also right after `sync_dynamic` with
   another one.
 - A static caster that moves after another object was removed or added leaves no shadow behind

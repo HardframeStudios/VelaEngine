@@ -50,9 +50,10 @@ pub struct ForwardColorPair {
 pub struct ForwardPlusPlan {
     pub msaa_samples: u32,
     pub z_prepass: bool,
-    /// Under MSAA: fill the 1x `screen.depth_view` too, something reads it.
+    /// Fill the 1x `screen.depth_view` besides the prepass: something reads it.
     pub scene_depth: bool,
-    /// Under MSAA: god rays are the only reader of depth, half the size will do.
+    /// God rays are the only reader of a depth that no prepass at one sample gives: half the size
+    /// will do.
     pub rays_depth: bool,
     /// Take that half from the multisampled depth instead of drawing it.
     pub reads_msaa_depth: bool,
@@ -433,15 +434,17 @@ impl LitRenderer {
         let vol_sky = (self.active_stages & crate::STAGE_VOLUMETRICS) != 0;
         let god_rays = (self.active_stages & crate::STAGE_GOD_RAYS) != 0;
         // Froxels skip what is behind the farthest depth of a tile, half the size would miss gaps.
-        let froxels = (self.active_stages & crate::STAGE_FROXEL_FOG) != 0;
-        let scene_depth = msaa_samples == 4
-            && (self.vis_resolve.linear_output || self.clouds_read_depth || (god_rays && froxels));
+        let volumes = self.volume_compute_mask(self.active_stages);
+        let froxels = (volumes & crate::STAGE_FROXEL_FOG) != 0;
+        let rays = god_rays && (msaa_samples == 4 || !z_prepass);
+        let scene_depth = (rays && froxels)
+            || (msaa_samples == 4 && (self.vis_resolve.linear_output || self.clouds_read_depth));
         ForwardPlusPlan {
             msaa_samples,
             z_prepass,
             scene_depth,
-            rays_depth: msaa_samples == 4 && god_rays && !scene_depth,
-            reads_msaa_depth: msaa_samples == 4 && god_rays && !scene_depth && z_prepass,
+            rays_depth: rays && !scene_depth,
+            reads_msaa_depth: rays && !scene_depth && z_prepass,
             surface_ids,
             has_gpu_clusters: has_flat || has_dag,
             has_whole_occ,

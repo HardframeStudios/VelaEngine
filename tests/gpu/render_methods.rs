@@ -538,6 +538,7 @@ pub fn forward_plus_rays_end_at_the_scene() -> anyhow::Result<()> {
             (4, true, true),
             (4, true, false),
             (4, false, false),
+            (1, false, false),
         ] {
             pipe.settings.render_config.forward_plus.msaa_samples = samples;
             pipe.settings.render_config.forward_plus.z_prepass = z_prepass;

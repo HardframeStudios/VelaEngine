@@ -247,6 +247,7 @@ same bytes as before, except with `--profile astc`.
   an RTX 4060 Ti. God rays alone read the multisampled depth (0.03 ms there), and on AMD, where
   such a depth slows its prepass down, draw one of half the size
   (`ForwardPlusState::reads_msaa_depth`). Others cost the same as before.
+- God rays of Forward+ end at the scene also with `z_prepass = false`. They passed through walls.
 - Forward+ tells temporal antialiasing, motion blur and the export of motion which surface each
   pixel shows. Moving objects no longer smear, nor take the motion of a frame drawn by Hybrid
   before the switch. Frames that do not track motion keep the cheap depth prepass.

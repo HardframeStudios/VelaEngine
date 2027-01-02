@@ -6,10 +6,7 @@ use crate::{
     view::Instance,
 };
 use glam::{Affine3A, DVec3, Mat3A, Quat, Vec2, Vec3, Vec4};
-use std::{
-    f32::consts::{SQRT_2, TAU},
-    sync::Arc,
-};
+use std::{f32::consts::TAU, sync::Arc};
 
 /// Real Cartesian spherical-harmonic orbital lobe or 3D quantum volume shell.
 #[repr(u8)]
@@ -312,9 +309,15 @@ impl CloudInstance {
     }
 }
 
-/// Spheres behind the pinned ones, and the most that LOD enlarges so many: 2.5 behind the last
-/// step. Few steps, for a cloud that grows over one enlarges all of its spheres.
-pub const SHELL_BOOST_STEPS: [(usize, f32); 3] = [(12, 1.0), (24, SQRT_2), (48, 2.0)];
+/// Maximum shell enlargement at the minimum sample count in `cloud_compute.glsl`.
+#[inline]
+pub fn shell_boost(shell: usize) -> f32 {
+    match shell {
+        0..=12 => 1.0,
+        13..=74 => (shell as f32 / 12.0).sqrt(),
+        _ => 2.5,
+    }
+}
 
 /// Shared, immutable sphere-cloud template payload held behind `Arc<CloudData>`.
 /// Multiple scene `Object`s can reference the same `CloudData` at zero duplication cost.
@@ -362,16 +365,18 @@ impl CloudData {
         self.recompute_bounds();
         self
     }
-    /// LOD enlarges the spheres behind the pinned ones by no more than this. Steps up with their
-    /// number, see [`SHELL_BOOST_STEPS`].
+    /// The radius also determines the projected size used for LOD, so do not round up to
+    /// the next size class: that can select the entire pinned prefix instead of 16 spheres.
     #[inline]
     pub fn max_shell_boost(&self) -> f32 {
         if self.lod_density <= 0.0 {
             return 1.0;
         }
-        let shell_total = (self.spheres.len()).saturating_sub(self.pinned_prefix as usize);
-        let step = SHELL_BOOST_STEPS.iter().find(|s| shell_total <= s.0);
-        step.map_or(2.5, |s| s.1)
+        shell_boost(
+            self.spheres
+                .len()
+                .saturating_sub(self.pinned_prefix as usize),
+        )
     }
     /// Grow the bounds to hold a sphere. They stay as they are if they do already.
     #[inline]
@@ -522,12 +527,49 @@ impl SphereCloud {
             d.radius = reach;
             return self;
         }
-        // The older shell is enlarged by the next step too.
-        if own > 1.0 && SHELL_BOOST_STEPS.iter().any(|s| s.0 == last - pin) {
-            for i in pin..last {
-                let s = d.spheres[i];
-                d.hold(s.center_vec(), s.outer_radius() * boost);
+        // Only shells 13..=75 increase the reach of existing spheres. Grow the bounds
+        // once by the largest change in rounded reach, without walking the pinned prefix.
+        if own > 1.0 && last - pin < 75 {
+            let previous = shell_boost(last - pin);
+            let (groups, rest) = d.spheres[pin..last].as_chunks::<4>();
+            let mut growth = Vec4::ZERO;
+            let mut shell_radius = Vec4::ZERO;
+            let center = d.bounds.center;
+            for group in groups {
+                let radii =
+                    if (group[0].orbital | group[1].orbital | group[2].orbital | group[3].orbital)
+                        & 0xff00
+                        == 0
+                    {
+                        Vec4::from_array(group.each_ref().map(|s| s.radius)).abs()
+                    } else {
+                        Vec4::from_array(group.each_ref().map(Sphere::outer_radius))
+                    };
+                let reaches = radii * boost;
+                growth = growth.max(reaches - radii * previous);
+                // The pinned prefix does not grow. Inflating its radius can
+                // promote every pin at the 54 px cutoff even for a tiny shell.
+                if pin != 0 {
+                    let distances = group.each_ref().map(|s| s.center_vec().distance(center));
+                    shell_radius = shell_radius.max(Vec4::from_array(distances) + reaches);
+                }
             }
+            let mut extra = growth.max_element();
+            let mut shell_radius = shell_radius.max_element();
+            for s in rest {
+                let r = s.outer_radius();
+                extra = extra.max(r * boost - r * previous);
+                if pin != 0 {
+                    shell_radius = shell_radius.max(s.center_vec().distance(center) + r * boost);
+                }
+            }
+            let grow = |x: f32| round_up(f64::from(x) + f64::from(extra));
+            d.bounds.half_size = d.bounds.half_size.map(grow);
+            d.radius = if pin == 0 {
+                grow(d.radius)
+            } else {
+                d.radius.max(shell_radius)
+            };
         }
         d.hold(sphere.center_vec(), reach);
         self

@@ -863,6 +863,39 @@ fn pushed_cloud_bounds_hold_what_lod_enlarges() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// With a 30 px unit diameter, pin selection changes at a shell of 39, not 25.
+#[cfg(feature = "clouds")]
+#[test]
+fn growing_a_shell_does_not_promote_the_pinned_prefix_early() {
+    use vela::cloud::{CloudSphere, SphereCloud, lod_counts};
+
+    let shell = CloudSphere::new(Vec3::ZERO, 1., Material::default());
+    // With a wide prefix the pins set the initial radius, not the shell.
+    for extent in [0., 1.7] {
+        let pins = (0..64).map(|i| {
+            let x = if i % 2 == 0 { extent } else { -extent };
+            CloudSphere::new(Vec3::X * x, 0.01, Material::default())
+        });
+        let mut growing = SphereCloud::from_spheres(pins.collect()).with_lod(64, 0.5);
+        for n in 1..=75 {
+            growing.push(shell);
+            if !matches!(n, 24 | 25 | 38 | 39 | 49 | 75) {
+                continue;
+            }
+            let bulk = SphereCloud::from_spheres(growing.spheres().to_vec()).with_lod(64, 0.5);
+            for cloud in [&growing, &bulk] {
+                let (pins, drawn, _) = lod_counts(64 + n, 64, 0.5, 30. * cloud.radius());
+                assert_eq!(
+                    pins,
+                    if n < 39 { 16 } else { 64 },
+                    "shell {n}, extent {extent}"
+                );
+                assert_eq!(drawn, n);
+            }
+        }
+    }
+}
+
 /// NaN and infinity get a name that is free, and only where the shader reads them.
 #[cfg(feature = "shader")]
 #[test]

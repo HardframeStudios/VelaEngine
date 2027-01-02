@@ -5,8 +5,11 @@ use crate::{
     geometry::{Bounds, Material, round_up},
     view::Instance,
 };
-use glam::{Affine3A, Mat3A, Quat, Vec2, Vec3, Vec4};
-use std::{f32::consts::TAU, sync::Arc};
+use glam::{Affine3A, DVec3, Mat3A, Quat, Vec2, Vec3, Vec4};
+use std::{
+    f32::consts::{SQRT_2, TAU},
+    sync::Arc,
+};
 
 /// Real Cartesian spherical-harmonic orbital lobe or 3D quantum volume shell.
 #[repr(u8)]
@@ -309,6 +312,10 @@ impl CloudInstance {
     }
 }
 
+/// Spheres behind the pinned ones, and the most that LOD enlarges so many: 2.5 behind the last
+/// step. Few steps, for a cloud that grows over one enlarges all of its spheres.
+pub const SHELL_BOOST_STEPS: [(usize, f32); 3] = [(12, 1.0), (24, SQRT_2), (48, 2.0)];
+
 /// Shared, immutable sphere-cloud template payload held behind `Arc<CloudData>`.
 /// Multiple scene `Object`s can reference the same `CloudData` at zero duplication cost.
 #[derive(Clone, Debug)]
@@ -355,16 +362,38 @@ impl CloudData {
         self.recompute_bounds();
         self
     }
-    /// The most that LOD enlarges the spheres behind the pinned ones. Grows with their number up
-    /// to 75 of them.
+    /// LOD enlarges the spheres behind the pinned ones by no more than this. Steps up with their
+    /// number, see [`SHELL_BOOST_STEPS`].
     #[inline]
     pub fn max_shell_boost(&self) -> f32 {
-        let shell_total = (self.spheres.len()).saturating_sub(self.pinned_prefix as usize);
-        if self.lod_density > 0.0 && shell_total > 12 {
-            (shell_total as f32 / 12.0).sqrt().clamp(1.0, 2.5)
-        } else {
-            1.0
+        if self.lod_density <= 0.0 {
+            return 1.0;
         }
+        let shell_total = (self.spheres.len()).saturating_sub(self.pinned_prefix as usize);
+        let step = SHELL_BOOST_STEPS.iter().find(|s| shell_total <= s.0);
+        step.map_or(2.5, |s| s.1)
+    }
+    /// Grow the bounds to hold a sphere. They stay as they are if they do already.
+    #[inline]
+    pub fn hold(&mut self, center: Vec3, reach: f32) {
+        // In f64: far from the origin corners in f32 lose a part of the reach.
+        let (c, r) = (center.as_dvec3(), DVec3::splat(f64::from(reach)));
+        let old = self.bounds.center.as_dvec3();
+        let half = self.bounds.half_size.as_dvec3();
+        if ((c - old).abs() + r).cmpgt(half).any() {
+            let (lo, hi) = ((old - half).min(c - r), (old + half).max(c + r));
+            let center = ((lo + hi) * 0.5).as_vec3();
+            let middle = center.as_dvec3();
+            // `f64::max` takes the number of the two, where a sphere at infinity makes the other NaN.
+            let half = |i: usize| round_up((hi[i] - middle[i]).max(middle[i] - lo[i]));
+            self.radius += (center - self.bounds.center).length();
+            self.bounds = Bounds {
+                center,
+                half_size: std::array::from_fn(half).into(),
+            };
+        }
+        let away = (center - self.bounds.center).length() + reach;
+        self.radius = self.radius.max(away);
     }
     pub fn recompute_bounds(&mut self) -> Bounds {
         if self.spheres.is_empty() {
@@ -481,31 +510,26 @@ impl SphereCloud {
         let d = Arc::make_mut(&mut self.data);
         let last = d.spheres.len();
         let pin = d.pinned_prefix as usize;
-        let old_boost = d.max_shell_boost();
         d.spheres.push(sphere);
         let boost = d.max_shell_boost();
-        // A larger boost reaches the older shell too, which has fewer than 75 spheres then.
-        let grown = &d.spheres[if boost > old_boost { pin } else { last }..];
-        let boost = if last < pin { 1.0 } else { boost };
-        let reach = |s: &Sphere| s.outer_radius() * boost;
-        let boxes = grown.iter().map(|s| Bounds {
-            center: s.center_vec(),
-            half_size: Vec3::splat(reach(s)),
-        });
+        let own = if last < pin { 1.0 } else { boost };
+        let reach = sphere.outer_radius() * own;
         if last == 0 {
             d.bounds = Bounds {
                 center: sphere.center_vec(),
-                half_size: Vec3::splat(reach(&sphere)),
+                half_size: Vec3::splat(reach),
             };
-            d.radius = reach(&sphere);
-        } else {
-            let new_bounds = boxes.fold(d.bounds, Bounds::union);
-            let shift = (new_bounds.center - d.bounds.center).length();
-            d.radius = (grown.iter())
-                .map(|s| (s.center_vec() - new_bounds.center).length() + reach(s))
-                .fold(d.radius + shift, f32::max);
-            d.bounds = new_bounds;
+            d.radius = reach;
+            return self;
         }
+        // The older shell is enlarged by the next step too.
+        if own > 1.0 && SHELL_BOOST_STEPS.iter().any(|s| s.0 == last - pin) {
+            for i in pin..last {
+                let s = d.spheres[i];
+                d.hold(s.center_vec(), s.outer_radius() * boost);
+            }
+        }
+        d.hold(sphere.center_vec(), reach);
         self
     }
     pub fn recompute_bounds(&mut self) -> Bounds {

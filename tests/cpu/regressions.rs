@@ -824,3 +824,41 @@ pub fn rebase_origin_shifts_directional_and_spot_light_targets() -> Result<()> {
     assert!((spot_dir2 - before_spot_dir).length() < 1e-2);
     Ok(())
 }
+
+/// A pushed cloud holds what LOD enlarges, wherever it is and however it was filled.
+#[cfg(feature = "clouds")]
+#[test]
+fn pushed_cloud_bounds_hold_what_lod_enlarges() -> anyhow::Result<()> {
+    use vela::cloud::{CloudData, CloudSphere, SphereCloud, lod_counts};
+    let ball = |i: usize, x: f32| {
+        let at = |k: f32| (i as f32 * k).sin();
+        let center = Vec3::new(x + at(1.7), at(2.3), at(3.1));
+        CloudSphere::new(center, 0.036 + 0.1 * at(0.9).abs(), Material::default())
+    };
+    for x in [0., 1_000_000.] {
+        for (filled, pinned) in [(0, 0), (5, 2), (13, 0), (30, 3), (74, 0)] {
+            let data = CloudData::new((0..filled).map(|i| ball(i, x)).collect());
+            let mut cloud = SphereCloud::new();
+            cloud.set_data(std::sync::Arc::new(data));
+            let mut cloud = cloud.with_lod(pinned, 0.001);
+            for i in filled..90 {
+                cloud.push(ball(i, x));
+                let (bounds, pinned) = (cloud.bounds(), cloud.pinned_prefix());
+                let n = cloud.spheres().len();
+                let boost = lod_counts(n as u32, pinned, 0.001, 1.).2;
+                for (k, s) in cloud.spheres().iter().enumerate() {
+                    let boost = if k < pinned as usize { 1. } else { boost };
+                    let reach = f64::from(s.outer_radius() * boost);
+                    let away = (s.center_vec().as_dvec3() - bounds.center.as_dvec3()).abs();
+                    let held = (away + reach).cmple(bounds.half_size.as_dvec3()).all();
+                    let radius = f64::from(cloud.radius()) * (1. + 1e-6);
+                    anyhow::ensure!(
+                        held && away.length() + reach <= radius,
+                        "x={x} filled={filled}: sphere {k} of {n} leaves {bounds:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}

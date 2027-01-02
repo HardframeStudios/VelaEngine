@@ -231,7 +231,10 @@ same bytes as before, except with `--profile astc`.
   `incomplete transfer`, for the browser shows the length of the packed file there but not that
   it is packed. `Progress::total` is missing once more bytes have arrived than that length.
 - `SphereCloud::push` after `with_lod` makes room for what LOD enlarges, also for the spheres that
-  were there before. Such a cloud vanished at the edge of the picture while it was still in view.
+  were there before. Such a cloud vanished at the edge of the picture while it was still in view,
+  and so did one pushed far from the origin. `push` is a quarter faster. Bounds of clouds with LOD
+  and 13 to 74 spheres behind the pinned ones are looser, by 1.41 times the radius of a sphere at
+  most.
 - Transparent materials show what is behind them in Forward+. It drew them in the opaque pass too,
   so glass looked solid.
 - Forward+ with four samples keeps the depth of the scene for what is drawn after it. Glass,

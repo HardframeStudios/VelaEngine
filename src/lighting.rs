@@ -131,6 +131,13 @@ pub struct LightingPipeline {
     pub post_delta_seconds: f32,
     #[cfg(feature = "post")]
     pub post_camera: Option<(u32, crate::scene::Object, u64)>,
+    /// Scene and camera of the frame that is being encoded.
+    #[cfg(all(feature = "decals", feature = "render-forward-plus"))]
+    pub view: Option<(u32, crate::scene::Object)>,
+    /// The view that drew decals last. Forward+ writes the surface ids they read with its prepass
+    /// the next time it draws that view, instead of drawing the scene once more for them.
+    #[cfg(all(feature = "decals", feature = "render-forward-plus"))]
+    pub decal_view: std::cell::Cell<Option<(u32, crate::scene::Object)>>,
     pub sun_radius: f32,
     /// Lazily constructed QAVR sphere-cloud renderer used when a scene has [`crate::cloud::SphereCloud`]s.
     #[cfg(feature = "clouds")]
@@ -257,6 +264,10 @@ impl LightingPipeline {
             post_delta_seconds: 1.0 / 60.0,
             #[cfg(feature = "post")]
             post_camera: None,
+            #[cfg(all(feature = "decals", feature = "render-forward-plus"))]
+            view: None,
+            #[cfg(all(feature = "decals", feature = "render-forward-plus"))]
+            decal_view: Default::default(),
             sun_radius: SunLight::default().source_radius,
             #[cfg(feature = "clouds")]
             cloud: None,

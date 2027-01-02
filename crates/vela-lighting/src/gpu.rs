@@ -209,7 +209,8 @@ pub struct LitRenderer {
     /// Sphere clouds are drawn against the depth of this frame.
     #[cfg(feature = "render-forward-plus")]
     pub clouds_read_depth: bool,
-    /// Something reads `screen.vis_view` of this frame: temporal filter, motion blur, motion export.
+    /// Something reads `screen.vis_view` of this frame: temporal filter, motion blur, motion export,
+    /// decals.
     #[cfg(feature = "render-forward-plus")]
     pub reads_surface_ids: bool,
     #[cfg(feature = "render-forward-plus")]

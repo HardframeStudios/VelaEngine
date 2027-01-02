@@ -1,8 +1,9 @@
 //! Ids and normals of visible surfaces for Forward+.
 //!
 //! Its depth-only prepass leaves `screen.vis_view` as another frame or method left it. Frames
-//! that track motion draw the prepass of the visibility buffer in its place. Decals come when
-//! the scene is shaded already, so the first of a frame draws the ids over the finished depth.
+//! that track motion draw the prepass of the visibility buffer in its place, and so do those of a
+//! view that had decals the last time. The first decals of a view come when the scene is shaded
+//! already: they draw the ids over the finished depth.
 use crate::{
     gpu::{LitRenderer, MeshStreamRef},
     gpu_coverage::{PrepassKind, PrepassPipelines},

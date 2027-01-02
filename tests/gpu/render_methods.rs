@@ -485,6 +485,111 @@ pub fn hybrid_compute_transparent_receives_local_light() -> anyhow::Result<()> {
     support::check_errors(&errors)
 }
 
+/// Decals need the surface ids. From the second frame of a view on they come with the prepass of
+/// Forward+, not from drawing the scene once more, and the picture stays the same.
+#[cfg(all(
+    feature = "lighting",
+    feature = "decals",
+    feature = "render-forward-plus",
+    feature = "post"
+))]
+#[test]
+pub fn forward_plus_expects_decals_where_the_last_frame_had_them() -> anyhow::Result<()> {
+    use crate::support::{self, read_pixels};
+    use vela::{
+        gpu::wgpu as w,
+        lighting::{
+            DecalInstance, HdrDecalsConfig, HdrDecalsPass, LightingPipeline, RenderMethod,
+            STAGE_HDR,
+        },
+        post::PostSettings,
+        prelude::*,
+    };
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let format = w::TextureFormat::Rgba8Unorm;
+    let target = support::target(&device, format, [96, 64]);
+    let view = target.create_view(&Default::default());
+    let decal = DecalInstance::from_surface(
+        Vec3::ZERO,
+        Vec3::Z,
+        Vec3::X,
+        Vec3::new(2., 2., 0.6),
+        [0.9, 0.1, 0.1, 0.9],
+    );
+    for samples in [1, 4] {
+        for taa in [false, true] {
+            let mut pipe = LightingPipeline::new(&device, &queue, format, 96, 64, 64);
+            pipe.settings.stages = STAGE_HDR;
+            pipe.settings.render_method = RenderMethod::ForwardPlus;
+            pipe.settings.render_config.forward_plus.msaa_samples = samples;
+            let mut post = PostSettings::linear();
+            post.temporal.feedback = if taa { 0.9 } else { 0. };
+            pipe.enable_post(post);
+            let mut decals = HdrDecalsPass::new(&device, &pipe.renderer.lit_bgl, 4);
+            decals.prepare(&device, &queue, &[decal], HdrDecalsConfig::default());
+            let mut scene = Scene::new();
+            scene
+                .add("sky")
+                .with(HemisphereLight::new(Vec3::ONE, Vec3::ONE, 1.));
+            let wall = Mesh::new(Geometry::box_geometry(6., 4., 0.2)?, Vec3::splat(0.5));
+            scene.add("wall").at(0., 0., -0.1).with(wall);
+            let mut camera = |x: f32| {
+                let camera = scene.add("camera").at(x, 0., 4.);
+                camera.with(Camera::perspective(50., 0.1, 20.)).id()
+            };
+            let cameras = [camera(0.), camera(0.5)];
+            let mut first = None;
+            // Camera, whether it draws decals, whether the ids are there before them.
+            for (frame, (eye, draws, expected)) in [
+                (0, true, taa),
+                (0, true, true),
+                // A view without decals between two that have them.
+                (1, false, false),
+                (0, true, true),
+                (0, false, true),
+                (0, false, false),
+                (0, true, false),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut ready = false;
+                pipe.capture_view(&mut scene, cameras[eye], &view)?;
+                pipe.render_captured_with_effects(
+                    &queue,
+                    &mut scene,
+                    cameras[eye],
+                    &view,
+                    (
+                        |_, _| Ok(()),
+                        |pipe, _, encoder| {
+                            ready = !pipe.renderer.lacks_surface_ids();
+                            if draws {
+                                pipe.draw_decals_hdr(&mut decals, encoder, 1);
+                            }
+                        },
+                    ),
+                    |_| {},
+                )?;
+                let case = format!("{samples}x, TAA {taa}, frame {frame}");
+                anyhow::ensure!(ready == expected, "{case}: ids before the decals: {ready}");
+                if draws && !taa {
+                    let pixels = read_pixels(&device, &queue, &target)?;
+                    let middle = (32 * 96 + 48) * 4;
+                    let [r, g] = [pixels[middle], pixels[middle + 1]];
+                    anyhow::ensure!(r > g.saturating_add(30), "{case}: no decal, {r} {g}");
+                    let first = first.get_or_insert_with(|| pixels.clone());
+                    anyhow::ensure!(*first == pixels, "{case}: another picture");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// God rays and froxel fog end at a wall on every path of Forward+, at odd sizes too, whichever
 /// way the depth under MSAA is read.
 #[cfg(all(

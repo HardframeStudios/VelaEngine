@@ -116,6 +116,7 @@ impl LightingPipeline {
         #[cfg(feature = "render-forward-plus")]
         if decal_count > 0 {
             self.encode_missing_surface_ids(encoder);
+            self.decal_view.set(self.view);
         }
         pass.encode(
             &self.renderer.device,
@@ -124,6 +125,18 @@ impl LightingPipeline {
             &self.renderer.screen,
             decal_count,
         );
+    }
+
+    /// Begin a frame of `view`: whether decals were drawn into the last one of it. Forgets them,
+    /// so that a view without decals goes back to the cheap prepass. Other views leave them alone.
+    #[cfg(all(feature = "decals", feature = "render-forward-plus"))]
+    pub fn expects_decals(&mut self, view: (u32, crate::scene::Object)) -> bool {
+        self.view = Some(view);
+        let expected = self.decal_view.get() == self.view;
+        if expected {
+            self.decal_view.set(None);
+        }
+        expected
     }
 
     /// Forward+ leaves no surface ids behind unless it knows of a reader before the frame.
@@ -489,15 +502,23 @@ impl LightingPipeline {
                 if let Some(timers) = &mut self.renderer.timers {
                     timers.defer_finish = defer_post || defer_mip_blur;
                 }
-                // The compute hook may just have dispatched a new skin pose.
-                #[cfg(all(feature = "post", feature = "render-forward-plus"))]
+                #[cfg(feature = "render-forward-plus")]
                 {
-                    self.renderer.reads_surface_ids = post_active
+                    // The compute hook may just have dispatched a new skin pose.
+                    #[cfg(feature = "post")]
+                    let motion = post_active
                         && self
                             .post
                             .as_ref()
                             .is_some_and(|post| post.settings.temporal.tracks_motion())
                         && self.motion_reads_surface_ids(&list);
+                    #[cfg(not(feature = "post"))]
+                    let motion = false;
+                    #[cfg(feature = "decals")]
+                    let decals = self.expects_decals((scene.id.get(), camera));
+                    #[cfg(not(feature = "decals"))]
+                    let decals = false;
+                    self.renderer.reads_surface_ids = motion || decals;
                 }
                 self.encode_opaque_into(&mut encoder, target, &mut extractor, scene.background);
                 #[cfg(feature = "clouds")]

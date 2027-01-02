@@ -387,12 +387,6 @@ impl LightingPipeline {
                 && settings.render_method.uses_hdr_pipeline()
                 && settings.debug_view == DebugView::Lit;
             settings.hdr.linear_output |= active;
-            #[cfg(feature = "render-forward-plus")]
-            {
-                self.renderer.reads_surface_ids = active
-                    && (self.post.as_ref())
-                        .is_some_and(|post| post.settings.temporal.tracks_motion());
-            }
             let id = active.then_some((scene.id.get(), camera, scene.origin_generation));
             if self.post_camera != id
                 && let Some(post) = &mut self.post
@@ -494,6 +488,16 @@ impl LightingPipeline {
                 let defer_post = false;
                 if let Some(timers) = &mut self.renderer.timers {
                     timers.defer_finish = defer_post || defer_mip_blur;
+                }
+                // The compute hook may just have dispatched a new skin pose.
+                #[cfg(all(feature = "post", feature = "render-forward-plus"))]
+                {
+                    self.renderer.reads_surface_ids = post_active
+                        && self
+                            .post
+                            .as_ref()
+                            .is_some_and(|post| post.settings.temporal.tracks_motion())
+                        && self.motion_reads_surface_ids(&list);
                 }
                 self.encode_opaque_into(&mut encoder, target, &mut extractor, scene.background);
                 #[cfg(feature = "clouds")]

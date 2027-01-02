@@ -5,7 +5,10 @@ use crate::{
     error::ShaderError,
     tsl::{NodeId, NodeOp, Stmt, TslArena, TslEntry, TslType},
 };
-use std::{collections::HashMap, fmt::Write};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Write,
+};
 
 /// `f32::MAX` in WGSL, exactly. Rust prints it as `3.4028235e38`, which is above it, and browsers
 /// may round that up to infinity and reject the shader.
@@ -49,28 +52,39 @@ pub fn emit_program_wgsl(
         out.push('\n');
     }
 
-    // A constant expression must not give NaN or infinity, and browsers reject one that does.
-    // The bits come from a variable, so they are read while the shader runs.
-    let mut special = Vec::new();
-    for node in &arena.nodes {
-        if let NodeOp::LitF32(bits) = node.op
-            && !f32::from_bits(bits).is_finite()
-            && !special.contains(&bits)
-        {
-            special.push(bits);
-            let _ = writeln!(out, "var<private> f32_bits_{bits}: u32 = {bits}u;");
-        }
-    }
-    if !special.is_empty() {
-        out.push('\n');
-    }
-
     for entry in &arena.entries {
         emit_entry(arena, entry, &mut out)?;
         out.push('\n');
     }
 
-    Ok(out)
+    Ok(declare_special_floats(out))
+}
+
+/// Stands for the prefix of a variable with the bits of a float until all names are known.
+pub const SPECIAL_FLOAT: char = '\u{1}';
+
+/// Declare the variables that the code reads NaN and infinity from: see [`emit_expr_inline`].
+///
+/// A constant expression must not give either, and browsers reject one that does. The bits come
+/// from a variable, so they are read while the shader runs.
+pub fn declare_special_floats(mut code: String) -> String {
+    let mut seen = HashSet::new();
+    let special: Vec<u32> = (code.split(SPECIAL_FLOAT).skip(1))
+        .filter_map(|rest| rest.split(')').next()?.parse().ok())
+        .filter(|&bits| seen.insert(bits))
+        .collect();
+    if special.is_empty() {
+        return code;
+    }
+    let mut prefix = String::from("f32_bits_");
+    while code.contains(&prefix) {
+        prefix.insert(0, 'v');
+    }
+    code = code.replace(SPECIAL_FLOAT, &prefix);
+    for bits in special {
+        let _ = writeln!(code, "var<private> {prefix}{bits}: u32 = {bits}u;");
+    }
+    code
 }
 
 /// Reachability & reference-count table for one entry point (tree shaking + CSE hoisting).
@@ -558,7 +572,7 @@ pub fn emit_expr_inline(arena: &TslArena, analysis: &EntryAnalysis, id: NodeId, 
         NodeOp::LitF32(bits) => {
             let v = f32::from_bits(*bits);
             if !v.is_finite() {
-                let _ = write!(out, "bitcast<f32>(f32_bits_{bits})");
+                let _ = write!(out, "bitcast<f32>({SPECIAL_FLOAT}{bits})");
             } else if v == f32::MAX {
                 out.push_str(F32_MAX);
             } else if v == f32::MIN {

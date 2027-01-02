@@ -862,3 +862,27 @@ fn pushed_cloud_bounds_hold_what_lod_enlarges() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// NaN and infinity get a name that is free, and only where the shader reads them.
+#[cfg(feature = "shader")]
+#[test]
+fn special_floats_of_tsl_are_declared_once_if_used() -> anyhow::Result<()> {
+    use vela::shader::{ShaderContract, tsl, tsl_ops::float};
+    let compile = |live: bool| {
+        let contract = ShaderContract::new("special").compute_entry("main_cs", [1, 1, 1]);
+        tsl::compile(contract, |p| {
+            p.wgsl_decl("const f32_bits_2143289344: u32 = 1u;");
+            p.compute("main_cs", [1, 1, 1], |_| {
+                let dead = float(f32::NAN);
+                if live {
+                    dead.to_var();
+                    float(f32::NAN).to_var();
+                    float(f32::INFINITY).to_var();
+                }
+            });
+        })
+    };
+    assert!(!compile(false)?.wgsl.contains("var<private>"));
+    assert_eq!(compile(true)?.wgsl.matches("var<private>").count(), 2);
+    Ok(())
+}

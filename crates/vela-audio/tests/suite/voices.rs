@@ -148,6 +148,41 @@ fn budget_picks_priority_then_gain_and_virtual_time_keeps_running() -> Result<()
 }
 
 #[test]
+fn late_winners_outrank_the_initial_batch_and_virtual_voices_keep_time() {
+    // Distinct samples identify winners independently of the rank scratch.
+    for (tie_breaker, expected) in [
+        (TieBreaker::SlotIndex, 0.125 + 0.5),
+        (TieBreaker::NewestOnset, 0.25 + 0.5),
+    ] {
+        let mut mix = Mixer::new(48_000, 8);
+        let mut budget = VoiceBudget::new(2);
+        budget.tie_breaker = tie_breaker;
+        mix.budget = Some(budget);
+        for (i, (priority, level)) in [
+            (1, 0.125),
+            (1, 0.0625),
+            (0, 1.),
+            (1, 0.25),
+            (0, 1.),
+            (2, 0.5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut voice = Voice::new(Clip::mono(48_000, &[level; 32])).repeat();
+            voice.priority = priority;
+            // Onset order need not agree with slot order.
+            voice.onset = [4, 1, 3, 6, 2, 5][i];
+            mix.voices.push(voice);
+        }
+        let mut block = [[0.; 2]; 8];
+        mix.render(&mut block);
+        assert_eq!(block, [[expected; 2]; 8]);
+        assert!(mix.voices.iter().all(|v| v.cursor == 8.));
+    }
+}
+
+#[test]
 fn virtual_pitch_ramps_match_rendered_phase_and_zero_budget_skips_samples() {
     let mut mix = Mixer::new(48000, 1);
     let clip = Clip::mono(32000, &[0.125; 41]);
@@ -365,32 +400,119 @@ fn send_gain_command_ramps_smoothly_and_finishes_mute_fade_before_virtualizing()
 fn grouped_ramps_match_the_gain_of_every_frame() {
     let value = |i: usize| (i as f32 * 0.37).sin();
     let src: Vec<Frame> = (0..300).map(|i| [value(i), value(i + 7)]).collect();
-    let (from, target) = ([0.9, -0.31], [0.123, 1.7]);
-    for split in [1, 7, 8, 64, 131, 300] {
-        let mut ramps = Ramps {
-            gain_from: from,
-            gain_left: Ramps::FRAMES,
-            ..Default::default()
-        };
-        let mut out = vec![[0.25; 2]; src.len()];
-        for (out, src) in out.chunks_mut(split).zip(src.chunks(split)) {
-            ramps.mix_gain(out, src, target, false);
-        }
-        let mut steps = Ramps {
-            gain_from: from,
-            gain_left: Ramps::FRAMES,
-            ..Default::default()
-        };
-        for (out, src) in out.iter().zip(&src) {
-            steps.gain_left = steps.gain_left.saturating_sub(1);
-            let gain = steps.gain(target);
-            assert_eq!(
-                *out,
-                [0.25 + src[0] * gain[0], 0.25 + src[1] * gain[1]],
-                "split {split}"
-            );
+    for (from, target) in [
+        ([0.9, -0.31], [0.123, 1.7]),
+        ([0.; 2], [0.123, -1.7]),
+        ([0.9, -0.31], [0.; 2]),
+        ([f32::MAX, f32::MIN_POSITIVE], [0.; 2]),
+        ([0.; 2], [f32::MIN_POSITIVE, f32::MIN]),
+    ] {
+        for split in [1, 7, 8, 64, 131, 300] {
+            let mut ramps = Ramps {
+                gain_from: from,
+                gain_left: Ramps::FRAMES,
+                ..Default::default()
+            };
+            let mut out = vec![[0.25; 2]; src.len()];
+            for (out, src) in out.chunks_mut(split).zip(src.chunks(split)) {
+                ramps.mix_gain(out, src, target, false);
+            }
+            let mut steps = Ramps {
+                gain_from: from,
+                gain_left: Ramps::FRAMES,
+                ..Default::default()
+            };
+            for (out, src) in out.iter().zip(&src) {
+                steps.gain_left = steps.gain_left.saturating_sub(1);
+                let gain = steps.gain(target);
+                assert_eq!(
+                    *out,
+                    [0.25 + src[0] * gain[0], 0.25 + src[1] * gain[1]],
+                    "split {split}"
+                );
+            }
         }
     }
+}
+
+/// A third winner can arrive while the first is still fading. Identical synchronized
+/// tones have no intrinsic sample step larger than 2*pi*amplitude/period.
+#[test]
+fn overlapping_releases_keep_both_buses_continuous_and_in_time() {
+    let wave: Vec<_> = (0..1024)
+        .map(|i| 0.5 * (std::f32::consts::TAU * i as f32 / 128.).cos())
+        .collect();
+    let clip = Clip::mono(48_000, &wave);
+    for frames in [1, 8, 16, 32, 63, 64, 65, 96, 127, 128] {
+        for count in [3, 8] {
+            for sends in [false, true] {
+                let mut mix = Mixer::new(48_000, count);
+                mix.budget = Some(VoiceBudget::new(1));
+                for _ in 0..count {
+                    let mut v = Voice::new(clip.clone()).repeat();
+                    v.send = SendGain::new(0.75, 0.25);
+                    mix.voices.push(v);
+                }
+                let mut dry = [[0.; 2]; 128];
+                let mut wet = dry;
+                let mut prev = [0.; 2];
+                let gains = if sends { [0.75, 0.25] } else { [1., 0.] };
+                let before = CALLS.get();
+                for block in 0_usize..96 {
+                    let winner = block.saturating_sub(31) % count;
+                    for (slot, v) in mix.voices.iter_mut().enumerate() {
+                        v.priority = u8::from(slot == winner);
+                    }
+                    if sends {
+                        mix.render_with_sends(&mut dry[..frames], &mut wet[..frames]);
+                    } else {
+                        mix.render(&mut dry[..frames]);
+                    }
+                    for (offset, (d, w)) in dry[..frames].iter().zip(&wet).enumerate() {
+                        let sample = [d[0], w[0]];
+                        if block >= 32 {
+                            for (i, gain) in gains.into_iter().enumerate() {
+                                // Neither silence nor a decaying copy of the boundary
+                                // sample is a crossfade between identical signals.
+                                let reference = wave[(block * frames + offset) % wave.len()];
+                                assert!((sample[i] - gain * reference).abs() < 1e-6);
+                                let step = (sample[i] - prev[i]).abs();
+                                assert!(
+                                    step <= 0.04 * gain,
+                                    "{count} voices, {frames} frames, block {block}: {step}"
+                                );
+                            }
+                        }
+                        prev = sample;
+                    }
+                    let cursor = ((block + 1) * frames % wave.len()) as f64;
+                    assert!(mix.voices.iter().all(|v| v.cursor == cursor));
+                }
+                assert_eq!(before, CALLS.get());
+            }
+        }
+    }
+}
+
+/// Even a one-frame handoff should mix both sides, not switch polarity in a single step.
+#[test]
+fn overlapping_releases_interpolate_opposite_phases() {
+    let mut mix = Mixer::new(48_000, 3);
+    mix.budget = Some(VoiceBudget::new(1));
+    for level in [0.5, 0.5, -0.5] {
+        mix.voices
+            .push(Voice::new(Clip::mono(48_000, &[level; 256])).repeat());
+    }
+    let mut sample = [[0.; 2]];
+    mix.render(&mut sample);
+    mix.voices[1].priority = 1;
+    mix.render(&mut sample);
+    assert_eq!(sample[0], [0.5; 2]);
+    mix.voices[2].priority = 2;
+    mix.render(&mut sample);
+    assert_eq!(sample[0], [0.; 2]);
+    mix.render(&mut sample);
+    assert_eq!(sample[0], [-0.5; 2]);
 }
 
 /// Voices that take turns in short blocks leave no more ramps behind than the budget has places.

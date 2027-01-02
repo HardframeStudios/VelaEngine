@@ -26,6 +26,17 @@ impl Ramps {
         })
     }
 
+    #[cfg(feature = "voices")]
+    #[inline]
+    pub fn peak(&self, [l, r]: Frame) -> f32 {
+        let end = l.abs().max(r.abs());
+        if self.gain_left == 0 {
+            return end;
+        }
+        let [a, b] = self.gain([l, r]);
+        end.max(a.abs()).max(b.abs())
+    }
+
     pub fn step(&self, target: f64) -> f64 {
         if self.step_left == 0 {
             return target;
@@ -37,14 +48,17 @@ impl Ramps {
     /// Keep steady voices off the countdown and interpolation paths.
     #[inline]
     pub fn mix_gain(&mut self, dst: &mut [Frame], src: &[Frame], target: Frame, spatial: bool) {
-        let n = if spatial {
-            self.ramp_gain(dst, src, target, |s| [s[0].midpoint(s[1]); 2])
-        } else {
-            self.ramp_gain(dst, src, target, |s| s)
-        };
         if spatial {
+            let n = self.ramp_gain(dst, src, target, |s| [s[0].midpoint(s[1]); 2]);
             simd::add_mono(&mut dst[n..], &src[n..], target);
         } else {
+            // Native stereo already has the layout of a gain line. No staging or
+            // repeated SIMD dispatch when a block contains an entire transition.
+            let n = dst.len().min(src.len()).min(self.gain_left as usize);
+            if n > 0 {
+                GainLine::new(self, target).add(&mut dst[..n], &src[..n]);
+                self.gain_left -= n as u32;
+            }
             simd::add(&mut dst[n..], &src[n..], target);
         }
     }
@@ -171,6 +185,44 @@ impl GainLine {
     pub fn add_avx2(mut self, dst: &mut [Frame], src: &[Frame]) {
         use std::arch::x86_64::*;
         let n = dst.len().min(src.len());
+        // When one endpoint is silence the weight is an exact multiple of 1/128.
+        // One f32 multiplication gives the same rounding as the general f64 line.
+        let frames = f64::from(Ramps::FRAMES);
+        let from = self.slope.map(|s| s * frames);
+        if n >= 4 && (self.end == [0.; 2] || from == self.end.map(|v| -v)) {
+            let (out, tail) = dst[..n].as_chunks_mut::<4>();
+            let (input, rest) = src[..n].as_chunks::<4>();
+            let (gain, start, step) = if self.end == [0.; 2] {
+                (from, self.left, -1.)
+            } else {
+                (self.end, frames - self.left, 1.)
+            };
+            let [l, r] = gain.map(|v| v as f32);
+            let gain = _mm256_setr_ps(l, r, l, r, l, r, l, r);
+            let weight = |i: f64| ((start + step * i) / frames) as f32;
+            let [a, b, c, d] = [1., 2., 3., 4.].map(weight);
+            let mut at = _mm256_setr_ps(a, a, b, b, c, c, d, d);
+            let stride = _mm256_set1_ps((4. * step / frames) as f32);
+            for (dst, src) in out.iter_mut().zip(input) {
+                let p = dst.as_mut_ptr().cast::<f32>();
+                // SAFETY: each four-frame chunk contains exactly eight contiguous
+                // f32 lanes. Input and output are disjoint and need no alignment.
+                unsafe {
+                    let old = _mm256_loadu_ps(p);
+                    let samples = _mm256_loadu_ps(src.as_ptr().cast());
+                    let sum = _mm256_add_ps(old, _mm256_mul_ps(samples, _mm256_mul_ps(gain, at)));
+                    let abs = _mm256_andnot_ps(_mm256_set1_ps(-0.), sum);
+                    let valid = _mm256_cmp_ps::<_CMP_LE_OQ>(abs, _mm256_set1_ps(f32::MAX));
+                    let kept =
+                        _mm256_or_ps(_mm256_and_ps(valid, sum), _mm256_andnot_ps(valid, old));
+                    _mm256_storeu_ps(p, kept);
+                }
+                at = _mm256_add_ps(at, stride);
+            }
+            self.left -= (out.len() * 4) as f64;
+            self.add_scalar(tail, rest);
+            return;
+        }
         let (out, tail) = dst[..n].as_chunks_mut::<2>();
         let (input, rest) = src[..n].as_chunks::<2>();
         let ([e0, e1], [s0, s1], left) = (self.end, self.slope, self.left);
@@ -188,7 +240,8 @@ impl GainLine {
                 let old = _mm_loadu_ps(p);
                 let sum = _mm_add_ps(old, _mm_mul_ps(_mm_loadu_ps(s.as_ptr().cast()), gain));
                 let valid = _mm_cmple_ps(_mm_andnot_ps(sign, sum), max);
-                _mm_storeu_ps(p, _mm_blendv_ps(old, sum, valid));
+                let kept = _mm_or_ps(_mm_and_ps(valid, sum), _mm_andnot_ps(valid, old));
+                _mm_storeu_ps(p, kept);
             }
         }
         self.add_scalar(tail, rest);

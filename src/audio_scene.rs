@@ -137,20 +137,25 @@ impl OriginShift {
         smoothed: Vec3,
         alpha: f32,
     ) -> Vec3 {
-        let mut moved = now - (prev + self.shift);
+        let shifted = prev + self.shift;
+        let mut moved = now - shifted;
+        let mut error = prev.abs() + self.shift.abs() + now.abs() + shifted.abs() + moved.abs();
         // Whether the shift moved any other object is for the application to know.
         if !anchored && (now - prev).length_squared() < moved.length_squared() {
             moved = now - prev;
+            error = prev.abs() + now.abs() + moved.abs();
         }
         let velocity = moved / self.dt;
-        // By more than sound travels: a jump, which is what most likely shifted the origin.
-        if !velocity.is_finite() || velocity.distance(smoothed) > self.sound_speed {
+        if !velocity.is_finite() {
             return Vec3::ZERO;
         }
-        // Far out the rounding of positions feigns motion that the frames around do not show.
-        let feigned = (prev.length() + self.shift.length()) * f32::EPSILON / self.dt;
-        if velocity.length() <= feigned {
-            return smoothed.lerp(Vec3::ZERO, alpha);
+        // Far out the rounding of positions feigns motion that the frames around do not show,
+        // but only along the coordinates that dwarf it; keep the axes that still show motion.
+        let feigned = error * (0.5 * f32::EPSILON / self.dt);
+        let velocity = Vec3::select(velocity.abs().cmpgt(feigned), velocity, Vec3::ZERO);
+        // By more than sound travels: a jump, which is what most likely shifted the origin.
+        if velocity.distance(smoothed) > self.sound_speed {
+            return Vec3::ZERO;
         }
         smoothed.lerp(velocity, alpha)
     }

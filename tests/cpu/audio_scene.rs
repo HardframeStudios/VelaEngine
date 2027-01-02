@@ -612,3 +612,88 @@ fn origin_shifts_leave_no_stale_velocity() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+/// A shift far out filters the rounding of its own axis only: a translated listener and source
+/// that stand stay still, and motion on the same or another axis keeps its velocity.
+#[test]
+fn origin_shifts_keep_translated_axis_motion() -> anyhow::Result<()> {
+    const FAR: f64 = 1_048_576.0;
+    let far = |axis: usize| {
+        let mut pos = [0.; 3];
+        pos[axis] = FAR;
+        pos
+    };
+    // (translated axis, listener velocity, source velocity)
+    let cases: [(usize, [f32; 3], [f32; 3]); 8] = [
+        (0, [0.; 3], [0.; 3]),
+        (1, [0.; 3], [0.; 3]),
+        (2, [0.; 3], [0.; 3]),
+        (0, [15., 0., 0.], [15., 0., 0.]),
+        (0, [0., 15., 0.], [0., 0., 15.]),
+        (1, [0., 15., 0.], [15., 0., 0.]),
+        (1, [0., 0., 15.], [0., 15., 0.]),
+        (2, [15., 0., 0.], [0., 0., 15.]),
+    ];
+    let dt = 1. / 60.;
+    for (axis, listener_vel, source_vel) in cases {
+        let (mut control, _renderer) =
+            AudioRenderer::channel(48_000, [Clip::mono(48_000, &[0.5; 64])], 1, 1, 64);
+        let handle = control.play(0, Playback::default())?;
+        let mut scene = Scene::new();
+        let base = far(axis);
+        let listener = scene
+            .spawn_at_world("ear", base)
+            .with(AudioListener::default())
+            .id();
+        let source_base = [base[0] + 4., base[1], base[2] - 60.];
+        let source = scene
+            .spawn_at_world("speaker", source_base)
+            .with(AudioSource::new(handle))
+            .id();
+        let mut audio = AudioScene::new(control);
+        (audio.doppler_dt, audio.doppler_smoothing) = (dt, 1.);
+        let mut anchor = [0.; 3];
+        anchor[axis] = FAR + 256.;
+        for i in 0..4 {
+            let time = f64::from(i) * f64::from(dt);
+            let listener_pos = std::array::from_fn(|k| base[k] + f64::from(listener_vel[k]) * time);
+            let source_pos =
+                std::array::from_fn(|k| source_base[k] + f64::from(source_vel[k]) * time);
+            scene.set_world_pos(listener, listener_pos)?;
+            scene.set_world_pos(source, source_pos)?;
+            if i == 2 {
+                anyhow::ensure!(scene.rebase_origin(anchor, 256.));
+            }
+            scene.update_world();
+            audio.sync(&scene)?;
+            if i != 2 {
+                continue;
+            }
+            let want_listener = Vec3::from_array(listener_vel);
+            let want_source = Vec3::from_array(source_vel);
+            anyhow::ensure!(
+                audio.smoothed_listener_vel.distance(want_listener) < 1e-3,
+                "axis {axis} listener vel {:?} != {:?}",
+                audio.smoothed_listener_vel,
+                want_listener
+            );
+            anyhow::ensure!(
+                audio.bindings[0].smoothed_velocity.distance(want_source) < 1e-3,
+                "axis {axis} source vel {:?} != {:?}",
+                audio.bindings[0].smoothed_velocity,
+                want_source
+            );
+            let sent = audio.bindings[0].sent.map(|(emitter, _)| emitter.velocity);
+            anyhow::ensure!(
+                sent.is_some_and(|v| v.distance(want_source) < 1e-3),
+                "axis {axis} sent source vel {sent:?} != {want_source:?}"
+            );
+            anyhow::ensure!(
+                audio.listener.velocity.distance(want_listener) < 1e-3,
+                "axis {axis} sent listener vel {:?} != {want_listener:?}",
+                audio.listener.velocity
+            );
+        }
+    }
+    Ok(())
+}

@@ -27,7 +27,7 @@ let stats = &pipe.extractor.telemetry;
 Select `pipe.settings.render_method` from `RenderMethod::all_available()`. Tune `pipe.settings.render_config.hybrid` or `.forward_plus`. Read the path actually taken from `pipe.renderer.render_stats`.
 
 - `RenderMethod::Hybrid` (default) resolves a reverse-Z visibility buffer. `render-hybrid` permits 8×8 compute tiles. Automatic selection prefers fragment resolve on discrete GPUs. Active baked light or an installed surface shader can force fragment resolve.
-- `RenderMethod::ForwardPlus` (`render-forward-plus`) shades clustered lights directly into HDR. Default `z_prepass = true` uses depth equality in the shading pass. `msaa_samples` accepts 1 (default) or 4.
+- `RenderMethod::ForwardPlus` (`render-forward-plus`) shades clustered lights directly into HDR. Default `z_prepass = true` uses depth equality in the shading pass. `msaa_samples` accepts 1 (default) or 4. God rays at 4 samples read the multisampled depth, or a prepass of half the size on AMD and without `z_prepass`; `ForwardPlusState::reads_msaa_depth` switches between the two to compare them.
 - To prewarm before switching, finish `pipe.renderer.prepare_method(method)` with `.build()` on native or `.compile().await` in a browser. Restore `settings.debug_view = DebugView::Lit` before evaluating effects.
 
 ## Linear HDR cameras and effects

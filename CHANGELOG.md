@@ -211,6 +211,8 @@ same bytes as before, except with `--profile astc`.
   `Environment::none(&device)` is the empty one.
 - TSL writes float literals with the suffix `f`, so literals among themselves are computed with
   32 bits like everything else: `float(16777216.0) + float(1.0) - float(16777216.0)` is 0, not 1.
+- `Voice`, `LitRenderer`, `PrepassKind`, `ForwardPlusPlan` and `ForwardPlusState` have new public
+  fields. Code that lists every field of one to build it has to add them.
 
 ### Fixed
 
@@ -221,8 +223,8 @@ same bytes as before, except with `--profile astc`.
   `OcclusionCacheConfig::ray_budget` did not reach every source: what was known of them was dropped.
 - A sound clicked when it lost its place in the voice budget or got it back. It now ramps over 128
   frames. Sounds that keep their place play the same samples. Such ramps cost time: with 1024
-  voices, 64 places and other winners in every block a block takes 4 to 26 % longer, with 512
-  places 2.6 times as long, and as long as before while winners stay. At most as many voices as the
+  voices, 64 places and other winners in every block a block takes 9 to 31 % longer, with 512
+  places 2.7 times as long, and as long as before while winners stay. At most as many voices as the
   budget was made for ramp down in a block, more than that stop at once.
 - Liquid beside the camera costs next to nothing. Kernels next to the eye plane covered the screen:
   8000 parcels out of view took 32 ms at 1920x1080 on an RTX 4060 Ti. The picture is the same.

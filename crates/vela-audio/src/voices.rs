@@ -43,6 +43,8 @@ pub struct Candidate {
 /// Preallocate two batches of winners. Compact in place by linear selection
 /// whenever the scratch fills, so logical voice count is not limited by RAM
 /// reserved here. Priorities run high to low, then louder, then [`TieBreaker`].
+/// As many voices as fit in the reserved budget ramp down in a block after losing their place.
+/// Should more do, which takes blocks shorter than the ramp, the rest stop at once.
 pub struct VoiceBudget {
     pub limit: usize,
     pub threshold: f32,
@@ -61,8 +63,16 @@ impl VoiceBudget {
         }
     }
 
+    /// Keep the best `limit` candidates. The others go on without sound from here on.
+    pub fn prune(&mut self, voices: &mut [Voice], frames: usize, rate: u32, limit: usize) {
+        self.prune_with(voices, limit, |voice, params| {
+            voice.release_left = 0;
+            voice.lose_place(frames, rate, params, |_, _, _| ());
+        });
+    }
+
     /// Keep the best `limit` candidates and hand the others to `lose`.
-    pub fn prune(
+    pub fn prune_with(
         &mut self,
         voices: &mut [Voice],
         limit: usize,
@@ -89,7 +99,13 @@ impl VoiceBudget {
         // VoiceBudget on the control thread, never a reserve in the callback.
         let limit = self.limit.min(self.candidates.capacity() / 2);
         let frames = output.len();
+        let mut tails = self.candidates.capacity() / 2;
         let mut lose = |voice: &mut Voice, params| {
+            if voice.release_left == 0 {
+                voice.go_virtual(frames, bus.rate, params);
+                return;
+            }
+            voice.take_tail(&mut tails);
             voice.lose_place(frames, bus.rate, params, |voice, frames, params| {
                 voice.mix_prepared(&mut output[..frames], bus, params);
             });
@@ -128,11 +144,11 @@ impl VoiceBudget {
                     params,
                 });
                 if self.candidates.len() == self.candidates.capacity() {
-                    self.prune(voices, limit, &mut lose);
+                    self.prune_with(voices, limit, &mut lose);
                 }
             }
         }
-        self.prune(voices, limit, &mut lose);
+        self.prune_with(voices, limit, &mut lose);
         self.stats.audible = self.candidates.len();
         for c in &self.candidates {
             let voice = &mut voices[c.slot];
@@ -157,7 +173,13 @@ impl VoiceBudget {
             return;
         }
         let limit = self.limit.min(self.candidates.capacity() / 2);
+        let mut tails = self.candidates.capacity() / 2;
         let mut lose = |voice: &mut Voice, params| {
+            if voice.release_left == 0 {
+                voice.go_virtual(len, bus.rate, params);
+                return;
+            }
+            voice.take_tail(&mut tails);
             voice.lose_place(len, bus.rate, params, |voice, frames, params| {
                 let send = voice.sanitized_send();
                 let (dry, rev) = (&mut dry[..frames], &mut reverb_send[..frames]);
@@ -200,11 +222,11 @@ impl VoiceBudget {
                     params,
                 });
                 if self.candidates.len() == self.candidates.capacity() {
-                    self.prune(voices, limit, &mut lose);
+                    self.prune_with(voices, limit, &mut lose);
                 }
             }
         }
-        self.prune(voices, limit, &mut lose);
+        self.prune_with(voices, limit, &mut lose);
         self.stats.audible = self.candidates.len();
         for c in &self.candidates {
             let voice = &mut voices[c.slot];
@@ -222,6 +244,18 @@ impl VoiceBudget {
 }
 
 impl Voice {
+    /// Take one of the `tails` left in this block to ramp down in. Without one the voice stops at
+    /// once.
+    #[inline]
+    pub fn take_tail(&mut self, tails: &mut usize) {
+        if self.release_left > 0 {
+            match tails.checked_sub(1) {
+                Some(left) => *tails = left,
+                None => self.release_left = 0,
+            }
+        }
+    }
+
     /// Go on without sound. A voice that sounded in the last block first ramps down through
     /// `render`, which gets the frames and the controls of the ramp.
     #[inline]
@@ -238,9 +272,17 @@ impl Voice {
             render(self, ramp, released);
             self.release_left -= ramp as u8;
         }
-        self.virtualized = self.release_left == 0;
+        if self.release_left == 0 {
+            self.go_virtual(frames - ramp, rate, params);
+        }
+    }
+
+    /// Go on without sound in the rest of the block, with no ramp left.
+    #[inline]
+    pub fn go_virtual(&mut self, frames: usize, rate: u32, params: MixParams) {
+        self.virtualized = true;
         if self.playing {
-            self.advance_virtual(frames - ramp, rate, params);
+            self.advance_virtual(frames, rate, params);
         }
     }
 

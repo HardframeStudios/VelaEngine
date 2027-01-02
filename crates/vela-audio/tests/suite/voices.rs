@@ -359,3 +359,65 @@ fn send_gain_command_ramps_smoothly_and_finishes_mute_fade_before_virtualizing()
     }
     Ok(())
 }
+
+/// A ramp is mixed in groups, and each frame gets the gain of its own.
+#[test]
+fn grouped_ramps_match_the_gain_of_every_frame() {
+    let value = |i: usize| (i as f32 * 0.37).sin();
+    let src: Vec<Frame> = (0..300).map(|i| [value(i), value(i + 7)]).collect();
+    let (from, target) = ([0.9, -0.31], [0.123, 1.7]);
+    for split in [1, 7, 8, 64, 131, 300] {
+        let mut ramps = Ramps {
+            gain_from: from,
+            gain_left: Ramps::FRAMES,
+            ..Default::default()
+        };
+        let mut out = vec![[0.25; 2]; src.len()];
+        for (out, src) in out.chunks_mut(split).zip(src.chunks(split)) {
+            ramps.mix_gain(out, src, target, false);
+        }
+        let mut steps = Ramps {
+            gain_from: from,
+            gain_left: Ramps::FRAMES,
+            ..Default::default()
+        };
+        for (out, src) in out.iter().zip(&src) {
+            steps.gain_left = steps.gain_left.saturating_sub(1);
+            let gain = steps.gain(target);
+            assert_eq!(
+                *out,
+                [0.25 + src[0] * gain[0], 0.25 + src[1] * gain[1]],
+                "split {split}"
+            );
+        }
+    }
+}
+
+/// Voices that take turns in short blocks leave no more ramps behind than the budget has places.
+#[test]
+fn ramps_of_lost_voices_stay_within_the_budget() {
+    let clip = Clip::mono(48_000, &[0.5; 4_096]);
+    let mut voices: Vec<_> = (0..64)
+        .map(|_| {
+            let mut voice = Voice::new(clip.clone());
+            voice.looping = true;
+            voice
+        })
+        .collect();
+    let bus = Mixer::new(48_000, 1).bus;
+    let mut budget = VoiceBudget::new(4);
+    for block in 0..40 {
+        for (i, voice) in voices.iter_mut().enumerate() {
+            voice.priority = u8::from(i / 4 == block % 16);
+        }
+        let ramping = |voices: &[Voice]| {
+            (voices.iter())
+                .filter(|v| (1..128).contains(&v.release_left))
+                .count()
+        };
+        budget.mix(&mut voices, &mut [[0.; 2]; 8], &bus);
+        assert_eq!(budget.stats.audible, 4);
+        assert_eq!(budget.stats.virtualized, 60);
+        assert!(ramping(&voices) <= 4, "block {block}: {}", ramping(&voices));
+    }
+}

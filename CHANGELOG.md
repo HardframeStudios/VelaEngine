@@ -220,8 +220,10 @@ same bytes as before, except with `--profile astc`.
 - Walls stopped muffling sounds for some frames after `Scene::rebase_origin` where
   `OcclusionCacheConfig::ray_budget` did not reach every source: what was known of them was dropped.
 - A sound clicked when it lost its place in the voice budget or got it back. It now ramps over 128
-  frames. Sounds that keep their place play the same samples. `VoiceBudget::prune` takes what to do
-  with the losers.
+  frames. Sounds that keep their place play the same samples. Such ramps cost time: with 1024
+  voices, 64 places and other winners in every block a block takes 4 to 26 % longer, with 512
+  places 2.6 times as long, and as long as before while winners stay. At most as many voices as the
+  budget was made for ramp down in a block, more than that stop at once.
 - Liquid beside the camera costs next to nothing. Kernels next to the eye plane covered the screen:
   8000 parcels out of view took 32 ms at 1920x1080 on an RTX 4060 Ti. The picture is the same.
 - `Scene::rebase_origin` turned a directional light without `WorldPos`, which stays where it is:

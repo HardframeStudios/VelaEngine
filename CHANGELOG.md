@@ -215,7 +215,8 @@ same bytes as before, except with `--profile astc`.
 ### Fixed
 
 - The derived Doppler pitch (`AudioScene::doppler_dt`) fell to that of a source at rest when the
-  origin shifted, and took a dozen frames to come back.
+  origin shifted, and took a dozen frames to come back. A shift no longer changes it, however
+  many come in a row. A jump of an object in the frame of a shift still makes no sound.
 - Walls stopped muffling sounds for some frames after `Scene::rebase_origin` where
   `OcclusionCacheConfig::ray_budget` did not reach every source: what was known of them was dropped.
 - A sound clicked when it lost its place in the voice budget or got it back. It now ramps over 128

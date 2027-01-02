@@ -505,3 +505,110 @@ fn audio_scene_rebase_and_queue_pressure_keep_all_spatial_voices_coherent() -> a
     }
     Ok(())
 }
+
+/// Pitch of every block of a car that passes the listener at 30 m/s and may stop in block 40, in
+/// which the origin first shifts.
+fn passing_car(stop: bool, shifts: usize, smoothing: f32, jump: f64) -> anyhow::Result<Vec<f64>> {
+    let clip = Clip::mono(48_000, &vec![0.5; 96_000]);
+    let (mut control, mut renderer) = AudioRenderer::channel(48_000, [clip], 1, 1, 64);
+    let handle = control.play(0, Playback::default())?;
+    let mut scene = Scene::new();
+    let ear = scene
+        .spawn_at_world("ear", [0.; 3])
+        .with(AudioListener::default())
+        .id();
+    let car = scene
+        .spawn_at_world("car", [0., 0., -60.])
+        .with(AudioSource::new(handle))
+        .id();
+    let mut audio = AudioScene::new(control);
+    (audio.doppler_dt, audio.doppler_smoothing) = (1. / 60., smoothing);
+    let mut block = [[0.; 2]; 160];
+    (0..56)
+        .map(|i| {
+            let step = if stop { i.min(39) } else { i };
+            let x = if i < 40 { 0. } else { jump };
+            scene.set_world_pos(ear, [x, 0., 0.])?;
+            scene.set_world_pos(car, [x, 0., -60. + 0.5 * step as f64])?;
+            if (40..40 + shifts).contains(&i) {
+                let cells = (i - 39) as f64;
+                anyhow::ensure!(scene.rebase_origin([jump + 256. * cells, 0., 0.], 256.));
+            }
+            scene.update_world();
+            audio.sync(&scene)?;
+            let start = renderer.mixer.voices[0].cursor;
+            renderer.render(&mut block);
+            Ok((renderer.mixer.voices[0].cursor - start) / 160.)
+        })
+        .collect()
+}
+
+#[test]
+fn origin_shifts_change_no_doppler_pitch() -> anyhow::Result<()> {
+    for smoothing in [0.25, 1.] {
+        for stop in [false, true] {
+            let steady = passing_car(stop, 0, smoothing, 0.)?;
+            for shifts in [1, 2, 8] {
+                let shifted = passing_car(stop, shifts, smoothing, 0.)?;
+                for (i, (a, b)) in shifted.iter().zip(&steady).enumerate() {
+                    let cents = 1200. * (a / b).log2();
+                    anyhow::ensure!(
+                        cents.abs() < 0.5,
+                        "stop={stop} shifts={shifts} smoothing={smoothing}: block {i} is off by {cents} cents"
+                    );
+                }
+            }
+        }
+        // A jump that shifts the origin is no motion: the car is silent about it, as if it stopped.
+        let stopped = passing_car(true, 0, 1., 0.)?;
+        let jumped = passing_car(true, 1, smoothing, 5_000.)?;
+        for (a, b) in jumped.iter().zip(&stopped).skip(40) {
+            let cents = 1200. * (a / b).log2();
+            anyhow::ensure!(cents.abs() < 0.5, "a jump is heard: {cents} cents");
+        }
+    }
+    Ok(())
+}
+
+/// A shift far out, or one while no velocities are derived, leaves no motion to a car that stands.
+#[test]
+fn origin_shifts_leave_no_stale_velocity() -> anyhow::Result<()> {
+    for (x, paused) in [(0., true), (20_000., false), (1_000_000., false)] {
+        let (mut control, _renderer) =
+            AudioRenderer::channel(48_000, [Clip::mono(48_000, &[0.5; 64])], 1, 1, 64);
+        let handle = control.play(0, Playback::default())?;
+        let mut scene = Scene::new();
+        scene
+            .spawn_at_world("ear", [x, 0., 0.])
+            .with(AudioListener::default());
+        let car = scene
+            .spawn_at_world("car", [x, 0., -60.])
+            .with(AudioSource::new(handle))
+            .id();
+        let mut audio = AudioScene::new(control);
+        (audio.doppler_dt, audio.doppler_smoothing) = (1. / 60., 1.);
+        for i in 0..4 {
+            scene.set_world_pos(car, [x, 0., -60. + 0.5 * f64::from(i)])?;
+            scene.update_world();
+            audio.sync(&scene)?;
+        }
+        let speed = |audio: &AudioScene| audio.bindings[0].smoothed_velocity.length();
+        anyhow::ensure!((speed(&audio) - 30.).abs() < 0.1, "the car does not move");
+        if paused {
+            audio.doppler_dt = 0.;
+        }
+        anyhow::ensure!(scene.rebase_origin([x + 256., 0., 0.], 256.));
+        scene.update_world();
+        audio.sync(&scene)?;
+        audio.doppler_dt = 1. / 60.;
+        if paused {
+            audio.sync(&scene)?;
+        }
+        let sent = audio.bindings[0].sent.map(|(emitter, _)| emitter.velocity);
+        anyhow::ensure!(
+            speed(&audio) == 0. && sent == Some(Vec3::ZERO),
+            "x={x} paused={paused}: {sent:?}"
+        );
+    }
+    Ok(())
+}

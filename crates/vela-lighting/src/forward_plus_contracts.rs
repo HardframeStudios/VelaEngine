@@ -9,7 +9,7 @@ use vela_shader::{
 /// - Depth-only solid (`fragment: None`) and alpha-cutout/LOD-dithered Reverse-Z prepasses
 ///   for whole meshes and virtual clusters/DAGs.
 /// - Raw-HDR edge-AA tonemap and 4x MSAA sky-coverage composite helpers for Forward+.
-/// - The depth of a 4x MSAA prepass at one sample.
+/// - The depth of a 4x MSAA prepass at one sample and half the size.
 pub fn z_prepass_contract() -> ShaderContract {
     let contract = ShaderContract::new("z_prepass")
         .uniform(0, 0, "prepass", StageMask::VERTEX_FRAGMENT, Some(112))

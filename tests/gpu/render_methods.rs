@@ -484,3 +484,105 @@ pub fn hybrid_compute_transparent_receives_local_light() -> anyhow::Result<()> {
     );
     support::check_errors(&errors)
 }
+
+/// God rays and froxel fog end at a wall on every path of Forward+, at odd sizes too, whichever
+/// way the depth under MSAA is read.
+#[cfg(all(
+    feature = "lighting",
+    feature = "render-forward-plus",
+    feature = "volumetric-fog"
+))]
+#[test]
+pub fn forward_plus_rays_end_at_the_scene() -> anyhow::Result<()> {
+    use crate::support::{self, read_pixels};
+    use vela::{
+        gpu::wgpu as w,
+        lighting::{
+            FogSettings, LightingPipeline, RenderMethod, STAGE_CSM, STAGE_FROXEL_FOG,
+            STAGE_GOD_RAYS, STAGE_HDR,
+        },
+        prelude::*,
+    };
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    let errors = support::record_uncaptured_errors(&device);
+    let format = w::TextureFormat::Rgba8UnormSrgb;
+    let size = [161, 91];
+    let target = support::target(&device, format, size);
+    let view = target.create_view(&Default::default());
+
+    let mut scene = Scene::new();
+    let wall = Geometry::box_geometry(6., 40., 0.2)?;
+    let roof = Geometry::box_geometry(60., 0.2, 20.)?;
+    let wall = (scene.add("wall").at(-3., 0., 0.))
+        .with(Mesh::new(wall, 0x808080))
+        .id();
+    (scene.add("roof").at(0., 6., 10.2)).with(Mesh::new(roof, 0x808080).with_shadows(true));
+    (scene.add("sun").at(0., 10., 0.1))
+        .with(DirectionalLight::new(Vec3::ONE, 200.).with_shadows(true));
+    let cam = (scene.add("cam").at(0., 0., 4.))
+        .with(Camera::perspective(45., 0.1, 200.))
+        .id();
+
+    let mut pipe = LightingPipeline::new(&device, &queue, format, size[0], size[1], 64);
+    pipe.settings.render_method = RenderMethod::ForwardPlus;
+    pipe.settings.fog = FogSettings::from_koschmieder_visibility(60., Vec3::ONE);
+    pipe.settings.god_rays.intensity = 3.;
+    pipe.settings.froxel_fog.history_weight = 0.;
+    for fog in [0, STAGE_FROXEL_FOG] {
+        let mut wanted = Vec::new();
+        for (samples, z_prepass, reads) in [
+            (1, true, false),
+            (4, true, true),
+            (4, true, false),
+            (4, false, false),
+        ] {
+            pipe.settings.render_config.forward_plus.msaa_samples = samples;
+            pipe.settings.render_config.forward_plus.z_prepass = z_prepass;
+            pipe.settings.stages = STAGE_HDR | STAGE_CSM | STAGE_GOD_RAYS | fog;
+            // The first frame makes the state of the method.
+            for _ in 0..2 {
+                pipe.render(&queue, &mut scene, cam, &view)?;
+                if let Some(state) = &mut pipe.renderer.forward_plus {
+                    state.reads_msaa_depth = reads;
+                }
+            }
+            let pixels = read_pixels(&device, &queue, &target)?;
+            // Away from the edge of the wall, where MSAA may differ.
+            let far = |i: usize| (i / 4 % size[0] as usize).abs_diff(80) > 3;
+            let worst = (pixels.iter().zip(&wanted).enumerate())
+                .filter(|(i, _)| far(*i))
+                .map(|(_, (a, b)): (usize, (&u8, &u8))| a.abs_diff(*b))
+                .max();
+            anyhow::ensure!(
+                worst.unwrap_or(0) <= 4,
+                "fog {fog}, {samples} samples, prepass {z_prepass}, reads {reads}: off by {worst:?}"
+            );
+            if wanted.is_empty() {
+                wanted = pixels;
+            }
+        }
+    }
+
+    // The wall leaves only the last column free. It has no pair to be halved with.
+    scene.transform_mut(wall)?.position.x = 2.824 - 3.;
+    pipe.settings.stages = STAGE_HDR | STAGE_CSM | STAGE_GOD_RAYS;
+    pipe.settings.render_config.forward_plus.z_prepass = true;
+    let mut last = [0_u8; 2];
+    for (last, samples) in last.iter_mut().zip([1, 4]) {
+        pipe.settings.render_config.forward_plus.msaa_samples = samples;
+        for _ in 0..2 {
+            if let Some(state) = &mut pipe.renderer.forward_plus {
+                state.reads_msaa_depth = true;
+            }
+            pipe.render(&queue, &mut scene, cam, &view)?;
+        }
+        let pixels = read_pixels(&device, &queue, &target)?;
+        let end = (size[1] / 2 * size[0] + size[0] - 1) as usize * 4;
+        *last = pixels[end];
+    }
+    anyhow::ensure!(last[0].abs_diff(last[1]) <= 8, "the last column: {last:?}");
+    support::check_errors(&errors)
+}

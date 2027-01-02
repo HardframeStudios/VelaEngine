@@ -72,6 +72,8 @@ pub use split::{HdrBlurMips, MipBlur};
 pub mod forward_plus_contracts;
 #[cfg(feature = "render-forward-plus")]
 pub mod gpu_forward_plus;
+#[cfg(feature = "render-forward-plus")]
+pub mod gpu_fp_targets;
 #[cfg(feature = "render-hybrid")]
 pub mod gpu_hybrid;
 #[cfg(feature = "render-hybrid")]
@@ -131,10 +133,10 @@ pub mod gpu_occlusion;
 pub mod gpu_grid_demand;
 #[cfg(feature = "gpu")]
 pub mod gpu_method_prewarm;
-#[cfg(feature = "render-forward-plus")]
-pub mod gpu_msaa_depth;
 #[cfg(feature = "gpu")]
 pub mod gpu_prewarm;
+#[cfg(all(feature = "render-forward-plus", feature = "volumetric-fog"))]
+pub mod gpu_rays_depth;
 #[cfg(feature = "render-forward-plus")]
 pub mod gpu_surface_ids;
 

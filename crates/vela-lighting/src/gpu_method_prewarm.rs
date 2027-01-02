@@ -68,8 +68,11 @@ impl LitRenderer {
             }
             set.add(&state.sky_surface_1x)
                 .add(&state.tonemap_raw)
-                .add(&state.msaa_composite)
-                .add(&state.depth_resolve.pipeline);
+                .add(&state.msaa_composite);
+            #[cfg(feature = "volumetric-fog")]
+            if state.reads_msaa_depth {
+                set.add(&state.depth_resolve.pipeline);
+            }
             #[cfg(feature = "decals")]
             for pair in self.surface_id_pipelines() {
                 pair.add_to(set);

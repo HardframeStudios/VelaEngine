@@ -242,9 +242,11 @@ same bytes as before, except with `--profile astc`.
   so glass looked solid.
 - Forward+ with four samples keeps the depth of the scene for what is drawn after it. Glass,
   water, decals and sphere clouds no longer show through walls, god rays end at them, and post
-  effects see where surfaces are. Frames that go through post, or draw sphere clouds, draw the
-  depth once more for that: 0.22 ms for 2000 spheres at 1920x1080 on an RTX 4060 Ti. Others cost
-  the same as before.
+  effects see where surfaces are. Frames that go through post, draw sphere clouds, or have both god
+  rays and froxel fog draw the depth once more for that: 0.22 ms for 2000 spheres at 1920x1080 on
+  an RTX 4060 Ti. God rays alone read the multisampled depth (0.03 ms there), and on AMD, where
+  such a depth slows its prepass down, draw one of half the size
+  (`ForwardPlusState::reads_msaa_depth`). Others cost the same as before.
 - Forward+ tells temporal antialiasing, motion blur and the export of motion which surface each
   pixel shows. Moving objects no longer smear, nor take the motion of a frame drawn by Hybrid
   before the switch. Frames that do not track motion keep the cheap depth prepass.

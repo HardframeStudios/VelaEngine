@@ -1,7 +1,8 @@
 #version 450
 // Reverse-Z depth pyramid: every target texel keeps the farthest (smallest)
 // depth of the source texels it covers. An odd source has one more row or
-// column than twice the target, so its last texels cover three.
+// column than twice the target, so its last texels cover three. A source of the
+// size of the target is copied.
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -15,6 +16,10 @@ void main() {
         return;
     }
     uvec2 src_size = uvec2(textureSize(src, 0));
+    if (all(equal(src_size, dst_size))) {
+        imageStore(dst, ivec2(id), vec4(texelFetch(src, ivec2(id), 0).r, 0.0, 0.0, 1.0));
+        return;
+    }
     uvec2 last = src_size - uvec2(1u);
     uvec2 base = id * 2u;
     // Issue the common four reads together. A one-texel axis repeats its

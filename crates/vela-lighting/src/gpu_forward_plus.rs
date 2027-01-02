@@ -6,14 +6,15 @@
 //! with direct hardware resolve into `screen.hdr_view` to stay in Apple Silicon TBDR SRAM.
 //! What is drawn later at one sample (transparency, clouds, effects, post) then gets
 //! `screen.depth_view` from a 1x prepass of its own, only in frames that have it. God rays alone
-//! take one of the four samples: see [`crate::gpu_msaa_depth`].
+//! get one of half the size: see `gpu_rays_depth`.
 //! Frames whose motion is tracked draw the prepass of the visibility buffer instead of the
 //! depth-only one: see [`crate::gpu_surface_ids`].
 
+pub use crate::gpu_fp_targets::*;
 use crate::{
     gpu::{LitRenderer, MeshStreamRef},
     gpu_cull::GpuClusterCuller,
-    gpu_layouts::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module, mesh_vertex_buffers},
+    gpu_layouts::{FAST_PIPELINE_OPTIONS, create_trusted_shader_module},
     gpu_passes::FrameCullFlags,
     gpu_passes::{draw_mesh_stream, draw_whole_indirect, draw_whole_part},
     gpu_targets::{DEPTH_FORMAT, HDR_FORMAT, ScreenTargets, VIS_FORMAT},
@@ -29,146 +30,6 @@ use wgpu as w;
 
 /// Build-time Naga-validated WGSL compiled from `src/shaders/z_prepass.glsl`.
 pub const Z_PREPASS_SHADER: &str = include_str!(concat!(env!("OUT_DIR"), "/z_prepass.wgsl"));
-
-pub fn create_2d_view(
-    device: &w::Device,
-    label: &str,
-    size: [u32; 2],
-    sample_count: u32,
-    format: w::TextureFormat,
-    usage: w::TextureUsages,
-) -> w::TextureView {
-    let extent = w::Extent3d {
-        width: size[0].max(1),
-        height: size[1].max(1),
-        depth_or_array_layers: 1,
-    };
-    device
-        .create_texture(&w::TextureDescriptor {
-            label: Some(label),
-            size: extent,
-            mip_level_count: 1,
-            sample_count,
-            dimension: w::TextureDimension::D2,
-            format,
-            usage,
-            view_formats: &[],
-        })
-        .create_view(&Default::default())
-}
-
-pub fn color_att<'a>(
-    view: &'a w::TextureView,
-    resolve_target: Option<&'a w::TextureView>,
-    load: w::LoadOp<w::Color>,
-    store: w::StoreOp,
-) -> Option<w::RenderPassColorAttachment<'a>> {
-    Some(w::RenderPassColorAttachment {
-        view,
-        depth_slice: None,
-        resolve_target,
-        ops: w::Operations { load, store },
-    })
-}
-
-pub fn depth_att<'a>(
-    view: &'a w::TextureView,
-    load: w::LoadOp<f32>,
-    store: w::StoreOp,
-) -> Option<w::RenderPassDepthStencilAttachment<'a>> {
-    Some(w::RenderPassDepthStencilAttachment {
-        view,
-        depth_ops: Some(w::Operations { load, store }),
-        stencil_ops: None,
-    })
-}
-
-/// Multisampled (4x) depth and HDR color scratch targets for TBDR-friendly Forward+ MSAA.
-pub struct MsaaTargets {
-    pub width: u32,
-    pub height: u32,
-    pub read_depth: bool,
-    pub depth_view: w::TextureView,
-    pub hdr_view: w::TextureView,
-    pub depth_group: std::sync::OnceLock<w::BindGroup>,
-}
-
-impl MsaaTargets {
-    /// `read_depth` lets a shader read the depth. Tiled GPUs may keep such a texture in a slower
-    /// form, so only frames that read it ask for it.
-    pub fn new(device: &w::Device, width: u32, height: u32, read_depth: bool) -> Self {
-        let size = [width.max(1), height.max(1)];
-        let usage = w::TextureUsages::RENDER_ATTACHMENT;
-        let depth_usage = if read_depth {
-            usage | w::TextureUsages::TEXTURE_BINDING
-        } else {
-            usage
-        };
-        Self {
-            width: size[0],
-            height: size[1],
-            read_depth,
-            depth_view: create_2d_view(device, "fp msaa depth", size, 4, DEPTH_FORMAT, depth_usage),
-            hdr_view: create_2d_view(device, "fp msaa hdr", size, 4, HDR_FORMAT, usage),
-            depth_group: Default::default(),
-        }
-    }
-}
-
-/// Unified descriptor for Forward+ mesh, virtual-cluster, sky, and tonemap render pipelines.
-pub struct FpPipeSpec<'a> {
-    pub label: &'static str,
-    pub layout: &'a w::PipelineLayout,
-    pub shader: &'a w::ShaderModule,
-    pub vs_entry: &'static str,
-    pub fs_entry: Option<&'static str>,
-    pub mesh_buffers: bool,
-    pub color: Option<w::ColorTargetState>,
-    pub depth: Option<(bool, w::CompareFunction)>,
-    pub sample_count: u32,
-    pub fs_options: w::PipelineCompilationOptions<'static>,
-}
-
-pub fn create_fp_pipeline(device: &w::Device, spec: FpPipeSpec<'_>) -> w::RenderPipeline {
-    let buffers = mesh_vertex_buffers();
-    let target = [spec.color];
-    let targets = if target[0].is_some() {
-        &target[..]
-    } else {
-        &[]
-    };
-    device.create_render_pipeline(&w::RenderPipelineDescriptor {
-        label: Some(spec.label),
-        layout: Some(spec.layout),
-        vertex: w::VertexState {
-            module: spec.shader,
-            entry_point: Some(spec.vs_entry),
-            compilation_options: FAST_PIPELINE_OPTIONS,
-            buffers: if spec.mesh_buffers { &buffers } else { &[] },
-        },
-        primitive: Default::default(),
-        depth_stencil: spec.depth.map(|(write, cmp)| w::DepthStencilState {
-            format: DEPTH_FORMAT,
-            depth_write_enabled: Some(write),
-            depth_compare: Some(cmp),
-            stencil: Default::default(),
-            bias: Default::default(),
-        }),
-        multisample: w::MultisampleState {
-            count: spec.sample_count,
-            mask: !0,
-            alpha_to_coverage_enabled: false,
-        },
-        fragment: spec.fs_entry.map(|entry| w::FragmentState {
-            module: spec.shader,
-            entry_point: Some(entry),
-            compilation_options: spec.fs_options,
-            targets,
-        }),
-        multiview_mask: None,
-        cache: vela_shader::pipeline_cache!(device),
-    })
-}
 
 /// Depth-only Z-prepass pipeline quartet (solid zero-fragment + cutout) for one sample count.
 pub struct ZPrepassSet {
@@ -191,8 +52,10 @@ pub struct ForwardPlusPlan {
     pub z_prepass: bool,
     /// Under MSAA: fill the 1x `screen.depth_view` too, something reads it.
     pub scene_depth: bool,
-    /// Under MSAA: god rays are its only reader, one of the samples will do.
-    pub resolve_depth: bool,
+    /// Under MSAA: god rays are the only reader of depth, half the size will do.
+    pub rays_depth: bool,
+    /// Take that half from the multisampled depth instead of drawing it.
+    pub reads_msaa_depth: bool,
     /// Write `screen.vis_view` together with the 1x depth.
     pub surface_ids: bool,
     pub has_gpu_clusters: bool,
@@ -232,7 +95,13 @@ pub struct ForwardPlusState {
     pub tonemap_hdr_gen: u64,
     pub tonemap_raw: LazyRender,
     pub msaa_composite: LazyRender,
-    pub depth_resolve: crate::gpu_msaa_depth::DepthResolve,
+    #[cfg(feature = "volumetric-fog")]
+    pub rays_depth: Option<crate::gpu_rays_depth::RaysDepth>,
+    #[cfg(feature = "volumetric-fog")]
+    pub depth_resolve: crate::gpu_rays_depth::DepthResolve,
+    /// God rays under MSAA read the multisampled depth, else they get a prepass of half the size.
+    /// The first by default, but on AMD.
+    pub reads_msaa_depth: bool,
     pub dummy_vis_bg: w::BindGroup,
     pub cached_wraps: bool,
     pub cached_parallax: bool,
@@ -468,7 +337,14 @@ impl ForwardPlusState {
             tonemap_hdr_gen: 0,
             tonemap_raw,
             msaa_composite,
-            depth_resolve: crate::gpu_msaa_depth::DepthResolve::new(device, &z_mod),
+            #[cfg(feature = "volumetric-fog")]
+            rays_depth: None,
+            #[cfg(feature = "volumetric-fog")]
+            depth_resolve: crate::gpu_rays_depth::DepthResolve::new(device, &z_mod),
+            #[cfg(feature = "volumetric-fog")]
+            reads_msaa_depth: crate::gpu_rays_depth::reads_msaa_depth(device),
+            #[cfg(not(feature = "volumetric-fog"))]
+            reads_msaa_depth: false,
             dummy_vis_bg,
             cached_wraps: r.map_wraps.get(),
             cached_parallax: r.map_wraps.parallax(),
@@ -556,15 +432,16 @@ impl LitRenderer {
             self.vis_resolve.linear_output || (!self.vis_resolve.edge_aa && !distance_blur);
         let vol_sky = (self.active_stages & crate::STAGE_VOLUMETRICS) != 0;
         let god_rays = (self.active_stages & crate::STAGE_GOD_RAYS) != 0;
+        // Froxels skip what is behind the farthest depth of a tile, half the size would miss gaps.
+        let froxels = (self.active_stages & crate::STAGE_FROXEL_FOG) != 0;
         let scene_depth = msaa_samples == 4
-            && (self.vis_resolve.linear_output
-                || self.clouds_read_depth
-                || (god_rays && !z_prepass));
+            && (self.vis_resolve.linear_output || self.clouds_read_depth || (god_rays && froxels));
         ForwardPlusPlan {
             msaa_samples,
             z_prepass,
             scene_depth,
-            resolve_depth: msaa_samples == 4 && god_rays && !scene_depth,
+            rays_depth: msaa_samples == 4 && god_rays && !scene_depth,
+            reads_msaa_depth: msaa_samples == 4 && god_rays && !scene_depth && z_prepass,
             surface_ids,
             has_gpu_clusters: has_flat || has_dag,
             has_whole_occ,
@@ -601,7 +478,8 @@ impl LitRenderer {
         main_stream: &MeshStreamRef<'_>,
         clear: Vec3,
     ) {
-        let plan = self.build_forward_plus_plan();
+        let mut plan = self.build_forward_plus_plan();
+        plan.reads_msaa_depth &= fp.reads_msaa_depth;
         self.render_stats = crate::RenderMethodStats {
             method: crate::RenderMethod::ForwardPlus,
             used_hdr_scratch: true,
@@ -632,22 +510,22 @@ impl LitRenderer {
         }
         if plan.msaa_samples == 4 {
             let (w, h) = (self.screen.width.max(1), self.screen.height.max(1));
-            if fp
-                .msaa
-                .as_ref()
-                .is_none_or(|m| [m.width, m.height] != [w, h] || m.read_depth != plan.resolve_depth)
-            {
-                fp.msaa = Some(MsaaTargets::new(&self.device, w, h, plan.resolve_depth));
+            if fp.msaa.as_ref().is_none_or(|m| {
+                [m.width, m.height] != [w, h] || m.reads_depth() != plan.reads_msaa_depth
+            }) {
+                let usage = if plan.reads_msaa_depth {
+                    w::TextureUsages::TEXTURE_BINDING
+                } else {
+                    w::TextureUsages::empty()
+                };
+                fp.msaa = Some(MsaaTargets::with_depth_usage(&self.device, [w, h], usage));
             }
         } else {
             fp.msaa = None;
         }
         if plan.scene_depth {
-            let single = ForwardPlusPlan {
-                msaa_samples: 1,
-                ..plan
-            };
-            self.encode_fp_z_prepass(fp, encoder, main_stream, single, false);
+            let view = self.screen.depth_view.clone();
+            self.encode_fp_single_prepass(fp, encoder, main_stream, plan, &view);
         }
         self.surface_ids.written.set(plan.surface_ids);
         if plan.z_prepass {
@@ -655,9 +533,6 @@ impl LitRenderer {
             if plan.use_two_phase {
                 self.encode_fp_two_phase_late_cull(encoder, plan);
                 self.encode_fp_z_prepass(fp, encoder, main_stream, plan, true);
-            }
-            if plan.resolve_depth {
-                self.encode_msaa_depth_resolve(fp, encoder);
             }
         }
         if !plan.use_two_phase
@@ -668,7 +543,11 @@ impl LitRenderer {
         #[cfg(feature = "clustered-lights")]
         self.encode_light_grid(encoder);
         #[cfg(feature = "volumetric-fog")]
-        self.encode_fp_volumetrics(encoder, plan);
+        if plan.rays_depth {
+            self.encode_fp_rays(fp, encoder, main_stream, plan);
+        } else {
+            self.encode_fp_volumetrics(encoder, plan);
+        }
 
         self.encode_fp_color_pass(fp, encoder, main_stream, clear, plan);
 
@@ -710,15 +589,56 @@ impl LitRenderer {
             let Some(msaa) = fp.msaa.as_ref() else {
                 return;
             };
-            &msaa.depth_view
+            msaa.depth_view.clone()
         } else {
-            &self.screen.depth_view
+            self.screen.depth_view.clone()
         };
         let slot = if late {
             SLOT_PREPASS_LATE
         } else {
             SLOT_PREPASS
         };
+        self.encode_fp_depth(fp, encoder, stream, plan, late, (&depth_view, slot));
+    }
+
+    /// The prepass at one sample that a frame with MSAA draws into `view` besides its own. Its
+    /// time counts as `PassTimings::prepass_late_ms`.
+    pub fn encode_fp_single_prepass(
+        &mut self,
+        fp: &ForwardPlusState,
+        encoder: &mut w::CommandEncoder,
+        stream: &MeshStreamRef<'_>,
+        plan: ForwardPlusPlan,
+        view: &w::TextureView,
+    ) {
+        let single = ForwardPlusPlan {
+            msaa_samples: 1,
+            ..plan
+        };
+        if single.surface_ids {
+            self.encode_prepass_gpu_cull(encoder, stream, single.cull_flags(), false);
+        } else {
+            self.encode_fp_depth(
+                fp,
+                encoder,
+                stream,
+                single,
+                false,
+                (view, SLOT_PREPASS_LATE),
+            );
+        }
+    }
+
+    /// Draw the depth of `stream` into `depth_view`.
+    pub fn encode_fp_depth(
+        &mut self,
+        fp: &ForwardPlusState,
+        encoder: &mut w::CommandEncoder,
+        stream: &MeshStreamRef<'_>,
+        plan: ForwardPlusPlan,
+        late: bool,
+        (depth_view, slot): (&w::TextureView, usize),
+    ) {
         let ts = self.timers.as_mut().and_then(|t| t.render_writes(slot));
         let load = if late {
             w::LoadOp::Load
@@ -824,7 +744,7 @@ impl LitRenderer {
         encoder: &mut w::CommandEncoder,
         plan: ForwardPlusPlan,
     ) {
-        if plan.scene_depth || plan.resolve_depth || (plan.msaa_samples == 1 && plan.z_prepass) {
+        if plan.scene_depth || (plan.msaa_samples == 1 && plan.z_prepass) {
             self.encode_volume_depth(encoder, plan.use_two_phase);
             return;
         }

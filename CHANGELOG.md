@@ -211,9 +211,54 @@ same bytes as before, except with `--profile astc`.
   `Environment::none(&device)` is the empty one.
 - TSL writes float literals with the suffix `f`, so literals among themselves are computed with
   32 bits like everything else: `float(16777216.0) + float(1.0) - float(16777216.0)` is 0, not 1.
+- `Voice`, `VoiceBudget`, `LitRenderer`, `PrepassKind`, `ForwardPlusPlan` and `ForwardPlusState` have new public
+  fields. Code that lists every field of one to build it has to add them.
 
 ### Fixed
 
+- The derived Doppler pitch (`AudioScene::doppler_dt`) fell to that of a source at rest when the
+  origin shifted, and took a dozen frames to come back. Rounding on one axis no longer hides
+  motion on another. A jump of an object in the frame of a shift still makes no sound.
+- Walls stopped muffling sounds for some frames after `Scene::rebase_origin` where
+  `OcclusionCacheConfig::ray_budget` did not reach every source: what was known of them was dropped.
+- A sound clicked when it lost its place in the voice budget or got it back. It now ramps over
+  128 frames. If too many fades overlap in a short callback, the mixer finishes the handoff
+  within that block instead of cutting a sound off. At most one reserved batch of releases
+  carries over. Changing all winners every block costs more than keeping them.
+- Liquid beside the camera costs next to nothing. Kernels next to the eye plane covered the screen:
+  8000 parcels out of view took 32 ms at 1920x1080 on an RTX 4060 Ti. The picture is the same.
+- `Scene::rebase_origin` turned a directional light without `WorldPos`, which stays where it is:
+  a sun at (30, 50, 20) by 31 degrees for a shift of 64 m. Its target now shifts only if the light
+  does. `Scene::is_anchored` tells that of an object.
+- `.vanim` bakes warn of vertex colours, which they leave out, as `.vela` bakes do.
+- A browser loads compressed files from another origin. Since 0.1.16 each of them failed with
+  `incomplete transfer`, for the browser shows the length of the packed file there but not that
+  it is packed. `Progress::total` is missing once more bytes have arrived than that length.
+- `SphereCloud::push` after `with_lod` makes room for what LOD enlarges, also for the spheres that
+  were there before. Such a cloud vanished at the edge of the picture while it was still in view,
+  and so did one pushed far from the origin. Small shells no longer promote the pinned prefix
+  early because of a rounded-up LOD multiplier, and a cloud without pinned spheres no longer gets
+  a larger radius, and with it more detail, than its spheres need. `clouds` also builds without
+  GPU features.
+- DevTools picking follows changes to a sphere cloud's data even when the same objects stay visible.
+- Transparent materials show what is behind them in Forward+. It drew them in the opaque pass too,
+  so glass looked solid.
+- Forward+ with four samples keeps the depth of the scene for what is drawn after it. Glass,
+  water, decals and sphere clouds no longer show through walls, god rays end at them, and post
+  effects see where surfaces are. Frames that go through post, draw sphere clouds, or have both god
+  rays and froxel fog draw the depth once more for that: 0.22 ms for 2000 spheres at 1920x1080 on
+  an RTX 4060 Ti. God rays alone read the multisampled depth (0.03 ms there), and on AMD, where
+  such a depth slows its prepass down, draw one of half the size
+  (`ForwardPlusState::reads_msaa_depth`). Others cost the same as before.
+- God rays of Forward+ end at the scene also with `z_prepass = false`. They passed through walls.
+- Forward+ tells temporal antialiasing, motion blur and the export of motion which surface each
+  pixel shows. Moving objects no longer smear, nor take the motion of a frame drawn by Hybrid
+  before the switch. When only the camera moves, rigid meshes can use depth alone for reprojection.
+- Forward+ draws projected decals. They were missing, or landed by the normals of an older
+  frame after a switch from Hybrid. The normals they need come with the prepass if the last frame
+  of the same camera had decals, else the first decal pass draws the scene once more for them.
+- The compute resolve of Hybrid reflects surfaces up to `ssr.max_roughness`, as the fragment
+  resolve does. `HybridConfig::ssr_roughness_cutoff` cut it at 0.65, now it is 1.0 by default.
 - `PlanePatchCache` answers a query with its own filter also right after `sync_dynamic` with
   another one.
 - A static caster that moves after another object was removed or added leaves no shadow behind
@@ -281,6 +326,12 @@ same bytes as before, except with `--profile astc`.
   command queue was full on every call. The next call now resumes at the first that waited.
   A budget is never exceeded: a source that needs 5 rays takes what is left and goes on in the
   next call (`Binding::occlusion_probe`).
+- A surface function reads `vis_tex` and `vis_depth_tex` again. They were declared below it in
+  0.1.16, and a function that used them did not compile.
+- A TSL literal of NaN or infinity compiles in browsers, and so does `f32::MAX` in TSL and GLSL,
+  with either sign. Chrome refused these constants.
+- DevTools picks what the camera shows after its layers, or those of a sphere cloud, change. It
+  kept picking from the frame before when the number of objects stayed the same.
 
 ### Added
 

@@ -118,6 +118,49 @@ pub struct Binding {
     pub occlusion_probe: Option<OcclusionProbe>,
 }
 
+/// A shift of the origin as the derivation of Doppler velocities sees it.
+#[derive(Clone, Copy, Debug)]
+pub struct OriginShift {
+    /// What the shift adds to the position of an anchored object.
+    pub shift: Vec3,
+    pub dt: f32,
+    pub sound_speed: f32,
+}
+impl OriginShift {
+    /// The smoothed velocity after a frame that moved an object from `prev` to `now` and the
+    /// origin under it.
+    pub fn velocity(
+        &self,
+        prev: Vec3,
+        now: Vec3,
+        anchored: bool,
+        smoothed: Vec3,
+        alpha: f32,
+    ) -> Vec3 {
+        let shifted = prev + self.shift;
+        let mut moved = now - shifted;
+        let mut error = prev.abs() + self.shift.abs() + now.abs() + shifted.abs() + moved.abs();
+        // Whether the shift moved any other object is for the application to know.
+        if !anchored && (now - prev).length_squared() < moved.length_squared() {
+            moved = now - prev;
+            error = prev.abs() + now.abs() + moved.abs();
+        }
+        let velocity = moved / self.dt;
+        if !velocity.is_finite() {
+            return Vec3::ZERO;
+        }
+        // Far out the rounding of positions feigns motion that the frames around do not show,
+        // but only along the coordinates that dwarf it; keep the axes that still show motion.
+        let feigned = error * (0.5 * f32::EPSILON / self.dt);
+        let velocity = Vec3::select(velocity.abs().cmpgt(feigned), velocity, Vec3::ZERO);
+        // By more than sound travels: a jump, which is what most likely shifted the origin.
+        if velocity.distance(smoothed) > self.sound_speed {
+            return Vec3::ZERO;
+        }
+        smoothed.lerp(velocity, alpha)
+    }
+}
+
 /// One binding per logical playback slot. The first listener in scene order
 /// wins. Removing a bound source stops that generation, not a later occupant.
 pub struct AudioScene {
@@ -361,6 +404,8 @@ impl AudioScene {
     ) -> Result<(), AudioError> {
         self.control.collect();
         let mut listener = Self::listener_pose(scene);
+        let derive_vel = self.doppler_dt > 0.0 && self.doppler_dt.is_finite();
+        let mut shifted = None;
         if !self.synced {
             self.origin_generation = scene.origin_generation;
             self.origin = scene.origin;
@@ -376,30 +421,53 @@ impl AudioScene {
             }
             self.origin_generation = scene.origin_generation;
             self.origin = scene.origin;
-            self.prev_listener_pos = None;
-            self.smoothed_listener_vel = Vec3::ZERO;
+            shifted = Some(OriginShift {
+                shift,
+                dt: self.doppler_dt,
+                sound_speed: listener.sound_speed,
+            });
+            if !derive_vel {
+                self.prev_listener_pos = None;
+                self.smoothed_listener_vel = Vec3::ZERO;
+            }
             for binding in &mut self.bindings {
-                binding.prev_position = None;
-                binding.smoothed_velocity = Vec3::ZERO;
+                if !derive_vel {
+                    binding.prev_position = None;
+                    binding.smoothed_velocity = Vec3::ZERO;
+                }
+                // The walls moved along, so what is known of them holds.
                 #[cfg(feature = "audio-occlusion")]
                 {
-                    binding.cached_occlusion = None;
-                    binding.occlusion_probe = None;
+                    if let Some((origin, position, ..)) = &mut binding.cached_occlusion {
+                        *origin += shift;
+                        *position += shift;
+                    }
+                    if let Some(probe) = &mut binding.occlusion_probe {
+                        probe.origin += shift;
+                        probe.position += shift;
+                    }
                 }
             }
         }
-        let derive_vel = self.doppler_dt > 0.0 && self.doppler_dt.is_finite();
         let alpha = if self.doppler_smoothing.is_finite() {
             self.doppler_smoothing.clamp(0.01, 1.0)
         } else {
             0.35
         };
         if derive_vel {
-            if let Some(prev) = self.prev_listener_pos
-                && listener.velocity == Vec3::ZERO
-            {
-                let inst = (listener.position - prev) / self.doppler_dt;
-                self.smoothed_listener_vel = self.smoothed_listener_vel.lerp(inst, alpha);
+            if listener.velocity == Vec3::ZERO {
+                if let Some(prev) = self.prev_listener_pos {
+                    let now = listener.position;
+                    let smoothed = self.smoothed_listener_vel;
+                    self.smoothed_listener_vel = match &shifted {
+                        None => smoothed.lerp((now - prev) / self.doppler_dt, alpha),
+                        Some(shift) => {
+                            let ear = scene.iter::<AudioListener>().next();
+                            let anchored = ear.is_some_and(|(id, _)| scene.is_anchored(id));
+                            shift.velocity(prev, now, anchored, smoothed, alpha)
+                        }
+                    };
+                }
                 listener.velocity = self.smoothed_listener_vel;
             }
             self.prev_listener_pos = Some(listener.position);
@@ -475,12 +543,20 @@ impl AudioScene {
                     if let Some(world) = scene.world_matrix(object) {
                         emitter.position = world.transform_point3(emitter.position);
                         if derive_vel {
-                            if let Some(prev) = binding.prev_position
-                                && emitter.velocity == Vec3::ZERO
-                            {
-                                let inst = (emitter.position - prev) / self.doppler_dt;
-                                binding.smoothed_velocity =
-                                    binding.smoothed_velocity.lerp(inst, alpha);
+                            if emitter.velocity == Vec3::ZERO {
+                                if let Some(prev) = binding.prev_position {
+                                    let now = emitter.position;
+                                    let smoothed = binding.smoothed_velocity;
+                                    binding.smoothed_velocity = match &shifted {
+                                        None => {
+                                            smoothed.lerp((now - prev) / self.doppler_dt, alpha)
+                                        }
+                                        Some(shift) => {
+                                            let anchored = scene.is_anchored(object);
+                                            shift.velocity(prev, now, anchored, smoothed, alpha)
+                                        }
+                                    };
+                                }
                                 emitter.velocity = binding.smoothed_velocity;
                             }
                             binding.prev_position = Some(emitter.position);
@@ -489,6 +565,10 @@ impl AudioScene {
                         binding.desired = Some((emitter, gain));
                     } else {
                         binding.desired = binding.sent.or(Some((emitter, 0.)));
+                        if shifted.is_some() {
+                            binding.prev_position = None;
+                            binding.smoothed_velocity = Vec3::ZERO;
+                        }
                     }
                 }
             }

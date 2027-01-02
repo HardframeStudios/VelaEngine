@@ -113,6 +113,11 @@ impl LightingPipeline {
         encoder: &mut w::CommandEncoder,
         decal_count: u32,
     ) {
+        #[cfg(feature = "render-forward-plus")]
+        if decal_count > 0 {
+            self.encode_missing_surface_ids(encoder);
+            self.decal_view.set(self.view);
+        }
         pass.encode(
             &self.renderer.device,
             encoder,
@@ -120,6 +125,43 @@ impl LightingPipeline {
             &self.renderer.screen,
             decal_count,
         );
+    }
+
+    /// Begin a frame of `view`: whether decals were drawn into the last one of it. Forgets them,
+    /// so that a view without decals goes back to the cheap prepass. Other views leave them alone.
+    #[cfg(all(feature = "decals", feature = "render-forward-plus"))]
+    pub fn expects_decals(&mut self, view: (u32, crate::scene::Object)) -> bool {
+        self.view = Some(view);
+        let expected = self.decal_view.get() == self.view;
+        if expected {
+            self.decal_view.set(None);
+        }
+        expected
+    }
+
+    /// Forward+ leaves no surface ids behind unless it knows of a reader before the frame.
+    #[cfg(all(feature = "decals", feature = "render-forward-plus"))]
+    pub fn encode_missing_surface_ids(&self, encoder: &mut w::CommandEncoder) {
+        if !self.renderer.lacks_surface_ids() {
+            return;
+        }
+        #[cfg(feature = "advanced-lighting")]
+        let Some(instances) = &self.materials.group else {
+            return;
+        };
+        #[cfg(not(feature = "advanced-lighting"))]
+        let instances = &self.instances_group;
+        let gpu = lock_scene(&self.scene_gpu);
+        let buffers = Some(gpu::MeshBuffers {
+            vertices: &gpu.pool.vertices,
+            indices: &gpu.pool.indices,
+            #[cfg(feature = "advanced-lighting")]
+            resolve_instances: &self.instances_group,
+            instances,
+        });
+        let solid = self.whole_batches.all_solid;
+        let stream = stream_ref(buffers, &self.color, &self.draws[0], solid);
+        self.renderer.encode_surface_ids(encoder, &stream);
     }
 
     /// Accumulate a [`crate::gpu::liquid::LiquidPass`] against the reverse-Z scene depth buffer
@@ -459,6 +501,24 @@ impl LightingPipeline {
                 let defer_post = false;
                 if let Some(timers) = &mut self.renderer.timers {
                     timers.defer_finish = defer_post || defer_mip_blur;
+                }
+                #[cfg(feature = "render-forward-plus")]
+                {
+                    // The compute hook may just have dispatched a new skin pose.
+                    #[cfg(feature = "post")]
+                    let motion = post_active
+                        && self
+                            .post
+                            .as_ref()
+                            .is_some_and(|post| post.settings.temporal.tracks_motion())
+                        && self.motion_reads_surface_ids(&list);
+                    #[cfg(not(feature = "post"))]
+                    let motion = false;
+                    #[cfg(feature = "decals")]
+                    let decals = self.expects_decals((scene.id.get(), camera));
+                    #[cfg(not(feature = "decals"))]
+                    let decals = false;
+                    self.renderer.reads_surface_ids = motion || decals;
                 }
                 self.encode_opaque_into(&mut encoder, target, &mut extractor, scene.background);
                 #[cfg(feature = "clouds")]

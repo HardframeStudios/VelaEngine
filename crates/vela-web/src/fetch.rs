@@ -23,11 +23,14 @@ use std::{
 };
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
-use web_sys::{AbortController, ReadableStreamDefaultReader, RequestInit, Response};
+use web_sys::{AbortController, ReadableStreamDefaultReader, RequestInit, Response, ResponseType};
 
 /// Bytes of the file so far. `total` is missing when the server does not name it, or
 /// compresses the transfer: then it counts other bytes than the ones that arrive. Who knows
 /// the length says it: [`Loading::sized`].
+///
+/// From another origin nothing tells a compressed transfer before more bytes arrive than it has.
+/// `total` goes missing then, and is never less than `received`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Progress {
     pub received: usize,
@@ -213,14 +216,18 @@ pub async fn download(
         });
     }
     let header = |name| response.headers().get(name).ok().flatten();
-    let expected_len = expected_content_length(
-        header("content-length").as_deref(),
-        header("content-encoding").as_deref(),
-    );
-    let total = expected_len.or(length);
+    let encoding = header("content-encoding");
+    let expected_len =
+        expected_content_length(header("content-length").as_deref(), encoding.as_deref());
+    // Another origin shows its `Content-Length` but hides its `Content-Encoding`: the length may
+    // be that of a packed file, and says nothing of the bytes that arrive. The browser itself
+    // fails a transfer that ends early.
+    let maybe_packed = response.type_() == ResponseType::Cors && encoding.is_none();
+    let checked = expected_len.filter(|_| !maybe_packed);
+    let mut total = checked.or(length).or(expected_len);
     progress.set(Progress { received: 0, total });
     let Some(body) = response.body() else {
-        validate_downloaded_len(url, 0, expected_len)?;
+        validate_downloaded_len(url, 0, checked)?;
         return Ok(Vec::new());
     };
     let reader: ReadableStreamDefaultReader = body.get_reader().unchecked_into();
@@ -236,7 +243,7 @@ pub async fn download(
         let read = JsFuture::from(reader.read()).await.map_err(network)?;
         let field = |name: &str| Reflect::get(&read, &name.into()).map_err(network);
         if field("done")?.is_truthy() {
-            validate_downloaded_len(url, bytes.len(), expected_len)?;
+            validate_downloaded_len(url, bytes.len(), checked)?;
             // What asks how much of a file it uses goes by the capacity.
             bytes.shrink_to_fit();
             return Ok(bytes);
@@ -248,6 +255,7 @@ pub async fn download(
         // SAFETY: `reserve` made room for `length` more bytes, and `copy_to_uninit` has
         // just written every one of them. It throws if the lengths differ.
         unsafe { bytes.set_len(bytes.len() + length) };
+        total = total.filter(|total| !maybe_packed || bytes.len() <= *total);
         progress.set(Progress {
             received: bytes.len(),
             total,

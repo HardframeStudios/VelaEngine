@@ -107,6 +107,11 @@ pub struct MotionHistory {
 }
 
 impl MotionHistory {
+    /// No sparse motion lookup is needed if `capture` will return immediately.
+    pub fn matches_table(&self, table: &InstanceTable) -> bool {
+        self.table_id == table.id && self.version == table.version
+    }
+
     /// Visibility rows are compacted by frustum culling. Match the previous
     /// surface by object generation, never by its transient GPU index.
     #[cfg(feature = "transmission")]
@@ -215,10 +220,10 @@ impl MotionHistory {
         previous: Option<PostFrame>,
     ) {
         self.transforms.clear();
-        let same_table = self.table_id == table.id;
-        if same_table && self.version == table.version {
+        if self.matches_table(table) {
             return;
         }
+        let same_table = self.table_id == table.id;
         let ids = scene
             .components
             .get::<Mesh>()
@@ -417,6 +422,30 @@ impl super::LightingPipeline {
         } else {
             display
         }
+    }
+
+    /// Camera-only motion reprojects from depth. Clouds and lenses have their
+    /// own motion tables; skinning dispatches can also move an unchanged row.
+    #[cfg(feature = "render-forward-plus")]
+    pub fn motion_reads_surface_ids(&self, list: &crate::view::RenderList) -> bool {
+        if !self.motion.matches_table(&list.table) {
+            return true;
+        }
+        #[cfg(feature = "clouds")]
+        if list.has_clouds() {
+            return true;
+        }
+        #[cfg(feature = "transmission")]
+        if !self.optics.lenses.is_empty() {
+            return true;
+        }
+        #[cfg(feature = "gpu-skinning")]
+        if self.motion.deformation.next
+            != crate::gpu::skinning::NEXT_DISPATCH.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return true;
+        }
+        false
     }
 
     pub fn encode_post(

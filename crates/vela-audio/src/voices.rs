@@ -1,6 +1,6 @@
 //! Bounded resident playback. Prepare the clip bank and both SPSC queues on
 //! the game thread. Only small value commands cross the callback boundary.
-use crate::{Bus, Clip, Frame, MixParams, Mixer, SendGain, Voice};
+use crate::{Bus, Clip, Frame, MixParams, Mixer, Ramps, SendGain, Voice};
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::{
     cmp::Reverse,
@@ -20,6 +20,7 @@ pub enum AudioBus {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VoiceStats {
     pub audible: usize,
+    /// Voices without a place in the budget, with those that lost it just now and ramp down.
     pub virtualized: usize,
 }
 
@@ -42,12 +43,17 @@ pub struct Candidate {
 /// Preallocate two batches of winners. Compact in place by linear selection
 /// whenever the scratch fills, so logical voice count is not limited by RAM
 /// reserved here. Priorities run high to low, then louder, then [`TieBreaker`].
+/// At most one batch of releases carries live voices into the next callback.
+/// When another handoff would exceed that bound, finish the crossfade in
+/// this block, using the actual samples on both sides of the transition.
 pub struct VoiceBudget {
     pub limit: usize,
     pub threshold: f32,
     pub tie_breaker: TieBreaker,
     pub stats: VoiceStats,
     pub candidates: Vec<Candidate>,
+    /// Scratch space for outgoing voices when the callback is shorter than a fade.
+    pub releases: Vec<(usize, MixParams)>,
 }
 impl VoiceBudget {
     pub fn new(limit: usize) -> Self {
@@ -57,10 +63,25 @@ impl VoiceBudget {
             tie_breaker: TieBreaker::default(),
             stats: VoiceStats::default(),
             candidates: Vec::with_capacity(limit * 2),
+            releases: Vec::with_capacity(limit),
         }
     }
 
+    /// Keep the best `limit` candidates. The others go on without sound from here on.
     pub fn prune(&mut self, voices: &mut [Voice], frames: usize, rate: u32, limit: usize) {
+        self.prune_with(voices, limit, |_, voice, params| {
+            voice.release_left = 0;
+            voice.lose_place(frames, rate, params, |_, _, _| ());
+        });
+    }
+
+    /// Keep the best `limit` candidates and hand the others to `lose`.
+    pub fn prune_with(
+        &mut self,
+        voices: &mut [Voice],
+        limit: usize,
+        mut lose: impl FnMut(usize, &mut Voice, MixParams),
+    ) {
         if self.candidates.len() <= limit {
             return;
         }
@@ -68,58 +89,12 @@ impl VoiceBudget {
             .select_nth_unstable_by_key(limit, |c| Reverse(c.rank));
         self.stats.virtualized += self.candidates.len() - limit;
         for c in self.candidates.drain(limit..) {
-            voices[c.slot].advance_virtual(frames, rate, c.params);
+            lose(c.slot, &mut voices[c.slot], c.params);
         }
     }
 
     pub fn mix(&mut self, voices: &mut [Voice], output: &mut [Frame], bus: &Bus) {
-        self.stats = VoiceStats::default();
-        self.candidates.clear();
-        if output.is_empty() || bus.rate == 0 {
-            return;
-        }
-        // Raising the budget beyond the reserved maximum requires a new
-        // VoiceBudget on the control thread, never a reserve in the callback.
-        let limit = self.limit.min(self.candidates.capacity() / 2);
-        let frames = output.len();
-        for slot in 0..voices.len() {
-            let voice = &mut voices[slot];
-            let Some(params) = voice.prepare(bus) else {
-                continue;
-            };
-            let [l, r] = params.target;
-            // An automated mute still has an audible start. Ranking only
-            // the endpoint would turn a 128-frame fade into a hard cut.
-            let mut peak = l.abs().max(r.abs());
-            if voice.ramps.gain_left > 0 {
-                let [a, b] = voice.ramps.gain(params.target);
-                peak = peak.max(a.abs()).max(b.abs());
-            }
-            if limit == 0 || peak <= self.threshold.max(0.) {
-                voice.advance_virtual(frames, bus.rate, params);
-                self.stats.virtualized += 1;
-            } else {
-                let tie = match self.tie_breaker {
-                    TieBreaker::SlotIndex => u64::MAX - slot as u64,
-                    TieBreaker::NewestOnset => voice.onset,
-                };
-                // Rank a stopping voice by the remaining envelope, not its pre-stop gain.
-                // Nonnegative finite f32 bits sort as unsigned integers.
-                self.candidates.push(Candidate {
-                    slot,
-                    rank: (voice.priority, (peak * voice.fade_gain()).to_bits(), tie),
-                    params,
-                });
-                if self.candidates.len() == self.candidates.capacity() {
-                    self.prune(voices, frames, bus.rate, limit);
-                }
-            }
-        }
-        self.prune(voices, frames, bus.rate, limit);
-        self.stats.audible = self.candidates.len();
-        for c in &self.candidates {
-            voices[c.slot].mix_prepared(output, bus, c.params);
-        }
+        self.mix_ranked::<false>(voices, output, &mut [], bus);
     }
 
     /// Budgeted variant of [`crate::Mixer::render_with_sends`], enforcing voice limits, priority
@@ -131,65 +106,195 @@ impl VoiceBudget {
         reverb_send: &mut [Frame],
         bus: &Bus,
     ) {
+        self.mix_ranked::<true>(voices, dry, reverb_send, bus);
+    }
+
+    pub fn mix_ranked<const SENDS: bool>(
+        &mut self,
+        voices: &mut [Voice],
+        dry: &mut [Frame],
+        wet: &mut [Frame],
+        bus: &Bus,
+    ) {
         self.stats = VoiceStats::default();
         self.candidates.clear();
-        let len = dry.len().min(reverb_send.len());
-        if len == 0 || bus.rate == 0 {
+        let frames = if SENDS {
+            dry.len().min(wet.len())
+        } else {
+            dry.len()
+        };
+        if frames == 0 || bus.rate == 0 {
             return;
         }
+        let mut render = |voice: &mut Voice, n, params| {
+            if SENDS {
+                let send = voice.sanitized_send();
+                voice.mix_sends_prepared(&mut dry[..n], &mut wet[..n], bus, params, send);
+            } else {
+                voice.mix_prepared(&mut dry[..n], bus, params);
+            }
+        };
+        // Decide only after ranking: the order of prune calls must not choose
+        // which voice gets cut. A full-size block never needs this scratch.
+        let mut pending = std::mem::take(&mut self.releases);
+        let mut overlap = false;
+        let mut release = |voice: &mut Voice, params, crossfade: bool| {
+            if crossfade {
+                // The last sample before this block and the first one after it
+                // enclose frames + 1 intervals, even for a one-frame callback.
+                voice.release_left = (frames + 1) as u8;
+            }
+            voice.lose_place(frames, bus.rate, params, &mut render);
+            if crossfade {
+                // The next sample would be zero. Discard no audible frames.
+                voice.release_left = 0;
+                voice.ramps.gain_left = 0;
+                voice.virtualized = true;
+            }
+        };
+        let mut lose = |slot, voice: &mut Voice, params| {
+            if voice.release_left == 0 {
+                voice.go_virtual(frames, bus.rate, params);
+                return;
+            }
+            if frames < Ramps::FRAMES as usize {
+                if pending.len() < pending.capacity() {
+                    pending.push((slot, params));
+                    return;
+                }
+                overlap = true;
+            }
+            release(voice, params, overlap);
+        };
+        // Only the control thread can raise the reserved maximum.
         let limit = self.limit.min(self.candidates.capacity() / 2);
+        let mut cutoff = None;
         for slot in 0..voices.len() {
             let voice = &mut voices[slot];
             let Some(params) = voice.prepare(bus) else {
+                voice.release_left = 0;
                 continue;
             };
-            let send_target = voice.retarget_send();
-            let mut send_scale = send_target[0].abs().max(send_target[1].abs());
-            if voice.send_ramps.gain_left > 0 {
-                let [a, b] = voice.send_ramps.gain(send_target);
-                send_scale = send_scale.max(a.abs()).max(b.abs());
+            // Muted endpoints still have an audible start during automation.
+            let mut peak = voice.ramps.peak(params.target);
+            if SENDS {
+                let send = voice.retarget_send();
+                peak *= voice.send_ramps.peak(send);
             }
-            let [l, r] = params.target;
-            let mut peak = l.abs().max(r.abs()) * send_scale;
-            if voice.ramps.gain_left > 0 {
-                let [a, b] = voice.ramps.gain(params.target);
-                peak = peak.max(a.abs().max(b.abs()) * send_scale);
-            }
-            if limit == 0 || peak <= self.threshold.max(0.) {
-                voice.advance_virtual(len, bus.rate, params);
+            let quiet = peak <= self.threshold.max(0.);
+            if limit == 0 || quiet {
+                if quiet {
+                    voice.release_left = 0;
+                }
+                lose(slot, voice, params);
                 self.stats.virtualized += 1;
             } else {
                 let tie = match self.tie_breaker {
                     TieBreaker::SlotIndex => u64::MAX - slot as u64,
                     TieBreaker::NewestOnset => voice.onset,
                 };
-                self.candidates.push(Candidate {
-                    slot,
-                    rank: (voice.priority, (peak * voice.fade_gain()).to_bits(), tie),
-                    params,
-                });
+                // Later candidates can only raise the weakest winning rank.
+                // Compute its lower bound once, and only if the budget fills.
+                if cutoff.is_none() && self.candidates.len() == limit {
+                    cutoff = self.candidates.iter().map(|c| c.rank).min();
+                }
+                let rank = (voice.priority, (peak * voice.fade_gain()).to_bits(), tie);
+                if cutoff.is_some_and(|floor| rank < floor) {
+                    lose(slot, voice, params);
+                    self.stats.virtualized += 1;
+                    continue;
+                }
+                self.candidates.push(Candidate { slot, rank, params });
                 if self.candidates.len() == self.candidates.capacity() {
-                    self.prune(voices, len, bus.rate, limit);
+                    self.prune_with(voices, limit, &mut lose);
                 }
             }
         }
-        self.prune(voices, len, bus.rate, limit);
+        self.prune_with(voices, limit, lose);
+        for (slot, params) in pending.drain(..) {
+            release(&mut voices[slot], params, overlap);
+        }
+        self.releases = pending;
         self.stats.audible = self.candidates.len();
         for c in &self.candidates {
             let voice = &mut voices[c.slot];
-            let target = voice.sanitized_send();
-            voice.mix_sends_prepared(
-                &mut dry[..len],
-                &mut reverb_send[..len],
-                bus,
-                c.params,
-                target,
-            );
+            let entering = voice.virtualized;
+            voice.take_place(bus.rate);
+            let crossfade = overlap && entering && voice.ramps.gain_left > 0;
+            if crossfade {
+                // Give the incoming voice the complementary envelope.
+                let scale = 1. - Ramps::FRAMES as f32 / (frames + 1) as f32;
+                voice.ramps.gain_left = (frames + 1) as u32;
+                voice.ramps.gain_from = c
+                    .params
+                    .target
+                    .map(|g| (g * scale).clamp(f32::MIN, f32::MAX));
+            }
+            render(voice, frames, c.params);
+            if crossfade {
+                voice.ramps.gain_left = 0;
+            }
         }
     }
 }
 
 impl Voice {
+    /// Go on without sound. A voice that sounded in the last block first ramps down through
+    /// `render`, which gets the frames and the controls of the ramp.
+    #[inline]
+    pub fn lose_place(
+        &mut self,
+        frames: usize,
+        rate: u32,
+        params: MixParams,
+        render: impl FnOnce(&mut Self, usize, MixParams),
+    ) {
+        let ramp = frames.min(usize::from(self.release_left));
+        if ramp > 0 {
+            let released = self.release(params);
+            render(self, ramp, released);
+            self.release_left -= ramp as u8;
+        }
+        if self.release_left == 0 {
+            self.go_virtual(frames - ramp, rate, params);
+        }
+    }
+
+    /// Go on without sound in the rest of the block, with no ramp left.
+    #[inline]
+    pub fn go_virtual(&mut self, frames: usize, rate: u32, params: MixParams) {
+        self.virtualized = true;
+        if self.playing {
+            self.advance_virtual(frames, rate, params);
+        }
+    }
+
+    /// Ramp down from the gain of the next frame to silence in the [`Voice::release_left`] frames.
+    /// A voice that gets its place back before the end ramps up from the gain reached by then.
+    #[cold]
+    pub fn release(&mut self, params: MixParams) -> MixParams {
+        let target = [0.; 2];
+        // The ramp may have begun in the last block: keep its slope instead of starting over.
+        let scale = Ramps::FRAMES as f32 / f32::from(self.release_left);
+        let gain = self.ramps.gain(params.target);
+        self.ramps.gain_from = gain.map(|gain| (gain * scale).clamp(f32::MIN, f32::MAX));
+        self.ramps.gain_left = u32::from(self.release_left);
+        self.previous = Some((target, params.ticks));
+        MixParams { target, ..params }
+    }
+
+    /// Sound in this block. A voice that went on without a place ramps up from silence.
+    /// Below 8 kHz, the rate of no device, voices change places at once: the ramp would be heard.
+    #[inline]
+    pub fn take_place(&mut self, rate: u32) {
+        let ramp = if rate < 8_000 { 0 } else { Ramps::FRAMES };
+        self.release_left = ramp as u8;
+        if std::mem::take(&mut self.virtualized) && ramp > 0 {
+            self.ramps.gain_from = [0.; 2];
+            self.ramps.gain_left = ramp;
+        }
+    }
+
     /// No sample reads, convolution or resampling. Only the short pitch ramp
     /// needs individual increments; the steady span is one phase advance.
     pub fn advance_virtual(&mut self, frames: usize, rate: u32, params: MixParams) {

@@ -95,6 +95,7 @@ pub fn import_with_warnings(
             .map(|m| m.primitives().len())
             .sum(),
     );
+    let mut colored = (0usize, String::new());
     while let Some((node, parent)) = stack.pop() {
         let id = u32::try_from(joints.len())?;
         let (translation, rotation, scale) =
@@ -129,13 +130,20 @@ pub fn import_with_warnings(
                 weights.resize(weights.len() + binding.count, 0.);
             }
             for p in mesh.primitives() {
+                let place = || format!("mesh {} primitive {}", mesh.index(), p.index());
                 if !is_triangles(p.mode()) {
                     warnings.push(Warning::new(
                         WarningKind::Topology,
-                        format!("mesh {} primitive {}", mesh.index(), p.index()),
+                        place(),
                         format!("{:?} are not supported and left out", p.mode()),
                     ));
                     continue;
+                }
+                if p.get(&Semantic::Colors(0)).is_some() {
+                    if colored.0 == 0 {
+                        colored.1 = place();
+                    }
+                    colored.0 += 1;
                 }
                 meshes.push(primitive(&p, &buffers, binding, node.skin())?);
             }
@@ -146,6 +154,16 @@ pub fn import_with_warnings(
         stack[start..].reverse();
     }
     ensure!(joints.len() == n, "cyclic glTF hierarchy");
+    if colored.0 != 0 {
+        warnings.push(Warning::new(
+            WarningKind::VertexColor,
+            colored.1,
+            format!(
+                "COLOR_0 is left out, .vanim holds no vertex colours ({} primitives)",
+                colored.0
+            ),
+        ));
+    }
     let mut skeleton = Skeleton::new(joints)?;
     skeleton.weights = weights;
     let mut skins = Vec::with_capacity(doc.skins().len());

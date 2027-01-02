@@ -1,4 +1,9 @@
 #version 450
+// Above the function of the application, which can read them too.
+#ifdef ENTRY_vis_resolve_fs
+layout(set = 2, binding = 10) uniform utexture2D vis_tex;
+layout(set = 2, binding = 11) uniform texture2D vis_depth_tex;
+#endif
 #include "lit_shade_core.glsl"
 #include "forward_fragment.glsl"
 
@@ -6,8 +11,6 @@
 #ifdef VELA_MATERIALS
 layout(set = 2, binding = 12) uniform utexture2D surface_tex;
 #endif
-layout(set = 2, binding = 10) uniform utexture2D vis_tex;
-layout(set = 2, binding = 11) uniform texture2D vis_depth_tex;
 
 layout(location = 0) out vec4 o_color;
 

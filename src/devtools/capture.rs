@@ -13,6 +13,26 @@ pub type DrawRecord = (u32, usize, usize, usize);
 /// Cache key identifying an unchanged pickable snapshot of a [`RenderList`].
 pub type PickKey = (u32, u64, u64, u64, usize, usize, [u32; 16]);
 
+/// Whether both lists show the same sphere clouds, templates and instance ranges.
+#[cfg(feature = "clouds")]
+pub fn same_clouds(a: &RenderList, b: &RenderList) -> bool {
+    // Mutable edits replace the shared `CloudData` behind `Arc::make_mut`, so the
+    // retained handle identity changes too; comparing pointers avoids walking
+    // every sphere or every mesh object.
+    a.cloud_objects() == b.cloud_objects()
+        && a.cloud_batches().len() == b.cloud_batches().len()
+        && a.cloud_batches()
+            .iter()
+            .zip(b.cloud_batches())
+            .all(|(a, b)| a.cloud.key() == b.cloud.key() && a.instances == b.instances)
+}
+
+/// Whether both lists show the same sphere clouds.
+#[cfg(not(feature = "clouds"))]
+pub fn same_clouds(_: &RenderList, _: &RenderList) -> bool {
+    true
+}
+
 /// Pool of recycled [`RenderList`] buffers reused across DevTools captures to avoid per-frame allocations.
 #[derive(Default)]
 pub struct PickPool(pub Mutex<Vec<RenderList>>);
@@ -142,18 +162,50 @@ impl Probe {
         if cache.slots.len() < num_slots {
             cache.slots.resize_with(num_slots, || None);
         }
-        cache.drawn.clear();
-        cache.drawn.resize(num_slots, None);
+        let pick_key: PickKey = (
+            view.scene_id,
+            view.graph_epoch,
+            view.mesh_epoch,
+            view.instanced_epoch,
+            view.objects().len(),
+            view.cloud_count(),
+            view.view_projection().to_cols_array().map(f32::to_bits),
+        );
+        // Compare the actual draw order and LOD cuts: epochs alone miss changes
+        // of camera layers and equal-aspect resizes. A match also proves that
+        // the per-slot draw records built for the previous pick are still valid.
+        let reused =
+            if cache.last_pick_key == pick_key
+                && let Some(existing) = &cache.last_pick
+                && let Some(last) = &existing.list
+                && last.objects() == view.objects()
+                && same_clouds(last, view)
+                && last.batches().len() == view.batches().len()
+                && last.batches().iter().zip(view.batches()).all(|(a, b)| {
+                    a.geometry.key() == b.geometry.key() && a.instances == b.instances
+                })
+            {
+                Some(Arc::clone(existing))
+            } else {
+                None
+            };
+        let refresh_draws = reused.is_none() || cache.drawn.len() != num_slots;
+        if refresh_draws {
+            cache.drawn.clear();
+            cache.drawn.resize(num_slots, None);
+        }
 
         let mut batches = Vec::with_capacity(view.batches().len());
         let view_objects = view.objects();
         for (batch_id, b) in view.batches().iter().enumerate() {
             let g = &b.geometry;
-            let key = g.key();
-            for index in b.instances.clone() {
-                let id = view_objects[index as usize];
-                if let Some(slot) = cache.drawn.get_mut(id.index()) {
-                    *slot = Some((id.generation, batch_id, index as usize, key));
+            if refresh_draws {
+                let key = g.key();
+                for index in b.instances.clone() {
+                    let id = view_objects[index as usize];
+                    if let Some(slot) = cache.drawn.get_mut(id.index()) {
+                        *slot = Some((id.generation, batch_id, index as usize, key));
+                    }
                 }
             }
             batches.push(Draw {
@@ -280,25 +332,8 @@ impl Probe {
             }
             nodes.push(arc_node);
         }
-        let pick_key: PickKey = (
-            view.scene_id,
-            view.graph_epoch,
-            view.mesh_epoch,
-            view.instanced_epoch,
-            view.objects().len(),
-            view.cloud_count(),
-            view.view_projection().to_cols_array().map(f32::to_bits),
-        );
-        let pooled = if cache.last_pick_key == pick_key
-            && let Some(existing) = &cache.last_pick
-            // Equal aspect ratios can still produce different LOD cuts after
-            // resizing. Compare retained handles, not a lossy projection hash.
-            && let Some(last) = &existing.list
-            && last.batches().len() == view.batches().len()
-            && last.batches().iter().zip(view.batches()).all(|(a,b)|
-                a.geometry.key() == b.geometry.key() && a.instances == b.instances)
-        {
-            Arc::clone(existing)
+        let pooled = if let Some(existing) = reused {
+            existing
         } else {
             // Release prior cached ref first so an unheld RenderList returns to `pick_pool`.
             cache.last_pick = None;

@@ -188,6 +188,14 @@ impl LitRenderer {
         }
     }
 
+    /// [`Self::encode_volumetrics_from`] the depth of the screen.
+    #[cfg(feature = "volumetric-fog")]
+    pub fn encode_volumetrics(&mut self, encoder: &mut w::CommandEncoder) {
+        let view = self.screen.depth_view.clone();
+        let size = [self.screen.width.max(1), self.screen.height.max(1)];
+        self.encode_volumetrics_from(encoder, (&view, size, self.screen.generation));
+    }
+
     /// A full pyramid built by this frame's early pass remains conservative:
     /// late depth writes only add occluders. Refresh just the prefix used by
     /// fog, retaining the coarse tail only for that same two-phase prepass.

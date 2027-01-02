@@ -906,8 +906,14 @@ impl LitRenderer {
 
     /// Encode volumetric compute passes (`DepthPyramid` reduction, half-res God-Rays, and 3D Froxels).
     /// Zero-cost no-op when `STAGE_GOD_RAYS | STAGE_FROXEL_FOG` are disabled.
+    /// `source`: a depth, the size of the screen and the generation of the depth. The depth may
+    /// have half the size of the screen.
     #[cfg(feature = "volumetric-fog")]
-    pub fn encode_volumetrics(&mut self, encoder: &mut w::CommandEncoder) {
+    pub fn encode_volumetrics_from(
+        &mut self,
+        encoder: &mut w::CommandEncoder,
+        source: (&w::TextureView, [u32; 2], u64),
+    ) {
         let vol_mask =
             self.volume_compute_mask(self.active_stages) & (STAGE_GOD_RAYS | STAGE_FROXEL_FOG);
         if vol_mask == 0 {
@@ -917,11 +923,6 @@ impl LitRenderer {
         // Late visibility draws can change depth after occlusion. Reduce the
         // final depth only as far as the active volume passes sample it, in
         // the pass of its first reader: each dispatch is its own usage scope.
-        let source = (
-            &self.screen.depth_view,
-            [self.screen.width.max(1), self.screen.height.max(1)],
-            self.screen.generation,
-        );
         let clip = self.frame_cam.clip;
         let froxels = (vol_mask & STAGE_FROXEL_FOG) != 0;
         let mut pyramid_levels = if froxels {

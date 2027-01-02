@@ -15,7 +15,7 @@ pub enum WarningKind {
     Animation,
     /// Points or lines.
     Topology,
-    /// Vertex colours, which are stored but not drawn.
+    /// Vertex colours, which `.vela` stores but nothing draws and `.vanim` lacks.
     VertexColor,
     /// Materials or texture maps.
     Material,

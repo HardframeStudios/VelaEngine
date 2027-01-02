@@ -226,6 +226,28 @@ void main() {
 }
 #endif
 
+#ifdef ENTRY_fp_msaa_depth_fs
+layout(set = 0, binding = 3) uniform texture2DMS fp_msaa_depth;
+
+float fp_depth_at(int x, int y) { return texelFetch(fp_msaa_depth, ivec2(x, y), 0).r; }
+
+// As `depth_pyramid.glsl`: the last texels of an odd size cover three.
+void main() {
+    ivec2 last = textureSize(fp_msaa_depth) - ivec2(1);
+    ivec2 a = ivec2(gl_FragCoord.xy) * 2;
+    ivec2 b = min(a + ivec2(1), last);
+    float far = min(min(fp_depth_at(a.x, a.y), fp_depth_at(b.x, a.y)),
+                    min(fp_depth_at(a.x, b.y), fp_depth_at(b.x, b.y)));
+    ivec2 c = ivec2(a.x + 2 == last.x ? last.x : a.x, a.y + 2 == last.y ? last.y : a.y);
+    if (c.x != a.x || c.y != a.y) {
+        far = min(far, min(fp_depth_at(c.x, a.y), fp_depth_at(c.x, b.y)));
+        far = min(far, min(fp_depth_at(a.x, c.y), fp_depth_at(b.x, c.y)));
+        far = min(far, fp_depth_at(c.x, c.y));
+    }
+    gl_FragDepth = far;
+}
+#endif
+
 #ifdef ENTRY_fp_msaa_composite_fs
 void main() {
     vec4 s = texelFetch(fp_hdr_tex, ivec2(gl_FragCoord.xy), 0);

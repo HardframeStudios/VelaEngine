@@ -144,7 +144,7 @@ impl BakedState {
             let kind = PrepassKind {
                 clusters: clusters.is_some(),
                 baked: true,
-                cutout: false,
+                ..Default::default()
             };
             PrepassPipelines::new(device, &layout, &prepass_mod, &renderer.map_wraps, kind)
         };

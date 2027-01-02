@@ -88,6 +88,7 @@ fn jitter_cycle_is_centered() {
     feature = "taa",
     any(
         feature = "transmission",
+        feature = "render-forward-plus",
         all(feature = "gpu-skinning", feature = "morph-targets")
     )
 ))]
@@ -101,6 +102,66 @@ fn motion_target(device: &w::Device, queue: &w::Queue) -> (LightingPipeline, w::
     settings.temporal.motion_vectors = true;
     pipe.enable_post(settings);
     (pipe, target)
+}
+
+#[cfg(all(
+    feature = "motion-vectors",
+    feature = "taa",
+    feature = "render-forward-plus"
+))]
+#[test]
+fn forward_motion_tracks_edit_hold_and_camera_only_frames() -> Result<()> {
+    use anyhow::Context;
+    use vela::lighting::RenderMethod;
+    let Some(lease) = support::lease() else {
+        return Ok(());
+    };
+    let (device, queue, _pipelines) = lease.open()?;
+    for samples in [1, 4] {
+        let (mut pipe, target) = motion_target(&device, &queue);
+        pipe.settings.render_method = RenderMethod::ForwardPlus;
+        pipe.settings.render_config.forward_plus.msaa_samples = samples;
+        let mut scene = Scene::new();
+        let camera = scene
+            .add("camera")
+            .with(Camera::orthographic(4., 0.1, 100.))
+            .id();
+        let actor = scene
+            .add("actor")
+            .at(0., 0., -4.)
+            .with(Mesh::new(Geometry::box_geometry(2., 2., 1.)?, Vec3::ONE))
+            .id();
+        pipe.render(&queue, &mut scene, camera, &target)?;
+        // Orthographic width 4: a quarter unit translates to 1/16 in UV.
+        for (move_actor, move_eye, expected) in [
+            (false, false, 0),
+            (true, false, 0x2c00),
+            (false, false, 0),
+            (false, true, 0xac00),
+            (false, false, 0),
+        ] {
+            if move_actor {
+                scene.transform_mut(actor)?.position.x += 0.25;
+            }
+            if move_eye {
+                scene.transform_mut(camera)?.position.x += 0.25;
+            }
+            pipe.render(&queue, &mut scene, camera, &target)?;
+            let texture = pipe
+                .post
+                .as_ref()
+                .and_then(PostProcessor::motion_vectors)
+                .context("motion vectors")?
+                .texture();
+            let bytes = read_texel::<8>(&device, &queue, texture, [32, 32])?;
+            let half = u16::from_le_bytes([bytes[0], bytes[1]]);
+            assert!(
+                half.abs_diff(expected) <= 1 || (expected == 0 && half & 0x7fff <= 1),
+                "{samples}x MSAA: {half:#x} vs {expected:#x}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[cfg(all(

@@ -58,6 +58,8 @@ pub struct PrepassKind {
     /// Writes the target of baked light too.
     pub baked: bool,
     pub cutout: bool,
+    /// Runs over the finished depth and leaves it as it is.
+    pub over_depth: bool,
 }
 
 #[cfg(feature = "hdr")]
@@ -137,8 +139,12 @@ pub fn create_prepass_pipeline(
         primitive: Default::default(),
         depth_stencil: Some(w::DepthStencilState {
             format: DEPTH_FORMAT,
-            depth_write_enabled: Some(true),
-            depth_compare: Some(w::CompareFunction::Greater),
+            depth_write_enabled: Some(!kind.over_depth),
+            depth_compare: Some(if kind.over_depth {
+                w::CompareFunction::GreaterEqual
+            } else {
+                w::CompareFunction::Greater
+            }),
             stencil: Default::default(),
             bias: Default::default(),
         }),

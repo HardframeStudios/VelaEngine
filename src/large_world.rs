@@ -83,7 +83,9 @@ impl Scene {
     /// Returns `false` with zero work and zero dirty nodes when `anchor` stays within the
     /// active origin cell. When crossing into a new cell, shifts [`Scene::origin`], increments
     /// [`Scene::origin_generation`] (triggering automatic shadow cache invalidation), and
-    /// rebases every live [`WorldPos`] entity's `Transform::position` in `f64`.
+    /// rebases every live [`WorldPos`] entity's `Transform::position` in `f64`. Targets of
+    /// spot lights shift too: they are points of the world. The target of a directional light
+    /// shifts only if the light does (see [`Scene::is_anchored`]), so its direction stays.
     pub fn rebase_origin(&mut self, anchor: [f64; 3], quantum: f64) -> bool {
         if !quantum.is_finite() || !anchor.into_iter().all(f64::is_finite) {
             return false;
@@ -130,19 +132,15 @@ impl Scene {
             (snapped[2] - old[2]) as f32,
         );
         if delta.is_finite() && delta != Vec3::ZERO {
-            if let Some(col) = self.components.get_mut::<DirectionalLight>() {
-                let mut touched = false;
-                for (&id, light) in col.ids.iter().zip(&mut col.values) {
-                    if let Some(node) = self.graph.nodes.get(id.index())
-                        && node.live
-                        && node.generation == id.generation
-                    {
-                        light.target -= delta;
-                        touched = true;
-                    }
-                }
-                if touched {
-                    col.bump_epoch();
+            // A sun that stays keeps its target, or its light would turn.
+            let suns = self.components.get::<DirectionalLight>();
+            for row in 0..suns.map_or(0, |col| col.ids.len()) {
+                let suns = self.components.get::<DirectionalLight>();
+                if let Some(&id) = suns.and_then(|col| col.ids.get(row))
+                    && self.is_anchored(id)
+                    && let Some(light) = self.get_mut::<DirectionalLight>(id)
+                {
+                    light.target -= delta;
                 }
             }
             if let Some(col) = self.components.get_mut::<SpotLight>() {
@@ -163,6 +161,15 @@ impl Scene {
             }
         }
         true
+    }
+
+    /// Whether [`Scene::rebase_origin`] moves the object: its root has a [`WorldPos`].
+    pub fn is_anchored(&self, id: Object) -> bool {
+        let mut root = id;
+        while let Ok(Some(parent)) = self.parent(root) {
+            root = parent;
+        }
+        self.get::<WorldPos>(root).is_some()
     }
 }
 

@@ -99,6 +99,13 @@ impl LitRenderer {
                 renew(&mut pair.cutout);
             }
         }
+        #[cfg(feature = "render-forward-plus")]
+        if let Some(pairs) = self.surface_ids.pipelines.get_mut() {
+            for pair in pairs {
+                renew(&mut pair.solid);
+                renew(&mut pair.cutout);
+            }
+        }
         #[cfg(feature = "hdr-transparency")]
         renew(&mut self.blend_pipeline);
         #[cfg(feature = "baked-light")]

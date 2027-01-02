@@ -82,7 +82,7 @@ fn an_animation_import_lists_what_it_leaves_out() -> Result<()> {
     // The line primitive no longer rejects the file.
     ensure!(asset.meshes.len() == 2 && asset.clips.len() == 1);
     let kinds: Vec<_> = warnings.iter().map(|w| w.kind).collect();
-    ensure!(kinds == [Extension, Topology], "{warnings:?}");
+    ensure!(kinds == [Extension, Topology, VertexColor], "{warnings:?}");
     Ok(())
 }
 

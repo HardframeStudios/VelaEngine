@@ -824,3 +824,128 @@ pub fn rebase_origin_shifts_directional_and_spot_light_targets() -> Result<()> {
     assert!((spot_dir2 - before_spot_dir).length() < 1e-2);
     Ok(())
 }
+
+/// A pushed cloud holds what LOD enlarges, wherever it is and however it was filled.
+#[cfg(feature = "clouds")]
+#[test]
+fn pushed_cloud_bounds_hold_what_lod_enlarges() -> anyhow::Result<()> {
+    use vela::cloud::{CloudData, CloudSphere, SphereCloud, lod_counts};
+    let ball = |i: usize, x: f32| {
+        let at = |k: f32| (i as f32 * k).sin();
+        let center = Vec3::new(x + at(1.7), at(2.3), at(3.1));
+        CloudSphere::new(center, 0.036 + 0.1 * at(0.9).abs(), Material::default())
+    };
+    for x in [0., 1_000_000.] {
+        for (filled, pinned) in [(0, 0), (5, 2), (13, 0), (30, 3), (74, 0)] {
+            let data = CloudData::new((0..filled).map(|i| ball(i, x)).collect());
+            let mut cloud = SphereCloud::new();
+            cloud.set_data(std::sync::Arc::new(data));
+            let mut cloud = cloud.with_lod(pinned, 0.001);
+            for i in filled..90 {
+                cloud.push(ball(i, x));
+                let (bounds, pinned) = (cloud.bounds(), cloud.pinned_prefix());
+                let n = cloud.spheres().len();
+                let boost = lod_counts(n as u32, pinned, 0.001, 1.).2;
+                for (k, s) in cloud.spheres().iter().enumerate() {
+                    let boost = if k < pinned as usize { 1. } else { boost };
+                    let reach = f64::from(s.outer_radius() * boost);
+                    let away = (s.center_vec().as_dvec3() - bounds.center.as_dvec3()).abs();
+                    let held = (away + reach).cmple(bounds.half_size.as_dvec3()).all();
+                    let radius = f64::from(cloud.radius()) * (1. + 1e-6);
+                    anyhow::ensure!(
+                        held && away.length() + reach <= radius,
+                        "x={x} filled={filled}: sphere {k} of {n} leaves {bounds:?}"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// With a 30 px unit diameter, pin selection changes at a shell of 39, not 25.
+#[cfg(feature = "clouds")]
+#[test]
+fn growing_a_shell_does_not_promote_the_pinned_prefix_early() {
+    use vela::cloud::{CloudSphere, SphereCloud, lod_counts};
+
+    let shell = CloudSphere::new(Vec3::ZERO, 1., Material::default());
+    // With a wide prefix the pins set the initial radius, not the shell.
+    for extent in [0., 1.7] {
+        let pins = (0..64).map(|i| {
+            let x = if i % 2 == 0 { extent } else { -extent };
+            CloudSphere::new(Vec3::X * x, 0.01, Material::default())
+        });
+        let mut growing = SphereCloud::from_spheres(pins.collect()).with_lod(64, 0.5);
+        for n in 1..=75 {
+            growing.push(shell);
+            if !matches!(n, 24 | 25 | 38 | 39 | 49 | 75) {
+                continue;
+            }
+            let bulk = SphereCloud::from_spheres(growing.spheres().to_vec()).with_lod(64, 0.5);
+            for cloud in [&growing, &bulk] {
+                let (pins, drawn, _) = lod_counts(64 + n, 64, 0.5, 30. * cloud.radius());
+                assert_eq!(
+                    pins,
+                    if n < 39 { 16 } else { 64 },
+                    "shell {n}, extent {extent}"
+                );
+                assert_eq!(drawn, n);
+            }
+        }
+    }
+}
+
+/// LOD goes by the radius: pushed sphere by sphere, a cloud of equal spheres is about as large as
+/// given at once, with pinned ones and without.
+#[cfg(feature = "clouds")]
+#[test]
+fn a_pushed_cloud_is_no_larger_than_its_spheres_need() -> anyhow::Result<()> {
+    use vela::cloud::{CloudSphere, SphereCloud};
+    for pinned in [0_usize, 8] {
+        let balls: Vec<_> = (0..pinned + 200)
+            .map(|i| {
+                let at = |k: f32| (i as f32 * k).sin();
+                let center = Vec3::new(at(1.7), at(2.3), at(3.1)) * 2.;
+                CloudSphere::new(center, 0.3, Material::default())
+            })
+            .collect();
+        let lod = |balls: &[CloudSphere]| {
+            SphereCloud::from_spheres(balls.to_vec()).with_lod(pinned as u32, 0.05)
+        };
+        let mut pushed = lod(&balls[..pinned]);
+        for (n, ball) in (pinned + 1..).zip(&balls[pinned..]) {
+            pushed.push(*ball);
+            // Few spheres move the centre of the box far with each other one.
+            if n >= pinned + 40 {
+                let ratio = pushed.radius() / lod(&balls[..n]).radius();
+                anyhow::ensure!(ratio < 1.15, "pinned {pinned}, {n} spheres: {ratio} times");
+            }
+        }
+    }
+    Ok(())
+}
+
+/// NaN and infinity get a name that is free, and only where the shader reads them.
+#[cfg(feature = "shader")]
+#[test]
+fn special_floats_of_tsl_are_declared_once_if_used() -> anyhow::Result<()> {
+    use vela::shader::{ShaderContract, tsl, tsl_ops::float};
+    let compile = |live: bool| {
+        let contract = ShaderContract::new("special").compute_entry("main_cs", [1, 1, 1]);
+        tsl::compile(contract, |p| {
+            p.wgsl_decl("const f32_bits_2143289344: u32 = 1u;");
+            p.compute("main_cs", [1, 1, 1], |_| {
+                let dead = float(f32::NAN);
+                if live {
+                    dead.to_var();
+                    float(f32::NAN).to_var();
+                    float(f32::INFINITY).to_var();
+                }
+            });
+        })
+    };
+    assert!(!compile(false)?.wgsl.contains("var<private>"));
+    assert_eq!(compile(true)?.wgsl.matches("var<private>").count(), 2);
+    Ok(())
+}

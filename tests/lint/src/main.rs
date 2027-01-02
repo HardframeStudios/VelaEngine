@@ -20,8 +20,10 @@ const ROOT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 
 /// Package and features, without the default ones. Each set has broken before. One costs
 /// a few seconds: add the one that breaks next.
-const REDUCED: [(&str, &str); 11] = [
+const REDUCED: [(&str, &str); 12] = [
     ("vela-engine", ""),
+    // The GPU stack can otherwise supply double-precision vectors for cloud bounds.
+    ("vela-engine", "clouds"),
     // Compile only the base lighting passes, without optional shader features.
     ("vela-lighting", "gpu"),
     // Shadows without HDR: no visibility buffer, no prepass, no resolve.

@@ -896,6 +896,36 @@ fn growing_a_shell_does_not_promote_the_pinned_prefix_early() {
     }
 }
 
+/// LOD goes by the radius: pushed sphere by sphere, a cloud of equal spheres is about as large as
+/// given at once, with pinned ones and without.
+#[cfg(feature = "clouds")]
+#[test]
+fn a_pushed_cloud_is_no_larger_than_its_spheres_need() -> anyhow::Result<()> {
+    use vela::cloud::{CloudSphere, SphereCloud};
+    for pinned in [0_usize, 8] {
+        let balls: Vec<_> = (0..pinned + 200)
+            .map(|i| {
+                let at = |k: f32| (i as f32 * k).sin();
+                let center = Vec3::new(at(1.7), at(2.3), at(3.1)) * 2.;
+                CloudSphere::new(center, 0.3, Material::default())
+            })
+            .collect();
+        let lod = |balls: &[CloudSphere]| {
+            SphereCloud::from_spheres(balls.to_vec()).with_lod(pinned as u32, 0.05)
+        };
+        let mut pushed = lod(&balls[..pinned]);
+        for (n, ball) in (pinned + 1..).zip(&balls[pinned..]) {
+            pushed.push(*ball);
+            // Few spheres move the centre of the box far with each other one.
+            if n >= pinned + 40 {
+                let ratio = pushed.radius() / lod(&balls[..n]).radius();
+                anyhow::ensure!(ratio < 1.15, "pinned {pinned}, {n} spheres: {ratio} times");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// NaN and infinity get a name that is free, and only where the shader reads them.
 #[cfg(feature = "shader")]
 #[test]

@@ -237,7 +237,9 @@ same bytes as before, except with `--profile astc`.
 - `SphereCloud::push` after `with_lod` makes room for what LOD enlarges, also for the spheres that
   were there before. Such a cloud vanished at the edge of the picture while it was still in view,
   and so did one pushed far from the origin. Small shells no longer promote the pinned prefix
-  early because of a rounded-up LOD multiplier. `clouds` also builds without GPU features.
+  early because of a rounded-up LOD multiplier, and a cloud without pinned spheres no longer gets
+  a larger radius, and with it more detail, than its spheres need. `clouds` also builds without
+  GPU features.
 - DevTools picking follows changes to a sphere cloud's data even when the same objects stay visible.
 - Transparent materials show what is behind them in Forward+. It drew them in the opaque pass too,
   so glass looked solid.

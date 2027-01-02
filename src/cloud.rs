@@ -531,6 +531,9 @@ impl SphereCloud {
         // once by the largest change in rounded reach, without walking the pinned prefix.
         if own > 1.0 && last - pin < 75 {
             let previous = shell_boost(last - pin);
+            // LOD goes by the radius, so it must not stay larger than the spheres need. Without pinned
+            // spheres this scan sees all of them: every fourth one, and the last, measures it anew.
+            let measure = pin != 0 || last % 4 == 3 || last == 74;
             let (groups, rest) = d.spheres[pin..last].as_chunks::<4>();
             let mut growth = Vec4::ZERO;
             let mut shell_radius = Vec4::ZERO;
@@ -549,7 +552,7 @@ impl SphereCloud {
                 growth = growth.max(reaches - radii * previous);
                 // The pinned prefix does not grow. Inflating its radius can
                 // promote every pin at the 54 px cutoff even for a tiny shell.
-                if pin != 0 {
+                if measure {
                     let distances = group.each_ref().map(|s| s.center_vec().distance(center));
                     shell_radius = shell_radius.max(Vec4::from_array(distances) + reaches);
                 }
@@ -559,16 +562,16 @@ impl SphereCloud {
             for s in rest {
                 let r = s.outer_radius();
                 extra = extra.max(r * boost - r * previous);
-                if pin != 0 {
+                if measure {
                     shell_radius = shell_radius.max(s.center_vec().distance(center) + r * boost);
                 }
             }
             let grow = |x: f32| round_up(f64::from(x) + f64::from(extra));
             d.bounds.half_size = d.bounds.half_size.map(grow);
-            d.radius = if pin == 0 {
-                grow(d.radius)
-            } else {
-                d.radius.max(shell_radius)
+            d.radius = match (pin, measure) {
+                (0, true) => shell_radius,
+                (0, false) => grow(d.radius),
+                _ => d.radius.max(shell_radius),
             };
         }
         d.hold(sphere.center_vec(), reach);

@@ -211,21 +211,20 @@ same bytes as before, except with `--profile astc`.
   `Environment::none(&device)` is the empty one.
 - TSL writes float literals with the suffix `f`, so literals among themselves are computed with
   32 bits like everything else: `float(16777216.0) + float(1.0) - float(16777216.0)` is 0, not 1.
-- `Voice`, `LitRenderer`, `PrepassKind`, `ForwardPlusPlan` and `ForwardPlusState` have new public
+- `Voice`, `VoiceBudget`, `LitRenderer`, `PrepassKind`, `ForwardPlusPlan` and `ForwardPlusState` have new public
   fields. Code that lists every field of one to build it has to add them.
 
 ### Fixed
 
 - The derived Doppler pitch (`AudioScene::doppler_dt`) fell to that of a source at rest when the
-  origin shifted, and took a dozen frames to come back. A shift no longer changes it, however
-  many come in a row. A jump of an object in the frame of a shift still makes no sound.
+  origin shifted, and took a dozen frames to come back. Rounding on one axis no longer hides
+  motion on another. A jump of an object in the frame of a shift still makes no sound.
 - Walls stopped muffling sounds for some frames after `Scene::rebase_origin` where
   `OcclusionCacheConfig::ray_budget` did not reach every source: what was known of them was dropped.
-- A sound clicked when it lost its place in the voice budget or got it back. It now ramps over 128
-  frames. Sounds that keep their place play the same samples. Such ramps cost time: with 1024
-  voices, 64 places and other winners in every block a block takes 9 to 31 % longer, with 512
-  places 2.7 times as long, and as long as before while winners stay. At most as many voices as the
-  budget was made for ramp down in a block, more than that stop at once.
+- A sound clicked when it lost its place in the voice budget or got it back. It now ramps over
+  128 frames. If too many fades overlap in a short callback, the mixer finishes the handoff
+  within that block instead of cutting a sound off. At most one reserved batch of releases
+  carries over. Changing all winners every block costs more than keeping them.
 - Liquid beside the camera costs next to nothing. Kernels next to the eye plane covered the screen:
   8000 parcels out of view took 32 ms at 1920x1080 on an RTX 4060 Ti. The picture is the same.
 - `Scene::rebase_origin` turned a directional light without `WorldPos`, which stays where it is:
@@ -237,9 +236,9 @@ same bytes as before, except with `--profile astc`.
   it is packed. `Progress::total` is missing once more bytes have arrived than that length.
 - `SphereCloud::push` after `with_lod` makes room for what LOD enlarges, also for the spheres that
   were there before. Such a cloud vanished at the edge of the picture while it was still in view,
-  and so did one pushed far from the origin. `push` is a quarter faster. Bounds of clouds with LOD
-  and 13 to 74 spheres behind the pinned ones are looser, by 1.41 times the radius of a sphere at
-  most.
+  and so did one pushed far from the origin. Small shells no longer promote the pinned prefix
+  early because of a rounded-up LOD multiplier. `clouds` also builds without GPU features.
+- DevTools picking follows changes to a sphere cloud's data even when the same objects stay visible.
 - Transparent materials show what is behind them in Forward+. It drew them in the opaque pass too,
   so glass looked solid.
 - Forward+ with four samples keeps the depth of the scene for what is drawn after it. Glass,
@@ -252,7 +251,7 @@ same bytes as before, except with `--profile astc`.
 - God rays of Forward+ end at the scene also with `z_prepass = false`. They passed through walls.
 - Forward+ tells temporal antialiasing, motion blur and the export of motion which surface each
   pixel shows. Moving objects no longer smear, nor take the motion of a frame drawn by Hybrid
-  before the switch. Frames that do not track motion keep the cheap depth prepass.
+  before the switch. When only the camera moves, rigid meshes can use depth alone for reprojection.
 - Forward+ draws projected decals. They were missing, or landed by the normals of an older
   frame after a switch from Hybrid. The first decal pass of a frame draws the normals it needs.
 - The compute resolve of Hybrid reflects surfaces up to `ssr.max_roughness`, as the fragment

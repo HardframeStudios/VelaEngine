@@ -491,6 +491,144 @@ fn resized_capture_picks_the_selected_lod() -> Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "clouds")]
+#[test]
+fn capture_refreshes_picker_after_cloud_data_replacement() -> Result<()> {
+    let mut scene = Scene::new();
+    let camera = scene.add("cam").with(Camera::default()).id();
+    let cloud = scene
+        .add("cloud")
+        .with(SphereCloud::from_spheres(vec![Sphere::new(
+            Vec3::new(0., 0., -4.),
+            0.5,
+            Vec3::ONE,
+        )]))
+        .id();
+    let mut list = RenderList::new();
+    list.capture(&mut scene, camera, 128, 128)?;
+    let probe = Probe::default();
+    let before = probe.capture_scene(&scene, Time::default(), camera, &list)?;
+    let before_pick = before
+        .pick
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing picker"))?;
+    assert_eq!(
+        before_pick(0., 0.)["id"].as_str(),
+        Some(cloud.debug_id().as_str()),
+        "control: the centre ray hits the first sphere"
+    );
+    let objects = list.cloud_objects().to_vec();
+    scene
+        .get_mut::<SphereCloud>(cloud)
+        .ok_or_else(|| anyhow::anyhow!("missing cloud component"))?
+        .set_data(
+            SphereCloud::from_spheres(vec![Sphere::new(Vec3::new(1., 0., -4.), 0.5, Vec3::ONE)])
+                .data,
+        );
+    list.capture(&mut scene, camera, 128, 128)?;
+    assert_eq!(
+        list.cloud_objects(),
+        objects.as_slice(),
+        "control: the visible cloud objects are unchanged"
+    );
+    let fresh = Probe::default().capture_scene(&scene, Time::default(), camera, &list)?;
+    let fresh_pick = fresh
+        .pick
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing fresh picker"))?;
+    assert!(
+        fresh_pick(0., 0.).is_null(),
+        "control: the centre ray now misses the replaced cloud data"
+    );
+    let reused = probe.capture_scene(&scene, Time::default(), camera, &list)?;
+    let reused_pick = reused
+        .pick
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing reused picker"))?;
+    let stale = reused_pick(0., 0.);
+    assert!(
+        stale.is_null(),
+        "the cached picker still hits the replaced cloud: {stale}"
+    );
+    Ok(())
+}
+
+#[cfg(feature = "clouds")]
+#[test]
+fn capture_refreshes_picker_after_cloud_template_exchange() -> Result<()> {
+    use std::sync::Arc;
+
+    let big = Arc::new(CloudData::new(vec![Sphere::new(
+        Vec3::new(0., 0., -4.),
+        0.5,
+        Vec3::ONE,
+    )]));
+    let small = Arc::new(CloudData::new(vec![Sphere::new(
+        Vec3::new(0., 0., -4.),
+        0.1,
+        Vec3::ONE,
+    )]));
+    let mut scene = Scene::new();
+    let camera = scene.add("cam").with(Camera::default()).id();
+    let visible = scene
+        .add("visible")
+        .with(SphereCloud::from_data(Arc::clone(&big)))
+        .id();
+    let off_view = scene
+        .add("off_view")
+        .at(100., 0., 0.)
+        .with(SphereCloud::from_data(Arc::clone(&small)))
+        .id();
+    let mut list = RenderList::new();
+    list.capture(&mut scene, camera, 128, 128)?;
+    let probe = Probe::default();
+    let before = probe.capture_scene(&scene, Time::default(), camera, &list)?;
+    let before_pick = before
+        .pick
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing picker"))?;
+    assert_eq!(
+        before_pick(0.15, 0.)["id"].as_str(),
+        Some(visible.debug_id().as_str()),
+        "control: the offset ray hits the large sphere"
+    );
+    let objects = list.cloud_objects().to_vec();
+    scene
+        .get_mut::<SphereCloud>(visible)
+        .ok_or_else(|| anyhow::anyhow!("missing visible cloud"))?
+        .set_data(Arc::clone(&small));
+    scene
+        .get_mut::<SphereCloud>(off_view)
+        .ok_or_else(|| anyhow::anyhow!("missing off-view cloud"))?
+        .set_data(Arc::clone(&big));
+    list.capture(&mut scene, camera, 128, 128)?;
+    assert_eq!(
+        list.cloud_objects(),
+        objects.as_slice(),
+        "control: the visible cloud objects are unchanged"
+    );
+    let fresh = Probe::default().capture_scene(&scene, Time::default(), camera, &list)?;
+    let fresh_pick = fresh
+        .pick
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing fresh picker"))?;
+    assert!(
+        fresh_pick(0.15, 0.).is_null(),
+        "control: the offset ray now misses the exchanged small sphere"
+    );
+    let reused = probe.capture_scene(&scene, Time::default(), camera, &list)?;
+    let reused_pick = reused
+        .pick
+        .as_ref()
+        .ok_or_else(|| anyhow::anyhow!("missing reused picker"))?;
+    let stale = reused_pick(0.15, 0.);
+    assert!(
+        stale.is_null(),
+        "the cached picker still hits the exchanged cloud: {stale}"
+    );
+    Ok(())
+}
+
 #[test]
 fn simd_bgra_swizzle_frustum_planes_and_bodyless_screenshot() -> Result<()> {
     // 1. SIMD BGRA -> RGBA swizzle matches scalar across aligned + unaligned tail widths
